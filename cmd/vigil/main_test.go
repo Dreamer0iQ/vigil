@@ -101,7 +101,7 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 		"OOMScoreAdjust=-500",
 		"ProtectSystem=full",
 		"ReadWritePaths=/var/lib/vigil /etc/vigil -/etc/ufw -/etc/nftables.conf",
-		"PrivateTmp=true",
+		"PrivateTmp=false",
 		"LimitNOFILE=65536",
 		"Restart=always",
 		"RestartSec=5",
@@ -109,6 +109,9 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 		if !strings.Contains(unit, want) {
 			t.Errorf("systemd unit missing %q:\n%s", want, unit)
 		}
+	}
+	if strings.Contains(unit, "PrivateTmp=true") {
+		t.Errorf("systemd unit must not set PrivateTmp=true (blinds host /tmp inspection):\n%s", unit)
 	}
 }
 

@@ -184,14 +184,22 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	tCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	runDeterministic := false
 	eng := a.activeEngine()
 	if eng != nil && a.hasLLMKey() && !eng.IsPaused() {
 		if triaged, err := eng.TriageIncident(tCtx, inc); err == nil && triaged != nil {
 			inc = triaged
 		} else if err != nil && !errors.Is(err, agent.ErrPaused) {
-			slog.Warn("agent triage failed", "incident", inc.ID, "err", err)
+			slog.Warn("agent triage failed; falling back to tier-0 deterministic triage", "incident", inc.ID, "err", err)
+			if inc != nil && !errors.Is(ctx.Err(), context.Canceled) {
+				runDeterministic = true
+			}
 		}
 	} else if !a.hasLLMKey() && inc != nil {
+		runDeterministic = true
+	}
+
+	if runDeterministic && inc != nil {
 		applyDeterministicTriage(inc)
 		if a.sub != nil && a.sub.Store != nil {
 			sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -220,7 +228,8 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 
 // applyDeterministicTriage populates Verdict, Severity, RecommendedAction, CanResolve,
 // RiskLevel, and Summary when operating in pure Tier-0 mode (no LLM provider configured)
-// so Telegram renders actionable Resolve/Contain buttons and Tier-0 handlers can execute.
+// or when LLM triage fails due to provider errors or budget exhaustion, so Telegram
+// renders actionable Resolve/Contain buttons and Tier-0 handlers can execute.
 func applyDeterministicTriage(inc *core.Incident) {
 	if inc == nil {
 		return
@@ -236,7 +245,7 @@ func applyDeterministicTriage(inc *core.Incident) {
 				inc.Severity = core.SeverityHigh
 			}
 			inc.Verdict = core.VerdictAttack
-		case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed"):
+		case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed") || strings.Contains(lower, "restarting") || strings.HasPrefix(strings.ToLower(inc.Fingerprint), "service_down:"):
 			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 				inc.Severity = core.SeverityHigh
 			}
@@ -254,31 +263,34 @@ func applyDeterministicTriage(inc *core.Incident) {
 	if inc.RecommendedAction == "" || inc.RecommendedAction == core.ActionNone {
 		hasIP := extractTargetIP(inc) != ""
 		hasPID := extractTargetPID(inc) > 1
+		hasContainer := extractTargetContainer(inc) != ""
+		port, _ := extractTargetPort(inc)
+		hasPort := port > 0
 		_, unitErr := ExtractServiceUnit(inc)
 		hasUnit := unitErr == nil
 
 		switch inc.Verdict {
 		case core.VerdictCompromise, core.VerdictAttack:
-			if hasIP || hasPID || hasUnit {
+			if hasIP || hasPID || hasContainer || hasUnit || hasPort {
 				inc.RecommendedAction = core.ActionContain
 			} else {
 				inc.RecommendedAction = core.ActionManual
 			}
 		case core.VerdictOutage:
-			if hasUnit {
+			if hasContainer || hasUnit {
 				inc.RecommendedAction = core.ActionResolve
 				inc.CanResolve = true
-			} else if hasIP || hasPID {
+			} else if hasIP || hasPID || hasPort {
 				inc.RecommendedAction = core.ActionContain
 			} else {
 				inc.RecommendedAction = core.ActionManual
 			}
 		default:
 			switch {
-			case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && hasUnit:
+			case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && (hasContainer || hasUnit):
 				inc.RecommendedAction = core.ActionResolve
 				inc.CanResolve = true
-			case hasIP:
+			case hasIP || (hasPort && isExposureOrPortIncident(inc)):
 				inc.RecommendedAction = core.ActionContain
 			default:
 				inc.RecommendedAction = core.ActionManual

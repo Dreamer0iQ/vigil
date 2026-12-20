@@ -32,30 +32,31 @@ const (
 
 // Deps supplies all optional and required subsystems wired into the web server.
 type Deps struct {
-	Config           *config.Config
-	ConfigMu         *sync.RWMutex
-	OnConfigUpdate   func(cfg *config.Config) error
-	Store            core.Store
-	EventBus         core.EventBus
-	AgentEngine      core.AgentEngine
-	HubDispatcher    core.HubDispatcher
-	HubFingerprint   string
-	CloudController  core.CloudController
-	CloudForNodeFn   func(node core.NodeInfo) core.CloudController
-	LLMStatusFn      func(ctx context.Context) core.ProviderStatus
-	TestLLMFn        func(ctx context.Context) error
-	SurvivalFn       func(ctx context.Context) core.SurvivalMetrics
-	PortsFn          func(ctx context.Context) []core.PortExposure
-	ServicesFn       func(ctx context.Context) []core.ServiceStatus
-	ScanFn           func(ctx context.Context) error
-	VulnScanFn       func(ctx context.Context) ([]core.VulnFinding, error)
-	UndoFn           func(ctx context.Context, actionID string) error
-	ConfirmFn        func(ctx context.Context, actionID string) error
-	DisableServiceFn func(ctx context.Context, nodeID, service string) error
-	RestoreServiceFn func(ctx context.Context, nodeID, service string) error
-	WorkWindowFn     func(duration time.Duration) (core.DeployPhase, time.Time)
-	DeployPhaseFn    func() (core.DeployPhase, time.Time)
-	RedactorFn       func(s string) string
+	Config             *config.Config
+	ConfigMu           *sync.RWMutex
+	OnConfigUpdate     func(cfg *config.Config) error
+	Store              core.Store
+	EventBus           core.EventBus
+	AgentEngine        core.AgentEngine
+	HubDispatcher      core.HubDispatcher
+	HubFingerprint     string
+	CloudController    core.CloudController
+	CloudForNodeFn     func(node core.NodeInfo) core.CloudController
+	OnNodeCloudBinding func(nodeID, provider, instanceID string)
+	LLMStatusFn        func(ctx context.Context) core.ProviderStatus
+	TestLLMFn          func(ctx context.Context) error
+	SurvivalFn         func(ctx context.Context) core.SurvivalMetrics
+	PortsFn            func(ctx context.Context) []core.PortExposure
+	ServicesFn         func(ctx context.Context) []core.ServiceStatus
+	ScanFn             func(ctx context.Context) error
+	VulnScanFn         func(ctx context.Context) ([]core.VulnFinding, error)
+	UndoFn             func(ctx context.Context, actionID string) error
+	ConfirmFn          func(ctx context.Context, actionID string) error
+	DisableServiceFn   func(ctx context.Context, nodeID, service string) error
+	RestoreServiceFn   func(ctx context.Context, nodeID, service string) error
+	WorkWindowFn       func(duration time.Duration) (core.DeployPhase, time.Time)
+	DeployPhaseFn      func() (core.DeployPhase, time.Time)
+	RedactorFn         func(s string) string
 }
 
 // Server serves the vigil REST API, SSE stream, and embedded dashboard UI.
@@ -66,11 +67,12 @@ type Server struct {
 	handler   http.Handler
 	staticSub fs.FS
 
-	localPaused    atomic.Bool
-	keepaliveEvery time.Duration
-	maxSSEClients  int
-	sseClients     atomic.Int32
-	loginLimiter   *loginRateLimiter
+	localPaused        atomic.Bool
+	keepaliveEvery     time.Duration
+	maxSSEClients      int
+	sseClients         atomic.Int32
+	loginLimiter       *loginRateLimiter
+	resolvingIncidents sync.Map
 
 	workMu    sync.RWMutex
 	workPhase core.DeployPhase
@@ -297,4 +299,12 @@ func (s *Server) snapshotConfig() config.Config {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return *s.deps.Config
+}
+
+func (s *Server) localNodeID() string {
+	cfg := s.snapshotConfig()
+	if name := strings.TrimSpace(cfg.NodeName); name != "" {
+		return name
+	}
+	return "local"
 }

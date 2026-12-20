@@ -184,12 +184,16 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 		NodeID string `json:"node_id"`
 	}
 	_ = decodeOptionalJSON(r, &req)
-	inc, err := s.deps.AgentEngine.RunThreatHunt(r.Context(), strings.TrimSpace(req.NodeID))
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = s.localNodeID()
+	}
+	inc, err := s.deps.AgentEngine.RunThreatHunt(r.Context(), nodeID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.publish("hunt", req.NodeID, "", inc)
+	s.publish("hunt", nodeID, "", inc)
 	if inc == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": nil})
 		return
@@ -299,14 +303,18 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "prompt is required")
 		return
 	}
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = s.localNodeID()
+	}
 	askCtx := agent.WithChatScope(r.Context(), s.webChatScope(r))
-	answer, err := s.deps.AgentEngine.AskChat(askCtx, strings.TrimSpace(req.NodeID), prompt)
+	answer, err := s.deps.AgentEngine.AskChat(askCtx, nodeID, prompt)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node_id": req.NodeID,
+		"node_id": nodeID,
 		"answer":  answer,
 	})
 }

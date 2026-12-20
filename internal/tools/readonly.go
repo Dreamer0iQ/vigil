@@ -399,49 +399,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if err := json.Unmarshal(args, &p); err != nil {
 				return "", err
 			}
-			clean := filepath.Clean(p.Path)
-			isAllowedConfigPath := func(path string) bool {
-				lower := strings.ToLower(path)
-				for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519"} {
-					if strings.Contains(lower, denied) {
-						return false
-					}
-				}
-				if path == "/etc/ssh/sshd_config" || strings.HasPrefix(path, "/etc/ssh/sshd_config.d/") {
-					return true
-				}
-				for _, pfx := range []string{"/etc/nginx/", "/etc/caddy/", "/etc/systemd/system/"} {
-					if strings.HasPrefix(path, pfx) {
-						return true
-					}
-				}
-				return false
-			}
-			if !isAllowedConfigPath(clean) {
-				return "", fmt.Errorf("read_config_snippet denied for path %q", clean)
-			}
-			resolved, err := filepath.EvalSymlinks(clean)
-			if err != nil {
-				return "", fmt.Errorf("read_config_snippet cannot resolve %q: %w", clean, err)
-			}
-			if !isAllowedConfigPath(resolved) {
-				return "", fmt.Errorf("read_config_snippet denied for resolved path %q", resolved)
-			}
-			if p.MaxLines <= 0 || p.MaxLines > 120 {
-				p.MaxLines = 120
-			}
-			f, err := openRegularNoFollow(resolved)
-			if err != nil {
-				return "", err
-			}
-			defer f.Close()
-			var b strings.Builder
-			scanner := bufio.NewScanner(io.LimitReader(f, 32*1024))
-			for i := 0; i < p.MaxLines && scanner.Scan(); i++ {
-				b.WriteString(scanner.Text())
-				b.WriteByte('\n')
-			}
-			return b.String(), nil
+			return readConfigSnippetInRoots(p.Path, p.MaxLines, defaultConfigSnippetRoots)
 		},
 	})
 
@@ -548,4 +506,76 @@ func readTailLinesFromFile(f *os.File, n int) (string, error) {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+type configSnippetRoots struct {
+	exactFiles []string
+	prefixes   []string
+}
+
+var defaultConfigSnippetRoots = configSnippetRoots{
+	exactFiles: []string{"/etc/ssh/sshd_config"},
+	prefixes:   []string{"/etc/ssh/sshd_config.d/", "/etc/nginx/", "/etc/caddy/", "/etc/systemd/system/"},
+}
+
+func matchAllowedConfigRoot(path string, roots configSnippetRoots) (rootDir, relPath string, ok bool) {
+	lower := strings.ToLower(path)
+	for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519"} {
+		if strings.Contains(lower, denied) {
+			return "", "", false
+		}
+	}
+	for _, exact := range roots.exactFiles {
+		if path == exact {
+			return filepath.Dir(exact), filepath.Base(exact), true
+		}
+	}
+	for _, pfx := range roots.prefixes {
+		if strings.HasPrefix(path, pfx) {
+			rel := strings.TrimPrefix(path, pfx)
+			if rel == "" || rel == "." {
+				return "", "", false
+			}
+			return strings.TrimSuffix(pfx, "/"), rel, true
+		}
+	}
+	return "", "", false
+}
+
+func readConfigSnippetInRoots(rawPath string, maxLines int, roots configSnippetRoots) (string, error) {
+	clean := filepath.Clean(rawPath)
+	if _, _, ok := matchAllowedConfigRoot(clean, roots); !ok {
+		return "", fmt.Errorf("read_config_snippet denied for path %q", clean)
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("read_config_snippet cannot resolve %q: %w", clean, err)
+	}
+	resolved = filepath.Clean(resolved)
+	rootDir, relPath, ok := matchAllowedConfigRoot(resolved, roots)
+	if !ok {
+		return "", fmt.Errorf("read_config_snippet denied for resolved path %q", resolved)
+	}
+	return readConfigSnippetFromRoot(rootDir, relPath, maxLines)
+}
+
+func readConfigSnippetFromRoot(rootDir, relPath string, maxLines int) (string, error) {
+	if maxLines <= 0 || maxLines > 120 {
+		maxLines = 120
+	}
+	f, err := openRegularNoFollowInRoot(rootDir, relPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var b strings.Builder
+	scanner := bufio.NewScanner(io.LimitReader(f, 32*1024))
+	for i := 0; i < maxLines && scanner.Scan(); i++ {
+		b.WriteString(scanner.Text())
+		b.WriteByte('\n')
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }

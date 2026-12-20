@@ -31,6 +31,8 @@ const (
 	maxConcurrentHandshakes     = 64
 	heartbeatMaxSkew            = 2 * time.Minute
 	identityTamperAlertCooldown = 5 * time.Minute
+	maxConcurrentCloseWorkers   = 32
+	sessionShutdownDeadline     = 500 * time.Millisecond
 )
 
 var (
@@ -86,9 +88,36 @@ type nodeSession struct {
 	nonce           string
 	pubKey          ed25519.PublicKey
 	conn            *websocket.Conn
+	readCancel      context.CancelFunc
 	writeMu         sync.Mutex
 	hbMu            sync.Mutex
 	lastHeartbeatTS time.Time
+
+	readyCh   chan struct{}
+	readyErr  error
+	readyOnce sync.Once
+}
+
+func newNodeSession(id, nonce string, conn *websocket.Conn, readCancel context.CancelFunc) *nodeSession {
+	return &nodeSession{
+		id:         id,
+		nonce:      nonce,
+		conn:       conn,
+		readCancel: readCancel,
+		readyCh:    make(chan struct{}),
+	}
+}
+
+func (s *nodeSession) markReady(err error) {
+	if s == nil {
+		return
+	}
+	s.readyOnce.Do(func() {
+		s.readyErr = err
+		if s.readyCh != nil {
+			close(s.readyCh)
+		}
+	})
 }
 
 func (s *nodeSession) send(ctx context.Context, env Envelope) error {
@@ -111,6 +140,24 @@ func (s *nodeSession) close(code websocket.StatusCode, reason string) {
 	// A write is currently holding writeMu (e.g. stalled peer); abort immediately via CloseNow
 	// so forced teardown never blocks indefinitely waiting for writeMu.
 	_ = s.conn.CloseNow()
+}
+
+func (s *nodeSession) closeWithDeadline(code websocket.StatusCode, reason string, deadline time.Duration) {
+	if s == nil || s.conn == nil {
+		return
+	}
+	if deadline <= 0 {
+		s.close(code, reason)
+		return
+	}
+	timer := time.AfterFunc(deadline, func() {
+		if s.readCancel != nil {
+			s.readCancel()
+		}
+		_ = s.conn.CloseNow()
+	})
+	defer timer.Stop()
+	s.close(code, reason)
 }
 
 type pendingCommand struct {
@@ -312,8 +359,40 @@ func (s *Server) Close() error {
 		if cancel != nil {
 			cancel()
 		}
+		sessionConns := make(map[*websocket.Conn]struct{}, len(sessions))
 		for _, sess := range sessions {
-			sess.close(websocket.StatusGoingAway, "hub shutting down")
+			sess.markReady(ErrNodeNotConnected)
+			if sess.conn != nil {
+				sessionConns[sess.conn] = struct{}{}
+			}
+		}
+		// Immediately abort unauthenticated/handshaking raw connections.
+		for _, c := range rawConns {
+			if _, inSession := sessionConns[c]; !inSession {
+				_ = c.CloseNow()
+			}
+		}
+		// Gracefully close authenticated sessions concurrently using a bounded worker pool
+		// and a short per-session deadline so slow peers cannot exhaust shutdown budgets.
+		if len(sessions) > 0 {
+			workers := maxConcurrentCloseWorkers
+			if len(sessions) < workers {
+				workers = len(sessions)
+			}
+			sem := make(chan struct{}, workers)
+			var closeWG sync.WaitGroup
+			for _, sess := range sessions {
+				closeWG.Add(1)
+				sem <- struct{}{}
+				go func(sess *nodeSession) {
+					defer func() {
+						<-sem
+						closeWG.Done()
+					}()
+					sess.closeWithDeadline(websocket.StatusGoingAway, "hub shutting down", sessionShutdownDeadline)
+				}(sess)
+			}
+			closeWG.Wait()
 		}
 		for _, c := range rawConns {
 			_ = c.CloseNow()
@@ -403,12 +482,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	sessID, _ := GenerateToken(8)
 
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer wsCancel()
+
 	// Step 1: Send random single-use challenge nonce + hub identity.
 	nonce, err := GenerateToken(32)
 	if err != nil {
 		return
 	}
-	sess := &nodeSession{id: sessID, nonce: nonce, conn: conn}
+	sess := newNodeSession(sessID, nonce, conn, wsCancel)
 	chEnv, err := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
 		Nonce:       nonce,
 		HubPubKey:   EncodePublicKey(s.pubKey),
@@ -417,7 +499,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	chWriteCtx, chWriteCancel := context.WithTimeout(ctx, 5*time.Second)
+	chWriteCtx, chWriteCancel := context.WithTimeout(wsCtx, 5*time.Second)
 	err = sess.send(chWriteCtx, chEnv)
 	chWriteCancel()
 	if err != nil {
@@ -425,28 +507,28 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 2: Receive and verify Hello handshake.
-	hctx, hcancel := context.WithTimeout(ctx, 15*time.Second)
+	hctx, hcancel := context.WithTimeout(wsCtx, 15*time.Second)
 	var helloEnv Envelope
 	err = wsjson.Read(hctx, conn, &helloEnv)
 	hcancel()
 	if err != nil || helloEnv.Type != MsgHello {
-		s.sendError(ctx, sess, "bad_hello", "expected hello envelope")
+		s.sendError(wsCtx, sess, "bad_hello", "expected hello envelope")
 		return
 	}
 
 	var hello HelloPayload
 	if err := json.Unmarshal(helloEnv.Payload, &hello); err != nil {
-		s.sendError(ctx, sess, "bad_hello", "invalid hello payload")
+		s.sendError(wsCtx, sess, "bad_hello", "invalid hello payload")
 		return
 	}
 	if hello.Nonce != nonce {
-		s.sendError(ctx, sess, "bad_nonce", "challenge nonce mismatch")
+		s.sendError(wsCtx, sess, "bad_nonce", "challenge nonce mismatch")
 		return
 	}
 
 	presentedPub, err := DecodePublicKey(hello.PubKey)
 	if err != nil {
-		s.sendError(ctx, sess, "bad_pubkey", err.Error())
+		s.sendError(wsCtx, sess, "bad_pubkey", err.Error())
 		return
 	}
 	nodeID := strings.TrimSpace(hello.NodeID)
@@ -454,7 +536,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		nodeID = strings.TrimSpace(hello.NodeName)
 	}
 	if nodeID == "" {
-		s.sendError(ctx, sess, "bad_node_id", "node_id is required")
+		s.sendError(wsCtx, sess, "bad_node_id", "node_id is required")
 		return
 	}
 
@@ -462,9 +544,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	sigErr := VerifyBytes(presentedPub, canonicalHelloBytes(hello), helloEnv.Signature)
 
 	// Step 3: Identity pinning & join-token enrollment.
-	node, targetStatus, errCode, errMsg := s.authenticateOrEnroll(ctx, nodeID, hello, presentedPub, sigErr, r.RemoteAddr)
+	node, targetStatus, errCode, errMsg := s.authenticateOrEnroll(wsCtx, nodeID, hello, presentedPub, sigErr, r.RemoteAddr)
 	if errCode != "" {
-		s.sendError(ctx, sess, errCode, errMsg)
+		s.sendError(wsCtx, sess, errCode, errMsg)
 		return
 	}
 
@@ -472,15 +554,25 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	sess.pubKey = presentedPub
 	releaseHandshake()
 
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
+	// Register live session (closing any superseded connection for the same node)
+	// BEFORE writing MsgHelloAck so a fast NodeClient flipping Connected()==true
+	// never triggers ErrNodeNotConnected. DispatchCommand waits on sess.readyCh
+	// before writing MsgCommand, guaranteeing MsgHelloAck precedes MsgCommand on the wire.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
+	old := s.conns[nodeID]
+	s.conns[nodeID] = sess
+	s.mu.Unlock()
+	if old != nil && old.id != sess.id {
+		old.markReady(ErrNodeNotConnected)
+		old.closeWithDeadline(websocket.StatusNormalClosure, "superseded by new connection", sessionShutdownDeadline)
+	}
+	defer s.unregisterSession(nodeID, sess)
+	defer sess.markReady(ErrNodeNotConnected)
 
-	// Send hub-signed hello_ack BEFORE publishing s.conns[nodeID] and marking the node
-	// online/dispatchable so DispatchCommand can never race MsgCommand ahead of MsgHelloAck.
 	ackPayload := HelloAckPayload{
 		Accepted:    true,
 		NodeID:      nodeID,
@@ -493,35 +585,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ackSig := SignBytes(s.privKey, canonicalHelloAckBytes(ackPayload))
 	ackEnv, err := marshalEnvelope(MsgHelloAck, "", nodeID, ackPayload, ackSig)
 	if err != nil {
+		sess.markReady(err)
 		return
 	}
-	ackWriteCtx, ackWriteCancel := context.WithTimeout(ctx, 5*time.Second)
+	ackWriteCtx, ackWriteCancel := context.WithTimeout(wsCtx, 5*time.Second)
 	err = sess.send(ackWriteCtx, ackEnv)
 	ackWriteCancel()
 	if err != nil {
+		sess.markReady(err)
 		return
 	}
-
-	// Register live session (closing any superseded connection for the same node)
-	// only after MsgHelloAck is written to the wire.
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	old := s.conns[nodeID]
-	s.conns[nodeID] = sess
-	s.mu.Unlock()
-	if old != nil && old.id != sess.id {
-		old.close(websocket.StatusNormalClosure, "superseded by new connection")
-	}
-	defer s.unregisterSession(nodeID, sess)
+	sess.markReady(nil)
 
 	// Mark node online/dispatchable only after MsgHelloAck is sent and session is registered.
 	if targetStatus != "" && node.Status != targetStatus {
 		lock := s.getNodeLock(nodeID)
 		lock.Lock()
-		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+		dbCtx, dbCancel := context.WithTimeout(wsCtx, defaultIngestDBTimeout)
 		cur := s.getOrLoadNode(dbCtx, nodeID)
 		if cur.Status == node.Status {
 			cur.Status = targetStatus
@@ -546,30 +626,32 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	// Step 4: Main message loop.
 	for {
 		var env Envelope
-		if err := wsjson.Read(ctx, conn, &env); err != nil {
+		if err := wsjson.Read(wsCtx, conn, &env); err != nil {
 			return
 		}
 		switch env.Type {
 		case MsgHeartbeat:
-			if s.handleHeartbeat(ctx, sess, env) {
+			if s.handleHeartbeat(wsCtx, sess, env) {
 				return
 			}
 		case MsgEvent:
-			if s.handleSignedEvent(ctx, sess, env, false) {
+			if s.handleSignedEvent(wsCtx, sess, env, false) {
 				return
 			}
 		case MsgMayday:
-			if s.handleSignedEvent(ctx, sess, env, true) {
+			if s.handleSignedEvent(wsCtx, sess, env, true) {
 				return
 			}
 		case MsgCommandAck:
-			s.handleCommandAck(ctx, sess, env)
+			if s.handleCommandAck(wsCtx, sess, env) {
+				return
+			}
 		case MsgNodeTelemetry:
-			if s.handleNodeTelemetry(ctx, sess, env) {
+			if s.handleNodeTelemetry(wsCtx, sess, env) {
 				return
 			}
 		default:
-			s.sendError(ctx, sess, "unknown_type", fmt.Sprintf("unsupported message type %q", env.Type))
+			s.sendError(wsCtx, sess, "unknown_type", fmt.Sprintf("unsupported message type %q", env.Type))
 		}
 	}
 }
@@ -850,6 +932,8 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 			return core.NodeInfo{}, err
 		}
 		node = *stored
+	} else {
+		s.refreshCloudBindingFromStore(dbCtx, &node)
 	}
 
 	// Query only active statuses (open, resolving) to avoid scanning all historical closed incidents:
@@ -1054,6 +1138,9 @@ func (s *Server) evictSession(nodeID string, sess *nodeSession) *nodeSession {
 		}
 	}
 	s.mu.Unlock()
+	if target != nil {
+		target.markReady(ErrNodeNotConnected)
+	}
 	return target
 }
 
@@ -1202,6 +1289,45 @@ func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 		}
 	}
 	s.mu.Unlock()
+	if sess != nil {
+		sess.markReady(ErrNodeNotConnected)
+	}
+}
+
+// SyncNodeCloudBinding updates the Hub's in-memory cached cloud binding for nodeID
+// so live node heartbeats/events and tamper/mayday callbacks reflect operator changes immediately.
+func (s *Server) SyncNodeCloudBinding(nodeID, provider, instanceID string) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return
+	}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	instanceID = strings.TrimSpace(instanceID)
+
+	lock := s.getNodeLock(nodeID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	s.mu.Lock()
+	if n, ok := s.nodes[nodeID]; ok {
+		n.CloudProvider = provider
+		n.CloudInstanceID = instanceID
+		s.nodes[nodeID] = n
+	}
+	s.mu.Unlock()
+}
+
+// refreshCloudBindingFromStore reloads operator-assigned cloud_provider and cloud_instance_id
+// from s.cfg.Store so out-of-process CLI changes (e.g. `vigil nodes set-cloud`) take effect
+// without restarting Hub and are never clobbered by heartbeats/events.
+func (s *Server) refreshCloudBindingFromStore(ctx context.Context, node *core.NodeInfo) {
+	if s.cfg.Store == nil || node == nil || node.ID == "" {
+		return
+	}
+	if stored, err := s.cfg.Store.GetNode(ctx, node.ID); err == nil && stored != nil {
+		node.CloudProvider = stored.CloudProvider
+		node.CloudInstanceID = stored.CloudInstanceID
+	}
 }
 
 func (s *Server) getPinnedKey(ctx context.Context, nodeID string) (ed25519.PublicKey, error) {
@@ -1240,6 +1366,7 @@ func (s *Server) getOrLoadNode(ctx context.Context, nodeID string) core.NodeInfo
 	n, ok := s.nodes[nodeID]
 	s.mu.RUnlock()
 	if ok {
+		s.refreshCloudBindingFromStore(ctx, &n)
 		return n
 	}
 	if s.cfg.Store != nil {

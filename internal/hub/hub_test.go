@@ -1860,82 +1860,120 @@ func TestSignedCommandAckVerification(t *testing.T) {
 	tok, _ := srv.CreateJoinToken("ack-node")
 	_, priv, _ := GenerateKeyPair()
 	_, wrongPriv, _ := GenerateKeyPair()
-	conn, nonce := dialAndHello(t, ctx, wsURL, "ack-node", tok, priv, strings.Repeat("d", 64))
-	defer conn.CloseNow()
-	waitForCondition(t, 2*time.Second, func() bool {
-		srv.mu.RLock()
-		cur := srv.conns["ack-node"]
-		srv.mu.RUnlock()
-		return cur != nil && cur.nonce == nonce
-	}, "ack-node session registered after HelloAck")
 
-	dispDone := make(chan struct {
+	type dispRes struct {
 		resp *core.CommandResponse
 		err  error
-	}, 1)
-	go func() {
-		resp, err := srv.DispatchCommand(ctx, "ack-node", core.CommandRequest{
-			ID:         "cmd-sig-check",
-			Action:     "get_survival",
-			TimeoutSec: 5,
-		})
-		dispDone <- struct {
-			resp *core.CommandResponse
-			err  error
-		}{resp, err}
-	}()
-
-	var cmdEnv Envelope
-	if err := wsjson.Read(ctx, conn, &cmdEnv); err != nil {
-		t.Fatalf("read command: %v", err)
 	}
 
-	fakeResp := core.CommandResponse{ID: "cmd-sig-check", OK: true, Output: "forged"}
+	startSession := func(joinTok string) (*websocket.Conn, string, chan dispRes, string) {
+		conn, nonce := dialAndHello(t, ctx, wsURL, "ack-node", joinTok, priv, strings.Repeat("d", 64))
+		waitForCondition(t, 2*time.Second, func() bool {
+			srv.mu.RLock()
+			cur := srv.conns["ack-node"]
+			srv.mu.RUnlock()
+			return cur != nil && cur.nonce == nonce
+		}, "ack-node session registered after HelloAck")
 
-	// 1. Unsigned command_ack must be rejected.
-	unsignedEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, "")
-	unsignedEnv.Nonce = nonce
+		cmdID := "cmd-sig-" + nonce[:8]
+		dispDone := make(chan dispRes, 1)
+		go func() {
+			resp, err := srv.DispatchCommand(ctx, "ack-node", core.CommandRequest{
+				ID:         cmdID,
+				Action:     "get_survival",
+				TimeoutSec: 5,
+			})
+			dispDone <- dispRes{resp, err}
+		}()
+
+		var cmdEnv Envelope
+		if err := wsjson.Read(ctx, conn, &cmdEnv); err != nil {
+			t.Fatalf("read command: %v", err)
+		}
+		return conn, nonce, dispDone, cmdID
+	}
+
+	assertRejectedAndClosed := func(label string, conn *websocket.Conn, dispDone chan dispRes) {
+		var errEnv Envelope
+		if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+			t.Fatalf("%s: expected error envelope, got (%+v, %v)", label, errEnv, err)
+		}
+		// Hub must close the session with StatusPolicyViolation immediately after the error frame.
+		var extra Envelope
+		closeErr := wsjson.Read(ctx, conn, &extra)
+		if closeErr == nil {
+			t.Fatalf("%s: expected WebSocket close after tampered command_ack, got %+v", label, extra)
+		}
+		if status := websocket.CloseStatus(closeErr); status != websocket.StatusPolicyViolation {
+			t.Fatalf("%s: close status = %v, want %v (err=%v)", label, status, websocket.StatusPolicyViolation, closeErr)
+		}
+		// Pending DispatchCommand must be rejected immediately (not hang until timeout).
+		select {
+		case res := <-dispDone:
+			if !errors.Is(res.err, ErrNodeNotConnected) {
+				t.Fatalf("%s: expected ErrNodeNotConnected for rejected pending command, got resp=%+v err=%v", label, res.resp, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: pending DispatchCommand was not rejected promptly", label)
+		}
+		waitForCondition(t, 2*time.Second, func() bool {
+			srv.mu.RLock()
+			_, connected := srv.conns["ack-node"]
+			srv.mu.RUnlock()
+			return !connected
+		}, label+" session evicted")
+	}
+
+	// 1. Unsigned command_ack must reject pending command, evict session, and close with StatusPolicyViolation.
+	conn1, nonce1, disp1, cmdID1 := startSession(tok)
+	defer conn1.CloseNow()
+	fakeResp1 := core.CommandResponse{ID: cmdID1, OK: true, Output: "forged"}
+	unsignedEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp1.ID, "ack-node", fakeResp1, "")
+	unsignedEnv.Nonce = nonce1
 	unsignedEnv.TS = time.Now().UTC()
-	_ = wsjson.Write(ctx, conn, unsignedEnv)
-	var errEnv Envelope
-	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
-		t.Fatalf("expected error for unsigned command_ack, got (%+v, %v)", errEnv, err)
-	}
+	_ = wsjson.Write(ctx, conn1, unsignedEnv)
+	assertRejectedAndClosed("unsigned command_ack", conn1, disp1)
 
-	// 2. Wrong-key signed command_ack must be rejected.
+	// 2. Wrong-key signed command_ack on a reconnected session must also reject + evict + close.
+	conn2, nonce2, disp2, cmdID2 := startSession("")
+	defer conn2.CloseNow()
+	fakeResp2 := core.CommandResponse{ID: cmdID2, OK: true, Output: "forged"}
 	now := time.Now().UTC()
-	badSig := SignBytes(wrongPriv, canonicalCommandAckBytes(fakeResp, nonce, now))
-	badKeyEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, badSig)
-	badKeyEnv.Nonce = nonce
+	badSig := SignBytes(wrongPriv, canonicalCommandAckBytes(fakeResp2, nonce2, now))
+	badKeyEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp2.ID, "ack-node", fakeResp2, badSig)
+	badKeyEnv.Nonce = nonce2
 	badKeyEnv.TS = now
-	_ = wsjson.Write(ctx, conn, badKeyEnv)
-	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
-		t.Fatalf("expected error for wrong-key command_ack, got (%+v, %v)", errEnv, err)
-	}
+	_ = wsjson.Write(ctx, conn2, badKeyEnv)
+	assertRejectedAndClosed("wrong-key command_ack", conn2, disp2)
 
-	// 3. Wrong-nonce signed command_ack must be rejected.
-	badNonceSig := SignBytes(priv, canonicalCommandAckBytes(fakeResp, "wrong-nonce", now))
-	badNonceEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, badNonceSig)
+	// 3. On a fresh valid session, wrong-nonce command_ack is rejected with error while valid signed ack succeeds.
+	conn3, nonce3, disp3, cmdID3 := startSession("")
+	defer conn3.CloseNow()
+	fakeResp3 := core.CommandResponse{ID: cmdID3, OK: true, Output: "forged"}
+	now3 := time.Now().UTC()
+	badNonceSig := SignBytes(priv, canonicalCommandAckBytes(fakeResp3, "wrong-nonce", now3))
+	badNonceEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp3.ID, "ack-node", fakeResp3, badNonceSig)
 	badNonceEnv.Nonce = "wrong-nonce"
-	badNonceEnv.TS = now
-	_ = wsjson.Write(ctx, conn, badNonceEnv)
-	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+	badNonceEnv.TS = now3
+	_ = wsjson.Write(ctx, conn3, badNonceEnv)
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, conn3, &errEnv); err != nil || errEnv.Type != MsgError {
 		t.Fatalf("expected error for wrong-nonce command_ack, got (%+v, %v)", errEnv, err)
 	}
 
 	// Pending command must still be waiting; now send valid signed ack.
-	goodResp := core.CommandResponse{ID: "cmd-sig-check", OK: true, Output: "verified-ok"}
+	goodResp := core.CommandResponse{ID: cmdID3, OK: true, Output: "verified-ok"}
 	goodTS := time.Now().UTC()
-	goodSig := SignBytes(priv, canonicalCommandAckBytes(goodResp, nonce, goodTS))
+	goodSig := SignBytes(priv, canonicalCommandAckBytes(goodResp, nonce3, goodTS))
 	goodEnv, _ := marshalEnvelope(MsgCommandAck, goodResp.ID, "ack-node", goodResp, goodSig)
-	goodEnv.Nonce = nonce
+	goodEnv.Nonce = nonce3
 	goodEnv.TS = goodTS
-	if err := wsjson.Write(ctx, conn, goodEnv); err != nil {
+	if err := wsjson.Write(ctx, conn3, goodEnv); err != nil {
 		t.Fatal(err)
 	}
 
 	select {
-	case res := <-dispDone:
+	case res := <-disp3:
 		if res.err != nil || res.resp == nil || res.resp.Output != "verified-ok" {
 			t.Fatalf("expected verified-ok response, got resp=%+v err=%v", res.resp, res.err)
 		}

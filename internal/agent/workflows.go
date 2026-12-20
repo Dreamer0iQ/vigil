@@ -382,12 +382,6 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID,
 		"title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
 	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
-			inc.Status = core.IncidentStatusOpen
-			applyDeterministicBudgetFallback(inc, "resolve skipped")
-			e.saveAndPublishIncident(ctx, inc)
-			return inc, nil
-		}
 		revertOpen()
 		return inc, err
 	}
@@ -425,8 +419,13 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
+			if mutatingActions.Load() == 0 {
+				revertOpen()
+				return inc, err
+			}
 			inc.Status = core.IncidentStatusOpen
-			applyDeterministicBudgetFallback(inc, "resolve halted")
+			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; LLM resolve halted due to budget cap]")
+			inc.UpdatedAt = time.Now().UTC()
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}

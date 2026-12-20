@@ -170,7 +170,7 @@ func tier2PricingFor(cfg config.ProviderConfig, t2Provider, t2Base, t2Model stri
 			CachedInputCostPerM: cfg.Tier2CachedInputCostPerM,
 		}
 	}
-	if isLocalKeylessProvider(t2Provider) || isLoopbackBaseURL(t2Base) {
+	if isLocalKeylessProvider(cfg.Tier2Preset) || isLocalKeylessProvider(t2Provider) || isLoopbackBaseURL(t2Base) {
 		return Pricing{}
 	}
 	return defaultPricingForModel(t2Model)
@@ -286,26 +286,44 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	}
 
 	var t2 *Client
-	if cfg.Tier2Enabled && strings.TrimSpace(cfg.Tier2Model) != "" {
-		explicitT2Base := strings.TrimSpace(cfg.Tier2BaseURL)
-		t2Base := explicitT2Base
+	t2Preset := strings.ToLower(strings.TrimSpace(cfg.Tier2Preset))
+	explicitT2Base := strings.TrimSpace(cfg.Tier2BaseURL)
+	t2Base := explicitT2Base
+	t2Model := strings.TrimSpace(cfg.Tier2Model)
+	if t2Preset != "" && t2Preset != "custom" {
+		if def, ok := config.Presets[t2Preset]; ok {
+			if t2Base == "" {
+				t2Base = def.BaseURL
+			}
+			if t2Model == "" {
+				t2Model = def.Model
+			}
+		}
+	}
+	if cfg.Tier2Enabled && t2Model != "" {
 		if t2Base == "" {
 			t2Base = cfg.BaseURL
 		}
-		t2Key := cfg.Tier2APIKey
-		if t2Key == "" {
-			t2Key = cfg.APIKey
+		t2Provider := t2Preset
+		if t2Provider == "" || t2Provider == "custom" {
+			detected := detectProvider(t2Base)
+			if detected != "custom" || t2Provider == "" {
+				t2Provider = detected
+			}
 		}
-		t2Provider := detectProvider(t2Base)
-		if explicitT2Base == "" && t2Provider == "custom" && t1Provider != "" {
+		if t2Preset == "" && explicitT2Base == "" && t2Provider == "custom" && t1Provider != "" {
 			t2Provider = t1Provider
+		}
+		t2Key := cfg.Tier2APIKey
+		if t2Key == "" && !isLocalKeylessProvider(t2Provider) {
+			t2Key = cfg.APIKey
 		}
 		t2 = NewClient(ClientConfig{
 			Provider:   t2Provider,
 			BaseURL:    t2Base,
 			APIKey:     t2Key,
-			Model:      cfg.Tier2Model,
-			Pricing:    tier2PricingFor(cfg, t2Provider, t2Base, cfg.Tier2Model, t2Override),
+			Model:      t2Model,
+			Pricing:    tier2PricingFor(cfg, t2Provider, t2Base, t2Model, t2Override),
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
 	}
@@ -469,12 +487,30 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 		budgetDay = time.Now().UTC().Format("2006-01-02")
 		est := estimateRequestCost(req, pricingClient.Pricing())
 		if err := r.reserveBudget(ctx, budgetDay, cfg.DailyBudgetUSD, est); err != nil {
-			if halfOpenProbe {
-				r.cbMu.Lock()
-				r.cbHalfOpen = false
-				r.cbMu.Unlock()
+			if errors.Is(err, ErrBudgetExceeded) && !useTier2 && !skipPrimary && fb != nil {
+				fbReq := req
+				fbReq.Model = fb.ModelName()
+				if estimateRequestCost(fbReq, fb.Pricing()) <= 0 {
+					if halfOpenProbe {
+						r.cbMu.Lock()
+						r.cbHalfOpen = false
+						r.cbMu.Unlock()
+						halfOpenProbe = false
+					}
+					skipPrimary = true
+					pricingClient = fb
+					est = 0
+					err = nil
+				}
 			}
-			return nil, err
+			if err != nil {
+				if halfOpenProbe {
+					r.cbMu.Lock()
+					r.cbHalfOpen = false
+					r.cbMu.Unlock()
+				}
+				return nil, err
+			}
 		}
 		reservedAmt = est
 		reservedSlot = est > 0
@@ -619,19 +655,10 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 
 func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUSD float64) error {
 	if estUSD <= 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Local/free ($0) calls cannot exhaust remaining budget: check whether the
-		// daily cap is already reached without acquiring budgetMu or serializing calls.
-		spend, err := r.store.GetDailySpend(ctx, day)
-		if err != nil {
-			return fmt.Errorf("check daily LLM spend: %w", err)
-		}
-		if spend != nil && spend.TotalUSD >= budgetUSD {
-			return ErrBudgetExceeded
-		}
-		return nil
+		// Local/free ($0) calls cannot increase daily spend; allow them to proceed
+		// even when paid daily spend has reached DailyBudgetUSD so free local
+		// Ollama/vLLM fallbacks continue serving after paid budget exhaustion.
+		return ctx.Err()
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -772,13 +799,11 @@ func (r *Router) Status(ctx context.Context) core.ProviderStatus {
 	cfg := r.cfg
 	ok := r.lastOK
 	msg := r.lastMsg
-	hasT2 := r.tier2 != nil
-	r.mu.RUnlock()
-
 	t2Model := ""
-	if hasT2 {
-		t2Model = cfg.Tier2Model
+	if r.tier2 != nil {
+		t2Model = r.tier2.ModelName()
 	}
+	r.mu.RUnlock()
 
 	st := core.ProviderStatus{
 		Preset:         cfg.Preset,

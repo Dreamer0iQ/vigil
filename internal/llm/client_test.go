@@ -1341,7 +1341,8 @@ func TestRouterZeroCostCallsRunConcurrently(t *testing.T) {
 		t.Fatalf("concurrent $0 call failed: %v", err)
 	}
 
-	// Verify $0 calls still respect DailyBudgetUSD once actual spend reaches the cap.
+	// Verify free ($0) calls still proceed even after paid daily spend reaches DailyBudgetUSD,
+	// while paid calls are still rejected with ErrBudgetExceeded.
 	now := time.Now().UTC()
 	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
 		ID:        "cap-hit",
@@ -1356,8 +1357,8 @@ func TestRouterZeroCostCallsRunConcurrently(t *testing.T) {
 	}
 	if _, err := router.Complete(context.Background(), core.LLMRequest{
 		Messages: []core.ChatMessage{{Role: "user", Content: "after cap"}},
-	}, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("expected ErrBudgetExceeded after cap reached, got %v", err)
+	}, "triage", false); err != nil {
+		t.Fatalf("expected free ($0) call to proceed after paid cap reached, got %v", err)
 	}
 }
 
@@ -2524,4 +2525,160 @@ func TestRouterReserveBudgetDoesNotHoldBudgetMuAcrossDBIO(t *testing.T) {
 			t.Fatalf("expected %d ErrBudgetExceeded, got %d", workers-1, budgetErrs.Load())
 		}
 	})
+}
+
+func TestRouterFreeFallbackAfterPaidBudgetExhaustedAndTier2Preset(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	today := time.Now().UTC().Format("2006-01-02")
+	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
+		ID:        "paid-exhausted",
+		Date:      today,
+		Provider:  "openrouter",
+		Model:     "deepseek/deepseek-v4.1-flash-1214",
+		Tier:      "tier1",
+		CostUSD:   2.50,
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RecordLLMUsage: %v", err)
+	}
+
+	var primaryHits, localHits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"paid","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"paid"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer primarySrv.Close()
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"qwen2.5:14b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"local-served"}}],"usage":{"prompt_tokens":20000,"completion_tokens":5000}}`))
+	}))
+	defer localSrv.Close()
+
+	// 1. Paid Tier-1 with free local Ollama fallback: after paid daily budget is exhausted,
+	//    Complete must route to the $0 local fallback without calling paid primary or returning ErrBudgetExceeded.
+	r := NewRouter(config.ProviderConfig{
+		Preset:          "openrouter",
+		BaseURL:         primarySrv.URL,
+		APIKey:          "sk-paid",
+		Model:           "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:   0.15,
+		OutputCostPerM:  0.60,
+		FallbackPreset:  "ollama",
+		FallbackBaseURL: localSrv.URL,
+		FallbackModel:   "qwen2.5:14b",
+		DailyBudgetUSD:  2.0,
+	}, st, WithMaxRetries(0))
+
+	resp, err := r.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "triage after paid cap"}},
+	}, "triage", false)
+	if err != nil {
+		t.Fatalf("expected free local fallback to serve after paid budget exhaustion, got %v", err)
+	}
+	if resp.Content != "local-served" || resp.CostUSD != 0 {
+		t.Fatalf("unexpected fallback resp: content=%q cost=%v", resp.Content, resp.CostUSD)
+	}
+	if primaryHits.Load() != 0 || localHits.Load() != 1 {
+		t.Fatalf("expected primaryHits=0 localHits=1, got primary=%d local=%d", primaryHits.Load(), localHits.Load())
+	}
+
+	// 2. Paid Tier-1 with PAID fallback must still return ErrBudgetExceeded when cap is reached.
+	rPaidFB := NewRouter(config.ProviderConfig{
+		Preset:          "openrouter",
+		BaseURL:         primarySrv.URL,
+		APIKey:          "sk-paid",
+		Model:           "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:   0.15,
+		OutputCostPerM:  0.60,
+		FallbackPreset:  "deepseek",
+		FallbackBaseURL: localSrv.URL,
+		FallbackModel:   "deepseek-flash",
+		FallbackAPIKey:  "sk-ds",
+		DailyBudgetUSD:  2.0,
+	}, st, WithMaxRetries(0))
+	if _, err := rPaidFB.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "paid fb after cap"}},
+	}, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded for paid primary + paid fallback, got %v", err)
+	}
+
+	// 3. Tier2Preset local presets (ollama/vllm/lmstudio/local) must price at $0 even on
+	//    non-loopback LAN URLs when Tier-1 is commercial OpenRouter, and serve after paid cap.
+	for _, preset := range []string{"ollama", "vllm", "lmstudio", "local"} {
+		t.Run("tier2_preset_"+preset, func(t *testing.T) {
+			rT2 := NewRouter(config.ProviderConfig{
+				Preset:         "openrouter",
+				BaseURL:        "https://openrouter.ai/api/v1",
+				APIKey:         "sk-or",
+				Model:          "deepseek/deepseek-v4.1-flash-1214",
+				InputCostPerM:  0.15,
+				OutputCostPerM: 0.60,
+				Tier2Enabled:   true,
+				Tier2Preset:    preset,
+				Tier2BaseURL:   "http://192.168.10.20:11434/v1",
+				Tier2Model:     "custom-heavy-local",
+				DailyBudgetUSD: 2.0,
+			}, st, WithMaxRetries(0))
+			rT2.mu.RLock()
+			t2Client := rT2.tier2
+			rT2.mu.RUnlock()
+			if t2Client == nil {
+				t.Fatalf("expected Tier-2 client for preset=%q", preset)
+			}
+			if p := t2Client.Pricing(); p != (Pricing{}) {
+				t.Fatalf("Tier2Preset=%q pricing = %+v, want $0", preset, p)
+			}
+			if t2Client.apiKey != "" {
+				t.Fatalf("Tier2Preset=%q leaked Tier-1 API key %q", preset, t2Client.apiKey)
+			}
+		})
+	}
+
+	// 4. Tier2Preset: ollama with omitted Tier2BaseURL/Tier2Model uses preset defaults and $0 pricing,
+	//    and live local Tier-2 serves even after paid daily spend >= DailyBudgetUSD.
+	rT2Live := NewRouter(config.ProviderConfig{
+		Preset:         "openrouter",
+		BaseURL:        "https://openrouter.ai/api/v1",
+		APIKey:         "sk-or",
+		Model:          "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:  0.15,
+		OutputCostPerM: 0.60,
+		Tier2Enabled:   true,
+		Tier2Preset:    "ollama",
+		Tier2BaseURL:   localSrv.URL,
+		DailyBudgetUSD: 2.0,
+	}, st, WithMaxRetries(0))
+	t2Resp, err := rT2Live.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "local tier2 after cap"}},
+	}, "triage", true)
+	if err != nil {
+		t.Fatalf("expected local Tier2Preset to serve after paid cap, got %v", err)
+	}
+	if t2Resp.CostUSD != 0 {
+		t.Fatalf("local Tier2Preset CostUSD = %v, want 0", t2Resp.CostUSD)
+	}
+
+	// 5. Commercial Tier-2 without local preset or loopback URL preserves $3/$15 conservative default.
+	rCommT2 := NewRouter(config.ProviderConfig{
+		Preset:         "openrouter",
+		BaseURL:        "https://openrouter.ai/api/v1",
+		APIKey:         "sk-or",
+		Model:          "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:  0.15,
+		OutputCostPerM: 0.60,
+		Tier2Enabled:   true,
+		Tier2Preset:    "openrouter",
+		Tier2Model:     "vendor/unset-model-xyz",
+	}, st)
+	rCommT2.mu.RLock()
+	commP := rCommT2.tier2.Pricing()
+	rCommT2.mu.RUnlock()
+	if commP.InputCostPerM != 3.0 || commP.OutputCostPerM != 15.0 {
+		t.Fatalf("commercial unset Tier-2 pricing = %+v, want 3.0/15.0", commP)
+	}
 }

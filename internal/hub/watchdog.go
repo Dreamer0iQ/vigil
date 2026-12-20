@@ -135,6 +135,7 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		if node.Status != core.NodeStatusTampered {
 			node.Status = core.NodeStatusOffline
 		}
+		s.refreshCloudBindingFromStore(dbCtx, &node)
 		node.UpdatedAt = now
 		s.saveNode(dbCtx, node)
 

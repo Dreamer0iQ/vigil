@@ -959,7 +959,8 @@ func unescapeProcMountPath(s string) string {
 }
 
 // parseProcMounts extracts mounted real local block filesystem mountpoints from a Linux
-// /proc/mounts file. Returns nil if the file is unreadable or has no matching mounts.
+// /proc/mounts file (plus overlay/overlayfs specifically when mounted at "/" for container
+// rootfs survival checks). Returns nil if the file is unreadable or has no matching mounts.
 func parseProcMounts(path string) []string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -980,15 +981,17 @@ func parseProcMounts(path string) []string {
 		if len(fields) < 3 {
 			continue
 		}
-		fsType := strings.ToLower(fields[2])
-		if _, ok := localBlockFSTypes[fsType]; !ok {
-			continue
-		}
 		mp := unescapeProcMountPath(fields[1])
 		if !strings.HasPrefix(mp, "/") {
 			continue
 		}
 		clean := filepath.Clean(mp)
+		fsType := strings.ToLower(fields[2])
+		if _, ok := localBlockFSTypes[fsType]; !ok {
+			if !(clean == "/" && (fsType == "overlay" || fsType == "overlayfs")) {
+				continue
+			}
+		}
 		if _, dup := seen[clean]; dup {
 			continue
 		}

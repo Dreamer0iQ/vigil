@@ -61,10 +61,12 @@ var (
 	// including JSON/YAML-quoted forms such as {"Authorization": "Bearer <token>"}.
 	reBearer = regexp.MustCompile(`(?i)\b(Authorization\\?["']?\s*:\s*\\?["']?(?:Bearer|Basic)\s+)([^\s"';,}{\\]{4,})`)
 
-	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
+	// Matches common key/value secret assignment prefixes for sensitive keys,
 	// including JSON-quoted keys ({"password": "..."}), escaped JSON (\"password\":\"...\"),
 	// and prefixed env vars such as POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
-	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;}{\]\\]{8,})((?:\\?["'])?)`)
+	// Value parsing (quoted with spaces/escapes, escaped JSON, or unquoted >= 8 chars) is
+	// performed linearly in scanKVSecretValue with zero regex backtracking.
+	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b((?:\\?["'])?\s*[:=]\s*)`)
 
 	// Matches 64-character (256-bit) pure-hex values in KV assignments (env, YAML, JSON, escaped JSON),
 	// filtered by isSafeHexHashKey to avoid redacting SHA256 fingerprints, digests, or hashes.
@@ -216,16 +218,24 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		last := 0
 		const redPrefix = "[REDACTED:"
 		for _, loc := range matches {
-			mStart, mEnd := loc[0], loc[1]
+			mStart, prefixEnd := loc[0], loc[1]
+			if mStart < last {
+				continue
+			}
 			// Skip matches occurring inside an existing [REDACTED:<class>:<hash8>] placeholder.
 			if mStart >= len(redPrefix) && out[mStart-len(redPrefix):mStart] == redPrefix {
 				continue
 			}
 			kStart, kEnd := loc[2], loc[3]
 			sStart, sEnd := loc[4], loc[5]
-			vStart, vEnd := loc[6], loc[7]
-			qStart, qEnd := loc[8], loc[9]
+			oStart, oEnd, vStart, vEnd, qStart, qEnd, matched := scanKVSecretValue(out, prefixEnd)
+			if !matched {
+				continue
+			}
 			val := out[vStart:vEnd]
+			if len(val) < 8 || strings.TrimSpace(val) == "" {
+				continue
+			}
 			if strings.HasPrefix(val, redPrefix) {
 				continue
 			}
@@ -244,9 +254,10 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 			sb.WriteString(out[last:mStart])
 			sb.WriteString(out[kStart:kEnd])
 			sb.WriteString(out[sStart:sEnd])
+			sb.WriteString(out[oStart:oEnd])
 			sb.WriteString(repl)
 			sb.WriteString(out[qStart:qEnd])
-			last = mEnd
+			last = qEnd
 		}
 		if last > 0 {
 			sb.WriteString(out[last:])
@@ -352,6 +363,114 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 	}
 
 	return out, findings
+}
+
+const maxKVQuotedValueLen = 4096
+
+// scanKVSecretValue parses the value immediately following a reKVSecret key+separator match.
+// It supports escaped JSON quotes (\"...\" and \'...\'), plain double/single quotes with spaces
+// and backslash escapes ("..." and '...'), and unquoted (or truncated unclosed-quote) values >= 8 chars,
+// all in strict O(n) linear time bounded by maxKVQuotedValueLen with zero regex backtracking.
+func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd, closeStart, closeEnd int, ok bool) {
+	if pos >= len(s) {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+
+	// 1. Escaped-quote delimited values (e.g. escaped JSON \"password\":\"my secret \\\"pass\\\"\").
+	if pos+1 < len(s) && s[pos] == '\\' && (s[pos+1] == '"' || s[pos+1] == '\'') {
+		q := s[pos+1]
+		oEnd := pos + 2
+		limit := len(s)
+		if oEnd+maxKVQuotedValueLen < limit {
+			limit = oEnd + maxKVQuotedValueLen
+		}
+		for i := oEnd; i < limit; {
+			c := s[i]
+			if c == '\r' || c == '\n' || c == q {
+				break
+			}
+			if c == '\\' {
+				k := 0
+				for i+k < limit && s[i+k] == '\\' {
+					k++
+				}
+				if i+k < len(s) && s[i+k] == q {
+					switch k % 4 {
+					case 1:
+						// Closing delimiter: 1 backslash (\" ) or 4n+1 backslashes (escaped \\ + closing \").
+						vEnd := i + k - 1
+						return pos, oEnd, oEnd, vEnd, vEnd, i + k + 1, true
+					case 3:
+						// Escaped inner quote inside double-encoded JSON (e.g. \\\" or \\\\\\\").
+						i += k + 1
+						continue
+					default:
+						// Even backslashes followed by raw quote terminates outer string (unclosed inner value).
+						i = limit
+						continue
+					}
+				}
+				i += k
+				if i < limit && s[i] != '\r' && s[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			i++
+		}
+		return scanUnquotedKVSecretValue(s, pos, oEnd)
+	}
+
+	// 2. Plain double- or single-quoted values (e.g. password="my secret \"pass\" phrase").
+	if s[pos] == '"' || s[pos] == '\'' {
+		q := s[pos]
+		oEnd := pos + 1
+		limit := len(s)
+		if oEnd+maxKVQuotedValueLen < limit {
+			limit = oEnd + maxKVQuotedValueLen
+		}
+		for i := oEnd; i < limit; {
+			c := s[i]
+			if c == '\r' || c == '\n' {
+				break
+			}
+			if c == '\\' {
+				if i+1 < limit && s[i+1] != '\r' && s[i+1] != '\n' {
+					i += 2
+					continue
+				}
+				break
+			}
+			if c == q {
+				return pos, oEnd, oEnd, i, i, i + 1, true
+			}
+			i++
+		}
+		return scanUnquotedKVSecretValue(s, pos, oEnd)
+	}
+
+	// 3. Unquoted value.
+	return scanUnquotedKVSecretValue(s, pos, pos)
+}
+
+func scanUnquotedKVSecretValue(s string, openStart, valStart int) (int, int, int, int, int, int, bool) {
+	i := valStart
+	for i < len(s) && !isUnquotedKVStop(s[i]) {
+		i++
+	}
+	if i-valStart < 8 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return openStart, valStart, valStart, i, i, i, true
+}
+
+func isUnquotedKVStop(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\v', '\f', '"', '\'', ',', ';', '}', '{', ']', '\\':
+		return true
+	default:
+		return false
+	}
 }
 
 func isBase64BodyChar(c byte) bool {

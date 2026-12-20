@@ -89,12 +89,31 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isIncidentResolveBlocked(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case core.IncidentStatusResolving,
+		core.IncidentStatusResolved,
+		core.IncidentStatusContained,
+		core.IncidentStatusIgnored,
+		"false_positive":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeError(w, http.StatusNotImplemented, "store not configured")
 		return
 	}
-	id := r.PathValue("id")
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, loaded := s.resolvingIncidents.LoadOrStore(id, struct{}{}); loaded {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being resolved", id))
+		return
+	}
+	defer s.resolvingIncidents.Delete(id)
+
 	inc, err := s.deps.Store.GetIncident(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
@@ -102,6 +121,10 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if isIncidentResolveBlocked(inc.Status) {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already closed or resolving (status: %s)", id, inc.Status))
 		return
 	}
 

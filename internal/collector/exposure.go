@@ -441,19 +441,59 @@ var (
 	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:\*\s+)?(?:/|/root)\s*$`)
 )
 
+func readDirInRoot(root *os.Root, rel string) ([]os.DirEntry, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("not a directory")
+	}
+	return f.ReadDir(-1)
+}
+
+func readBoundedRegularInRoot(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxBytes {
+		return nil, fmt.Errorf("non-regular or oversized file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeded max size")
+	}
+	return data, nil
+}
+
 // AuditPostDeployDirs scans systemd unit files, *.service.d/*.conf drop-ins, and nginx/caddy configs for risky directives.
 func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 	var findings []AuditFinding
 	for _, dir := range systemdDirs {
-		entries, err := os.ReadDir(dir)
+		root, rerr := os.OpenRoot(dir)
+		if rerr != nil {
+			continue
+		}
+		entries, err := readDirInRoot(root, ".")
 		if err != nil {
+			_ = root.Close()
 			continue
 		}
 		for _, e := range entries {
 			if e.IsDir() {
 				if strings.HasSuffix(e.Name(), ".service.d") {
-					dropDir := filepath.Join(dir, e.Name())
-					dropEntries, derr := os.ReadDir(dropDir)
+					dropEntries, derr := readDirInRoot(root, e.Name())
 					if derr != nil {
 						continue
 					}
@@ -461,11 +501,12 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 						if de.IsDir() || !strings.HasSuffix(de.Name(), ".conf") {
 							continue
 						}
-						path := filepath.Join(dropDir, de.Name())
-						data, rerr := os.ReadFile(path)
-						if rerr != nil || len(data) > 64*1024 {
+						rel := filepath.Join(e.Name(), de.Name())
+						data, rerr := readBoundedRegularInRoot(root, rel, 64*1024)
+						if rerr != nil {
 							continue
 						}
+						path := filepath.Join(dir, rel)
 						findings = append(findings, AuditSystemdUnit(path, string(data))...)
 					}
 				}
@@ -474,13 +515,14 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 			if !strings.HasSuffix(e.Name(), ".service") {
 				continue
 			}
-			path := filepath.Join(dir, e.Name())
-			data, err := os.ReadFile(path)
-			if err != nil || len(data) > 64*1024 {
+			data, rerr := readBoundedRegularInRoot(root, e.Name(), 64*1024)
+			if rerr != nil {
 				continue
 			}
+			path := filepath.Join(dir, e.Name())
 			findings = append(findings, AuditSystemdUnit(path, string(data))...)
 		}
+		_ = root.Close()
 	}
 	for _, dir := range webDirs {
 		root, rerr := os.OpenRoot(dir)
@@ -495,18 +537,8 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 			if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
 				return nil
 			}
-			f, oerr := root.Open(rel)
-			if oerr != nil {
-				return nil
-			}
-			fi, serr := f.Stat()
-			if serr != nil || !fi.Mode().IsRegular() || fi.Size() > 256*1024 {
-				_ = f.Close()
-				return nil
-			}
-			data, derr := io.ReadAll(io.LimitReader(f, 256*1024+1))
-			_ = f.Close()
-			if derr != nil || len(data) > 256*1024 {
+			data, derr := readBoundedRegularInRoot(root, rel, 256*1024)
+			if derr != nil {
 				return nil
 			}
 			findings = append(findings, AuditWebConfig(path, string(data))...)
