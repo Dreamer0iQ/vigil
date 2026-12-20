@@ -31,7 +31,7 @@ jobs:
           go test -count=1 ./...
 
       - name: Trivy pre-release vulnerability gate
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -60,7 +60,7 @@ jobs:
           (cd dist && sha256sum vigil-linux-amd64.tar.gz vigil-linux-arm64.tar.gz > checksums.txt)
 
       - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .

@@ -126,7 +126,7 @@ jobs:
           cache: true
 
       - name: Trivy filesystem scan (SARIF report)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -151,7 +151,7 @@ jobs:
           sarif_file: trivy-fs.sarif
 
       - name: Trivy filesystem gate (CRITICAL/HIGH fixed)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -191,7 +191,7 @@ jobs:
             -t vigil:ci .
 
       - name: Trivy container image gate (CRITICAL/HIGH fixed)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: vigil:ci
