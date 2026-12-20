@@ -46,9 +46,10 @@ func (a *App) initHub(ctx context.Context) error {
 		return fmt.Errorf("load/create hub keypair %s: %w", hKeyPath, err)
 	}
 	hbTimeout := safeDuration(a.cfg.Hub.HeartbeatTimeoutSec, 60*time.Second)
+	a.signedEventCh = make(chan core.SignedEvent, defaultSignedEventBufSize)
 	hubSrv, err := hub.NewServer(hub.ServerConfig{
 		Store:            a.sub.Store,
-		Bus:              a.sub.Bus,
+		Bus:              newSignedEventBus(ctx, a.sub.Bus, a.signedEventCh),
 		Notifier:         a.lazyNotif,
 		HubPrivKey:       priv,
 		HeartbeatTimeout: hbTimeout,
@@ -111,12 +112,13 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return a.sub.Journal.ConfirmAction(cCtx, actionID)
 		},
 		OnUnban: func(uCtx context.Context, ip string) (string, error) {
-			return a.execActionTool(uCtx, a.cfg.NodeName, "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
+			return a.execActionTool(uCtx, a.localNodeName(), "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
 		},
 		OnBanIP: func(bCtx context.Context, ip, reason string) error {
-			_, err := a.execActionTool(bCtx, a.cfg.NodeName, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
+			nodeName := a.localNodeName()
+			_, err := a.execActionTool(bCtx, nodeName, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
 			if err != nil {
-				_, err = a.execActionTool(bCtx, a.cfg.NodeName, "firewall_action", map[string]any{"op": "block_ip", "ip": ip})
+				_, err = a.execActionTool(bCtx, nodeName, "firewall_action", map[string]any{"op": "block_ip", "ip": ip})
 			}
 			return err
 		},
@@ -144,7 +146,7 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 				Type:       "incident_updated",
 				NodeID:     inc.NodeID,
 				IncidentID: inc.ID,
-				Payload:    inc,
+				Payload:    *inc,
 				TS:         inc.UpdatedAt,
 			})
 			return nil
@@ -239,12 +241,39 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 		nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		user, fp := parseOwnerSSHLine(ev.Line)
-		if err := bot.NotifyOwnerSSHLogin(nCtx, a.cfg.NodeName, user, ev.IP, fp); err != nil {
+		if err := bot.NotifyOwnerSSHLogin(nCtx, a.localNodeName(), user, ev.IP, fp); err != nil {
 			slog.Warn("telegram owner SSH notify failed", "err", err)
 		}
 	})
 	slog.Info("telegram bot enabled", "allowed_chats", len(a.cfg.Telegram.AllowedChatIDs))
 	return bot
+}
+
+// handleConfigUpdate serializes provider config persistence and router updates,
+// saving to disk before mutating a.router so failed writes never desync runtime state.
+func (a *App) handleConfigUpdate(updated *config.Config) error {
+	if updated == nil {
+		return errors.New("config is required")
+	}
+	a.cfgUpdateMu.Lock()
+	defer a.cfgUpdateMu.Unlock()
+
+	var snap config.Config
+	a.cfgMu.RLock()
+	if a.cfg != nil {
+		snap = *a.cfg
+	} else {
+		snap = *updated
+	}
+	a.cfgMu.RUnlock()
+
+	if err := snap.Save(a.cfgPath); err != nil {
+		return err
+	}
+	if a.router != nil {
+		a.router.UpdateConfig(snap.Provider)
+	}
+	return nil
 }
 
 func (a *App) buildWebDeps() web.Deps {
@@ -253,15 +282,9 @@ func (a *App) buildWebDeps() web.Deps {
 		hubDisp = a.hubSrv
 	}
 	return web.Deps{
-		Config:   a.cfg,
-		ConfigMu: &a.cfgMu,
-		OnConfigUpdate: func(updated *config.Config) error {
-			a.router.UpdateConfig(updated.Provider)
-			if err := updated.Save(a.cfgPath); err != nil {
-				return err
-			}
-			return nil
-		},
+		Config:          a.cfg,
+		ConfigMu:        &a.cfgMu,
+		OnConfigUpdate:  a.handleConfigUpdate,
 		Store:           a.sub.Store,
 		EventBus:        a.sub.Bus,
 		AgentEngine:     a.routedEngine,
@@ -288,11 +311,22 @@ func (a *App) buildWebDeps() web.Deps {
 			return nil
 		},
 		VulnScanFn: func(vCtx context.Context) ([]core.VulnFinding, error) {
-			_, _ = a.sub.Vulns.Collect(vCtx)
+			if _, err := a.sub.Vulns.Collect(vCtx); err != nil {
+				return nil, err
+			}
 			findings := a.sub.Vulns.LatestVulns()
+			var upsertErr error
 			for i := range findings {
 				f := findings[i]
-				_ = a.sub.Store.UpsertVuln(vCtx, &f)
+				if err := a.sub.Store.UpsertVuln(vCtx, &f); err != nil {
+					slog.Warn("upsert vuln failed", "vuln", f.ID, "cve", f.CVE, "err", err)
+					if upsertErr == nil {
+						upsertErr = err
+					}
+				}
+			}
+			if upsertErr != nil {
+				return findings, upsertErr
 			}
 			return findings, nil
 		},

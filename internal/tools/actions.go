@@ -51,7 +51,7 @@ func registerActionTools(r *Registry, deps Deps) {
 				return "", fmt.Errorf("unsupported systemd op %q", p.Op)
 			}
 			unit := strings.TrimSpace(p.Unit)
-			if unit == "" || strings.HasPrefix(unit, "-") {
+			if !policy.IsValidSystemdUnit(unit) {
 				return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
 			}
 			prevState := "unknown"
@@ -344,15 +344,14 @@ func registerActionTools(r *Registry, deps Deps) {
 				bundle["exe"] = exe
 				bundle["cmdline"] = cmdline
 			}
-			if p.Path != "" {
-				f, err := os.Open(p.Path)
-				if err == nil {
-					data, _ := io.ReadAll(io.LimitReader(f, 32*1024))
-					_ = f.Close()
-					red, _ := r.redactor.Redact(string(data))
-					bundle["file_path"] = p.Path
-					bundle["file_sample"] = red
+			if strings.TrimSpace(p.Path) != "" {
+				resolved, data, err := readSafeEvidenceSample(p.Path, 32*1024)
+				if err != nil {
+					return "", err
 				}
+				red, _ := r.redactor.Redact(string(data))
+				bundle["file_path"] = resolved
+				bundle["file_sample"] = red
 			}
 			// Include matching sockets snapshot.
 			inodes := collector.BuildInodePIDMap("/proc")
@@ -487,7 +486,7 @@ func registerDefaultReverters(j *policy.Journal) {
 			return err
 		case "close_port":
 			if _, err := exec.LookPath("ufw"); err == nil {
-				return exec.CommandContext(ctx, "ufw", "allow", strconv.Itoa(snap.Port)).Run()
+				return exec.CommandContext(ctx, "ufw", "delete", "deny", strconv.Itoa(snap.Port)).Run()
 			}
 			if _, err := exec.LookPath("iptables"); err == nil {
 				return exec.CommandContext(ctx, "iptables", "-D", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(snap.Port), "-j", "DROP").Run()
@@ -522,7 +521,7 @@ func registerDefaultReverters(j *policy.Journal) {
 			return err
 		}
 		unit := strings.TrimSpace(snap.Unit)
-		if unit == "" || strings.HasPrefix(unit, "-") {
+		if !policy.IsValidSystemdUnit(unit) {
 			return fmt.Errorf("invalid systemd unit in snapshot: %q", snap.Unit)
 		}
 		switch snap.Op {
@@ -602,6 +601,71 @@ func applyFirewall(ctx context.Context, op, ip string, port int) (string, error)
 		}
 	}
 	return "", fmt.Errorf("no supported firewall CLI (ufw/iptables) available")
+}
+
+func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || cleaned == "." {
+		return "", nil, fmt.Errorf("invalid evidence path %q", rawPath)
+	}
+	if isDeniedEvidencePath(cleaned) {
+		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve evidence path %q: %w", rawPath, err)
+	}
+	resolved = filepath.Clean(resolved)
+	if isDeniedEvidencePath(resolved) {
+		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
+	}
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return "", nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("policy: refusing to read non-regular file %q (mode %s)", rawPath, fi.Mode())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", nil, err
+	}
+	return resolved, data, nil
+}
+
+func isDeniedEvidencePath(p string) bool {
+	clean := filepath.Clean(p)
+	lower := strings.ToLower(clean)
+
+	switch lower {
+	case "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/master.passwd", "/etc/vigil":
+		return true
+	}
+	if strings.HasPrefix(lower, "/etc/vigil/") {
+		return true
+	}
+	if strings.HasPrefix(lower, "/proc/") && strings.HasSuffix(lower, "/environ") {
+		return true
+	}
+
+	base := strings.ToLower(filepath.Base(clean))
+	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	for _, privKey := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
+		if base == privKey || (strings.HasPrefix(base, privKey+".") && !strings.HasSuffix(base, ".pub")) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOneOf(v string, allowed ...string) bool {

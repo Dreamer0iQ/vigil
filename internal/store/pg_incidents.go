@@ -59,6 +59,61 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 	return err
 }
 
+// UpsertSignalIncident atomically inserts a new open incident or updates only
+// (evidence, updated_at, severity) on an existing open/resolving incident with
+// the same (node_id, fingerprint), preserving concurrent triage and Telegram fields.
+func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error) {
+	now := time.Now().UTC()
+	if inc.CreatedAt.IsZero() {
+		inc.CreatedAt = now
+	}
+	if inc.UpdatedAt.IsZero() {
+		inc.UpdatedAt = now
+	}
+	if inc.Status == "" {
+		inc.Status = core.IncidentStatusOpen
+	}
+	if inc.RecommendedAction == "" {
+		inc.RecommendedAction = core.ActionNone
+	}
+	if inc.Fingerprint == "" {
+		if err := s.SaveIncident(ctx, inc); err != nil {
+			return nil, false, err
+		}
+		cp := *inc
+		cp.CreatedAt = cp.CreatedAt.UTC()
+		cp.UpdatedAt = cp.UpdatedAt.UTC()
+		return &cp, true, nil
+	}
+
+	row := s.pool.QueryRow(ctx, `
+		INSERT INTO incidents (
+			id, node_id, source, title, severity, verdict, summary, evidence,
+			can_resolve, recommended_action, proposed_plan, risk_level, status,
+			tg_message_id, fingerprint, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		ON CONFLICT (node_id, fingerprint)
+		WHERE fingerprint <> '' AND status IN ('open', 'resolving')
+		DO UPDATE SET
+			evidence = EXCLUDED.evidence,
+			updated_at = EXCLUDED.updated_at,
+			severity = CASE
+				WHEN EXCLUDED.severity = 'critical' THEN 'critical'
+				ELSE incidents.severity
+			END
+		RETURNING `+incidentCols,
+		inc.ID, inc.NodeID, inc.Source, inc.Title, string(inc.Severity), string(inc.Verdict),
+		inc.Summary, inc.Evidence, inc.CanResolve, string(inc.RecommendedAction),
+		inc.ProposedPlan, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
+		inc.CreatedAt.UTC(), inc.UpdatedAt.UTC(),
+	)
+	saved, err := scanIncident(row)
+	if err != nil {
+		return nil, false, err
+	}
+	return saved, saved.ID == inc.ID, nil
+}
+
 func scanIncident(row pgx.Row) (*core.Incident, error) {
 	var inc core.Incident
 	var sev, verdict, recAction string
@@ -88,7 +143,7 @@ func (s *PostgresStore) GetIncident(ctx context.Context, id string) (*core.Incid
 
 func (s *PostgresStore) GetIncidentByFingerprint(ctx context.Context, nodeID, fingerprint string) (*core.Incident, error) {
 	row := s.pool.QueryRow(ctx,
-		`SELECT `+incidentCols+` FROM incidents WHERE node_id = $1 AND fingerprint = $2 ORDER BY updated_at DESC LIMIT 1`,
+		`SELECT `+incidentCols+` FROM incidents WHERE node_id = $1 AND fingerprint = $2 ORDER BY (status IN ('open', 'resolving')) DESC, updated_at DESC LIMIT 1`,
 		nodeID, fingerprint,
 	)
 	return scanIncident(row)

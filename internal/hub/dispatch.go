@@ -106,11 +106,14 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 		s.mu.Unlock()
 	}()
 
-	sig := SignBytes(s.privKey, canonicalCommandBytes(req))
+	cmdTS := time.Now().UTC()
+	sig := SignBytes(s.privKey, canonicalCommandBytes(req, sess.nonce, cmdTS))
 	env, err := marshalEnvelope(MsgCommand, req.ID, nodeID, req, sig)
 	if err != nil {
 		return nil, err
 	}
+	env.Nonce = sess.nonce
+	env.TS = cmdTS
 	if err := sess.send(cctx, env); err != nil {
 		return nil, fmt.Errorf("send command %s to %s: %w", req.ID, nodeID, err)
 	}

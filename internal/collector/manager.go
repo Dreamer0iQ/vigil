@@ -137,9 +137,14 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 		}
 	}
 
-	// Deduplicate by fingerprint within dedupWindow unless ForceImmediate.
+	// Deduplicate by fingerprint within dedupWindow (or a bounded 2m cooldown for ForceImmediate
+	// so persistent critical states do not storm triage/alerts every 10-30s).
 	now := m.nowFn()
-	if !sig.ForceImmediate && sig.Fingerprint != "" {
+	if sig.Fingerprint != "" {
+		window := m.dedupWindow
+		if sig.ForceImmediate && window > 2*time.Minute {
+			window = 2 * time.Minute
+		}
 		m.mu.Lock()
 		if len(m.lastSeen) > 1024 {
 			for k, ts := range m.lastSeen {
@@ -157,7 +162,7 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 				}
 			}
 		}
-		if last, ok := m.lastSeen[sig.Fingerprint]; ok && now.Sub(last) < m.dedupWindow {
+		if last, ok := m.lastSeen[sig.Fingerprint]; ok && now.Sub(last) < window {
 			m.mu.Unlock()
 			return false
 		}

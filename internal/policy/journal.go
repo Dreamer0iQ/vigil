@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -348,14 +349,10 @@ func (j *Journal) cancelSystemdUnit(id string) {
 	}
 }
 
+var reSafeActionID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 func isSafeActionID(id string) bool {
-	if id == "" || id == "." || id == ".." {
-		return false
-	}
-	if strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
-		return false
-	}
-	return filepath.Base(id) == id
+	return reSafeActionID.MatchString(id)
 }
 
 func newActionID() string {

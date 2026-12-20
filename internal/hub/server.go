@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -20,13 +21,16 @@ import (
 )
 
 const (
-	defaultHeartbeatTimeout = 60 * time.Second
-	defaultWatchdogInterval = 10 * time.Second
-	defaultJoinTokenTTL     = 15 * time.Minute
-	defaultCommandTimeout   = 30 * time.Second
-	defaultProbeTimeout     = 10 * time.Second
-	pubkeyBaselinePrefix    = "hub:node_pubkey:"
-	maxDeadmanEvidenceCount = 10
+	defaultHeartbeatTimeout     = 60 * time.Second
+	defaultWatchdogInterval     = 10 * time.Second
+	defaultJoinTokenTTL         = 15 * time.Minute
+	defaultCommandTimeout       = 30 * time.Second
+	defaultProbeTimeout         = 10 * time.Second
+	pubkeyBaselinePrefix        = "hub:node_pubkey:"
+	maxDeadmanEvidenceCount     = 10
+	maxConcurrentHandshakes     = 64
+	heartbeatMaxSkew            = 2 * time.Minute
+	identityTamperAlertCooldown = 5 * time.Minute
 )
 
 var (
@@ -73,11 +77,14 @@ type joinToken struct {
 }
 
 type nodeSession struct {
-	id      string
-	nodeID  string
-	pubKey  ed25519.PublicKey
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	id              string
+	nodeID          string
+	nonce           string
+	pubKey          ed25519.PublicKey
+	conn            *websocket.Conn
+	writeMu         sync.Mutex
+	hbMu            sync.Mutex
+	lastHeartbeatTS time.Time
 }
 
 func (s *nodeSession) send(ctx context.Context, env Envelope) error {
@@ -106,13 +113,19 @@ type Server struct {
 	log      *slog.Logger
 	mux      *http.ServeMux
 
-	mu         sync.RWMutex
-	tokens     map[string]*joinToken
-	nodes      map[string]core.NodeInfo
-	pinnedKeys map[string]ed25519.PublicKey
-	conns      map[string]*nodeSession
-	pending    map[string]pendingCommand
-	nodeLocks  map[string]*sync.Mutex
+	mu                    sync.RWMutex
+	closed                bool
+	tokens                map[string]*joinToken
+	nodes                 map[string]core.NodeInfo
+	pinnedKeys            map[string]ed25519.PublicKey
+	conns                 map[string]*nodeSession
+	activeConns           map[*websocket.Conn]struct{}
+	pending               map[string]pendingCommand
+	alertedBinaryMismatch map[string]string
+	identityAlertAt       map[string]time.Time
+
+	nodeLocks    [256]sync.Mutex
+	handshakeSem chan struct{}
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -159,18 +172,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:        cfg,
-		pubKey:     pub,
-		privKey:    priv,
-		pubKeyFP:   PubKeyFingerprint(pub),
-		log:        cfg.Logger,
-		mux:        http.NewServeMux(),
-		tokens:     make(map[string]*joinToken),
-		nodes:      make(map[string]core.NodeInfo),
-		pinnedKeys: make(map[string]ed25519.PublicKey),
-		conns:      make(map[string]*nodeSession),
-		pending:    make(map[string]pendingCommand),
-		nodeLocks:  make(map[string]*sync.Mutex),
+		cfg:                   cfg,
+		pubKey:                pub,
+		privKey:               priv,
+		pubKeyFP:              PubKeyFingerprint(pub),
+		log:                   cfg.Logger,
+		mux:                   http.NewServeMux(),
+		tokens:                make(map[string]*joinToken),
+		nodes:                 make(map[string]core.NodeInfo),
+		pinnedKeys:            make(map[string]ed25519.PublicKey),
+		conns:                 make(map[string]*nodeSession),
+		activeConns:           make(map[*websocket.Conn]struct{}),
+		pending:               make(map[string]pendingCommand),
+		alertedBinaryMismatch: make(map[string]string),
+		identityAlertAt:       make(map[string]time.Time),
+		handshakeSem:          make(chan struct{}, maxConcurrentHandshakes),
 	}
 
 	// Hydrate previously known nodes and pinned public keys from persistent store.
@@ -222,9 +238,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Start launches the background Dead-Man's heartbeat watchdog goroutine.
 func (s *Server) Start(ctx context.Context) {
 	s.startOnce.Do(func() {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
 		wctx, cancel := context.WithCancel(ctx)
 		s.cancel = cancel
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
 			s.watchdogLoop(wctx)
@@ -235,23 +257,33 @@ func (s *Server) Start(ctx context.Context) {
 // Close stops background watchdogs and closes all active node WebSocket sessions.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		if s.cancel != nil {
-			s.cancel()
-		}
 		s.mu.Lock()
+		s.closed = true
+		cancel := s.cancel
 		sessions := make([]*nodeSession, 0, len(s.conns))
 		for _, sess := range s.conns {
 			sessions = append(sessions, sess)
 		}
 		s.conns = make(map[string]*nodeSession)
+		rawConns := make([]*websocket.Conn, 0, len(s.activeConns))
+		for c := range s.activeConns {
+			rawConns = append(rawConns, c)
+		}
+		s.activeConns = make(map[*websocket.Conn]struct{})
 		for id, p := range s.pending {
 			close(p.ch)
 			delete(s.pending, id)
 		}
 		s.mu.Unlock()
 
+		if cancel != nil {
+			cancel()
+		}
 		for _, sess := range sessions {
 			sess.close(websocket.StatusGoingAway, "hub shutting down")
+		}
+		for _, c := range rawConns {
+			_ = c.Close(websocket.StatusGoingAway, "hub shutting down")
 		}
 		s.wg.Wait()
 	})
@@ -267,6 +299,38 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		http.Error(w, "hub shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	defer s.wg.Done()
+
+	// Bound concurrent unauthenticated handshakes to mitigate DoS.
+	ctx := r.Context()
+	semTimer := time.NewTimer(5 * time.Second)
+	select {
+	case s.handshakeSem <- struct{}{}:
+		semTimer.Stop()
+	case <-semTimer.C:
+		http.Error(w, "hub handshake queue full", http.StatusServiceUnavailable)
+		return
+	case <-ctx.Done():
+		semTimer.Stop()
+		return
+	}
+	handshakeReleased := false
+	releaseHandshake := func() {
+		if !handshakeReleased {
+			handshakeReleased = true
+			<-s.handshakeSem
+		}
+	}
+	defer releaseHandshake()
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Nodes authenticate via Ed25519 challenge/response, not browser Origin.
 	})
@@ -274,17 +338,31 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("hub websocket accept failed", "err", err)
 		return
 	}
-	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+	conn.SetReadLimit(maxWSMessageBytes)
 
-	ctx := r.Context()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = conn.Close(websocket.StatusGoingAway, "hub shutting down")
+		return
+	}
+	s.activeConns[conn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.activeConns, conn)
+		s.mu.Unlock()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
 	sessID, _ := GenerateToken(8)
-	sess := &nodeSession{id: sessID, conn: conn}
 
 	// Step 1: Send random single-use challenge nonce + hub identity.
 	nonce, err := GenerateToken(32)
 	if err != nil {
 		return
 	}
+	sess := &nodeSession{id: sessID, nonce: nonce, conn: conn}
 	chEnv, err := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
 		Nonce:       nonce,
 		HubPubKey:   EncodePublicKey(s.pubKey),
@@ -293,7 +371,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := sess.send(ctx, chEnv); err != nil {
+	chWriteCtx, chWriteCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = sess.send(chWriteCtx, chEnv)
+	chWriteCancel()
+	if err != nil {
 		return
 	}
 
@@ -343,9 +424,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	sess.nodeID = nodeID
 	sess.pubKey = presentedPub
+	releaseHandshake()
 
 	// Register live session (closing any superseded connection for the same node).
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	old := s.conns[nodeID]
 	s.conns[nodeID] = sess
 	s.mu.Unlock()
@@ -354,19 +440,25 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.unregisterSession(nodeID, sess)
 
-	// Send hello_ack carrying hub's current chain head so node can replay buffered events.
-	ackEnv, err := marshalEnvelope(MsgHelloAck, "", nodeID, HelloAckPayload{
+	// Send hub-signed hello_ack carrying current chain head and echoing client_nonce.
+	ackPayload := HelloAckPayload{
 		Accepted:    true,
 		NodeID:      nodeID,
+		ClientNonce: hello.ClientNonce,
 		HubPubKey:   EncodePublicKey(s.pubKey),
 		HubPubKeyFP: s.pubKeyFP,
 		LastSeq:     node.LastSeq,
 		LastHash:    node.LastHash,
-	}, "")
+	}
+	ackSig := SignBytes(s.privKey, canonicalHelloAckBytes(ackPayload))
+	ackEnv, err := marshalEnvelope(MsgHelloAck, "", nodeID, ackPayload, ackSig)
 	if err != nil {
 		return
 	}
-	if err := sess.send(ctx, ackEnv); err != nil {
+	ackWriteCtx, ackWriteCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = sess.send(ackWriteCtx, ackEnv)
+	ackWriteCancel()
+	if err != nil {
 		return
 	}
 
@@ -412,40 +504,62 @@ func (s *Server) authenticateOrEnroll(
 	now := time.Now().UTC()
 	fp := PubKeyFingerprint(presentedPub)
 
+	lock := s.getNodeLock(nodeID)
+	lock.Lock()
+
 	// Check existing pinned identity FIRST so a join token can never overwrite a pinned node.
-	if pinnedPub := s.getPinnedKey(nodeID); pinnedPub != nil {
+	// Fail CLOSED on store errors so transient DB failures never fall through to enrollment.
+	pinnedPub, pinErr := s.getPinnedKey(nodeID)
+	if pinErr != nil {
+		lock.Unlock()
+		s.log.Error("failed to verify pinned node identity", "node_id", nodeID, "err", pinErr)
+		return core.NodeInfo{}, "store_error", "failed to verify node identity"
+	}
+
+	if pinnedPub != nil {
 		node := s.getOrLoadNode(ctx, nodeID)
 		if !bytes.Equal(pinnedPub, presentedPub) || sigErr != nil {
 			reason := fmt.Sprintf("node %s presented mismatched Ed25519 key (pinned=%s, got=%s)", nodeID, node.PubKeyFP, fp)
 			if sigErr != nil {
 				reason = fmt.Sprintf("node %s failed challenge signature verification: %v", nodeID, sigErr)
 			}
-			s.flagIdentityTampered(ctx, node, reason)
+			s.mu.RLock()
+			_, hasActiveSession := s.conns[nodeID]
+			s.mu.RUnlock()
+
+			notify := s.shouldAlertIdentityTamper(nodeID, now)
+			if hasActiveSession {
+				// Do NOT overwrite an active authenticated session's online status or chain head.
+				s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
+					"node_id":     node.ID,
+					"pubkey_fp":   node.PubKeyFP,
+					"got_fp":      fp,
+					"remote_addr": remoteAddr,
+					"reason":      reason,
+				})
+			} else {
+				node.Status = core.NodeStatusTampered
+				node.UpdatedAt = now
+				s.saveNode(ctx, node)
+				s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
+					"node_id":     node.ID,
+					"pubkey_fp":   node.PubKeyFP,
+					"got_fp":      fp,
+					"remote_addr": remoteAddr,
+					"reason":      reason,
+				})
+			}
+			lock.Unlock()
+
+			if notify && s.cfg.OnTamper != nil {
+				s.cfg.OnTamper(ctx, node, reason)
+			}
 			return node, "node_identity_tampered", reason
 		}
 
-		// Valid reconnect with pinned key. Check binary SHA256 drift.
-		if node.BinarySHA256 != "" && hello.BinarySHA256 != "" && hello.BinarySHA256 != node.BinarySHA256 {
-			reason := fmt.Sprintf("node %s binary_sha256 changed (pinned=%s, got=%s)", node.ID, node.BinarySHA256, hello.BinarySHA256)
-			node.Status = core.NodeStatusTampered
-			node.RemoteAddr = remoteAddr
-			node.UpdatedAt = now
-			s.saveNode(ctx, node)
-			s.emitCriticalIncident(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, reason, map[string]any{
-				"old_binary_sha256": node.BinarySHA256,
-				"new_binary_sha256": hello.BinarySHA256,
-				"remote_addr":       remoteAddr,
-			})
-			if s.cfg.OnTamper != nil {
-				s.cfg.OnTamper(ctx, node, reason)
-			}
-		} else if node.Status == core.NodeStatusOffline {
-			node.Status = core.NodeStatusOnline
-		}
+		// Valid reconnect with pinned key. Check binary SHA256 drift (including empty omission).
+		binaryMismatch, binaryTamperReason, notifyBinaryTamper := s.checkBinarySHA256(ctx, &node, hello.BinarySHA256)
 
-		if hello.BinarySHA256 != "" && node.BinarySHA256 == "" {
-			node.BinarySHA256 = hello.BinarySHA256
-		}
 		if hello.BootID != "" {
 			node.BootID = hello.BootID
 		}
@@ -472,8 +586,23 @@ func (s *Server) authenticateOrEnroll(
 			}
 		}
 		s.saveNode(ctx, node)
+
+		if binaryMismatch {
+			s.emitCriticalIncident(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, binaryTamperReason, map[string]any{
+				"old_binary_sha256": node.BinarySHA256,
+				"new_binary_sha256": hello.BinarySHA256,
+				"remote_addr":       remoteAddr,
+			})
+		}
+		lock.Unlock()
+
+		if notifyBinaryTamper && s.cfg.OnTamper != nil {
+			s.cfg.OnTamper(ctx, node, binaryTamperReason)
+		}
 		return node, "", ""
 	}
+
+	defer lock.Unlock()
 
 	// New node: must present a valid, unexpired, single-use join token and valid signature.
 	if hello.JoinToken == "" {
@@ -482,7 +611,7 @@ func (s *Server) authenticateOrEnroll(
 	if sigErr != nil {
 		return core.NodeInfo{}, "bad_signature", fmt.Sprintf("challenge signature verification failed: %v", sigErr)
 	}
-	tokName, ok := s.consumeJoinToken(hello.JoinToken, now)
+	tokName, ok := s.consumeJoinToken(hello.JoinToken, nodeID, strings.TrimSpace(hello.NodeName), now)
 	if !ok {
 		return core.NodeInfo{}, "invalid_token", ErrInvalidToken.Error()
 	}
@@ -501,7 +630,7 @@ func (s *Server) authenticateOrEnroll(
 		PubKeyFP:        fp,
 		Status:          core.NodeStatusOnline,
 		LastHeartbeat:   now,
-		BinarySHA256:    hello.BinarySHA256,
+		BinarySHA256:    strings.ToLower(strings.TrimSpace(hello.BinarySHA256)),
 		RemoteAddr:      remoteAddr,
 		CloudProvider:   hello.CloudProvider,
 		CloudInstanceID: hello.CloudInstanceID,
@@ -513,6 +642,8 @@ func (s *Server) authenticateOrEnroll(
 	s.mu.Lock()
 	s.pinnedKeys[nodeID] = append(ed25519.PublicKey(nil), presentedPub...)
 	s.nodes[nodeID] = node
+	delete(s.alertedBinaryMismatch, nodeID)
+	delete(s.identityAlertAt, nodeID)
 	s.mu.Unlock()
 
 	if s.cfg.Store != nil {
@@ -526,11 +657,233 @@ func (s *Server) authenticateOrEnroll(
 	return node, "", ""
 }
 
-func (s *Server) consumeJoinToken(token string, now time.Time) (string, bool) {
+// checkBinarySHA256 compares reportedSHA against node.BinarySHA256 while holding the node lock.
+// Before flagging a mismatch, it refreshes BinarySHA256 from the persistent store so out-of-band
+// CLI re-pins are picked up cleanly. An empty reportedSHA when a hash is pinned is treated as tamper.
+func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, reportedSHA string) (mismatch bool, reason string, notify bool) {
+	reported := strings.ToLower(strings.TrimSpace(reportedSHA))
+	pinned := strings.ToLower(strings.TrimSpace(node.BinarySHA256))
+
+	if pinned != "" && reported != pinned {
+		if s.cfg.Store != nil {
+			if stored, err := s.cfg.Store.GetNode(ctx, node.ID); err == nil && stored != nil {
+				storedSHA := strings.ToLower(strings.TrimSpace(stored.BinarySHA256))
+				if storedSHA != pinned {
+					node.BinarySHA256 = storedSHA
+					pinned = storedSHA
+				}
+			}
+		}
+	}
+
+	if pinned != "" && reported != pinned {
+		gotDisplay := reported
+		if gotDisplay == "" {
+			gotDisplay = "<empty>"
+		}
+		reason = fmt.Sprintf("node %s binary_sha256 changed (pinned=%s, got=%s)", node.ID, pinned, gotDisplay)
+		node.Status = core.NodeStatusTampered
+		notify = s.shouldAlertBinaryMismatch(node.ID, gotDisplay)
+		return true, reason, notify
+	}
+
+	if pinned == "" && reported != "" {
+		node.BinarySHA256 = reported
+	}
+	s.clearBinaryMismatchAlert(node.ID)
+	if node.Status == core.NodeStatusOffline {
+		node.Status = core.NodeStatusOnline
+	} else if node.Status == core.NodeStatusTampered && !s.hasNonBinaryOpenTamper(ctx, node.ID) && !s.hasBinaryOpenIncident(ctx, node.ID) {
+		node.Status = core.NodeStatusOnline
+	}
+	return false, "", false
+}
+
+// RePinNode authorizes a planned binary upgrade for nodeID while keeping its
+// pinned Ed25519 identity intact. When newBinarySHA256 is non-empty, it must be
+// a 64-character hex SHA-256 digest and is pinned immediately; when empty, it
+// clears BinarySHA256 so the next authenticated handshake or heartbeat pins the
+// running binary. It resolves open/resolving binary_sha256 incidents, clears the
+// binary-mismatch alert tracker, and restores tampered status to online/offline
+// only when no non-binary tamper incidents (log_tampering / node_identity_tampered) remain active.
+func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) (core.NodeInfo, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return core.NodeInfo{}, fmt.Errorf("node_id is required")
+	}
+	newBinarySHA256 = strings.ToLower(strings.TrimSpace(newBinarySHA256))
+	if newBinarySHA256 != "" && !isValidSHA256Hex(newBinarySHA256) {
+		return core.NodeInfo{}, fmt.Errorf("invalid binary_sha256: expected 64-character hex string")
+	}
+
+	lock := s.getNodeLock(nodeID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	s.mu.RLock()
+	node, ok := s.nodes[nodeID]
+	_, hasSession := s.conns[nodeID]
+	s.mu.RUnlock()
+
+	if !ok {
+		if s.cfg.Store == nil {
+			return core.NodeInfo{}, fmt.Errorf("%w: node %s", core.ErrNotFound, nodeID)
+		}
+		stored, err := s.cfg.Store.GetNode(ctx, nodeID)
+		if err != nil {
+			return core.NodeInfo{}, err
+		}
+		node = *stored
+	}
+
+	// Resolve open and resolving binary_sha256 incidents for this node.
+	if s.cfg.Store != nil {
+		fp := "binary_sha256:" + nodeID
+		for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+			if incs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+				NodeID: nodeID,
+				Status: status,
+			}); err == nil {
+				for _, inc := range incs {
+					if inc.Fingerprint == fp {
+						if uErr := s.cfg.Store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr != nil {
+							s.log.Warn("failed to resolve binary_sha256 incident on re-pin", "node_id", nodeID, "incident_id", inc.ID, "err", uErr)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	node.BinarySHA256 = newBinarySHA256
+	if node.Status == core.NodeStatusTampered && !s.hasNonBinaryOpenTamper(ctx, nodeID) {
+		if hasSession {
+			node.Status = core.NodeStatusOnline
+		} else {
+			node.Status = core.NodeStatusOffline
+		}
+	}
+	node.UpdatedAt = now
+
+	if s.cfg.Store != nil {
+		if err := s.cfg.Store.UpsertNode(ctx, &node); err != nil {
+			return core.NodeInfo{}, fmt.Errorf("persist re-pinned node %s: %w", nodeID, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.nodes[nodeID] = node
+	delete(s.alertedBinaryMismatch, nodeID)
+	s.mu.Unlock()
+
+	s.publishBus(core.BusEvent{
+		Type:   "node_repinned",
+		NodeID: nodeID,
+		Payload: map[string]any{
+			"node_id":       nodeID,
+			"name":          node.Name,
+			"binary_sha256": node.BinarySHA256,
+			"status":        node.Status,
+		},
+		TS: now,
+	})
+
+	return node, nil
+}
+
+func (s *Server) hasNonBinaryOpenTamper(ctx context.Context, nodeID string) bool {
+	if s.cfg.Store == nil {
+		return false
+	}
+	logFP := "log_tampering:" + nodeID
+	idFP := "node_identity_tampered:" + nodeID
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+		incs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+			NodeID: nodeID,
+			Status: status,
+		})
+		if err != nil {
+			continue
+		}
+		for _, inc := range incs {
+			if inc.Fingerprint == logFP || inc.Fingerprint == idFP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasBinaryOpenIncident(ctx context.Context, nodeID string) bool {
+	if s.cfg.Store == nil {
+		return false
+	}
+	binFP := "binary_sha256:" + nodeID
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+		incs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+			NodeID: nodeID,
+			Status: status,
+		})
+		if err != nil {
+			continue
+		}
+		for _, inc := range incs {
+			if inc.Fingerprint == binFP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) shouldAlertBinaryMismatch(nodeID, newSHA string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.alertedBinaryMismatch[nodeID]; ok && prev == newSHA {
+		return false
+	}
+	s.alertedBinaryMismatch[nodeID] = newSHA
+	return true
+}
+
+func (s *Server) clearBinaryMismatchAlert(nodeID string) {
+	s.mu.Lock()
+	delete(s.alertedBinaryMismatch, nodeID)
+	s.mu.Unlock()
+}
+
+func (s *Server) shouldAlertIdentityTamper(nodeID string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.identityAlertAt[nodeID]; ok && now.Sub(prev) < identityTamperAlertCooldown {
+		return false
+	}
+	s.identityAlertAt[nodeID] = now
+	return true
+}
+
+func (s *Server) consumeJoinToken(token, nodeID, nodeName string, now time.Time) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jt, ok := s.tokens[token]
 	if !ok || jt.used || now.After(jt.expiresAt) {
+		return "", false
+	}
+	if jt.name != "" && jt.name != nodeID && (nodeName == "" || jt.name != nodeName) {
 		return "", false
 	}
 	jt.used = true
@@ -539,9 +892,14 @@ func (s *Server) consumeJoinToken(token string, now time.Time) (string, bool) {
 	return name, true
 }
 
-func (s *Server) flagIdentityTampered(ctx context.Context, node core.NodeInfo, reason string) {
+func (s *Server) flagIdentityTampered(ctx context.Context, nodeID, reason string) {
+	lock := s.getNodeLock(nodeID)
+	lock.Lock()
+
+	now := time.Now().UTC()
+	node := s.getOrLoadNode(ctx, nodeID)
 	node.Status = core.NodeStatusTampered
-	node.UpdatedAt = time.Now().UTC()
+	node.UpdatedAt = now
 	s.saveNode(ctx, node)
 
 	s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
@@ -549,15 +907,33 @@ func (s *Server) flagIdentityTampered(ctx context.Context, node core.NodeInfo, r
 		"pubkey_fp": node.PubKeyFP,
 		"reason":    reason,
 	})
-	if s.cfg.OnTamper != nil {
+	notify := s.shouldAlertIdentityTamper(node.ID, now)
+	lock.Unlock()
+
+	if notify && s.cfg.OnTamper != nil {
 		s.cfg.OnTamper(ctx, node, reason)
 	}
 }
 
 func (s *Server) emitCriticalIncident(ctx context.Context, node core.NodeInfo, title, fingerprint, summary string, evidence any) {
-	idRand, _ := GenerateToken(8)
 	now := time.Now().UTC()
 	evBytes, _ := json.Marshal(evidence)
+
+	if s.cfg.Store != nil && fingerprint != "" {
+		if existing, err := s.cfg.Store.GetIncidentByFingerprint(ctx, node.ID, fingerprint); err == nil && existing != nil {
+			if existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving {
+				existing.Summary = summary
+				existing.Evidence = string(evBytes)
+				existing.UpdatedAt = now
+				if err := s.cfg.Store.SaveIncident(ctx, existing); err != nil {
+					s.log.Error("failed to update critical hub incident", "title", title, "node_id", node.ID, "incident_id", existing.ID, "err", err)
+				}
+				return
+			}
+		}
+	}
+
+	idRand, _ := GenerateToken(8)
 	inc := &core.Incident{
 		ID:                "inc-" + idRand,
 		NodeID:            node.ID,
@@ -586,7 +962,7 @@ func (s *Server) emitCriticalIncident(ctx context.Context, node core.NodeInfo, t
 		Type:       "incident_created",
 		NodeID:     node.ID,
 		IncidentID: inc.ID,
-		Payload:    inc,
+		Payload:    *inc,
 		TS:         now,
 	})
 
@@ -621,27 +997,35 @@ func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 	s.mu.Unlock()
 }
 
-func (s *Server) getPinnedKey(nodeID string) ed25519.PublicKey {
+func (s *Server) getPinnedKey(nodeID string) (ed25519.PublicKey, error) {
 	s.mu.RLock()
 	pk, ok := s.pinnedKeys[nodeID]
 	s.mu.RUnlock()
 	if ok {
-		return pk
+		return pk, nil
 	}
 	if s.cfg.Store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		b, err := s.cfg.Store.GetBaseline(ctx, pubkeyBaselinePrefix+nodeID)
 		cancel()
-		if err == nil && b != nil {
-			if decoded, err := DecodePublicKey(b.ValueJSON); err == nil {
-				s.mu.Lock()
-				s.pinnedKeys[nodeID] = decoded
-				s.mu.Unlock()
-				return decoded
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				return nil, nil
 			}
+			return nil, err
+		}
+		if b != nil {
+			decoded, err := DecodePublicKey(b.ValueJSON)
+			if err != nil {
+				return nil, fmt.Errorf("corrupt pinned pubkey baseline for %s: %w", nodeID, err)
+			}
+			s.mu.Lock()
+			s.pinnedKeys[nodeID] = decoded
+			s.mu.Unlock()
+			return decoded, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *Server) getOrLoadNode(ctx context.Context, nodeID string) core.NodeInfo {
@@ -674,14 +1058,9 @@ func (s *Server) saveNode(ctx context.Context, node core.NodeInfo) {
 }
 
 func (s *Server) getNodeLock(nodeID string) *sync.Mutex {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l, ok := s.nodeLocks[nodeID]
-	if !ok {
-		l = &sync.Mutex{}
-		s.nodeLocks[nodeID] = l
-	}
-	return l
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(nodeID))
+	return &s.nodeLocks[h.Sum32()%uint32(len(s.nodeLocks))]
 }
 
 func (s *Server) publishBus(ev core.BusEvent) {

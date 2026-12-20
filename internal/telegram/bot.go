@@ -14,12 +14,15 @@ import (
 )
 
 const (
-	defaultPollTimeoutSec = 25
-	defaultDeployDuration = 30 * time.Minute
-	defaultWorkDuration   = 2 * time.Hour
-	defaultTrustDays      = 30
-	defaultMuteDuration   = 24 * time.Hour
-	installScriptURL      = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
+	defaultPollTimeoutSec      = 25
+	defaultDeployDuration      = 30 * time.Minute
+	defaultWorkDuration        = 2 * time.Hour
+	defaultTrustDays           = 30
+	defaultMuteDuration        = 24 * time.Hour
+	defaultWorkerPoolSize      = 8
+	defaultWorkerQueueSize     = 64
+	defaultPriorityConcurrency = 4
+	installScriptURL           = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
 )
 
 // Callbacks provides optional hooks keeping the telegram package decoupled from
@@ -80,6 +83,7 @@ type Bot struct {
 	mu       sync.Mutex
 	msgIDs   map[string]map[int64]int64 // incidentID -> chatID -> messageID
 	shortIDs map[string]string          // "#<hash>" -> full target ID
+	inFlight map[string]struct{}        // active callback dedup keys
 }
 
 var _ core.Notifier = (*Bot)(nil)
@@ -130,6 +134,7 @@ func New(opts Options) *Bot {
 		allowed:     allowed,
 		msgIDs:      make(map[string]map[int64]int64),
 		shortIDs:    make(map[string]string),
+		inFlight:    make(map[string]struct{}),
 	}
 }
 
@@ -140,6 +145,10 @@ func (b *Bot) isAllowed(chatID int64) bool {
 	}
 	_, ok := b.allowed[chatID]
 	return ok
+}
+
+func (b *Bot) isPrimaryChat(chatID int64) bool {
+	return len(b.cfg.AllowedChatIDs) > 0 && b.cfg.AllowedChatIDs[0] == chatID
 }
 
 // isQuietHours returns true when now (UTC) falls inside [QuietHoursStart, QuietHoursEnd).
@@ -207,7 +216,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 			})
 			if err == nil || IsNotModified(err) {
 				b.recordMessageID(inc.ID, chatID, targetMsgID)
-				if primaryMsgID == 0 {
+				if b.isPrimaryChat(chatID) {
 					primaryMsgID = targetMsgID
 				}
 				continue
@@ -239,7 +248,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		}
 		if msg != nil && msg.MessageID != 0 {
 			b.recordMessageID(inc.ID, chatID, msg.MessageID)
-			if primaryMsgID == 0 {
+			if b.isPrimaryChat(chatID) {
 				primaryMsgID = msg.MessageID
 			}
 		}
@@ -265,7 +274,7 @@ func (b *Bot) lookupMessageID(inc *core.Incident, chatID int64) int64 {
 		}
 	}
 	b.mu.Unlock()
-	if inc.TGMessageID != 0 {
+	if inc.TGMessageID != 0 && b.isPrimaryChat(chatID) {
 		return inc.TGMessageID
 	}
 	return 0
@@ -384,7 +393,7 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 	if fingerprint != "" {
 		fmt.Fprintf(&sb, "\nKey: %s", FormatCode(fingerprint))
 	}
-	markup := BuildOwnerSSHKeyboard(ip)
+	markup := buildOwnerSSHKeyboardWith(ip, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -401,7 +410,35 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 }
 
 // Run starts the long-polling loop until ctx is canceled.
+// Slow commands and callbacks execute in a bounded WaitGroup-tracked worker pool
+// so /stop and emergency kill-switch buttons are never blocked.
 func (b *Bot) Run(ctx context.Context) error {
+	workCh := make(chan Update, defaultWorkerQueueSize)
+	prioritySem := make(chan struct{}, defaultPriorityConcurrency)
+	var wg sync.WaitGroup
+
+	for i := 0; i < defaultWorkerPoolSize; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case upd, ok := <-workCh:
+					if !ok {
+						return
+					}
+					b.HandleUpdate(ctx, upd)
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(workCh)
+		wg.Wait()
+	}()
+
 	var offset int64
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
@@ -433,9 +470,98 @@ func (b *Bot) Run(ctx context.Context) error {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			b.HandleUpdate(ctx, upd)
+			if !b.isUpdateAllowed(upd) {
+				b.logUnauthorizedUpdate(upd)
+				continue
+			}
+			if isStopUpdate(upd) {
+				// Execute kill switch immediately on a dedicated tracked goroutine, never queued behind slow runs.
+				wg.Add(1)
+				go func(u Update) {
+					defer wg.Done()
+					b.HandleUpdate(ctx, u)
+				}(upd)
+				continue
+			}
+			if isEmergencyCallbackUpdate(upd) {
+				select {
+				case prioritySem <- struct{}{}:
+					wg.Add(1)
+					go func(u Update) {
+						defer wg.Done()
+						defer func() { <-prioritySem }()
+						b.HandleUpdate(ctx, u)
+					}(upd)
+					continue
+				default:
+				}
+			}
+			select {
+			case workCh <- upd:
+			default:
+				b.logger.Printf("telegram: worker queue full, dropping update %d", upd.UpdateID)
+				if upd.CallbackQuery != nil {
+					wg.Add(1)
+					go func(cbID string) {
+						defer wg.Done()
+						b.answerCallback(ctx, cbID, "Очередь перегружена, повторите позже", true)
+					}(upd.CallbackQuery.ID)
+				}
+			}
 		}
 	}
+}
+
+func (b *Bot) isUpdateAllowed(upd Update) bool {
+	if upd.CallbackQuery != nil {
+		if upd.CallbackQuery.Message == nil {
+			return false
+		}
+		return b.isAllowed(upd.CallbackQuery.Message.Chat.ID)
+	}
+	if upd.Message != nil {
+		return b.isAllowed(upd.Message.Chat.ID)
+	}
+	return false
+}
+
+func (b *Bot) logUnauthorizedUpdate(upd Update) {
+	if upd.CallbackQuery != nil {
+		if upd.CallbackQuery.Message == nil {
+			b.logger.Printf("telegram: dropped callback query without message id=%s", upd.CallbackQuery.ID)
+		} else {
+			b.logger.Printf("telegram: dropped unauthorized callback from chat_id=%d", upd.CallbackQuery.Message.Chat.ID)
+		}
+		return
+	}
+	if upd.Message != nil {
+		b.logger.Printf("telegram: dropped unauthorized message from chat_id=%d", upd.Message.Chat.ID)
+	}
+}
+
+func isStopUpdate(upd Update) bool {
+	if upd.Message == nil {
+		return false
+	}
+	fields := strings.Fields(strings.TrimSpace(upd.Message.Text))
+	if len(fields) == 0 {
+		return false
+	}
+	cmd := strings.ToLower(fields[0])
+	if idx := strings.IndexByte(cmd, '@'); idx >= 0 {
+		cmd = cmd[:idx]
+	}
+	return cmd == "/stop"
+}
+
+func isEmergencyCallbackUpdate(upd Update) bool {
+	if upd.CallbackQuery == nil {
+		return false
+	}
+	data := upd.CallbackQuery.Data
+	return strings.HasPrefix(data, "act:cloudlock:") ||
+		strings.HasPrefix(data, "act:cloudoff:") ||
+		strings.HasPrefix(data, "act:notme:")
 }
 
 // HandleUpdate processes a single incoming Telegram Update with whitelist enforcement.

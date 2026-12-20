@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,7 +51,7 @@ type DDOSLogsCollector struct {
 var _ core.Collector = (*DDOSLogsCollector)(nil)
 
 var (
-	reSSHFailed  = regexp.MustCompile(`(?i)(?:Failed password|Invalid user|authentication failure).*?from\s+([0-9a-fA-F.:]+)`)
+	reSSHFailed  = regexp.MustCompile(`(?i)(?:Failed password|Invalid user|authentication failure).*(?:\bfrom\s+([0-9a-fA-F.:]+)(?:\s+port\s+\d+)?|\brhost=([0-9a-fA-F.:]+))`)
 	reAccessLog  = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+)`)
 	reSeqIDPath  = regexp.MustCompile(`/[a-zA-Z0-9_-]+/(\d+)(?:\b|/|\?)`)
 	reSeqIDQuery = regexp.MustCompile(`(?i)[?&][a-zA-Z0-9_-]*id=(\d+)(?:\b|&|$)`)
@@ -211,8 +212,14 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 				continue
 			}
 		}
-		if m := reSSHFailed.FindStringSubmatch(line); len(m) >= 2 {
+		if m := reSSHFailed.FindStringSubmatch(line); len(m) >= 3 {
 			ip := m[1]
+			if ip == "" {
+				ip = m[2]
+			}
+			if _, err := netip.ParseAddr(ip); err != nil {
+				continue
+			}
 			if c.guard != nil && c.guard.IsOwnerIP(ip) {
 				continue
 			}
@@ -391,16 +398,15 @@ func (c *DDOSLogsCollector) readNewLines(path string, maxBytes int64) []string {
 
 	c.mu.Lock()
 	offset, seen := c.fileOffsets[path]
+	if !seen {
+		// On first read, seek to EOF so historical logs from days ago are not replayed as a single window.
+		c.fileOffsets[path] = size
+		c.mu.Unlock()
+		return nil
+	}
 	c.mu.Unlock()
 
-	// On first read, start near the tail to avoid replaying huge historical logs.
-	if !seen {
-		if size > maxBytes {
-			offset = size - maxBytes
-		} else {
-			offset = 0
-		}
-	} else if size < offset {
+	if size < offset {
 		offset = 0
 	}
 	if size == offset {
@@ -414,9 +420,25 @@ func (c *DDOSLogsCollector) readNewLines(path string, maxBytes int64) []string {
 	}
 
 	var lines []string
-	scanner := bufio.NewScanner(io.LimitReader(f, maxBytes))
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+	reader := bufio.NewReaderSize(io.LimitReader(f, maxBytes), 64*1024)
+	for {
+		line, isPrefix, err := reader.ReadLine()
+		if isPrefix {
+			// Drain and skip overlong lines (>64KB) rather than aborting the rest of the chunk.
+			for isPrefix && err == nil {
+				_, isPrefix, err = reader.ReadLine()
+			}
+			if err != nil {
+				break
+			}
+			continue
+		}
+		if len(line) > 0 {
+			lines = append(lines, string(line))
+		}
+		if err != nil {
+			break
+		}
 	}
 
 	c.mu.Lock()

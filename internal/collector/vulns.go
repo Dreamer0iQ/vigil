@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +30,11 @@ const (
 	maxInventoryPackages = 3000
 	osvBatchChunkSize    = 500
 	maxVulnDetailFetch   = 100
+	maxVulnCacheEntries  = 500
 	vulnDetailConc       = 6
 )
+
+var reAPKPackage = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
 
 // PackageRef identifies a discovered software package or Go module dependency.
 type PackageRef struct {
@@ -221,6 +227,128 @@ func detectDPKGEcosystem(osReleasePath string) string {
 	return ""
 }
 
+func isUbuntuLTS(versionID string) bool {
+	parts := strings.Split(versionID, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	year, err := strconv.Atoi(parts[0])
+	if err != nil || year < 6 {
+		return false
+	}
+	if year == 6 && parts[1] == "06" {
+		return true
+	}
+	return year%2 == 0 && parts[1] == "04"
+}
+
+// detectDPKGRelease inspects an os-release file and returns the OSV.dev versioned
+// ecosystem string (e.g. "Ubuntu:20.04:LTS", "Ubuntu:23.10", "Debian:12") along with
+// the raw VERSION_ID. When VERSION_ID is absent, it falls back to "Ubuntu" / "Debian".
+func detectDPKGRelease(osReleasePath string) (ecosystem, versionID string) {
+	if osReleasePath == "" {
+		return "", ""
+	}
+	data, err := os.ReadFile(osReleasePath)
+	if err != nil {
+		return "", ""
+	}
+	var id, verID, verText, prettyName string
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "ID":
+			id = strings.ToLower(v)
+		case "VERSION_ID":
+			verID = v
+		case "VERSION":
+			verText = v
+		case "PRETTY_NAME":
+			prettyName = v
+		}
+	}
+
+	switch id {
+	case "ubuntu":
+		if verID == "" {
+			return "Ubuntu", ""
+		}
+		rel := verID
+		if parts := strings.Split(verID, "."); len(parts) >= 2 {
+			rel = parts[0] + "." + parts[1]
+		}
+		if isUbuntuLTS(rel) || strings.Contains(strings.ToUpper(prettyName), "LTS") || strings.Contains(strings.ToUpper(verText), "LTS") {
+			return "Ubuntu:" + rel + ":LTS", verID
+		}
+		return "Ubuntu:" + rel, verID
+	case "debian":
+		if verID == "" {
+			return "Debian", ""
+		}
+		major := strings.SplitN(verID, ".", 2)[0]
+		if major == "" {
+			return "Debian", verID
+		}
+		return "Debian:" + major, verID
+	default:
+		return "", ""
+	}
+}
+
+// detectDPKGEcosystemVersioned returns the release-qualified OSV.dev ecosystem string
+// from osReleasePath, falling back to "Ubuntu"/"Debian" when VERSION_ID is missing.
+func detectDPKGEcosystemVersioned(osReleasePath string) string {
+	eco, _ := detectDPKGRelease(osReleasePath)
+	return eco
+}
+
+// detectAlpineEcosystem returns the versioned OSV.dev Alpine ecosystem string
+// (e.g. "Alpine:v3.20"), falling back to "Alpine" when VERSION_ID is absent.
+func detectAlpineEcosystem(osReleasePath string) string {
+	if osReleasePath == "" {
+		return "Alpine"
+	}
+	data, err := os.ReadFile(osReleasePath)
+	if err != nil {
+		return "Alpine"
+	}
+	var id, verID string
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "ID":
+			id = strings.ToLower(v)
+		case "VERSION_ID":
+			verID = v
+		}
+	}
+	if id == "alpine" && verID != "" {
+		parts := strings.Split(verID, ".")
+		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+			return "Alpine:v" + parts[0] + "." + parts[1]
+		}
+	}
+	return "Alpine"
+}
+
 func vulnSeverity(vf core.VulnFinding) core.Severity {
 	if vf.KEV && vf.Exposed {
 		return core.SeverityCritical
@@ -355,19 +483,106 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 	return signals
 }
 
+// parseDPKGQueryOutput parses tab-separated output from:
+// dpkg-query -W -f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n
+// filtering to installed ("ii") packages, querying by source package/version for OSV.dev accuracy,
+// and merging Exposure across binary packages that share a source package.
+func parseDPKGQueryOutput(out []byte, detectedEco string, ports []core.PortExposure, add func(PackageRef)) {
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	count := 0
+	for scanner.Scan() && count < maxInventoryPackages {
+		parts := strings.Split(scanner.Text(), "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		status := strings.TrimSpace(parts[0])
+		if !strings.HasPrefix(status, "ii") {
+			continue
+		}
+		binName := strings.TrimSpace(parts[1])
+		binVer := strings.TrimSpace(parts[2])
+		if binName == "" || binVer == "" {
+			continue
+		}
+		srcName := ""
+		if len(parts) >= 4 {
+			srcName = strings.TrimSpace(parts[3])
+			if idx := strings.IndexByte(srcName, ' '); idx > 0 {
+				srcName = strings.TrimSpace(srcName[:idx])
+			}
+		}
+		srcVer := ""
+		if len(parts) >= 5 {
+			srcVer = strings.TrimSpace(parts[4])
+		}
+		qName := srcName
+		if qName == "" {
+			qName = binName
+		}
+		qVer := srcVer
+		if qVer == "" {
+			qVer = binVer
+		}
+		eco := detectedEco
+		if eco == "" {
+			if strings.Contains(strings.ToLower(qVer), "ubuntu") {
+				eco = "Ubuntu"
+			} else {
+				eco = "Debian"
+			}
+		}
+		svc, exposed := correlatePackageExposure(binName, ports)
+		if !exposed && qName != binName {
+			if s2, e2 := correlatePackageExposure(qName, ports); e2 {
+				svc, exposed = s2, true
+			}
+		}
+		add(PackageRef{Name: qName, Version: qVer, Ecosystem: eco, Service: svc, Exposed: exposed})
+		count++
+	}
+}
+
+// parseAPKInfoOutput parses `apk info -v` lines of the form `<name>-<ver>-r<rev>`.
+func parseAPKInfoOutput(out []byte, alpineEco string, ports []core.PortExposure, add func(PackageRef)) {
+	if alpineEco == "" {
+		alpineEco = "Alpine"
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	count := 0
+	for scanner.Scan() && count < maxInventoryPackages {
+		line := strings.TrimSpace(scanner.Text())
+		m := reAPKPackage.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		pkgName, pkgVer := m[1], m[2]
+		svc, exposed := correlatePackageExposure(pkgName, ports)
+		add(PackageRef{Name: pkgName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
+		count++
+	}
+}
+
 // CollectInventory gathers dpkg/apk packages and Go buildinfo from listening service binaries.
 func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	var pkgs []PackageRef
-	seen := make(map[string]struct{})
+	seenIdx := make(map[string]int)
 	add := func(p PackageRef) {
-		key := p.Ecosystem + ":" + p.Name + "@" + p.Version
 		if p.Name == "" || p.Version == "" {
 			return
 		}
-		if _, ok := seen[key]; ok {
+		key := p.Ecosystem + ":" + p.Name + "@" + p.Version
+		if idx, ok := seenIdx[key]; ok {
+			if p.Exposed && !pkgs[idx].Exposed {
+				pkgs[idx].Exposed = true
+				if p.Service != "" {
+					pkgs[idx].Service = p.Service
+				}
+			} else if pkgs[idx].Service == "" && p.Service != "" {
+				pkgs[idx].Service = p.Service
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seenIdx[key] = len(pkgs)
 		pkgs = append(pkgs, p)
 	}
 
@@ -387,12 +602,9 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 			if pe.PID <= 0 {
 				continue
 			}
-			exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe"))
-			if err != nil {
-				continue
-			}
-			exe = strings.TrimSuffix(exe, " (deleted)")
-			refs, err := InspectGoBinary(exe)
+			// Open /proc/<pid>/exe directly so replaced/deleted running binaries still reflect the live ELF.
+			exePath := filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe")
+			refs, err := InspectGoBinary(exePath)
 			if err != nil {
 				continue
 			}
@@ -405,47 +617,21 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		}
 	}
 
-	// 2. Debian/Ubuntu packages (dpkg-query) - up to maxInventoryPackages, chunked in querybatch.
+	// 2. Debian/Ubuntu packages (dpkg-query) - installed only ("ii"), keyed by source package for OSV.dev.
 	if _, err := exec.LookPath("dpkg-query"); err == nil {
-		detectedEco := detectDPKGEcosystem(osReleasePath)
-		out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Package}\t${Version}\n").Output()
+		detectedEco := detectDPKGEcosystemVersioned(osReleasePath)
+		out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
 		if err == nil {
-			scanner := bufio.NewScanner(bytes.NewReader(out))
-			count := 0
-			for scanner.Scan() && count < maxInventoryPackages {
-				parts := strings.Split(scanner.Text(), "\t")
-				if len(parts) == 2 {
-					eco := detectedEco
-					if eco == "" {
-						if strings.Contains(strings.ToLower(parts[1]), "ubuntu") {
-							eco = "Ubuntu"
-						} else {
-							eco = "Debian"
-						}
-					}
-					svc, exposed := correlatePackageExposure(parts[0], ports)
-					add(PackageRef{Name: parts[0], Version: parts[1], Ecosystem: eco, Service: svc, Exposed: exposed})
-					count++
-				}
-			}
+			parseDPKGQueryOutput(out, detectedEco, ports, add)
 		}
 	}
 
 	// 3. Alpine packages (apk) if present.
 	if _, err := exec.LookPath("apk"); err == nil {
+		alpineEco := detectAlpineEcosystem(osReleasePath)
 		out, err := exec.CommandContext(ctx, "apk", "info", "-v").Output()
 		if err == nil {
-			scanner := bufio.NewScanner(bytes.NewReader(out))
-			count := 0
-			for scanner.Scan() && count < maxInventoryPackages {
-				line := strings.TrimSpace(scanner.Text())
-				if idx := strings.LastIndex(line, "-"); idx > 0 {
-					pkgName := line[:idx]
-					svc, exposed := correlatePackageExposure(pkgName, ports)
-					add(PackageRef{Name: pkgName, Version: line[idx+1:], Ecosystem: "Alpine", Service: svc, Exposed: exposed})
-					count++
-				}
-			}
+			parseAPKInfoOutput(out, alpineEco, ports, add)
 		}
 	}
 
@@ -466,11 +652,38 @@ var servicePackageAliases = map[string][]string{
 	"apache":   {"apache2", "httpd"},
 }
 
+func packageMatchesProcName(lowerPkg, proc string) bool {
+	if lowerPkg == "" || proc == "" {
+		return false
+	}
+	if lowerPkg == proc {
+		return true
+	}
+	// Require boundary or >=4 chars to avoid short dpkg name FPs (e.g. "ed" in "redis-server", "at" in "tomcat", "apr" in "haproxy", "dd" in "caddy").
+	if len(proc) >= 4 && strings.HasPrefix(lowerPkg, proc) {
+		if len(lowerPkg) == len(proc) {
+			return true
+		}
+		next := lowerPkg[len(proc)]
+		if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+			return true
+		}
+	}
+	if len(lowerPkg) >= 4 {
+		if strings.HasPrefix(proc, lowerPkg+"-") || strings.HasPrefix(proc, lowerPkg+"_") ||
+			strings.HasSuffix(proc, "-"+lowerPkg) || strings.HasSuffix(proc, "_"+lowerPkg) ||
+			strings.Contains(proc, "-"+lowerPkg+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 func correlatePackageExposure(pkgName string, ports []core.PortExposure) (service string, exposed bool) {
 	if len(ports) == 0 {
 		return "", false
 	}
-	lowerPkg := strings.ToLower(pkgName)
+	lowerPkg := strings.ToLower(strings.TrimSpace(pkgName))
 	for _, pe := range ports {
 		if !pe.Public {
 			continue
@@ -479,13 +692,13 @@ func correlatePackageExposure(pkgName string, ports []core.PortExposure) (servic
 		if proc == "" {
 			continue
 		}
-		if strings.HasPrefix(lowerPkg, proc) || strings.Contains(proc, lowerPkg) {
+		if packageMatchesProcName(lowerPkg, proc) {
 			return pe.ProcessName, true
 		}
 		for pkgPrefix, procNames := range servicePackageAliases {
 			if strings.HasPrefix(lowerPkg, pkgPrefix) {
 				for _, pn := range procNames {
-					if strings.Contains(proc, pn) {
+					if proc == pn || strings.Contains(proc, pn) {
 						return pe.ProcessName, true
 					}
 				}
@@ -495,17 +708,11 @@ func correlatePackageExposure(pkgName string, ports []core.PortExposure) (servic
 	return "", false
 }
 
-// InspectGoBinary parses embedded Go buildinfo from an ELF binary path without executing it.
-func InspectGoBinary(binPath string) ([]PackageRef, error) {
-	info, err := buildinfo.ReadFile(binPath)
-	if err != nil {
-		return nil, err
-	}
-	var ageDays float64
-	if fi, err := os.Stat(binPath); err == nil {
-		ageDays = round2(time.Since(fi.ModTime()).Hours() / 24.0)
-	}
+func extractGoModuleRefs(info *debug.BuildInfo, ageDays float64) []PackageRef {
 	var refs []PackageRef
+	if info == nil {
+		return nil
+	}
 	if info.GoVersion != "" {
 		refs = append(refs, PackageRef{
 			Name:      "stdlib",
@@ -523,17 +730,34 @@ func InspectGoBinary(binPath string) ([]PackageRef, error) {
 		})
 	}
 	for _, dep := range info.Deps {
-		if dep.Path == "" || dep.Version == "" || dep.Version == "(devel)" {
+		effective := dep
+		if dep.Replace != nil {
+			effective = dep.Replace
+		}
+		if effective.Path == "" || effective.Version == "" || effective.Version == "(devel)" {
 			continue
 		}
 		refs = append(refs, PackageRef{
-			Name:      dep.Path,
-			Version:   dep.Version,
+			Name:      effective.Path,
+			Version:   effective.Version,
 			Ecosystem: "Go",
 			BinaryAge: ageDays,
 		})
 	}
-	return refs, nil
+	return refs
+}
+
+// InspectGoBinary parses embedded Go buildinfo from an ELF binary path without executing it.
+func InspectGoBinary(binPath string) ([]PackageRef, error) {
+	info, err := buildinfo.ReadFile(binPath)
+	if err != nil {
+		return nil, err
+	}
+	var ageDays float64
+	if fi, err := os.Stat(binPath); err == nil {
+		ageDays = round2(time.Since(fi.ModTime()).Hours() / 24.0)
+	}
+	return extractGoModuleRefs(info, ageDays), nil
 }
 
 // FetchCISAKEV downloads the CISA Known Exploited Vulnerabilities catalog and returns CVE IDs.
@@ -580,30 +804,62 @@ type osvQueryItem struct {
 	} `json:"package"`
 }
 
+type osvAffected struct {
+	Package struct {
+		Name      string `json:"name"`
+		Ecosystem string `json:"ecosystem"`
+	} `json:"package"`
+	Ranges []struct {
+		Type   string `json:"type"`
+		Events []struct {
+			Introduced   string `json:"introduced,omitempty"`
+			Fixed        string `json:"fixed,omitempty"`
+			LastAffected string `json:"last_affected,omitempty"`
+		} `json:"events"`
+	} `json:"ranges"`
+	EcosystemSpecific struct {
+		UbuntuPriority string `json:"ubuntu_priority"`
+		Severity       string `json:"severity"`
+		Urgency        string `json:"urgency"`
+		Binaries       []struct {
+			BinaryName    string `json:"binary_name"`
+			BinaryVersion string `json:"binary_version"`
+		} `json:"binaries"`
+	} `json:"ecosystem_specific"`
+	DatabaseSpecific struct {
+		UbuntuPriority string `json:"ubuntu_priority"`
+		Severity       string `json:"severity"`
+	} `json:"database_specific"`
+}
+
 type osvVuln struct {
-	ID       string   `json:"id"`
-	Modified string   `json:"modified,omitempty"`
-	Aliases  []string `json:"aliases"`
-	Summary  string   `json:"summary"`
-	Details  string   `json:"details"`
-	Severity []struct {
+	ID        string   `json:"id"`
+	Modified  string   `json:"modified,omitempty"`
+	Withdrawn string   `json:"withdrawn,omitempty"`
+	Aliases   []string `json:"aliases"`
+	Upstream  []string `json:"upstream,omitempty"`
+	Summary   string   `json:"summary"`
+	Details   string   `json:"details"`
+	Severity  []struct {
 		Type  string `json:"type"`
 		Score string `json:"score"`
 	} `json:"severity"`
 	DatabaseSpecific struct {
-		Severity string `json:"severity"`
+		Severity       string `json:"severity"`
+		UbuntuPriority string `json:"ubuntu_priority"`
 	} `json:"database_specific"`
-	Affected []struct {
-		Ranges []struct {
-			Events []struct {
-				Fixed string `json:"fixed"`
-			} `json:"events"`
-		} `json:"ranges"`
-	} `json:"affected"`
+	EcosystemSpecific struct {
+		Severity       string `json:"severity"`
+		UbuntuPriority string `json:"ubuntu_priority"`
+	} `json:"ecosystem_specific"`
+	Affected []osvAffected `json:"affected"`
 }
 
 func (v osvVuln) isStub() bool {
-	return len(v.Aliases) == 0 && v.Summary == "" && v.Details == "" && len(v.Affected) == 0 && len(v.Severity) == 0
+	return v.Withdrawn == "" && len(v.Aliases) == 0 && len(v.Upstream) == 0 && v.Summary == "" && v.Details == "" &&
+		len(v.Affected) == 0 && len(v.Severity) == 0 &&
+		v.DatabaseSpecific.Severity == "" && v.DatabaseSpecific.UbuntuPriority == "" &&
+		v.EcosystemSpecific.Severity == "" && v.EcosystemSpecific.UbuntuPriority == ""
 }
 
 type osvBatchResp struct {
@@ -620,14 +876,24 @@ func deriveOSVVulnBaseURL(batchURL string) string {
 	return trimmed + "/vulns/"
 }
 
-func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id string) (osvVuln, bool) {
+func compactOSVVuln(v osvVuln) osvVuln {
+	if len(v.Details) > 512 {
+		v.Details = v.Details[:512]
+	}
+	if len(v.Summary) > 512 {
+		v.Summary = v.Summary[:512]
+	}
+	return v
+}
+
+func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id, expectedModified string) (osvVuln, bool) {
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") {
 		return osvVuln{}, false
 	}
 	c.mu.RLock()
 	cached, ok := c.vulnCache[id]
 	c.mu.RUnlock()
-	if ok {
+	if ok && (expectedModified == "" || cached.Modified == expectedModified) {
 		return cached, true
 	}
 
@@ -652,30 +918,83 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 	if detail.ID == "" {
 		detail.ID = id
 	}
+	if detail.Modified == "" && expectedModified != "" {
+		detail.Modified = expectedModified
+	}
+	detail = compactOSVVuln(detail)
 	c.mu.Lock()
 	if c.vulnCache == nil {
 		c.vulnCache = make(map[string]osvVuln)
+	}
+	if len(c.vulnCache) >= maxVulnCacheEntries {
+		evict := len(c.vulnCache) - maxVulnCacheEntries + 64
+		for k := range c.vulnCache {
+			if k == id {
+				continue
+			}
+			delete(c.vulnCache, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
 	}
 	c.vulnCache[id] = detail
 	c.mu.Unlock()
 	return detail, true
 }
 
-func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, batches []osvBatchResp) {
-	// Collect unique stub IDs capped at maxVulnDetailFetch.
-	seen := make(map[string]struct{})
-	var todo []string
-	for _, b := range batches {
-		for _, res := range b.Results {
-			for _, v := range res.Vulns {
+func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp) {
+	// Pass 1: hydrate fresh cache hits in-place BEFORE counting toward maxVulnDetailFetch.
+	c.mu.RLock()
+	for bi := range batches {
+		for ri := range batches[bi].Results {
+			for vi := range batches[bi].Results[ri].Vulns {
+				v := batches[bi].Results[ri].Vulns[vi]
 				if v.ID == "" || !v.isStub() {
 					continue
 				}
-				if _, ok := seen[v.ID]; ok {
+				if cached, ok := c.vulnCache[v.ID]; ok && (v.Modified == "" || cached.Modified == v.Modified) {
+					batches[bi].Results[ri].Vulns[vi] = cached
+				}
+			}
+		}
+	}
+	c.mu.RUnlock()
+
+	// Pass 2: collect remaining uncached/stale stubs up to maxVulnDetailFetch,
+	// prioritizing Exposed packages first so internet-facing vulns are never starved.
+	type stubReq struct {
+		id       string
+		modified string
+	}
+	seen := make(map[string]struct{})
+	var todo []stubReq
+	for _, exposedOnly := range []bool{true, false} {
+		for bi, b := range batches {
+			baseIdx := bi * osvBatchChunkSize
+			for ri, res := range b.Results {
+				pkgIdx := baseIdx + ri
+				exposed := pkgIdx < len(pkgs) && pkgs[pkgIdx].Exposed
+				if exposedOnly && !exposed {
 					continue
 				}
-				seen[v.ID] = struct{}{}
-				todo = append(todo, v.ID)
+				if !exposedOnly && exposed {
+					continue
+				}
+				for _, v := range res.Vulns {
+					if v.ID == "" || !v.isStub() {
+						continue
+					}
+					if _, ok := seen[v.ID]; ok {
+						continue
+					}
+					seen[v.ID] = struct{}{}
+					todo = append(todo, stubReq{id: v.ID, modified: v.Modified})
+					if len(todo) >= maxVulnDetailFetch {
+						break
+					}
+				}
 				if len(todo) >= maxVulnDetailFetch {
 					break
 				}
@@ -697,8 +1016,8 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 	var fmu sync.Mutex
 	sem := make(chan struct{}, vulnDetailConc)
 	var wg sync.WaitGroup
-	for _, id := range todo {
-		id := id
+	for _, item := range todo {
+		item := item
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -708,9 +1027,9 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 			case <-ctx.Done():
 				return
 			}
-			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, id); ok {
+			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, item.id, item.modified); ok {
 				fmu.Lock()
-				fetched[id] = d
+				fetched[item.id] = d
 				fmu.Unlock()
 			}
 		}()
@@ -734,30 +1053,488 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 	}
 }
 
+// cvss31Roundup implements the FIRST CVSS v3.1 Appendix A Roundup function.
+func cvss31Roundup(input float64) float64 {
+	intInput := int(math.Round(input * 100000))
+	if intInput%10000 == 0 {
+		return float64(intInput) / 100000.0
+	}
+	return float64((intInput/10000)+1) / 10.0
+}
+
+// parseCVSS3Vector computes the FIRST CVSS v3.0 / v3.1 Base Score from a vector string
+// such as "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H". Returns 0 for invalid vectors.
+func parseCVSS3Vector(vec string) float64 {
+	vec = strings.TrimSpace(vec)
+	var rest string
+	switch {
+	case strings.HasPrefix(vec, "CVSS:3.1/"):
+		rest = strings.TrimPrefix(vec, "CVSS:3.1/")
+	case strings.HasPrefix(vec, "CVSS:3.0/"):
+		rest = strings.TrimPrefix(vec, "CVSS:3.0/")
+	default:
+		return 0.0
+	}
+
+	metrics := make(map[string]string, 8)
+	for _, part := range strings.Split(rest, "/") {
+		k, v, ok := strings.Cut(part, ":")
+		if !ok || k == "" || v == "" {
+			return 0.0
+		}
+		metrics[k] = v
+	}
+
+	var av float64
+	switch metrics["AV"] {
+	case "N":
+		av = 0.85
+	case "A":
+		av = 0.62
+	case "L":
+		av = 0.55
+	case "P":
+		av = 0.2
+	default:
+		return 0.0
+	}
+
+	var ac float64
+	switch metrics["AC"] {
+	case "L":
+		ac = 0.77
+	case "H":
+		ac = 0.44
+	default:
+		return 0.0
+	}
+
+	var scopeChanged bool
+	switch metrics["S"] {
+	case "U":
+		scopeChanged = false
+	case "C":
+		scopeChanged = true
+	default:
+		return 0.0
+	}
+
+	var pr float64
+	switch metrics["PR"] {
+	case "N":
+		pr = 0.85
+	case "L":
+		if scopeChanged {
+			pr = 0.68
+		} else {
+			pr = 0.62
+		}
+	case "H":
+		if scopeChanged {
+			pr = 0.50
+		} else {
+			pr = 0.27
+		}
+	default:
+		return 0.0
+	}
+
+	var ui float64
+	switch metrics["UI"] {
+	case "N":
+		ui = 0.85
+	case "R":
+		ui = 0.62
+	default:
+		return 0.0
+	}
+
+	ciaWeight := func(val string) (float64, bool) {
+		switch val {
+		case "H":
+			return 0.56, true
+		case "L":
+			return 0.22, true
+		case "N":
+			return 0.0, true
+		default:
+			return 0.0, false
+		}
+	}
+	c, okC := ciaWeight(metrics["C"])
+	i, okI := ciaWeight(metrics["I"])
+	a, okA := ciaWeight(metrics["A"])
+	if !okC || !okI || !okA {
+		return 0.0
+	}
+
+	iss := 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+	var impact float64
+	if !scopeChanged {
+		impact = 6.42 * iss
+	} else {
+		impact = 7.52*(iss-0.029) - 3.25*math.Pow(iss-0.02, 15)
+	}
+	if impact <= 0 {
+		return 0.0
+	}
+
+	exploitability := 8.22 * av * ac * pr * ui
+	var raw float64
+	if !scopeChanged {
+		raw = math.Min(impact+exploitability, 10.0)
+	} else {
+		raw = math.Min(1.08*(impact+exploitability), 10.0)
+	}
+	return cvss31Roundup(raw)
+}
+
+func parseQualitativeSeverity(label string) float64 {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "critical":
+		return 9.0
+	case "high":
+		return 7.5
+	case "medium", "moderate":
+		return 5.5
+	case "low":
+		return 3.0
+	case "negligible", "unimportant":
+		return 1.0
+	default:
+		return 0.0
+	}
+}
+
 func parseOSVCVSS(v osvVuln, isKEV bool) float64 {
+	return parseOSVCVSSForPkg(v, PackageRef{}, isKEV)
+}
+
+func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
+	bestCVSS := 0.0
 	for _, s := range v.Severity {
 		score := strings.TrimSpace(s.Score)
 		if score == "" {
 			continue
 		}
+		if strings.HasPrefix(score, "CVSS:3.0/") || strings.HasPrefix(score, "CVSS:3.1/") {
+			if val := parseCVSS3Vector(score); val > bestCVSS {
+				bestCVSS = val
+			}
+			continue
+		}
 		if val, err := strconv.ParseFloat(score, 64); err == nil && val > 0 && val <= 10.0 {
+			if val > bestCVSS {
+				bestCVSS = val
+			}
+		}
+	}
+	if bestCVSS > 0 {
+		return bestCVSS
+	}
+
+	for _, s := range v.Severity {
+		if val := parseQualitativeSeverity(s.Score); val > 0 {
 			return val
 		}
 	}
-	switch strings.ToUpper(strings.TrimSpace(v.DatabaseSpecific.Severity)) {
-	case "CRITICAL":
-		return 9.0
-	case "HIGH":
-		return 7.5
-	case "MODERATE", "MEDIUM":
-		return 5.5
-	case "LOW":
-		return 3.0
+	for _, candidate := range []string{
+		v.DatabaseSpecific.UbuntuPriority,
+		v.DatabaseSpecific.Severity,
+		v.EcosystemSpecific.UbuntuPriority,
+		v.EcosystemSpecific.Severity,
+	} {
+		if val := parseQualitativeSeverity(candidate); val > 0 {
+			return val
+		}
+	}
+
+	affScore := func(aff osvAffected) float64 {
+		best := 0.0
+		for _, candidate := range []string{
+			aff.EcosystemSpecific.UbuntuPriority,
+			aff.EcosystemSpecific.Urgency,
+			aff.EcosystemSpecific.Severity,
+			aff.DatabaseSpecific.UbuntuPriority,
+			aff.DatabaseSpecific.Severity,
+		} {
+			if val := parseQualitativeSeverity(candidate); val > best {
+				best = val
+			}
+		}
+		return best
+	}
+
+	if hostEco := strings.TrimSpace(pkg.Ecosystem); hostEco != "" {
+		bestMatched := 0.0
+		for _, aff := range v.Affected {
+			if aff.Package.Ecosystem != "" && !osvEcosystemMatches(aff.Package.Ecosystem, hostEco) {
+				continue
+			}
+			if val := affScore(aff); val > bestMatched {
+				bestMatched = val
+			}
+		}
+		if bestMatched > 0 {
+			return bestMatched
+		}
+	}
+
+	bestAff := 0.0
+	for _, aff := range v.Affected {
+		if val := affScore(aff); val > bestAff {
+			bestAff = val
+		}
+	}
+	if bestAff > 0 {
+		return bestAff
 	}
 	if isKEV {
 		return 9.0
 	}
 	return 0.0
+}
+
+func normalizeOSVEcosystem(eco string) string {
+	s := strings.ToLower(strings.TrimSpace(eco))
+	if strings.HasPrefix(s, "ubuntu:") && !strings.Contains(s, ":pro:") && strings.HasSuffix(s, ":lts") {
+		base := strings.TrimSuffix(s, ":lts")
+		if strings.Count(base, ":") == 1 {
+			return base
+		}
+	}
+	return s
+}
+
+func osvEcosystemMatches(affEco, hostEco string) bool {
+	a := strings.ToLower(strings.TrimSpace(affEco))
+	h := strings.ToLower(strings.TrimSpace(hostEco))
+	if a == "" {
+		return true
+	}
+	if h == "" {
+		return false
+	}
+	if a == h {
+		return true
+	}
+	if (strings.Contains(a, ":pro:") || strings.Contains(a, "esm")) && !strings.Contains(h, ":pro:") {
+		return false
+	}
+	return normalizeOSVEcosystem(a) == normalizeOSVEcosystem(h)
+}
+
+func parseSemverTuple(v string) (major, minor, patch int, pre string, ok bool) {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	s = strings.TrimPrefix(s, "go")
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, 0, 0, "", false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, 0, "", false
+	}
+	min, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, 0, "", false
+	}
+	pat := 0
+	if len(parts) == 3 {
+		pat, err = strconv.Atoi(parts[2])
+		if err != nil {
+			return 0, 0, 0, "", false
+		}
+	}
+	return maj, min, pat, pre, true
+}
+
+func compareSemver(a, b string) (int, bool) {
+	aMaj, aMin, aPat, aPre, okA := parseSemverTuple(a)
+	bMaj, bMin, bPat, bPre, okB := parseSemverTuple(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	if aMaj != bMaj {
+		if aMaj < bMaj {
+			return -1, true
+		}
+		return 1, true
+	}
+	if aMin != bMin {
+		if aMin < bMin {
+			return -1, true
+		}
+		return 1, true
+	}
+	if aPat != bPat {
+		if aPat < bPat {
+			return -1, true
+		}
+		return 1, true
+	}
+	switch {
+	case aPre == bPre:
+		return 0, true
+	case aPre == "":
+		return 1, true // release > prerelease
+	case bPre == "":
+		return -1, true
+	case aPre < bPre:
+		return -1, true
+	default:
+		return 1, true
+	}
+}
+
+func firstFixedInAffected(aff osvAffected, pkgVersion string) string {
+	pkgVer := strings.TrimSpace(pkgVersion)
+	for _, r := range aff.Ranges {
+		isSemver := strings.EqualFold(strings.TrimSpace(r.Type), "SEMVER")
+		if isSemver && pkgVer != "" {
+			if _, _, _, _, ok := parseSemverTuple(pkgVer); ok {
+				curIntro := ""
+				inOpenRange := false
+				for _, ev := range r.Events {
+					if intro := strings.TrimSpace(ev.Introduced); intro != "" {
+						curIntro = intro
+						inOpenRange = true
+						continue
+					}
+					if fixed := strings.TrimSpace(ev.Fixed); fixed != "" {
+						introOK := curIntro == "" || curIntro == "0"
+						if !introOK {
+							if cmp, ok := compareSemver(pkgVer, curIntro); ok && cmp >= 0 {
+								introOK = true
+							}
+						}
+						if introOK {
+							if cmp, ok := compareSemver(pkgVer, fixed); ok && cmp < 0 {
+								return fixed
+							}
+						}
+						curIntro = ""
+						inOpenRange = false
+						continue
+					}
+					if last := strings.TrimSpace(ev.LastAffected); last != "" {
+						curIntro = ""
+						inOpenRange = false
+					}
+				}
+				if inOpenRange {
+					// Current branch is affected with no fixed event yet (do not borrow another branch's fix).
+					continue
+				}
+				continue
+			}
+		}
+		for _, ev := range r.Events {
+			if fixed := strings.TrimSpace(ev.Fixed); fixed != "" {
+				return fixed
+			}
+		}
+	}
+	return ""
+}
+
+func affectedMatchesBinary(aff osvAffected, pkgName string) bool {
+	for _, b := range aff.EcosystemSpecific.Binaries {
+		if strings.EqualFold(strings.TrimSpace(b.BinaryName), pkgName) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractOSVPatchVersion(v osvVuln, pkg PackageRef) string {
+	hasScoped := false
+	for _, aff := range v.Affected {
+		if strings.TrimSpace(aff.Package.Name) != "" || strings.TrimSpace(aff.Package.Ecosystem) != "" {
+			hasScoped = true
+			break
+		}
+	}
+	if !hasScoped {
+		for _, aff := range v.Affected {
+			if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+				return fixed
+			}
+		}
+		return ""
+	}
+
+	pkgName := strings.TrimSpace(pkg.Name)
+	hostEco := strings.TrimSpace(pkg.Ecosystem)
+
+	// Pass 1: exact package name + exact ecosystem match.
+	for _, aff := range v.Affected {
+		affName := strings.TrimSpace(aff.Package.Name)
+		affEco := strings.TrimSpace(aff.Package.Ecosystem)
+		if affName == "" && affEco == "" {
+			continue
+		}
+		if affName != "" && !strings.EqualFold(affName, pkgName) {
+			continue
+		}
+		if affEco != "" && !strings.EqualFold(affEco, hostEco) {
+			continue
+		}
+		if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+			return fixed
+		}
+	}
+
+	// Pass 2: exact package name + release-compatible ecosystem match (e.g. Ubuntu:20.04 <-> Ubuntu:20.04:LTS).
+	for _, aff := range v.Affected {
+		affName := strings.TrimSpace(aff.Package.Name)
+		affEco := strings.TrimSpace(aff.Package.Ecosystem)
+		if affName == "" && affEco == "" {
+			continue
+		}
+		if affName != "" && !strings.EqualFold(affName, pkgName) {
+			continue
+		}
+		if !osvEcosystemMatches(affEco, hostEco) {
+			continue
+		}
+		if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+			return fixed
+		}
+	}
+
+	// Pass 3: Ubuntu/Debian binary package listed in ecosystem_specific.binaries + matching ecosystem.
+	for _, aff := range v.Affected {
+		if !osvEcosystemMatches(aff.Package.Ecosystem, hostEco) {
+			continue
+		}
+		if affectedMatchesBinary(aff, pkgName) {
+			if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+				return fixed
+			}
+		}
+	}
+
+	return ""
+}
+
+// normalizeCVEID strips distro prefixes such as "UBUNTU-" or "DEBIAN-" from CVE identifiers.
+func normalizeCVEID(raw string) string {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	for _, pref := range []string{"UBUNTU-", "DEBIAN-"} {
+		if strings.HasPrefix(up, pref+"CVE-") {
+			return strings.TrimPrefix(up, pref)
+		}
+	}
+	return up
 }
 
 // QueryOSVBatch queries OSV.dev querybatch in chunks of 500, enriches {id, modified} stubs
@@ -814,7 +1591,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 
 	// Real OSV.dev querybatch returns {id, modified} stubs; fetch full advisory details
 	// gracefully (leaving full mock querybatch responses untouched).
-	c.enrichOSVStubs(ctx, client, endpoint, batches)
+	c.enrichOSVStubs(ctx, client, endpoint, pkgs, batches)
 
 	now := time.Now().UTC()
 	var findings []core.VulnFinding
@@ -827,37 +1604,43 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 			}
 			p := pkgs[pkgIdx]
 			for _, v := range res.Vulns {
-				cve := v.ID
+				if strings.TrimSpace(v.Withdrawn) != "" {
+					continue
+				}
+				cve := normalizeCVEID(v.ID)
+				if cve == "" {
+					cve = v.ID
+				}
 				isKEV := false
+				if _, ok := kevSet[cve]; ok {
+					isKEV = true
+				}
 				if _, ok := kevSet[strings.ToUpper(v.ID)]; ok {
 					isKEV = true
 				}
 				for _, a := range v.Aliases {
-					up := strings.ToUpper(a)
-					if strings.HasPrefix(up, "CVE-") {
-						cve = up
+					norm := normalizeCVEID(a)
+					if strings.HasPrefix(norm, "CVE-") {
+						cve = norm
 					}
-					if _, ok := kevSet[up]; ok {
+					if _, ok := kevSet[norm]; ok {
 						isKEV = true
 					}
 				}
-				patchVer := ""
-				for _, aff := range v.Affected {
-					for _, r := range aff.Ranges {
-						for _, ev := range r.Events {
-							if ev.Fixed != "" {
-								patchVer = ev.Fixed
-								break
-							}
+				var upstreamCVEs []string
+				for _, u := range v.Upstream {
+					norm := normalizeCVEID(u)
+					if strings.HasPrefix(norm, "CVE-") {
+						upstreamCVEs = append(upstreamCVEs, norm)
+						if _, ok := kevSet[norm]; ok {
+							isKEV = true
 						}
-						if patchVer != "" {
-							break
-						}
-					}
-					if patchVer != "" {
-						break
 					}
 				}
+				if !strings.HasPrefix(cve, "CVE-") && len(upstreamCVEs) == 1 {
+					cve = upstreamCVEs[0]
+				}
+				patchVer := extractOSVPatchVersion(v, p)
 				summary := v.Summary
 				if summary == "" {
 					summary = v.Details
@@ -865,7 +1648,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				if len(summary) > 280 {
 					summary = summary[:280]
 				}
-				cvss := parseOSVCVSS(v, isKEV)
+				cvss := parseOSVCVSSForPkg(v, p, isKEV)
 				findings = append(findings, core.VulnFinding{
 					ID:             fmt.Sprintf("%s:%s:%s@%s", c.nodeID, cve, p.Name, p.Version),
 					NodeID:         c.nodeID,

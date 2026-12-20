@@ -36,6 +36,34 @@ func (b *Bot) resolveCallbackTarget(target string) (string, bool) {
 	return full, true
 }
 
+func (b *Bot) acquireInFlight(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inFlight == nil {
+		b.inFlight = make(map[string]struct{})
+	}
+	if _, exists := b.inFlight[key]; exists {
+		return false
+	}
+	b.inFlight[key] = struct{}{}
+	return true
+}
+
+func (b *Bot) releaseInFlight(key string) {
+	b.mu.Lock()
+	delete(b.inFlight, key)
+	b.mu.Unlock()
+}
+
+func isDedupCallbackVerb(verb string) bool {
+	switch verb {
+	case "resolve", "contain", "freeze", "disable", "cloudlock", "cloudoff", "undo", "notme":
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 	if cb.Message == nil {
 		b.logger.Printf("telegram: dropped callback query without message id=%s", cb.ID)
@@ -58,6 +86,15 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 		b.logger.Printf("telegram: rejected unknown/expired short callback alias %q for verb=%q", rawTarget, verb)
 		b.answerCallback(ctx, cb.ID, "Кнопка устарела — откройте карточку заново", true)
 		return
+	}
+
+	if isDedupCallbackVerb(verb) {
+		key := verb + ":" + target
+		if !b.acquireInFlight(key) {
+			b.answerCallback(ctx, cb.ID, "Действие уже выполняется", false)
+			return
+		}
+		defer b.releaseInFlight(key)
 	}
 
 	switch verb {
@@ -97,42 +134,74 @@ func (b *Bot) loadIncident(ctx context.Context, id string) (*core.Incident, erro
 	return b.store.GetIncident(ctx, id)
 }
 
+func isIncidentActionClosed(status string) bool {
+	switch status {
+	case core.IncidentStatusResolving, core.IncidentStatusResolved, core.IncidentStatusContained:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, action core.RecommendedAction, label string) {
 	if b.agent == nil {
 		b.answerCallback(ctx, cb.ID, "AI-агент не подключен", true)
 		return
 	}
+	incKey := "incident-action:" + incID
+	if !b.acquireInFlight(incKey) {
+		b.answerCallback(ctx, cb.ID, "По этому инциденту уже выполняется действие", false)
+		return
+	}
+	defer b.releaseInFlight(incKey)
+
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
 		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
 		return
 	}
+	if isIncidentActionClosed(inc.Status) {
+		b.answerCallback(ctx, cb.ID, "Инцидент уже в статусе "+inc.Status, true)
+		return
+	}
+
+	// Acknowledge callback immediately before potentially slow multi-turn remediation.
+	b.answerCallback(ctx, cb.ID, label+": выполняется…", false)
+
 	updated, err := b.agent.ExecuteResolve(ctx, inc, action)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, label+" ошибка", true)
 		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", label, FormatCode(incID), EscapeHTML(err.Error())))
 		return
 	}
-	b.answerCallback(ctx, cb.ID, label+" выполнено", false)
 	if updated != nil {
 		_ = b.NotifyIncident(ctx, updated)
 	}
 }
 
 func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
-	inc, err := b.loadIncident(ctx, incID)
-	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
-		return
-	}
 	if b.callbacks.OnDisableService != nil {
+		incKey := "incident-action:" + incID
+		if !b.acquireInFlight(incKey) {
+			b.answerCallback(ctx, cb.ID, "По этому инциденту уже выполняется действие", false)
+			return
+		}
+		defer b.releaseInFlight(incKey)
+
+		inc, err := b.loadIncident(ctx, incID)
+		if err != nil {
+			b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+			return
+		}
+		if isIncidentActionClosed(inc.Status) {
+			b.answerCallback(ctx, cb.ID, "Инцидент уже в статусе "+inc.Status, true)
+			return
+		}
+		b.answerCallback(ctx, cb.ID, "Отключение сервиса: выполняется…", false)
 		res, err := b.callbacks.OnDisableService(ctx, inc)
 		if err != nil {
-			b.answerCallback(ctx, cb.ID, "Ошибка отключения сервиса", true)
 			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Disable error: "+EscapeHTML(err.Error()))
 			return
 		}
-		b.answerCallback(ctx, cb.ID, "Сервис отключен", false)
 		if res != "" {
 			b.replyHTML(ctx, cb.Message.Chat.ID, "⛔ "+EscapeHTML(res))
 		}
@@ -255,11 +324,22 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 				}
 				sb.WriteByte('\n')
 			}
+			if len(steps) > maxSteps {
+				fmt.Fprintf(&sb, "… и ещё %d\n", len(steps)-maxSteps)
+			}
 		}
 		if items, err := b.store.ListEvidence(ctx, inc.ID); err == nil && len(items) > 0 {
 			sb.WriteString("\n<b>Forensic Evidence:</b>\n")
-			for _, it := range items {
+			maxItems := len(items)
+			if maxItems > 10 {
+				maxItems = 10
+			}
+			for i := 0; i < maxItems; i++ {
+				it := items[i]
 				fmt.Fprintf(&sb, "• %s (%s): %s\n", FormatCode(it.Kind), FormatCode(it.Path), EscapeHTML(TruncateRunes(it.Summary, 140)))
+			}
+			if len(items) > maxItems {
+				fmt.Fprintf(&sb, "… и ещё %d\n", len(items)-maxItems)
 			}
 		}
 	}
@@ -301,13 +381,12 @@ func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string)
 		b.answerCallback(ctx, cb.ID, "Cloud Lock не подключен", true)
 		return
 	}
+	b.answerCallback(ctx, cb.ID, "Cloud Lock: выполняется…", false)
 	res, err := b.callbacks.OnCloudLock(ctx, nodeID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Ошибка Cloud Lock", true)
 		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Cloud Lock error: "+EscapeHTML(err.Error()))
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Cloud Lock выполнен", false)
 	if res == "" {
 		res = "Сетевая изоляция включена."
 	}
@@ -319,13 +398,12 @@ func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nodeID string) 
 		b.answerCallback(ctx, cb.ID, "Cloud Snap+Off не подключен", true)
 		return
 	}
+	b.answerCallback(ctx, cb.ID, "Snap+Off: выполняется…", false)
 	res, err := b.callbacks.OnCloudSnapOff(ctx, nodeID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Ошибка Snap+Off", true)
 		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Snap+Off error: "+EscapeHTML(err.Error()))
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Snap+Off выполнен", false)
 	if res == "" {
 		res = "Снимок создан, сервер выключен."
 	}

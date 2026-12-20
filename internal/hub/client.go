@@ -27,6 +27,10 @@ const (
 	defaultRingBufferSize    = 500
 	defaultInitialBackoff    = 500 * time.Millisecond
 	defaultMaxBackoff        = 30 * time.Second
+	maxWSMessageBytes        = 256 * 1024
+	commandMaxSkew           = 2 * time.Minute
+	maxSeenCommandIDs        = 1024
+	maxConcurrentCommands    = 8
 )
 
 // ErrNotConnected is returned when an immediate send is attempted while disconnected from the hub.
@@ -106,16 +110,19 @@ type NodeClient struct {
 	wsURL   string
 	log     *slog.Logger
 
-	mu        sync.Mutex
-	joinToken string
-	conn      *websocket.Conn
-	hubPubKey ed25519.PublicKey
-	lastAck   HelloAckPayload
-	connected bool
-	lastSeq   int64
-	lastHash  string
-	ring      *eventRing
-	writeMu   sync.Mutex
+	mu           sync.Mutex
+	joinToken    string
+	conn         *websocket.Conn
+	hubPubKey    ed25519.PublicKey
+	lastAck      HelloAckPayload
+	connected    bool
+	lastSeq      int64
+	lastHash     string
+	ring         *eventRing
+	seenCmds     map[string]struct{}
+	seenCmdOrder []string
+	cmdSem       chan struct{}
+	writeMu      sync.Mutex
 }
 
 // NewNodeClient creates a new outbound NodeClient.
@@ -180,6 +187,8 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		joinToken: cfg.JoinToken,
 		lastHash:  GenesisHash,
 		ring:      newEventRing(cfg.BufferSize),
+		seenCmds:  make(map[string]struct{}),
+		cmdSem:    make(chan struct{}, maxConcurrentCommands),
 	}, nil
 }
 
@@ -249,6 +258,7 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial hub %s: %w", c.wsURL, err)
 	}
+	conn.SetReadLimit(maxWSMessageBytes)
 	defer func() {
 		c.mu.Lock()
 		if c.conn == conn {
@@ -274,6 +284,9 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	if err := json.Unmarshal(chEnv.Payload, &ch); err != nil {
 		return fmt.Errorf("decode challenge: %w", err)
 	}
+	if strings.TrimSpace(ch.Nonce) == "" {
+		return errors.New("hub challenge missing nonce")
+	}
 	hubPub, err := DecodePublicKey(ch.HubPubKey)
 	if err != nil {
 		return fmt.Errorf("decode hub pubkey: %w", err)
@@ -286,7 +299,12 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 		return fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", pinnedFP, hubFP)
 	}
 
-	// Step 2: Send signed Hello.
+	// Step 2: Send signed Hello with fresh client nonce so hub must prove key possession in HelloAck.
+	clientNonce, err := GenerateToken(32)
+	if err != nil {
+		return fmt.Errorf("generate client nonce: %w", err)
+	}
+
 	c.mu.Lock()
 	tok := c.joinToken
 	lastSeq := c.lastSeq
@@ -298,6 +316,7 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 		NodeName:        c.cfg.NodeName,
 		PubKey:          EncodePublicKey(c.pubKey),
 		Nonce:           ch.Nonce,
+		ClientNonce:     clientNonce,
 		BinarySHA256:    c.cfg.BinarySHA256,
 		BootID:          readBootID(),
 		UptimeSec:       readUptimeSec(),
@@ -310,11 +329,14 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.writeConn(ctx, conn, helloEnv); err != nil {
+	wHelloCtx, wHelloCancel := context.WithTimeout(ctx, 10*time.Second)
+	err = c.writeConn(wHelloCtx, conn, helloEnv)
+	wHelloCancel()
+	if err != nil {
 		return fmt.Errorf("send hello: %w", err)
 	}
 
-	// Step 3: Read hello_ack.
+	// Step 3: Read and cryptographically verify hub-signed hello_ack before accepting or mutating state.
 	ackCtx, ackCancel := context.WithTimeout(ctx, 15*time.Second)
 	var ackEnv Envelope
 	err = wsjson.Read(ackCtx, conn, &ackEnv)
@@ -336,6 +358,18 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	}
 	if !ack.Accepted {
 		return fmt.Errorf("hub rejected hello: %s", ack.Message)
+	}
+	if ack.NodeID != c.cfg.NodeID {
+		return fmt.Errorf("hello_ack node_id mismatch: got %q, want %q", ack.NodeID, c.cfg.NodeID)
+	}
+	if ack.ClientNonce != clientNonce {
+		return errors.New("hello_ack client_nonce mismatch")
+	}
+	if ack.HubPubKey != ch.HubPubKey || (ack.HubPubKeyFP != "" && ack.HubPubKeyFP != hubFP) {
+		return errors.New("hello_ack hub key mismatch")
+	}
+	if err := VerifyBytes(hubPub, canonicalHelloAckBytes(ack), ackEnv.Signature); err != nil {
+		return fmt.Errorf("invalid hello_ack signature from hub: %w", err)
 	}
 
 	var onPinned func(string)
@@ -387,13 +421,13 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 		}
 	}
 
-	// Step 5: Start periodic heartbeat sender.
+	// Step 5: Start periodic heartbeat sender bound to session nonce.
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	defer hbCancel()
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
-		c.heartbeatLoop(hbCtx, conn)
+		c.heartbeatLoop(hbCtx, conn, ch.Nonce)
 	}()
 	defer func() {
 		hbCancel()
@@ -408,7 +442,15 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 		}
 		switch env.Type {
 		case MsgCommand:
-			go c.handleCommand(ctx, conn, hubPub, env)
+			select {
+			case c.cmdSem <- struct{}{}:
+				go func(e Envelope) {
+					defer func() { <-c.cmdSem }()
+					c.handleCommand(ctx, conn, hubPub, ch.Nonce, e)
+				}(env)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		case MsgError:
 			var ep ErrorPayload
 			_ = json.Unmarshal(env.Payload, &ep)
@@ -417,9 +459,10 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	}
 }
 
-func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
+func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, sessionNonce string) {
 	ticker := time.NewTicker(c.cfg.HeartbeatInterval)
 	defer ticker.Stop()
+	var lastTS time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -429,13 +472,20 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn) {
 			lastSeq := c.lastSeq
 			c.mu.Unlock()
 
+			now := time.Now().UTC()
+			if !lastTS.IsZero() && !now.After(lastTS) {
+				now = lastTS.Add(time.Nanosecond)
+			}
+			lastTS = now
+
 			hb := HeartbeatPayload{
 				NodeID:       c.cfg.NodeID,
+				SessionNonce: sessionNonce,
 				BootID:       readBootID(),
 				UptimeSec:    readUptimeSec(),
 				BinarySHA256: c.cfg.BinarySHA256,
 				LastSeq:      lastSeq,
-				TS:           time.Now().UTC(),
+				TS:           now,
 			}
 			sig := SignBytes(c.privKey, canonicalHeartbeatBytes(hb))
 			env, err := marshalEnvelope(MsgHeartbeat, "", c.cfg.NodeID, hb, sig)
@@ -511,17 +561,84 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	return &ev, nil
 }
 
-func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hubPub ed25519.PublicKey, env Envelope) {
+func (c *NodeClient) recordSeenCommand(cmdID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seenCmds == nil {
+		c.seenCmds = make(map[string]struct{})
+	}
+	if _, dup := c.seenCmds[cmdID]; dup {
+		return false
+	}
+	if len(c.seenCmdOrder) >= maxSeenCommandIDs {
+		evict := c.seenCmdOrder[0]
+		c.seenCmdOrder = c.seenCmdOrder[1:]
+		delete(c.seenCmds, evict)
+	}
+	c.seenCmds[cmdID] = struct{}{}
+	c.seenCmdOrder = append(c.seenCmdOrder, cmdID)
+	return true
+}
+
+func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
 	var req core.CommandRequest
 	if err := json.Unmarshal(env.Payload, &req); err != nil {
 		c.log.Warn("invalid command payload", "err", err)
 		return
 	}
-	if err := VerifyBytes(hubPub, canonicalCommandBytes(req), env.Signature); err != nil {
+	if strings.TrimSpace(req.ID) == "" {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			OK:    false,
+			Error: "missing command id",
+		})
+		return
+	}
+	if req.NodeID != c.cfg.NodeID {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			ID:    req.ID,
+			OK:    false,
+			Error: "command node_id mismatch",
+		})
+		return
+	}
+	if sessionNonce != "" && env.Nonce != sessionNonce {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			ID:    req.ID,
+			OK:    false,
+			Error: "command session nonce mismatch",
+		})
+		return
+	}
+	if env.TS.IsZero() {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			ID:    req.ID,
+			OK:    false,
+			Error: "missing command timestamp",
+		})
+		return
+	}
+	skew := time.Since(env.TS)
+	if skew < -commandMaxSkew || skew > commandMaxSkew {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			ID:    req.ID,
+			OK:    false,
+			Error: "command timestamp expired or skewed",
+		})
+		return
+	}
+	if err := VerifyBytes(hubPub, canonicalCommandBytes(req, env.Nonce, env.TS), env.Signature); err != nil {
 		c.sendCommandAck(ctx, conn, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "invalid hub command signature",
+		})
+		return
+	}
+	if !c.recordSeenCommand(req.ID) {
+		c.sendCommandAck(ctx, conn, core.CommandResponse{
+			ID:    req.ID,
+			OK:    false,
+			Error: "duplicate or replayed command id",
 		})
 		return
 	}

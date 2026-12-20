@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,12 +362,20 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 		t.Fatalf("after hot-reload Complete: %v", err)
 	}
 
-	// Verify Tier-2 client does not blindly copy Tier-1 pricing.
+	// Verify Tier-2 client preserves non-zero pricing instead of zeroing out cost.
 	router.mu.RLock()
 	t2Pricing := router.tier2.Pricing()
 	router.mu.RUnlock()
-	if t2Pricing.InputCostPerM != 0 || t2Pricing.OutputCostPerM != 0 {
-		t.Errorf("expected Tier-2 pricing unset (0), got %+v", t2Pricing)
+	if t2Pricing.InputCostPerM != 10.0 || t2Pricing.OutputCostPerM != 10.0 {
+		t.Errorf("expected Tier-2 pricing inherited (10/10), got %+v", t2Pricing)
+	}
+	// Verify SetTier2Pricing overrides Tier-2 pricing cleanly.
+	router.SetTier2Pricing(Pricing{InputCostPerM: 3.0, OutputCostPerM: 15.0, CachedInputCostPerM: 0.3})
+	router.mu.RLock()
+	t2Pricing = router.tier2.Pricing()
+	router.mu.RUnlock()
+	if t2Pricing.InputCostPerM != 3.0 || t2Pricing.OutputCostPerM != 15.0 {
+		t.Errorf("expected overridden Tier-2 pricing (3/15), got %+v", t2Pricing)
 	}
 }
 
@@ -388,6 +397,15 @@ func TestCalculateCostZeroCachedRateAndTemperatureZero(t *testing.T) {
 	})
 	if math.Abs(costFallback-1.0) > 1e-9 {
 		t.Fatalf("CalculateCost with -1 cached rate = %f, want 1.0", costFallback)
+	}
+	// Negative input/output rates must be clamped to >= 0 so cost can never go negative.
+	negCost := CalculateCost(1_000_000, 1_000_000, 500_000, Pricing{
+		InputCostPerM:       -5.0,
+		OutputCostPerM:      -10.0,
+		CachedInputCostPerM: -2.0,
+	})
+	if negCost != 0 {
+		t.Fatalf("CalculateCost with negative rates = %f, want 0", negCost)
 	}
 
 	var gotBody map[string]any
@@ -434,5 +452,165 @@ func TestOpenCodeHeadersAttached(t *testing.T) {
 	}
 	if reqIDs[0] != "req-1" || reqIDs[1] != "req-2" {
 		t.Fatalf("expected incrementing x-opencode-request headers, got %v", reqIDs)
+	}
+}
+
+func TestDisableThinkingGatedByProviderAndUsageCostParsed(t *testing.T) {
+	var customBody, deepseekBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["model"] == "custom-m" {
+			customBody = body
+		} else {
+			deepseekBody = body
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"cost":0.042}}`))
+	}))
+	defer srv.Close()
+
+	customClient := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, Model: "custom-m"})
+	resp, err := customClient.Chat(context.Background(), core.LLMRequest{
+		Messages:        []core.ChatMessage{{Role: "user", Content: "ping"}},
+		DisableThinking: true,
+	})
+	if err != nil {
+		t.Fatalf("custom Chat: %v", err)
+	}
+	if _, hasThinking := customBody["thinking"]; hasThinking {
+		t.Fatalf("custom provider should omit thinking field, got %#v", customBody["thinking"])
+	}
+	if math.Abs(resp.CostUSD-0.042) > 1e-9 {
+		t.Fatalf("expected provider usage.cost=0.042, got %f", resp.CostUSD)
+	}
+
+	dsClient := NewClient(ClientConfig{Provider: "deepseek", BaseURL: srv.URL, Model: "deepseek-chat"})
+	if _, err := dsClient.Chat(context.Background(), core.LLMRequest{
+		Messages:        []core.ChatMessage{{Role: "user", Content: "ping"}},
+		DisableThinking: true,
+	}); err != nil {
+		t.Fatalf("deepseek Chat: %v", err)
+	}
+	if th, ok := deepseekBody["thinking"].(map[string]any); !ok || th["type"] != "disabled" {
+		t.Fatalf("deepseek provider should send thinking.type=disabled, got %#v", deepseekBody["thinking"])
+	}
+}
+
+func TestTier2ExplicitBaseURLDoesNotInheritTier1ProviderHeaders(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var t2Headers http.Header
+	t2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t2Headers = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"t2-m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer t2Srv.Close()
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:       "opencode",
+		BaseURL:      "https://opencode.ai/zen/go/v1",
+		APIKey:       "k1",
+		Model:        "t1-m",
+		Tier2Enabled: true,
+		Tier2BaseURL: t2Srv.URL,
+		Tier2APIKey:  "k2",
+		Tier2Model:   "t2-m",
+	}, st)
+
+	resp, err := router.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "triage", true)
+	if err != nil {
+		t.Fatalf("Tier-2 Complete: %v", err)
+	}
+	if resp.Provider != "custom" {
+		t.Fatalf("Tier-2 provider = %q, want custom", resp.Provider)
+	}
+	if t2Headers.Get("x-opencode-session") != "" || t2Headers.Get("HTTP-Referer") != "" {
+		t.Fatalf("Tier-1 headers leaked to custom Tier-2 host: %v", t2Headers)
+	}
+
+	// When Tier2BaseURL is empty, Tier-2 shares Tier-1 URL and inherits t1Provider.
+	routerSame := NewRouter(config.ProviderConfig{
+		Preset:       "opencode",
+		BaseURL:      t2Srv.URL,
+		APIKey:       "k1",
+		Model:        "t1-m",
+		Tier2Enabled: true,
+		Tier2Model:   "t2-m",
+	}, st)
+	routerSame.mu.RLock()
+	inheritedProvider := routerSame.tier2.ProviderName()
+	routerSame.mu.RUnlock()
+	if inheritedProvider != "opencode" {
+		t.Fatalf("expected Tier-2 to inherit opencode when Tier2BaseURL is empty, got %q", inheritedProvider)
+	}
+}
+
+func TestWithTimeoutAbove60sNotCapped(t *testing.T) {
+	c := NewClient(ClientConfig{Provider: "custom", BaseURL: "http://example.invalid", Model: "m"}, WithTimeout(120*time.Second))
+	if c.timeout != 120*time.Second {
+		t.Fatalf("c.timeout = %v, want 120s", c.timeout)
+	}
+	if c.httpClient.Timeout != 0 {
+		t.Fatalf("default httpClient.Timeout = %v, want 0 so WithTimeout(>60s) is not capped", c.httpClient.Timeout)
+	}
+}
+
+func TestRouterConcurrentBudgetEnforcement(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(35 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		// 1000 tokens * $10/1M = $0.01 per call (equals full daily budget)
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":500,"completion_tokens":500}}`))
+	}))
+	defer srv.Close()
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:         "custom",
+		BaseURL:        srv.URL,
+		Model:          "m",
+		DailyBudgetUSD: 0.01,
+		InputCostPerM:  10.0,
+		OutputCostPerM: 10.0,
+	}, st, WithMaxRetries(0))
+
+	const workers = 10
+	var wg sync.WaitGroup
+	var succeeded, budgetErrs atomic.Int32
+	startCh := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, err := router.Complete(context.Background(), core.LLMRequest{
+				Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
+			}, "triage", false)
+			if err == nil {
+				succeeded.Add(1)
+			} else if errors.Is(err, ErrBudgetExceeded) {
+				budgetErrs.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	if hits.Load() != 1 || succeeded.Load() != 1 {
+		t.Fatalf("expected exactly 1 call admitted under $0.01 budget, got hits=%d succeeded=%d", hits.Load(), succeeded.Load())
+	}
+	if budgetErrs.Load() != workers-1 {
+		t.Fatalf("expected %d ErrBudgetExceeded errors, got %d", workers-1, budgetErrs.Load())
 	}
 }

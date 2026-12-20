@@ -64,6 +64,26 @@ type Config struct {
 	Security  SecurityConfig  `yaml:"security" json:"security"`
 	Cloud     CloudConfig     `yaml:"cloud" json:"cloud"`
 	Intervals IntervalsConfig `yaml:"intervals" json:"intervals"`
+
+	env envOverrides `yaml:"-" json:"-"`
+}
+
+type envOverrides struct {
+	hasDatabaseDSN      bool
+	origDatabaseDSN     string
+	appliedDatabaseDSN  string
+	hasProviderAPIKey   bool
+	origProviderAPIKey  string
+	appliedProviderKey  string
+	hasTelegramBotToken bool
+	origTelegramToken   string
+	appliedTelegramTok  string
+	hasWebAuthToken     bool
+	origWebAuthToken    string
+	appliedWebAuthToken string
+	hasCloudAPIToken    bool
+	origCloudAPIToken   string
+	appliedCloudToken   string
 }
 
 // DatabaseConfig configures PostgreSQL connectivity and pooling.
@@ -124,23 +144,102 @@ func (d DatabaseConfig) RedactedDSN() string {
 	raw := d.EffectiveDSN()
 	u, err := url.Parse(raw)
 	if err == nil && u.Scheme != "" {
+		const placeholder = "__VIGIL_REDACTED__"
+		redacted := false
 		if u.User != nil {
 			if _, hasPass := u.User.Password(); hasPass {
-				const placeholder = "__VIGIL_REDACTED__"
 				u.User = url.UserPassword(u.User.Username(), placeholder)
-				return strings.Replace(u.String(), placeholder, "***", 1)
+				redacted = true
 			}
+		}
+		if u.RawQuery != "" {
+			q := u.Query()
+			queryModified := false
+			for k := range q {
+				if strings.EqualFold(k, "password") {
+					q.Set(k, placeholder)
+					queryModified = true
+					redacted = true
+				}
+			}
+			if queryModified {
+				u.RawQuery = q.Encode()
+			}
+		}
+		if redacted {
+			return strings.ReplaceAll(u.String(), placeholder, "***")
 		}
 		return u.String()
 	}
-	// Fallback masking for libpq key=value DSN strings.
-	parts := strings.Fields(raw)
-	for i, p := range parts {
-		if strings.HasPrefix(strings.ToLower(p), "password=") {
-			parts[i] = p[:len("password=")] + "***"
+	return redactLibpqDSN(raw)
+}
+
+func redactLibpqDSN(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	n := len(raw)
+	i := 0
+	for i < n {
+		wsStart := i
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		b.WriteString(raw[wsStart:i])
+		if i >= n {
+			break
+		}
+
+		tokStart := i
+		for i < n && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			i++
+		}
+		key := raw[tokStart:i]
+
+		j := i
+		for j < n && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+			j++
+		}
+		if j >= n || raw[j] != '=' {
+			b.WriteString(raw[tokStart:i])
+			continue
+		}
+		i = j + 1
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+
+		if i < n && (raw[i] == '\'' || raw[i] == '"') {
+			quote := raw[i]
+			i++
+			for i < n {
+				if raw[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if raw[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+				if raw[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+		}
+
+		if strings.EqualFold(key, "password") {
+			b.WriteString(key)
+			b.WriteString("=***")
+		} else {
+			b.WriteString(raw[tokStart:i])
 		}
 	}
-	return strings.Join(parts, " ")
+	return b.String()
 }
 
 // ProviderConfig configures primary and optional Tier-2 LLM providers and budget limits.
@@ -293,22 +392,72 @@ func (c *Config) ApplyPreset(preset string) error {
 // ApplyEnvOverrides applies supported VIGIL_* (and DATABASE_URL) environment variables onto the config.
 func (c *Config) ApplyEnvOverrides() {
 	if v := os.Getenv("VIGIL_DATABASE_URL"); v != "" {
+		if !c.env.hasDatabaseDSN {
+			c.env.hasDatabaseDSN = true
+			c.env.origDatabaseDSN = c.Database.DSN
+		}
 		c.Database.DSN = v
+		c.env.appliedDatabaseDSN = v
 	} else if v := os.Getenv("DATABASE_URL"); v != "" {
+		if !c.env.hasDatabaseDSN {
+			c.env.hasDatabaseDSN = true
+			c.env.origDatabaseDSN = c.Database.DSN
+		}
 		c.Database.DSN = v
+		c.env.appliedDatabaseDSN = v
 	}
 	if v := os.Getenv("VIGIL_API_KEY"); v != "" {
+		if !c.env.hasProviderAPIKey {
+			c.env.hasProviderAPIKey = true
+			c.env.origProviderAPIKey = c.Provider.APIKey
+		}
 		c.Provider.APIKey = v
+		c.env.appliedProviderKey = v
 	}
 	if v := os.Getenv("VIGIL_TG_TOKEN"); v != "" {
+		if !c.env.hasTelegramBotToken {
+			c.env.hasTelegramBotToken = true
+			c.env.origTelegramToken = c.Telegram.BotToken
+		}
 		c.Telegram.BotToken = v
+		c.env.appliedTelegramTok = v
 	}
 	if v := os.Getenv("VIGIL_WEB_TOKEN"); v != "" {
+		if !c.env.hasWebAuthToken {
+			c.env.hasWebAuthToken = true
+			c.env.origWebAuthToken = c.Web.AuthToken
+		}
 		c.Web.AuthToken = v
+		c.env.appliedWebAuthToken = v
 	}
 	if v := os.Getenv("VIGIL_CLOUD_TOKEN"); v != "" {
+		if !c.env.hasCloudAPIToken {
+			c.env.hasCloudAPIToken = true
+			c.env.origCloudAPIToken = c.Cloud.APIToken
+		}
 		c.Cloud.APIToken = v
+		c.env.appliedCloudToken = v
 	}
+}
+
+func (c *Config) sanitizedForSave() Config {
+	cp := *c
+	if c.env.hasDatabaseDSN && cp.Database.DSN == c.env.appliedDatabaseDSN {
+		cp.Database.DSN = c.env.origDatabaseDSN
+	}
+	if c.env.hasProviderAPIKey && cp.Provider.APIKey == c.env.appliedProviderKey {
+		cp.Provider.APIKey = c.env.origProviderAPIKey
+	}
+	if c.env.hasTelegramBotToken && cp.Telegram.BotToken == c.env.appliedTelegramTok {
+		cp.Telegram.BotToken = c.env.origTelegramToken
+	}
+	if c.env.hasWebAuthToken && cp.Web.AuthToken == c.env.appliedWebAuthToken {
+		cp.Web.AuthToken = c.env.origWebAuthToken
+	}
+	if c.env.hasCloudAPIToken && cp.Cloud.APIToken == c.env.appliedCloudToken {
+		cp.Cloud.APIToken = c.env.origCloudAPIToken
+	}
+	return cp
 }
 
 // Load reads YAML configuration from path on top of DefaultConfig defaults,
@@ -350,9 +499,11 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Save writes cfg atomically as YAML to path with 0600 permissions.
+// Save writes cfg atomically as YAML to path with 0600 permissions,
+// omitting secret values that were injected purely via environment overrides.
 func (c *Config) Save(path string) error {
-	data, err := yaml.Marshal(c)
+	toSave := c.sanitizedForSave()
+	data, err := yaml.Marshal(&toSave)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
@@ -31,6 +32,9 @@ const (
 
 	// ParseModeHTML selects Telegram's HTML formatting mode.
 	ParseModeHTML = "HTML"
+
+	defaultMaxRateLimitRetries = 3
+	defaultMaxRetryAfter       = 30 * time.Second
 )
 
 var htmlEscaper = strings.NewReplacer(
@@ -43,6 +47,7 @@ var htmlEscaper = strings.NewReplacer(
 type APIError struct {
 	Code        int    `json:"error_code"`
 	Description string `json:"description"`
+	RetryAfter  int    `json:"-"`
 	Method      string `json:"-"`
 }
 
@@ -66,6 +71,16 @@ func IsMessageNotFound(err error) bool {
 		desc := strings.ToLower(apiErr.Description)
 		return strings.Contains(desc, "message to edit not found") ||
 			strings.Contains(desc, "message identifier is not specified")
+	}
+	return false
+}
+
+// IsParseEntitiesError reports whether err is Telegram HTTP 400 entity parsing failure.
+func IsParseEntitiesError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(apiErr.Description), "can't parse entities")
 	}
 	return false
 }
@@ -159,11 +174,16 @@ type getUpdatesRequest struct {
 	AllowedUpdates []string `json:"allowed_updates,omitempty"`
 }
 
+type apiResponseParameters struct {
+	RetryAfter int `json:"retry_after,omitempty"`
+}
+
 type apiResponse[T any] struct {
-	OK          bool   `json:"ok"`
-	Result      T      `json:"result"`
-	ErrorCode   int    `json:"error_code,omitempty"`
-	Description string `json:"description,omitempty"`
+	OK          bool                   `json:"ok"`
+	Result      T                      `json:"result"`
+	ErrorCode   int                    `json:"error_code,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	Parameters  *apiResponseParameters `json:"parameters,omitempty"`
 }
 
 // ClientOption configures a Telegram Bot API Client.
@@ -189,9 +209,12 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 
 // Client is a minimal pure-Go Telegram Bot API HTTP client.
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL             string
+	token               string
+	httpClient          *http.Client
+	maxRateLimitRetries int
+	maxRetryAfter       time.Duration
+	sleepFn             func(context.Context, time.Duration) error
 }
 
 // NewClient creates a new Telegram Bot API client for the given bot token.
@@ -202,6 +225,9 @@ func NewClient(token string, opts ...ClientOption) *Client {
 		httpClient: &http.Client{
 			Timeout: 45 * time.Second,
 		},
+		maxRateLimitRetries: defaultMaxRateLimitRetries,
+		maxRetryAfter:       defaultMaxRetryAfter,
+		sleepFn:             sleepWithContext,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -220,60 +246,143 @@ func (c *Client) call(ctx context.Context, method string, payload any, out any) 
 	if c.token == "" {
 		return fmt.Errorf("telegram %s: bot token is empty", method)
 	}
-	var bodyReader io.Reader
+	var bodyBytes []byte
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return fmt.Errorf("telegram %s: marshal request: %w", method, err)
 		}
-		bodyReader = bytes.NewReader(data)
+		bodyBytes = data
 	}
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bodyReader)
-	if err != nil {
-		// Do not wrap raw error if it could contain the endpoint URL with token.
-		return fmt.Errorf("telegram %s: build request failed", method)
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
+	maxRetries := c.maxRateLimitRetries
+	if maxRetries < 0 {
+		maxRetries = 0
 	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return fmt.Errorf("telegram %s: request failed: %s", method, redactToken(err.Error(), c.token))
-	}
-	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return fmt.Errorf("telegram %s: read response: %w", method, err)
-	}
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bodyReader)
+		if err != nil {
+			// Do not wrap raw error if it could contain the endpoint URL with token.
+			return fmt.Errorf("telegram %s: build request failed", method)
+		}
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 
-	var env apiResponse[json.RawMessage]
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return fmt.Errorf("telegram %s: decode response (status %d): %w", method, resp.StatusCode, err)
-	}
-	if !env.OK {
-		code := env.ErrorCode
-		if code == 0 {
-			code = resp.StatusCode
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("telegram %s: request failed: %s", method, redactToken(err.Error(), c.token))
 		}
-		return &APIError{
-			Code:        code,
-			Description: redactToken(env.Description, c.token),
-			Method:      method,
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("telegram %s: read response: %w", method, readErr)
 		}
-	}
-	if out != nil && len(env.Result) > 0 {
-		if err := json.Unmarshal(env.Result, out); err != nil {
-			return fmt.Errorf("telegram %s: decode result: %w", method, err)
+
+		var env apiResponse[json.RawMessage]
+		if err := json.Unmarshal(raw, &env); err != nil {
+			if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRetries {
+				retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+				if sleepErr := c.waitRateLimit(ctx, attempt, retryAfter); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			return fmt.Errorf("telegram %s: decode response (status %d): %w", method, resp.StatusCode, err)
 		}
+		if !env.OK {
+			code := env.ErrorCode
+			if code == 0 {
+				code = resp.StatusCode
+			}
+			retryAfter := 0
+			if env.Parameters != nil && env.Parameters.RetryAfter > 0 {
+				retryAfter = env.Parameters.RetryAfter
+			}
+			if retryAfter == 0 {
+				retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+			}
+			if code == http.StatusTooManyRequests && attempt < maxRetries {
+				if sleepErr := c.waitRateLimit(ctx, attempt, retryAfter); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			return &APIError{
+				Code:        code,
+				Description: redactToken(env.Description, c.token),
+				RetryAfter:  retryAfter,
+				Method:      method,
+			}
+		}
+		if out != nil && len(env.Result) > 0 {
+			if err := json.Unmarshal(env.Result, out); err != nil {
+				return fmt.Errorf("telegram %s: decode result: %w", method, err)
+			}
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("telegram %s: exceeded max rate-limit retries", method)
+}
+
+func (c *Client) waitRateLimit(ctx context.Context, attempt, retryAfterSec int) error {
+	var wait time.Duration
+	if retryAfterSec > 0 {
+		wait = time.Duration(retryAfterSec) * time.Second
+	} else {
+		wait = time.Duration(1<<attempt) * time.Second
+	}
+	maxWait := c.maxRetryAfter
+	if maxWait <= 0 {
+		maxWait = defaultMaxRetryAfter
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	sleep := c.sleepFn
+	if sleep == nil {
+		sleep = sleepWithContext
+	}
+	return sleep(ctx, wait)
+}
+
+func parseRetryAfterHeader(val string) int {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return secs
+	}
+	return 0
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func redactToken(s, token string) string {
@@ -312,9 +421,21 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 
 // SendMessage delivers a text message and returns the created Message.
 func (c *Client) SendMessage(ctx context.Context, req SendMessageRequest) (*Message, error) {
-	req.Text = TruncateRunes(req.Text, MaxMessageRunes)
+	origText := req.Text
+	if req.ParseMode == ParseModeHTML {
+		req.Text = TruncateHTML(req.Text, MaxMessageRunes)
+	} else {
+		req.Text = TruncateRunes(req.Text, MaxMessageRunes)
+	}
 	var msg Message
-	if err := c.call(ctx, "sendMessage", req, &msg); err != nil {
+	err := c.call(ctx, "sendMessage", req, &msg)
+	if err != nil && req.ParseMode != "" && IsParseEntitiesError(err) {
+		fallback := req
+		fallback.ParseMode = ""
+		fallback.Text = TruncateRunes(stripHTMLTags(origText), MaxMessageRunes)
+		err = c.call(ctx, "sendMessage", fallback, &msg)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &msg, nil
@@ -322,9 +443,21 @@ func (c *Client) SendMessage(ctx context.Context, req SendMessageRequest) (*Mess
 
 // EditMessageText edits an existing message's text and inline keyboard in place.
 func (c *Client) EditMessageText(ctx context.Context, req EditMessageTextRequest) (*Message, error) {
-	req.Text = TruncateRunes(req.Text, MaxMessageRunes)
+	origText := req.Text
+	if req.ParseMode == ParseModeHTML {
+		req.Text = TruncateHTML(req.Text, MaxMessageRunes)
+	} else {
+		req.Text = TruncateRunes(req.Text, MaxMessageRunes)
+	}
 	var msg Message
-	if err := c.call(ctx, "editMessageText", req, &msg); err != nil {
+	err := c.call(ctx, "editMessageText", req, &msg)
+	if err != nil && req.ParseMode != "" && IsParseEntitiesError(err) {
+		fallback := req
+		fallback.ParseMode = ""
+		fallback.Text = TruncateRunes(stripHTMLTags(origText), MaxMessageRunes)
+		err = c.call(ctx, "editMessageText", fallback, &msg)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &msg, nil
@@ -447,6 +580,183 @@ func TruncateRunes(s string, maxRunes int) string {
 	}
 	b.WriteRune('…')
 	return b.String()
+}
+
+// TruncateHTML truncates Telegram HTML text to at most maxRunes code points without
+// splitting HTML entities (&amp;, &lt;, etc.) or leaving unclosed HTML tags.
+func TruncateHTML(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+
+	var out strings.Builder
+	out.Grow(maxRunes)
+	outRunes := 0
+	var openTags []string
+	closingRunes := 0
+
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			if end := strings.IndexByte(s[i:], '>'); end > 0 {
+				tag := s[i : i+end+1]
+				tagRunes := utf8.RuneCountInString(tag)
+				inner := strings.TrimSpace(tag[1 : len(tag)-1])
+				switch {
+				case strings.HasPrefix(inner, "/"):
+					name := parseHTMLTagName(inner[1:])
+					if idx := lastTagIndex(openTags, name); idx >= 0 {
+						if outRunes+closingRunes+1 > maxRunes {
+							goto done
+						}
+						for k := len(openTags) - 1; k >= idx; k-- {
+							ct := "</" + openTags[k] + ">"
+							out.WriteString(ct)
+							ctRunes := utf8.RuneCountInString(ct)
+							outRunes += ctRunes
+							closingRunes -= ctRunes
+						}
+						openTags = openTags[:idx]
+						i += end + 1
+						continue
+					}
+					// Unmatched closing tag: skip safely.
+					i += end + 1
+					continue
+				case strings.HasSuffix(inner, "/"):
+					if outRunes+tagRunes+closingRunes+1 > maxRunes {
+						goto done
+					}
+					out.WriteString(tag)
+					outRunes += tagRunes
+					i += end + 1
+					continue
+				default:
+					name := parseHTMLTagName(inner)
+					if name != "" {
+						closeCost := utf8.RuneCountInString(name) + 3
+						if outRunes+tagRunes+closingRunes+closeCost+1 > maxRunes {
+							goto done
+						}
+						out.WriteString(tag)
+						outRunes += tagRunes
+						openTags = append(openTags, name)
+						closingRunes += closeCost
+						i += end + 1
+						continue
+					}
+				}
+			}
+		}
+
+		if s[i] == '&' {
+			if entLen := scanHTMLEntity(s[i:]); entLen > 0 {
+				ent := s[i : i+entLen]
+				entRunes := utf8.RuneCountInString(ent)
+				if outRunes+entRunes+closingRunes+1 > maxRunes {
+					goto done
+				}
+				out.WriteString(ent)
+				outRunes += entRunes
+				i += entLen
+				continue
+			}
+		}
+
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if outRunes+1+closingRunes+1 > maxRunes {
+			goto done
+		}
+		out.WriteRune(r)
+		outRunes++
+		i += size
+	}
+
+done:
+	out.WriteRune('…')
+	for k := len(openTags) - 1; k >= 0; k-- {
+		out.WriteString("</")
+		out.WriteString(openTags[k])
+		out.WriteByte('>')
+	}
+	return out.String()
+}
+
+func parseHTMLTagName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	end := 0
+	for end < len(s) {
+		c := s[end]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			end++
+			continue
+		}
+		break
+	}
+	return strings.ToLower(s[:end])
+}
+
+func lastTagIndex(stack []string, name string) int {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i] == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func scanHTMLEntity(s string) int {
+	if len(s) < 3 || s[0] != '&' {
+		return 0
+	}
+	limit := len(s)
+	if limit > 12 {
+		limit = 12
+	}
+	for i := 1; i < limit; i++ {
+		c := s[i]
+		if c == ';' {
+			if i >= 2 {
+				return i + 1
+			}
+			return 0
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#') {
+			return 0
+		}
+	}
+	return 0
+}
+
+func stripHTMLTags(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inTag := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			inTag = true
+		case '>':
+			if inTag {
+				inTag = false
+			} else {
+				b.WriteByte('>')
+			}
+		default:
+			if !inTag {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return html.UnescapeString(b.String())
 }
 
 // shortCallbackToken produces a deterministic 13-byte alias ("#<12 hex chars>")

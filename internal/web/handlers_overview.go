@@ -47,7 +47,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activeIncidents, criticalIncidents := 0, 0
-	openVulns, kevVulns := 0, 0
+	openVulns, kevVulns, actionableVulns := 0, 0, 0
 	var dailySpendUSD, cacheHitPct float64
 	if s.deps.Store != nil {
 		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Limit: 500}); err == nil {
@@ -65,6 +65,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			for _, v := range vulns {
 				if v.KEV {
 					kevVulns++
+				}
+				if v.KEV || v.Exposed || v.CVSS >= 7.0 {
+					actionableVulns++
 				}
 			}
 		}
@@ -104,6 +107,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"critical_incidents": criticalIncidents,
 		"open_vulns":         openVulns,
 		"kev_vulns":          kevVulns,
+		"actionable_vulns":   actionableVulns,
 		"node_count":         len(nodes),
 		"online_nodes":       onlineNodes,
 		"daily_spend_usd":    dailySpendUSD,

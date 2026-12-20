@@ -186,10 +186,14 @@ func buildTamperCloudKeyboardWith(nodeID string, cbFn func(verb, arg string) str
 
 // BuildOwnerSSHKeyboard creates the panic button for an SSH login from an unfamiliar IP.
 func BuildOwnerSSHKeyboard(ip string) *InlineKeyboardMarkup {
+	return buildOwnerSSHKeyboardWith(ip, callbackData)
+}
+
+func buildOwnerSSHKeyboardWith(ip string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: "🚨 Это не я!", CallbackData: callbackData("notme", ip)},
+				{Text: "🚨 Это не я!", CallbackData: cbFn("notme", ip)},
 			},
 		},
 	}
@@ -382,14 +386,20 @@ func formatVulnsSummary(vulns []core.VulnFinding) string {
 }
 
 func formatPortsSummary(ports []core.PortExposure) string {
+	const maxPorts = 25
 	var sb strings.Builder
 	sb.WriteString("🌐 <b>Публичные порты</b>\n")
 	count := 0
+	shown := 0
 	for _, p := range ports {
 		if !p.Public && !p.OpenProxy && !p.LoopbackSSRF && len(p.Warnings) == 0 {
 			continue
 		}
 		count++
+		if shown >= maxPorts {
+			continue
+		}
+		shown++
 		scope := "local"
 		if p.Public {
 			scope = "PUBLIC"
@@ -407,12 +417,14 @@ func formatPortsSummary(ports []core.PortExposure) string {
 			flags = append(flags, w)
 		}
 		if len(flags) > 0 {
-			fmt.Fprintf(&sb, " — %s", EscapeHTML(strings.Join(flags, ", ")))
+			fmt.Fprintf(&sb, " — %s", EscapeHTML(TruncateRunes(strings.Join(flags, ", "), 160)))
 		}
 		sb.WriteByte('\n')
 	}
 	if count == 0 {
 		sb.WriteString("Публичных портов и предупреждений proxy/SSRF нет.")
+	} else if count > shown {
+		fmt.Fprintf(&sb, "… и ещё %d", count-shown)
 	}
 	return sb.String()
 }

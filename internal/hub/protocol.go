@@ -37,6 +37,7 @@ type Envelope struct {
 	Type      string          `json:"type"`
 	ID        string          `json:"id,omitempty"`
 	NodeID    string          `json:"node_id,omitempty"`
+	Nonce     string          `json:"nonce,omitempty"`
 	TS        time.Time       `json:"ts"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	Signature string          `json:"signature,omitempty"`
@@ -57,6 +58,7 @@ type HelloPayload struct {
 	NodeName        string `json:"node_name"`
 	PubKey          string `json:"pubkey"`
 	Nonce           string `json:"nonce"`
+	ClientNonce     string `json:"client_nonce,omitempty"`
 	BinarySHA256    string `json:"binary_sha256,omitempty"`
 	BootID          string `json:"boot_id,omitempty"`
 	UptimeSec       int64  `json:"uptime_sec,omitempty"`
@@ -69,6 +71,7 @@ type HelloPayload struct {
 type HelloAckPayload struct {
 	Accepted    bool   `json:"accepted"`
 	NodeID      string `json:"node_id"`
+	ClientNonce string `json:"client_nonce,omitempty"`
 	HubPubKey   string `json:"hub_pubkey"`
 	HubPubKeyFP string `json:"hub_pubkey_fp"`
 	LastSeq     int64  `json:"last_seq"`
@@ -79,6 +82,7 @@ type HelloAckPayload struct {
 // HeartbeatPayload is sent by a node in MsgHeartbeat frames.
 type HeartbeatPayload struct {
 	NodeID       string    `json:"node_id"`
+	SessionNonce string    `json:"session_nonce,omitempty"`
 	BootID       string    `json:"boot_id"`
 	UptimeSec    int64     `json:"uptime_sec"`
 	BinarySHA256 string    `json:"binary_sha256"`
@@ -102,6 +106,7 @@ func canonicalHelloBytes(p HelloPayload) []byte {
 	writeLP(p.NodeName)
 	writeLP(p.PubKey)
 	writeLP(p.Nonce)
+	writeLP(p.ClientNonce)
 	writeLP(p.JoinToken)
 	writeLP(p.BinarySHA256)
 	writeLP(p.BootID)
@@ -112,17 +117,51 @@ func canonicalHelloBytes(p HelloPayload) []byte {
 	return h.Sum(nil)
 }
 
-func canonicalHeartbeatBytes(p HeartbeatPayload) []byte {
-	s := fmt.Sprintf("heartbeat|%s|%s|%d|%s|%d|%s",
-		p.NodeID, p.BootID, p.UptimeSec, p.BinarySHA256, p.LastSeq, p.TS.UTC().Format(time.RFC3339Nano))
-	sum := sha256.Sum256([]byte(s))
-	return sum[:]
+func canonicalHelloAckBytes(p HelloAckPayload) []byte {
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("hello_ack")
+	writeLP(fmt.Sprintf("%t", p.Accepted))
+	writeLP(p.NodeID)
+	writeLP(p.ClientNonce)
+	writeLP(p.HubPubKey)
+	writeLP(p.HubPubKeyFP)
+	writeLP(fmt.Sprintf("%d", p.LastSeq))
+	writeLP(p.LastHash)
+	return h.Sum(nil)
 }
 
-func canonicalCommandBytes(req core.CommandRequest) []byte {
+func canonicalHeartbeatBytes(p HeartbeatPayload) []byte {
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("heartbeat")
+	writeLP(p.NodeID)
+	writeLP(p.SessionNonce)
+	writeLP(p.BootID)
+	writeLP(fmt.Sprintf("%d", p.UptimeSec))
+	writeLP(p.BinarySHA256)
+	writeLP(fmt.Sprintf("%d", p.LastSeq))
+	writeLP(p.TS.UTC().Format(time.RFC3339Nano))
+	return h.Sum(nil)
+}
+
+func canonicalCommandBytes(req core.CommandRequest, sessionNonce string, ts time.Time) []byte {
 	raw, _ := json.Marshal(req)
-	sum := sha256.Sum256(append([]byte("command|"), raw...))
-	return sum[:]
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("command")
+	writeLP(req.NodeID)
+	writeLP(req.ID)
+	writeLP(sessionNonce)
+	writeLP(ts.UTC().Format(time.RFC3339Nano))
+	writeLP(string(raw))
+	return h.Sum(nil)
 }
 
 func marshalEnvelope(msgType, id, nodeID string, payload any, sig string) (Envelope, error) {

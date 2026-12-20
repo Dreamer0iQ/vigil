@@ -28,15 +28,25 @@ func (s *Server) watchdogLoop(ctx context.Context) {
 	}
 }
 
-// CheckHeartbeats inspects all online nodes and marks any that exceeded HeartbeatTimeout
+// CheckHeartbeats inspects all online (and active tampered) nodes and marks any that exceeded HeartbeatTimeout
 // as offline while emitting a SeverityCritical alert with the last 10 preserved event_chain entries.
 func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 	nodes := s.ListNodes()
-	for _, node := range nodes {
-		if node.Status != core.NodeStatusOnline {
-			continue
+	for _, snap := range nodes {
+		lock := s.getNodeLock(snap.ID)
+		lock.Lock()
+
+		s.mu.RLock()
+		node, ok := s.nodes[snap.ID]
+		_, hasSession := s.conns[snap.ID]
+		s.mu.RUnlock()
+		if !ok {
+			node = snap
 		}
-		if now.Sub(node.LastHeartbeat) <= s.cfg.HeartbeatTimeout {
+
+		shouldMonitor := node.Status == core.NodeStatusOnline || (node.Status == core.NodeStatusTampered && hasSession)
+		if !shouldMonitor || now.Sub(node.LastHeartbeat) <= s.cfg.HeartbeatTimeout {
+			lock.Unlock()
 			continue
 		}
 
@@ -79,6 +89,8 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		stale := s.conns[node.ID]
 		delete(s.conns, node.ID)
 		s.mu.Unlock()
+		lock.Unlock()
+
 		if stale != nil {
 			stale.close(websocket.StatusGoingAway, "heartbeat timeout")
 		}
@@ -114,7 +126,12 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 			res.Latency = time.Since(start)
 			return res, err
 		}
-		client := &http.Client{Timeout: s.cfg.ProbeTimeout}
+		client := &http.Client{
+			Timeout: s.cfg.ProbeTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		resp, err := client.Do(req)
 		res.Latency = time.Since(start)
 		if err != nil {

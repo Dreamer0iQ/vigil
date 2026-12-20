@@ -28,6 +28,30 @@ jobs:
       - name: Set up Trivy
         uses: aquasecurity/setup-trivy@v0.3.1
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify web UI bundle sync & zero external CDNs
+        run: |
+          (cd web && npm ci && npm run typecheck && npm run build)
+          if [ -n "$(git status --porcelain internal/web/static/)" ]; then
+            echo "ERROR: internal/web/static/ is out of sync with web/src/"
+            git status --short internal/web/static/
+            exit 1
+          fi
+          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/app.css; then
+            echo "ERROR: External URL detected in HTML/CSS"
+            exit 1
+          fi
+          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/app.js; then
+            echo "ERROR: External CDN/font URL detected in app.js"
+            exit 1
+          fi
+
       - name: Pre-release test gate
         run: |
           go vet ./...

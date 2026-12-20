@@ -140,6 +140,7 @@ export const SSE_EVENTS = [
   "incident_updated",
   "node_online",
   "node_offline",
+  "node_repinned",
   "heartbeat",
   "mayday",
   "metrics",

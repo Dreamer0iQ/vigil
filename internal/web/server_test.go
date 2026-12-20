@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -956,5 +957,264 @@ func TestGraphOverviewAndNodeDrillDown(t *testing.T) {
 	r.Body.Close()
 	if r.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown node, got %d", r.StatusCode)
+	}
+}
+
+type fakeRePinHub struct {
+	fakeHub
+	mu         sync.Mutex
+	lastNodeID string
+	lastSHA256 string
+	repinCalls int
+}
+
+func (h *fakeRePinHub) RePinNode(_ context.Context, nodeID, newBinarySHA256 string) (core.NodeInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.repinCalls++
+	h.lastNodeID = nodeID
+	h.lastSHA256 = newBinarySHA256
+	for i := range h.nodes {
+		if h.nodes[i].ID == nodeID {
+			h.nodes[i].BinarySHA256 = newBinarySHA256
+			h.nodes[i].Status = core.NodeStatusOnline
+			return h.nodes[i], nil
+		}
+	}
+	return core.NodeInfo{}, core.ErrNotFound
+}
+
+func TestNodeRePinAPI(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.Role = core.RoleHub
+	cfg.Web.AuthToken = "repin-tok"
+
+	hub := &fakeRePinHub{
+		fakeHub: fakeHub{
+			nodes: []core.NodeInfo{
+				{
+					ID:           "msk-node-1",
+					Name:         "msk-node-1",
+					Status:       core.NodeStatusTampered,
+					BinarySHA256: "oldhash",
+				},
+			},
+		},
+	}
+
+	srv := New(Deps{
+		Config:        cfg,
+		Store:         st,
+		EventBus:      bus.New(),
+		HubDispatcher: hub,
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated rejected.
+	r := doReq(t, http.MethodPost, ts.URL+"/api/nodes/msk-node-1/repin", "", nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", r.StatusCode)
+	}
+
+	// Re-pin with explicit binary_sha256.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/nodes/msk-node-1/repin", "repin-tok", map[string]string{
+		"binary_sha256": "newhash123",
+	})
+	var resp struct {
+		OK   bool          `json:"ok"`
+		Node core.NodeInfo `json:"node"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode repin response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || !resp.OK || resp.Node.BinarySHA256 != "newhash123" || resp.Node.Status != core.NodeStatusOnline {
+		t.Fatalf("unexpected repin response: status=%d resp=%+v", r.StatusCode, resp)
+	}
+
+	// Re-pin with empty body clears binary_sha256.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/nodes/msk-node-1/repin", "repin-tok", nil)
+	resp = struct {
+		OK   bool          `json:"ok"`
+		Node core.NodeInfo `json:"node"`
+	}{}
+	if err := json.NewDecoder(r.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode empty repin response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || !resp.OK || resp.Node.BinarySHA256 != "" {
+		t.Fatalf("unexpected empty-body repin response: status=%d resp=%+v", r.StatusCode, resp)
+	}
+
+	// Unknown node returns 404.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/nodes/no-such-node/repin", "repin-tok", nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node, got %d", r.StatusCode)
+	}
+}
+
+func TestGraphActiveServicesNotDroppedAndVulnFields(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-local"
+	cfg.Web.AuthToken = "graph-active-tok"
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 25 alphabetically early quiet services plus zzz-sshd.service with a KEV/patchable CVE.
+	svcs := make([]core.ServiceStatus, 0, 26)
+	for i := 0; i < 25; i++ {
+		svcs = append(svcs, core.ServiceStatus{
+			Name:      fmt.Sprintf("aa-quiet-%02d.service", i),
+			Kind:      "systemd",
+			State:     "active",
+			Active:    true,
+			Healthy:   true,
+			UpdatedAt: now,
+		})
+	}
+	svcs = append(svcs, core.ServiceStatus{
+		Name:      "zzz-sshd.service",
+		Kind:      "systemd",
+		State:     "active",
+		Active:    true,
+		Healthy:   true,
+		UpdatedAt: now,
+	})
+
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID:             "v-kev-1",
+		NodeID:         "hub-local",
+		CVE:            "CVE-2026-9999",
+		KEV:            true,
+		CVSS:           9.8,
+		Pkg:            "openssh-server",
+		Service:        "zzz-sshd.service",
+		Exposed:        true,
+		PatchAvailable: true,
+		PatchVersion:   "9.9p1",
+		Status:         core.VulnStatusOpen,
+		DetectedAt:     now,
+		UpdatedAt:      now,
+	})
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID:         "v-low-1",
+		NodeID:     "hub-local",
+		CVE:        "CVE-2026-0001",
+		CVSS:       3.1,
+		Pkg:        "tzdata",
+		Status:     core.VulnStatusOpen,
+		DetectedAt: now,
+		UpdatedAt:  now,
+	})
+
+	srv := New(Deps{
+		Config:   cfg,
+		Store:    st,
+		EventBus: bus.New(),
+		ServicesFn: func(context.Context) []core.ServiceStatus {
+			return svcs
+		},
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Overview must expose actionable_vulns = 1 (out of 2 open).
+	r := doReq(t, http.MethodGet, ts.URL+"/api/overview", "graph-active-tok", nil)
+	var ov map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	r.Body.Close()
+	if int(ov["open_vulns"].(float64)) != 2 || int(ov["actionable_vulns"].(float64)) != 1 {
+		t.Fatalf("expected open_vulns=2 actionable_vulns=1, got open=%v actionable=%v", ov["open_vulns"], ov["actionable_vulns"])
+	}
+
+	// Graph node detail must keep zzz-sshd.service, populate kev & patch_available, and have zero dangling edges.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/graph/hub-local", "graph-active-tok", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph/hub-local status = %d", r.StatusCode)
+	}
+	var detail graphNodeDetailResponse
+	if err := json.NewDecoder(r.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode graph detail: %v", err)
+	}
+	r.Body.Close()
+
+	svcSet := map[string]bool{}
+	foundSSH := false
+	for _, s := range detail.Services {
+		svcSet[s.ID] = true
+		if s.Name == "zzz-sshd.service" {
+			foundSSH = true
+		}
+	}
+	if !foundSSH {
+		t.Fatalf("expected active service zzz-sshd.service to be preserved before quiet cap")
+	}
+
+	foundKevRisk := false
+	for _, rk := range detail.OpenRisks {
+		if rk.ID == "vrisk:v-kev-1" {
+			foundKevRisk = true
+			if !rk.KEV || !rk.PatchAvailable {
+				t.Fatalf("expected KEV=true and PatchAvailable=true on graphRiskItem, got %+v", rk)
+			}
+			if !svcSet[rk.ServiceID] {
+				t.Fatalf("expected v-kev-1 ServiceID %q to be in kept services", rk.ServiceID)
+			}
+		}
+	}
+	if !foundKevRisk {
+		t.Fatalf("expected vrisk:v-kev-1 in open_risks")
+	}
+
+	for _, e := range detail.Edges {
+		if strings.HasPrefix(e.From, "svc:") && !svcSet[e.From] {
+			t.Fatalf("dangling edge from dropped service %q -> %q", e.From, e.To)
+		}
+	}
+}
+
+func TestTrustRuleTTLDaysAndFallback(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "trust-tok"
+
+	srv := New(Deps{
+		Config:   cfg,
+		Store:    st,
+		EventBus: bus.New(),
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, body := range []map[string]any{
+		{"scope": "port", "match_expr": "443", "ttl_days": 30},
+		{"scope": "port", "match_expr": "8443", "days": 14},
+	} {
+		r := doReq(t, http.MethodPost, ts.URL+"/api/trust", "trust-tok", body)
+		var rule core.TrustRule
+		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+			t.Fatalf("decode trust rule: %v", err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201 for %v, got %d", body, r.StatusCode)
+		}
+		if rule.ExpiresAt == nil || !rule.ExpiresAt.After(time.Now().UTC().Add(13*24*time.Hour)) {
+			t.Fatalf("expected non-nil future expires_at for %v, got %+v", body, rule.ExpiresAt)
+		}
 	}
 }

@@ -642,3 +642,310 @@ func TestExecuteResolveRevertsStuckResolvingOnPass1Error(t *testing.T) {
 		t.Fatalf("incident status stuck at %q, want %q", inc.Status, core.IncidentStatusOpen)
 	}
 }
+
+func TestAskChatRedactsSecrets(t *testing.T) {
+	st := openTestStore(t)
+	dsnSecret := "postgres://admin:SuperSecretPass99@db.internal:5432/prod"
+	apiSecret := "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+	var seenBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		seenBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"checked"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer srv.Close()
+
+	router := llm.NewRouter(config.ProviderConfig{Preset: "custom", BaseURL: srv.URL, Model: "m"}, st)
+	eng := New(router, newMockRegistry(), st, bus.New())
+
+	if _, err := eng.AskChat(context.Background(), "node-1", "why is "+dsnSecret+" failing with key "+apiSecret); err != nil {
+		t.Fatalf("AskChat: %v", err)
+	}
+	if strings.Contains(seenBody, "SuperSecretPass99") {
+		t.Fatalf("DB password leaked to LLM in AskChat: %s", seenBody)
+	}
+	if strings.Contains(seenBody, apiSecret) {
+		t.Fatalf("API key leaked to LLM in AskChat: %s", seenBody)
+	}
+}
+
+func TestPhaseResolveExcludesUntrustedContentTools(t *testing.T) {
+	st := openTestStore(t)
+	var readLogsCalled atomic.Bool
+	var verifyReadLogsCalled atomic.Bool
+	var resolveToolsSent []string
+
+	reg := newMockRegistry(
+		&mockTool{
+			spec: core.ToolSpec{Name: "read_logs", Description: "logs", Mode: core.ToolModeReadOnly},
+			fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+				readLogsCalled.Store(true)
+				verifyReadLogsCalled.Store(true)
+				return "log lines", nil
+			},
+		},
+		&mockTool{
+			spec: core.ToolSpec{Name: "http_probe", Description: "http", Mode: core.ToolModeReadOnly},
+			fn:   func(ctx context.Context, args json.RawMessage) (string, error) { return "html", nil },
+		},
+		&mockTool{
+			spec: core.ToolSpec{Name: "read_config_snippet", Description: "cfg", Mode: core.ToolModeReadOnly},
+			fn:   func(ctx context.Context, args json.RawMessage) (string, error) { return "cfg", nil },
+		},
+		&mockTool{
+			spec: core.ToolSpec{Name: "get_survival", Description: "survival", Mode: core.ToolModeReadOnly},
+			fn:   func(ctx context.Context, args json.RawMessage) (string, error) { return "ok", nil },
+		},
+		&mockTool{
+			spec: core.ToolSpec{Name: "systemd_action", Description: "systemd", Mode: core.ToolModeAction},
+			fn:   func(ctx context.Context, args json.RawMessage) (string, error) { return "restarted", nil },
+		},
+	)
+
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := step.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// Pass 1 sanitize
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"summary\":\"nginx failed\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case 2:
+			// PhaseResolve turn 1: capture offered tools, and attempt to hallucinate read_logs anyway
+			if tools, ok := body["tools"].([]any); ok {
+				for _, item := range tools {
+					fn := item.(map[string]any)["function"].(map[string]any)
+					resolveToolsSent = append(resolveToolsSent, fn["name"].(string))
+				}
+			}
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_logs","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case 3:
+			// PhaseResolve turn 2: conclude
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case 4:
+			// PhaseVerify turn 1: read_logs SHOULD work during read-only verify
+			if readLogsCalled.Load() {
+				t.Errorf("read_logs executed during PhaseResolve!")
+			}
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"v1","type":"function","function":{"name":"read_logs","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		default:
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"verified\":true,\"summary\":\"ok\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}
+	}))
+	defer srv.Close()
+
+	router := llm.NewRouter(config.ProviderConfig{Preset: "custom", BaseURL: srv.URL, Model: "m"}, st)
+	eng := New(router, reg, st, bus.New())
+	inc := &core.Incident{ID: "inc_untrusted", NodeID: "n1", Source: "services", Title: "nginx failed", Status: core.IncidentStatusOpen}
+	out, err := eng.ExecuteResolve(context.Background(), inc, core.ActionResolve)
+	if err != nil {
+		t.Fatalf("ExecuteResolve: %v", err)
+	}
+	if out.Status != core.IncidentStatusResolved {
+		t.Fatalf("status = %q, want resolved", out.Status)
+	}
+	for _, name := range resolveToolsSent {
+		if name == "read_logs" || name == "http_probe" || name == "read_config_snippet" {
+			t.Fatalf("untrusted tool %q exposed during PhaseResolve: %v", name, resolveToolsSent)
+		}
+	}
+	if !verifyReadLogsCalled.Load() {
+		t.Fatal("expected read_logs to remain available during read-only PhaseVerify")
+	}
+}
+
+func TestRunLoopFinalTurnOmitsToolsAndTier2PreservesCompromise(t *testing.T) {
+	st := openTestStore(t)
+	var toolCalls atomic.Int32
+	reg := newMockRegistry(&mockTool{
+		spec: core.ToolSpec{Name: "systemd_action", Description: "systemd", Mode: core.ToolModeAction},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			toolCalls.Add(1)
+			return "restarted", nil
+		},
+	})
+
+	// 1) ExecuteResolve with maxTurns=2: turn 1 runs action tool, turn 2 has NO tools and synthesizes, then PhaseVerify runs.
+	var resolveFinalHadTools bool
+	var reqNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := reqNum.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// sanitize
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"summary\":\"svc down\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case 2:
+			// resolve turn 1 (tool call)
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"running restart","tool_calls":[{"id":"a1","type":"function","function":{"name":"systemd_action","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case 3:
+			// resolve turn 2 (final turn -> tools must be omitted)
+			if _, ok := body["tools"]; ok {
+				resolveFinalHadTools = true
+			}
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"restarted cleanly"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		default:
+			// verify turn
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"verified\":true,\"summary\":\"service active\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}
+	}))
+	defer srv.Close()
+
+	router := llm.NewRouter(config.ProviderConfig{Preset: "custom", BaseURL: srv.URL, Model: "m"}, st)
+	eng := New(router, reg, st, bus.New(), WithMaxTurns(2))
+	inc, err := eng.ExecuteResolve(context.Background(), &core.Incident{
+		ID: "inc_max2", NodeID: "n1", Source: "svc", Title: "svc down", Status: core.IncidentStatusOpen,
+	}, core.ActionResolve)
+	if err != nil {
+		t.Fatalf("ExecuteResolve with maxTurns=2: %v", err)
+	}
+	if resolveFinalHadTools {
+		t.Fatal("final turn of runLoop must omit tools")
+	}
+	if inc.Status != core.IncidentStatusResolved {
+		t.Fatalf("expected mandatory verify to complete and mark resolved, got %q", inc.Status)
+	}
+
+	// 2) Tier-2 escalation returning non-JSON narration must NOT overwrite Tier-1 VerdictCompromise.
+	var t1Step atomic.Int32
+	t1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if t1Step.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"model":"t1","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"summary\":\"backdoor found\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"t1","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"severity\":\"critical\",\"verdict\":\"compromise\",\"summary\":\"tier1 backdoor\",\"can_resolve\":false,\"recommended_action\":\"cloud_kill\",\"proposed_plan\":\"lock\",\"risk_level\":\"high\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer t1Srv.Close()
+
+	t2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"t2","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"I am still investigating the cron logs and need more info."}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer t2Srv.Close()
+
+	rEsc := llm.NewRouter(config.ProviderConfig{
+		Preset: "custom", BaseURL: t1Srv.URL, Model: "t1",
+		Tier2Enabled: true, Tier2BaseURL: t2Srv.URL, Tier2Model: "t2",
+	}, st)
+	engEsc := New(rEsc, newMockRegistry(), st, bus.New())
+	triaged, err := engEsc.TriageIncident(context.Background(), &core.Incident{
+		ID: "inc_esc_narration", NodeID: "n1", Source: "intrusion", Title: "backdoor", Severity: core.SeverityHigh, Evidence: "evil",
+	})
+	if err != nil {
+		t.Fatalf("TriageIncident: %v", err)
+	}
+	if triaged.Verdict != core.VerdictCompromise || triaged.Severity != core.SeverityCritical {
+		t.Fatalf("Tier-2 narration overwrote Tier-1 compromise: got verdict=%q sev=%q", triaged.Verdict, triaged.Severity)
+	}
+}
+
+func TestParseVerdictRobustExtractionAndEnumNormalization(t *testing.T) {
+	// Braces in preamble (app@{1}) and postscript ({details}) must not break extraction,
+	// and uppercase/padded enum values must normalize to canonical lowercase constants.
+	raw := "Checked unit app@{1} and found active persistence:\n" +
+		"```json\n" +
+		`{"severity":" CRITICAL ","verdict":" COMPROMISE ","summary":"rootkit detected","can_resolve":false,"recommended_action":" CLOUD_KILL ","proposed_plan":"isolate host","risk_level":" HIGH "}` +
+		"\n```\nSee {details} for raw output."
+
+	v, ok := parseVerdictStrict(raw, core.SeverityInfo)
+	if !ok {
+		t.Fatalf("expected parseVerdictStrict to succeed on braced preamble/postscript")
+	}
+	if v.Severity != core.SeverityCritical {
+		t.Errorf("Severity = %q, want critical", v.Severity)
+	}
+	if v.Verdict != core.VerdictCompromise {
+		t.Errorf("Verdict = %q, want compromise", v.Verdict)
+	}
+	if v.RecommendedAction != core.ActionCloudKill {
+		t.Errorf("RecommendedAction = %q, want cloud_kill", v.RecommendedAction)
+	}
+	if v.RiskLevel != "high" {
+		t.Errorf("RiskLevel = %q, want high", v.RiskLevel)
+	}
+
+	// Non-JSON narration returns ok=false in parseVerdictStrict.
+	if _, ok := parseVerdictStrict("Investigating {app} no json here", core.SeverityWarn); ok {
+		t.Fatal("expected parseVerdictStrict to return false for non-JSON text")
+	}
+}
+
+type ctxCheckingStore struct {
+	*store.MemoryStore
+}
+
+func (s *ctxCheckingStore) SaveIncident(ctx context.Context, inc *core.Incident) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemoryStore.SaveIncident(ctx, inc)
+}
+
+func TestExecuteResolveRevertOpenSurvivesCanceledContext(t *testing.T) {
+	baseStore := openTestStore(t)
+	st := &ctxCheckingStore{MemoryStore: baseStore}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	router := llm.NewRouter(config.ProviderConfig{Preset: "custom", BaseURL: srv.URL, Model: "m"}, st, llm.WithMaxRetries(0))
+	eng := New(router, newMockRegistry(), st, bus.New())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	inc := &core.Incident{ID: "inc_cancel_revert", NodeID: "n1", Source: "svc", Title: "svc down", Status: core.IncidentStatusOpen}
+	if err := st.SaveIncident(context.Background(), inc); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := eng.ExecuteResolve(ctx, inc, core.ActionResolve)
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LLM call")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ExecuteResolve to return")
+	}
+
+	persisted, err := baseStore.GetIncident(context.Background(), "inc_cancel_revert")
+	if err != nil {
+		t.Fatalf("GetIncident: %v", err)
+	}
+	if persisted.Status != core.IncidentStatusOpen {
+		t.Fatalf("persisted incident status = %q, want %q (must not stay stuck in resolving)", persisted.Status, core.IncidentStatusOpen)
+	}
+}

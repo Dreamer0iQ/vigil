@@ -99,7 +99,13 @@ jobs:
         run: npm run build
 
       - name: Verify embedded static bundle matches web/src
-        run: git diff --exit-code internal/web/static/
+        run: |
+          if [ -n "$(git status --porcelain internal/web/static/)" ]; then
+            echo "ERROR: internal/web/static/ is out of sync with web/src/ (modified or untracked files detected)"
+            git status --short internal/web/static/
+            git diff --stat internal/web/static/
+            exit 1
+          fi
 
       - name: Verify zero external CDN/font URLs in embedded web UI
         run: |

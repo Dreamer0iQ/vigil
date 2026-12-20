@@ -19,7 +19,7 @@ import {
   ShieldWarning,
 } from "@phosphor-icons/react";
 import { Sparkline } from "../components/Sparkline";
-import { fmtBytes, fmtNum, fmtUSD, sevColor } from "../api";
+import { fmtBytes, fmtNum, fmtUSD } from "../api";
 
 interface OverviewViewProps {
   overview: any;
@@ -31,6 +31,8 @@ interface OverviewViewProps {
   onWork: () => void;
   onAsk: () => void;
   onOpenGraph: () => void;
+  onOpenIncidents?: () => void;
+  onOpenVulns?: () => void;
 }
 
 export function OverviewView({
@@ -43,6 +45,8 @@ export function OverviewView({
   onWork,
   onAsk,
   onOpenGraph,
+  onOpenIncidents,
+  onOpenVulns,
 }: OverviewViewProps) {
   const [offenderKind, setOffenderKind] = useState("cpu");
   const surv = overview?.survival || {};
@@ -99,21 +103,18 @@ export function OverviewView({
                   weight="regular"
                 />
               )}
-              <Badge variant="light" color={sevColor(status)}>
-                {status.toUpperCase()}
-              </Badge>
               <Text fw={600} size="sm">
                 {headline}
               </Text>
               {overview?.paused && (
                 <Badge variant="light" color="red">
-                  AGENT PAUSED
+                  Agent paused
                 </Badge>
               )}
             </Group>
             <Text size="xs" c="dimmed" className="mono num">
               Load {(Number(surv.load1) || 0).toFixed(2)} / {(Number(surv.load5) || 0).toFixed(2)} /{" "}
-              {(Number(surv.load15) || 0).toFixed(2)} · Mem {memUsedPct.toFixed(1)}% used · Disk{" "}
+              {(Number(surv.load15) || 0).toFixed(2)} · Mem {memUsedPct.toFixed(1)}% · Disk{" "}
               {(Number(surv.disk_pct) || 0).toFixed(1)}% · Swap {swapPct.toFixed(1)}% · OOM{" "}
               {Number(surv.oom_kills_recent) || 0}
             </Text>
@@ -121,25 +122,28 @@ export function OverviewView({
 
           <Group gap="xs" wrap="wrap">
             <Button
-              variant="default"
+              variant="subtle"
+              color="gray"
               leftSection={<MagnifyingGlass size={14} />}
               onClick={onScan}
             >
               Scan
             </Button>
             <Button
-              variant="default"
+              variant="subtle"
+              color="gray"
               leftSection={<Crosshair size={14} />}
               onClick={onHunt}
             >
               Threat Hunt
             </Button>
             <Button
-              variant="default"
+              variant="subtle"
+              color="gray"
               leftSection={<ClockCountdown size={14} />}
               onClick={onWork}
             >
-              Work 30m
+              Quiet 30m
             </Button>
             <Button
               variant="filled"
@@ -165,30 +169,48 @@ export function OverviewView({
             {fmtNum(overview?.open_proxy_count)} proxy · {fmtNum(overview?.ssrf_count)} SSRF
           </Text>
         </Paper>
-        <Paper p="sm">
+        <Paper
+          p="sm"
+          className={onOpenIncidents ? "vigil-kpi-interactive" : undefined}
+          onClick={onOpenIncidents}
+        >
           <Text size="xs" c="dimmed">Active Incidents</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
             {fmtNum(overview?.active_incidents)}
           </Text>
-          <Text size="xs" c={overview?.critical_incidents > 0 ? "red" : "dimmed"} className="num">
+          <Text
+            size="xs"
+            className="num"
+            c={overview?.critical_incidents > 0 ? undefined : "dimmed"}
+            style={overview?.critical_incidents > 0 ? { color: "var(--vigil-crit)" } : undefined}
+          >
             {fmtNum(overview?.critical_incidents)} critical
           </Text>
         </Paper>
-        <Paper p="sm">
+        <Paper
+          p="sm"
+          className={onOpenVulns ? "vigil-kpi-interactive" : undefined}
+          onClick={onOpenVulns}
+        >
           <Text size="xs" c="dimmed">Open Vulns</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
             {fmtNum(overview?.open_vulns)}
           </Text>
-          <Text size="xs" c={overview?.kev_vulns > 0 ? "yellow" : "dimmed"} className="num">
+          <Text
+            size="xs"
+            className="num"
+            c={overview?.kev_vulns > 0 ? undefined : "dimmed"}
+            style={overview?.kev_vulns > 0 ? { color: "var(--vigil-warn)" } : undefined}
+          >
             {fmtNum(overview?.kev_vulns)} KEV
           </Text>
         </Paper>
-        <Paper p="sm" style={{ cursor: "pointer" }} onClick={onOpenGraph}>
+        <Paper p="sm" className="vigil-kpi-interactive" onClick={onOpenGraph}>
           <Text size="xs" c="dimmed">Nodes Online</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
             {fmtNum(overview?.online_nodes)}/{fmtNum(overview?.node_count)}
           </Text>
-          <Text size="xs" c="dimmed">open defense graph →</Text>
+          <Text size="xs" c="dimmed">Open graph →</Text>
         </Paper>
         <Paper p="sm">
           <Text size="xs" c="dimmed">LLM Spend Today</Text>
@@ -258,9 +280,9 @@ export function OverviewView({
 
       {/* Offenders + Ports */}
       <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="sm">
-        <Paper p={0}>
-          <Group justify="space-between" px="sm" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
-            <Text size="sm" fw={600}>Top Offenders</Text>
+        <Paper p={0} style={{ overflow: "hidden" }}>
+          <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+            <Text size="sm" fw={600}>Top Processes</Text>
             <SegmentedControl
               value={offenderKind}
               onChange={setOffenderKind}
@@ -278,7 +300,7 @@ export function OverviewView({
                 <Table.Th>Process</Table.Th>
                 <Table.Th>User</Table.Th>
                 <Table.Th style={{ textAlign: "right" }}>Usage</Table.Th>
-                <Table.Th>Flags</Table.Th>
+                <Table.Th>Tag</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -305,13 +327,9 @@ export function OverviewView({
                         : `${(Number(p.cpu_pct) || 0).toFixed(1)}%`}
                     </Table.Td>
                     <Table.Td>
-                      {p.is_protected ? (
-                        <Text size="xs" c="dimmed" className="mono">protected</Text>
-                      ) : p.is_interactive ? (
-                        <Text size="xs" c="dimmed" className="mono">ssh</Text>
-                      ) : (
-                        <Text size="xs" c="dimmed">—</Text>
-                      )}
+                      <Text size="xs" c="dimmed" className="mono">
+                        {p.is_protected ? "protected" : p.is_interactive ? "ssh" : "—"}
+                      </Text>
                     </Table.Td>
                   </Table.Tr>
                 ))
@@ -320,17 +338,17 @@ export function OverviewView({
           </Table>
         </Paper>
 
-        <Paper p={0}>
-          <Group justify="space-between" px="sm" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
-            <Text size="sm" fw={600}>Exposed Ports &amp; Proxy Flags</Text>
-            <Text size="xs" c="dimmed" className="mono">{ports.length}</Text>
+        <Paper p={0} style={{ overflow: "hidden" }}>
+          <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+            <Text size="sm" fw={600}>Listening Ports</Text>
+            <Text size="xs" c="dimmed" className="mono num">{ports.length}</Text>
           </Group>
           <Table>
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Bind</Table.Th>
                 <Table.Th>Process / Service</Table.Th>
-                <Table.Th>Flags</Table.Th>
+                <Table.Th>Exposure</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -352,18 +370,19 @@ export function OverviewView({
                       <Text size="xs" c="dimmed" className="mono">{p.service || ""}</Text>
                     </Table.Td>
                     <Table.Td>
-                      <Group gap={4} wrap="wrap">
+                      <Group gap={6} wrap="wrap">
                         {p.public ? (
-                          <Badge variant="light" color="yellow">PUBLIC</Badge>
+                          <Group gap={5} wrap="nowrap">
+                            <span className="vigil-inline-dot" style={{ background: "var(--vigil-warn)" }} />
+                            <Text size="xs" fw={500} style={{ color: "var(--vigil-warn)" }}>Public</Text>
+                          </Group>
                         ) : (
-                          <Text size="xs" c="dimmed" className="mono">local</Text>
+                          <Text size="xs" c="dimmed">Local</Text>
                         )}
                         {p.is_proxy && (
-                          <Badge variant="light" color="blue">
-                            PROXY ×{p.proxy_fan_out || 0}
-                          </Badge>
+                          <Text size="xs" c="dimmed" className="mono">proxy ×{p.proxy_fan_out || 0}</Text>
                         )}
-                        {p.open_proxy && <Badge variant="light" color="red">OPEN PROXY</Badge>}
+                        {p.open_proxy && <Badge variant="light" color="red">Open proxy</Badge>}
                         {p.loopback_ssrf && <Badge variant="light" color="red">SSRF</Badge>}
                       </Group>
                     </Table.Td>
@@ -376,10 +395,10 @@ export function OverviewView({
       </SimpleGrid>
 
       {/* Services summary */}
-      <Paper p={0}>
-        <Group justify="space-between" px="sm" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+      <Paper p={0} style={{ overflow: "hidden" }}>
+        <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
           <Text size="sm" fw={600}>Services</Text>
-          <Text size="xs" c="dimmed" className="mono">{services.length}</Text>
+          <Text size="xs" c="dimmed" className="mono num">{services.length}</Text>
         </Group>
         <Table>
           <Table.Thead>
@@ -400,20 +419,29 @@ export function OverviewView({
                 </Table.Td>
               </Table.Tr>
             ) : (
-              services.map((s) => (
-                <Table.Tr key={`${s.kind}-${s.name}`}>
-                  <Table.Td className="mono" fw={500}>{s.name}</Table.Td>
-                  <Table.Td><Badge variant="outline" color="gray">{s.kind}</Badge></Table.Td>
-                  <Table.Td>
-                    <Badge variant="dot" color={s.healthy && s.active ? "green" : s.state === "restarting" ? "yellow" : "red"}>
-                      {s.state}
-                    </Badge>
-                  </Table.Td>
-                  <Table.Td className="mono" c="dimmed">{s.user || "—"}</Table.Td>
-                  <Table.Td className="mono" c="dimmed">{s.working_dir || s.image || "—"}</Table.Td>
-                  <Table.Td className="mono num" style={{ textAlign: "right" }}>{s.restarts || 0}</Table.Td>
-                </Table.Tr>
-              ))
+              services.map((s) => {
+                const dotCol =
+                  s.healthy && s.active
+                    ? "var(--vigil-ok)"
+                    : s.state === "restarting"
+                    ? "var(--vigil-warn)"
+                    : "var(--vigil-crit)";
+                return (
+                  <Table.Tr key={`${s.kind}-${s.name}`}>
+                    <Table.Td className="mono" fw={500}>{s.name}</Table.Td>
+                    <Table.Td className="mono" c="dimmed">{s.kind}</Table.Td>
+                    <Table.Td>
+                      <Group gap={6} wrap="nowrap">
+                        <span className="vigil-inline-dot" style={{ background: dotCol }} />
+                        <Text size="xs" c="dimmed">{s.state}</Text>
+                      </Group>
+                    </Table.Td>
+                    <Table.Td className="mono" c="dimmed">{s.user || "—"}</Table.Td>
+                    <Table.Td className="mono" c="dimmed">{s.working_dir || s.image || "—"}</Table.Td>
+                    <Table.Td className="mono num" style={{ textAlign: "right" }}>{s.restarts || 0}</Table.Td>
+                  </Table.Tr>
+                );
+              })
             )}
           </Table.Tbody>
         </Table>

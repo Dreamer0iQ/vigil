@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionIcon,
   Badge,
@@ -9,6 +9,7 @@ import {
   Modal,
   Paper,
   PasswordInput,
+  SegmentedControl,
   Stack,
   Tabs,
   Text,
@@ -18,17 +19,15 @@ import {
 } from "@mantine/core";
 import {
   Bug,
-  ClockCounterClockwise,
-  Cpu,
+  GearSix,
   Graph,
   HardDrives,
   Moon,
-  Pulse,
+  PlayCircle,
   ShieldWarning,
   SignOut,
   SquaresFour,
   StopCircle,
-  PlayCircle,
   Sun,
 } from "@phosphor-icons/react";
 import { api, ApiError, SSE_EVENTS } from "./api";
@@ -37,10 +36,15 @@ import { OverviewView } from "./views/OverviewView";
 import { GraphView } from "./views/GraphView";
 import { IncidentsView } from "./views/IncidentsView";
 import { TraceView } from "./views/TraceView";
-import { VulnsView } from "./views/VulnsView";
+import { isActionableVuln, VulnFinding, VulnsView } from "./views/VulnsView";
 import { NodesView } from "./views/NodesView";
 import { ProvidersView } from "./views/ProvidersView";
 import { AuditView } from "./views/AuditView";
+
+function formatTabCount(n: number): string {
+  if (n > 99) return "99+";
+  return String(n);
+}
 
 export function App() {
   const { colorScheme, toggleColorScheme } = useMantineColorScheme();
@@ -48,6 +52,7 @@ export function App() {
   const [loginToken, setLoginToken] = useState("");
   const [loginError, setLoginError] = useState("");
   const [tab, setTab] = useState("overview");
+  const [settingsTab, setSettingsTab] = useState<"providers" | "audit" | "trace">("providers");
   const [toastMsg, setToastMsg] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
 
   const [overview, setOverview] = useState<any>(null);
@@ -60,6 +65,7 @@ export function App() {
   const [graphDetail, setGraphDetail] = useState<any>(null);
 
   const [incidents, setIncidents] = useState<any[]>([]);
+  const [incidentsLoaded, setIncidentsLoaded] = useState(false);
   const [incidentFilter, setIncidentFilter] = useState("all");
   const [activeIncidentDetail, setActiveIncidentDetail] = useState<any>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -70,8 +76,8 @@ export function App() {
   tracePausedRef.current = tracePaused;
   const [sseState, setSseState] = useState<"connecting" | "live" | "down">("connecting");
 
-  const [vulns, setVulns] = useState<any[]>([]);
-  const [vulnStatus, setVulnStatus] = useState("");
+  const [vulns, setVulns] = useState<VulnFinding[]>([]);
+  const [vulnsLoaded, setVulnsLoaded] = useState(false);
   const [vulnScanning, setVulnScanning] = useState(false);
 
   const [nodes, setNodes] = useState<any[]>([]);
@@ -99,6 +105,8 @@ export function App() {
   const [confirmState, setConfirmState] = useState<{
     title: string;
     body: string;
+    confirmLabel?: string;
+    danger?: boolean;
     onConfirm: () => Promise<void>;
   } | null>(null);
 
@@ -106,6 +114,17 @@ export function App() {
     setToastMsg({ text, kind });
     setTimeout(() => setToastMsg((cur) => (cur?.text === text ? null : cur)), 3200);
   }, []);
+
+  const handleApiError = useCallback(
+    (err: any, fallback = "Request failed") => {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthed(false);
+        return;
+      }
+      toast(err?.message || fallback, "err");
+    },
+    [toast]
+  );
 
   const loadOverview = useCallback(async () => {
     try {
@@ -122,69 +141,121 @@ export function App() {
       setServices(Array.isArray(sv) ? sv : []);
       setAuthed(true);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) setAuthed(false);
-    }
-  }, []);
-
-  const loadGraph = useCallback(async (nodeId?: string | null) => {
-    try {
-      const ov = await api("/api/graph");
-      setGraphOverview(ov);
-      const target = nodeId !== undefined ? nodeId : selectedGraphNode;
-      if (target) {
-        const det = await api(`/api/graph/${encodeURIComponent(target)}`);
-        setGraphDetail(det);
-      } else {
-        setGraphDetail(null);
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthed(false);
+      } else if (authed) {
+        handleApiError(err, "Failed to load overview");
       }
-    } catch (err: any) {
-      toast(err.message || "Failed to load graph", "err");
     }
-  }, [selectedGraphNode, toast]);
+  }, [authed, handleApiError]);
 
-  const loadIncidents = useCallback(async (f?: string) => {
-    const useFilter = f ?? incidentFilter;
-    const qs = useFilter && useFilter !== "all" ? `?filter=${encodeURIComponent(useFilter)}` : "";
-    const list = await api(`/api/incidents${qs}`);
-    setIncidents(Array.isArray(list) ? list : []);
-  }, [incidentFilter]);
+  const loadGraph = useCallback(
+    async (nodeId?: string | null) => {
+      try {
+        const ov = await api("/api/graph");
+        setGraphOverview(ov);
+        const target = nodeId !== undefined ? nodeId : selectedGraphNode;
+        if (target) {
+          const det = await api(`/api/graph/${encodeURIComponent(target)}`);
+          setGraphDetail(det);
+        } else {
+          setGraphDetail(null);
+        }
+      } catch (err) {
+        handleApiError(err, "Failed to load graph");
+      }
+    },
+    [selectedGraphNode, handleApiError]
+  );
 
-  const loadVulns = useCallback(async (s?: string) => {
-    const useStatus = s ?? vulnStatus;
-    const qs = useStatus ? `?status=${encodeURIComponent(useStatus)}` : "";
-    const list = await api(`/api/vulns${qs}`);
-    setVulns(Array.isArray(list) ? list : []);
-  }, [vulnStatus]);
+  const loadIncidents = useCallback(
+    async (f?: string) => {
+      try {
+        const useFilter = f ?? incidentFilter;
+        const qs = useFilter && useFilter !== "all" ? `?filter=${encodeURIComponent(useFilter)}` : "";
+        const list = await api(`/api/incidents${qs}`);
+        setIncidents(Array.isArray(list) ? list : []);
+        setIncidentsLoaded(true);
+      } catch (err) {
+        handleApiError(err, "Failed to load incidents");
+      }
+    },
+    [incidentFilter, handleApiError]
+  );
+
+  const loadVulns = useCallback(async () => {
+    try {
+      const list = await api("/api/vulns");
+      setVulns(Array.isArray(list) ? list : []);
+      setVulnsLoaded(true);
+    } catch (err) {
+      handleApiError(err, "Failed to load vulnerabilities");
+    }
+  }, [handleApiError]);
 
   const loadNodesAndTrust = useCallback(async () => {
-    const [ns, ts] = await Promise.all([api("/api/nodes"), api("/api/trust")]);
-    setNodes(Array.isArray(ns) ? ns : []);
-    setTrustRules(Array.isArray(ts) ? ts : []);
-  }, []);
+    try {
+      const [ns, ts] = await Promise.all([api("/api/nodes"), api("/api/trust")]);
+      setNodes(Array.isArray(ns) ? ns : []);
+      setTrustRules(Array.isArray(ts) ? ts : []);
+    } catch (err) {
+      handleApiError(err, "Failed to load nodes and trust rules");
+    }
+  }, [handleApiError]);
 
   const loadProviders = useCallback(async () => {
-    setProvider(await api("/api/providers"));
-  }, []);
+    try {
+      setProvider(await api("/api/providers"));
+    } catch (err) {
+      handleApiError(err, "Failed to load provider settings");
+    }
+  }, [handleApiError]);
 
   const loadAudit = useCallback(async () => {
-    const list = await api("/api/audit?limit=100");
-    setAudit(Array.isArray(list) ? list : []);
-  }, []);
-
-  const openIncident = useCallback(async (id: string) => {
     try {
-      const det = await api(`/api/incidents/${encodeURIComponent(id)}`);
-      setActiveIncidentDetail(det);
-      setDrawerOpen(true);
-    } catch (err: any) {
-      toast(err.message, "err");
+      const list = await api("/api/audit?limit=100");
+      setAudit(Array.isArray(list) ? list : []);
+    } catch (err) {
+      handleApiError(err, "Failed to load audit log");
     }
-  }, [toast]);
+  }, [handleApiError]);
+
+  const openIncident = useCallback(
+    async (id: string) => {
+      try {
+        const det = await api(`/api/incidents/${encodeURIComponent(id)}`);
+        setActiveIncidentDetail(det);
+        setDrawerOpen(true);
+      } catch (err) {
+        handleApiError(err, "Failed to load incident");
+      }
+    },
+    [handleApiError]
+  );
+
+  // Refs for stable SSE subscription (never reconnect on tab switch / node click / filter change)
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const loadersRef = useRef({
+    loadGraph,
+    loadIncidents,
+    loadNodesAndTrust,
+    loadOverview,
+    loadVulns,
+  });
+  loadersRef.current = {
+    loadGraph,
+    loadIncidents,
+    loadNodesAndTrust,
+    loadOverview,
+    loadVulns,
+  };
 
   // Initial auth check + tab loading
   useEffect(() => {
     loadOverview();
-  }, [loadOverview]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!authed) return;
@@ -193,13 +264,27 @@ export function App() {
     if (tab === "incidents") loadIncidents();
     if (tab === "vulns") loadVulns();
     if (tab === "nodes") loadNodesAndTrust();
-    if (tab === "providers") loadProviders();
-    if (tab === "audit") loadAudit();
-  }, [authed, tab, loadOverview, loadGraph, loadIncidents, loadVulns, loadNodesAndTrust, loadProviders, loadAudit]);
+    if (tab === "settings") {
+      if (settingsTab === "providers") loadProviders();
+      if (settingsTab === "audit") loadAudit();
+    }
+  }, [
+    authed,
+    tab,
+    settingsTab,
+    loadOverview,
+    loadGraph,
+    loadIncidents,
+    loadVulns,
+    loadNodesAndTrust,
+    loadProviders,
+    loadAudit,
+  ]);
 
-  // Live SSE subscription
+  // Live SSE subscription — depends ONLY on [authed]
   useEffect(() => {
     if (!authed) return;
+    setSseState("connecting");
     const es = new EventSource("/api/stream", { withCredentials: true });
     es.onopen = () => setSseState("live");
     es.onerror = () => setSseState("down");
@@ -217,16 +302,52 @@ export function App() {
             : { type, payload: parsed, ts: new Date().toISOString() };
         setTrace((prev) => [entry, ...prev].slice(0, 250));
       }
-      if (type === "incident_created" || type === "incident_updated" || type === "node_online" || type === "node_offline") {
-        if (tab === "graph") loadGraph();
-        if (tab === "incidents") loadIncidents();
-        if (tab === "nodes") loadNodesAndTrust();
-        loadOverview();
+      const curTab = tabRef.current;
+      const loaders = loadersRef.current;
+      if (
+        type === "incident" ||
+        type === "incident_created" ||
+        type === "incident_updated" ||
+        type === "node_online" ||
+        type === "node_offline" ||
+        type === "node_repinned"
+      ) {
+        if (curTab === "graph") void loaders.loadGraph();
+        if (curTab === "incidents") void loaders.loadIncidents();
+        if (curTab === "nodes") void loaders.loadNodesAndTrust();
+        void loaders.loadOverview();
+      } else if (type === "vuln" || type === "vuln_scan") {
+        if (curTab === "vulns") void loaders.loadVulns();
+        void loaders.loadOverview();
       }
     };
     SSE_EVENTS.forEach((ev) => es.addEventListener(ev, onEv(ev)));
     return () => es.close();
-  }, [authed, tab, loadGraph, loadIncidents, loadNodesAndTrust, loadOverview]);
+  }, [authed]);
+
+  // Subtle deduplicated/actionable tab counters (never screaming 1258)
+  const incidentTabCount = useMemo(() => {
+    if (incidentsLoaded && incidentFilter === "all") {
+      const uniqueOpen = new Set<string>();
+      for (const inc of incidents) {
+        if (inc.status === "open" || inc.status === "resolving") {
+          uniqueOpen.add(`${inc.node_id || "local"}||${inc.title || ""}||${inc.status || ""}`);
+        }
+      }
+      return uniqueOpen.size;
+    }
+    return Number(overview?.active_incidents) || 0;
+  }, [incidents, incidentsLoaded, incidentFilter, overview]);
+
+  const actionableVulnCount = useMemo(() => {
+    if (vulnsLoaded) {
+      return vulns.reduce((acc, v) => acc + (isActionableVuln(v) ? 1 : 0), 0);
+    }
+    if (typeof overview?.actionable_vulns === "number") {
+      return overview.actionable_vulns;
+    }
+    return Number(overview?.kev_vulns) || 0;
+  }, [vulns, vulnsLoaded, overview]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,18 +371,19 @@ export function App() {
     try {
       const res = await api("/api/killswitch", { method: "POST", body: { action: paused ? "resume" : "stop" } });
       setPaused(Boolean(res.paused));
-      toast(res.paused ? "Kill switch engaged — agent paused" : "Agent resumed", res.paused ? "err" : "ok");
-    } catch (err: any) {
-      toast(err.message, "err");
+      toast(res.paused ? "Agent paused" : "Agent resumed", res.paused ? "err" : "ok");
+    } catch (err) {
+      handleApiError(err, "Kill switch failed");
     }
   };
 
   const handleIncidentAction = async (action: string, inc: any) => {
-    if (action === "cloud_lock" || action === "snap_off") {
+    if (action === "firewall_lock" || action === "snap_off") {
       const nodeId = inc.node_id || overview?.node_name || "local";
       setConfirmState({
         title: action === "snap_off" ? "Snapshot + Power Off" : "Cloud Firewall Lock",
         body: `Execute ${action} on node ${nodeId} via out-of-band cloud controller?`,
+        danger: true,
         onConfirm: async () => {
           await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
           toast(`${action} sent to ${nodeId}`, "ok");
@@ -271,7 +393,10 @@ export function App() {
     }
     try {
       if (action === "trust") {
-        await api(`/api/incidents/${encodeURIComponent(inc.id)}/trust`, { method: "POST", body: { days: 30, note: "trusted from UI" } });
+        await api(`/api/incidents/${encodeURIComponent(inc.id)}/trust`, {
+          method: "POST",
+          body: { ttl_days: 30, note: "trusted from UI" },
+        });
         toast("Added 30d trust rule", "ok");
       } else if (action === "mute") {
         await api(`/api/incidents/${encodeURIComponent(inc.id)}/mute`, { method: "POST", body: { hours: 24 } });
@@ -280,15 +405,17 @@ export function App() {
         await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, { method: "POST", body: { action } });
         toast(`Executed ${action}`, "ok");
       }
-      await Promise.all([loadIncidents(), loadOverview(), openIncident(inc.id)]);
+      await Promise.all([loadIncidents(), loadOverview()]);
+      if (drawerOpen) await openIncident(inc.id);
       if (tab === "graph") await loadGraph();
-    } catch (err: any) {
-      toast(err.message, "err");
+    } catch (err) {
+      handleApiError(err, `Action ${action} failed`);
     }
   };
 
   const handleSelectGraphNode = async (id: string | null) => {
     setSelectedGraphNode(id);
+    setGraphDetail(null);
     await loadGraph(id);
   };
 
@@ -311,7 +438,7 @@ export function App() {
                   <SentinelLogo size={26} />
                   <Text size="lg" fw={600} style={{ letterSpacing: "-0.02em" }}>vigil</Text>
                 </Group>
-                <ActionIcon variant="default" size="md" onClick={toggleColorScheme} title="Toggle theme">
+                <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme">
                   {colorScheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
                 </ActionIcon>
               </Group>
@@ -344,36 +471,36 @@ export function App() {
       <header className="vigil-topbar">
         <Container size="xl" py={10}>
           <Group justify="space-between" wrap="nowrap" gap="xs">
-            <Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
-              <SentinelLogo size={22} />
+            <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
+              <SentinelLogo size={20} />
               <Text fw={600} size="sm" style={{ letterSpacing: "-0.02em" }}>vigil</Text>
               <Text size="sm" c="dimmed">/</Text>
               <Text size="xs" className="mono" c="dimmed" truncate>{overview?.node_name || "local"}</Text>
-              <Badge variant="light" color="gray">{overview?.role || "solo"}</Badge>
+              <Text size="xs" c="dimmed" visibleFrom="xs">· {overview?.role || "solo"}</Text>
               {overview?.deploy_phase && overview.deploy_phase !== "normal" && (
                 <Badge variant="light" color="yellow">{overview.deploy_phase}</Badge>
               )}
             </Group>
 
             <Group gap="xs" wrap="nowrap">
-              <Group gap={6} visibleFrom="sm">
+              <Group gap={6} visibleFrom="sm" mr={4}>
                 <span className="vigil-status-dot" style={{ background: sseColor }} />
-                <Text size="xs" c="dimmed" className="mono">
+                <Text size="xs" c="dimmed">
                   {sseState === "live" ? "Live" : sseState === "down" ? "Offline" : "Connecting"}
                 </Text>
               </Group>
               <Button
-                variant={paused ? "filled" : "light"}
-                color="red"
+                variant={paused ? "filled" : "subtle"}
+                color={paused ? "red" : "gray"}
                 leftSection={paused ? <PlayCircle size={14} /> : <StopCircle size={14} />}
                 onClick={handleKillSwitch}
               >
-                {paused ? "RESUME" : "STOP"}
+                {paused ? "Resume" : "Pause"}
               </Button>
-              <ActionIcon variant="default" size="md" onClick={toggleColorScheme} title="Toggle theme">
+              <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme">
                 {colorScheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
               </ActionIcon>
-              <ActionIcon variant="default" size="md" onClick={handleLogout} title="Sign out">
+              <ActionIcon variant="subtle" color="gray" size="md" onClick={handleLogout} title="Sign out">
                 <SignOut size={15} />
               </ActionIcon>
             </Group>
@@ -381,44 +508,57 @@ export function App() {
         </Container>
       </header>
 
-      {/* Tabs */}
+      {/* 6 clean top-level tabs */}
       <Tabs value={tab} onChange={(v) => setTab(v || "overview")}>
         <div className="vigil-tabbar">
           <Container size="xl">
             <Tabs.List>
-              <Tabs.Tab value="overview" leftSection={<SquaresFour size={14} />}>Overview</Tabs.Tab>
-              <Tabs.Tab value="graph" leftSection={<Graph size={14} />}>Graph</Tabs.Tab>
+              <Tabs.Tab value="overview" leftSection={<SquaresFour size={14} />}>
+                Overview
+              </Tabs.Tab>
+              <Tabs.Tab value="graph" leftSection={<Graph size={14} />}>
+                Graph
+              </Tabs.Tab>
               <Tabs.Tab
                 value="incidents"
                 leftSection={<ShieldWarning size={14} />}
                 rightSection={
-                  (overview?.active_incidents || 0) > 0 ? (
-                    <Badge size="xs" variant="light" color="red">{overview.active_incidents}</Badge>
+                  incidentTabCount > 0 ? (
+                    <span
+                      className="vigil-tab-count"
+                      data-tone={(overview?.critical_incidents || 0) > 0 ? "crit" : undefined}
+                    >
+                      {formatTabCount(incidentTabCount)}
+                    </span>
                   ) : null
                 }
               >
                 Incidents
               </Tabs.Tab>
-              <Tabs.Tab value="trace" leftSection={<Pulse size={14} />}>Live Trace</Tabs.Tab>
               <Tabs.Tab
                 value="vulns"
                 leftSection={<Bug size={14} />}
                 rightSection={
-                  (overview?.open_vulns || 0) > 0 ? (
-                    <Badge size="xs" variant="light" color="yellow">{overview.open_vulns}</Badge>
+                  actionableVulnCount > 0 ? (
+                    <span className="vigil-tab-count" data-tone="warn">
+                      {formatTabCount(actionableVulnCount)}
+                    </span>
                   ) : null
                 }
               >
                 Vulnerabilities
               </Tabs.Tab>
-              <Tabs.Tab value="nodes" leftSection={<HardDrives size={14} />}>Nodes &amp; Security</Tabs.Tab>
-              <Tabs.Tab value="providers" leftSection={<Cpu size={14} />}>Providers &amp; Budget</Tabs.Tab>
-              <Tabs.Tab value="audit" leftSection={<ClockCounterClockwise size={14} />}>Audit</Tabs.Tab>
+              <Tabs.Tab value="nodes" leftSection={<HardDrives size={14} />}>
+                Nodes
+              </Tabs.Tab>
+              <Tabs.Tab value="settings" leftSection={<GearSix size={14} />}>
+                Settings
+              </Tabs.Tab>
             </Tabs.List>
           </Container>
         </div>
 
-        <Container size="xl" py="md">
+        <Container size="xl" py="lg">
           <Tabs.Panel value="overview">
             <OverviewView
               overview={overview}
@@ -426,26 +566,39 @@ export function App() {
               ports={ports}
               services={services}
               onScan={async () => {
-                await api("/api/scan", { method: "POST" });
-                toast("Scan triggered", "ok");
-                loadOverview();
+                try {
+                  await api("/api/scan", { method: "POST" });
+                  toast("Scan triggered", "ok");
+                  await loadOverview();
+                } catch (err) {
+                  handleApiError(err, "Scan failed");
+                }
               }}
               onHunt={async () => {
-                await api("/api/hunt", { method: "POST", body: {} });
-                toast("Threat hunt finished", "ok");
-                loadOverview();
-                loadIncidents();
+                try {
+                  await api("/api/hunt", { method: "POST", body: {} });
+                  toast("Threat hunt finished", "ok");
+                  await Promise.all([loadOverview(), loadIncidents()]);
+                } catch (err) {
+                  handleApiError(err, "Threat hunt failed");
+                }
               }}
               onWork={async () => {
-                await api("/api/work", { method: "POST", body: { minutes: 30 } });
-                toast("Work quiet window enabled (30m)", "ok");
-                loadOverview();
+                try {
+                  await api("/api/work", { method: "POST", body: { minutes: 30 } });
+                  toast("Quiet window enabled (30m)", "ok");
+                  await loadOverview();
+                } catch (err) {
+                  handleApiError(err, "Failed to enable quiet window");
+                }
               }}
               onAsk={() => {
                 setAskAnswer("");
                 setAskOpen(true);
               }}
               onOpenGraph={() => setTab("graph")}
+              onOpenIncidents={() => setTab("incidents")}
+              onOpenVulns={() => setTab("vulns")}
             />
           </Tabs.Panel>
 
@@ -465,8 +618,8 @@ export function App() {
                   await api(`/api/audit/${encodeURIComponent(id)}/undo`, { method: "POST" });
                   toast("Action reverted", "ok");
                   await loadGraph();
-                } catch (err: any) {
-                  toast(err.message, "err");
+                } catch (err) {
+                  handleApiError(err, "Failed to revert action");
                 }
               }}
             />
@@ -489,23 +642,9 @@ export function App() {
             />
           </Tabs.Panel>
 
-          <Tabs.Panel value="trace">
-            <TraceView
-              events={trace}
-              paused={tracePaused}
-              onTogglePause={() => setTracePaused((p) => !p)}
-              onClear={() => setTrace([])}
-            />
-          </Tabs.Panel>
-
           <Tabs.Panel value="vulns">
             <VulnsView
               vulns={vulns}
-              statusFilter={vulnStatus}
-              onStatusFilterChange={(s) => {
-                setVulnStatus(s);
-                loadVulns(s);
-              }}
               scanning={vulnScanning}
               onScan={async () => {
                 setVulnScanning(true);
@@ -513,8 +652,8 @@ export function App() {
                   const res = await api("/api/vulns/scan", { method: "POST" });
                   toast(`Scan complete (${res.count || 0} findings)`, "ok");
                   await Promise.all([loadVulns(), loadOverview()]);
-                } catch (err: any) {
-                  toast(err.message, "err");
+                } catch (err) {
+                  handleApiError(err, "Vulnerability scan failed");
                 } finally {
                   setVulnScanning(false);
                 }
@@ -522,10 +661,35 @@ export function App() {
               onAction={async (id, act) => {
                 try {
                   await api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" });
-                  toast(`Vulnerability ${act}d`, "ok");
+                  const past =
+                    act === "accept"
+                      ? "Vulnerability accepted"
+                      : act === "quarantine"
+                      ? "Vulnerability quarantined"
+                      : "Vulnerability restored";
+                  toast(past, "ok");
                   await Promise.all([loadVulns(), loadOverview()]);
-                } catch (err: any) {
-                  toast(err.message, "err");
+                } catch (err) {
+                  handleApiError(err, "Vulnerability update failed");
+                }
+              }}
+              onBulkAction={async (ids, act) => {
+                let completed = 0;
+                try {
+                  for (let i = 0; i < ids.length; i += 6) {
+                    const chunk = ids.slice(i, i + 6);
+                    await Promise.all(
+                      chunk.map((id) =>
+                        api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" })
+                      )
+                    );
+                    completed += chunk.length;
+                  }
+                  toast(`Updated ${completed} ${completed === 1 ? "finding" : "findings"}`, "ok");
+                } catch (err) {
+                  handleApiError(err, "Bulk vulnerability update failed");
+                } finally {
+                  await Promise.all([loadVulns(), loadOverview()]);
                 }
               }}
             />
@@ -540,10 +704,24 @@ export function App() {
                 setNewNodeCmd("");
                 setAddNodeOpen(true);
               }}
+              onRepinNode={(nodeId) => {
+                setConfirmState({
+                  title: "Re-pin Node Binary",
+                  body: `Accept the next binary hash for node ${nodeId} and clear tamper alerts? Use this only after a planned upgrade.`,
+                  confirmLabel: "Re-pin",
+                  danger: false,
+                  onConfirm: async () => {
+                    await api(`/api/nodes/${encodeURIComponent(nodeId)}/repin`, { method: "POST", body: {} });
+                    toast(`Re-pinned ${nodeId}`, "ok");
+                    await Promise.all([loadNodesAndTrust(), loadOverview()]);
+                  },
+                });
+              }}
               onCloudAction={(nodeId, action) => {
                 setConfirmState({
                   title: action === "snap_off" ? "Snapshot + Power Off" : "Cloud Firewall Lock",
                   body: `Execute ${action} on node ${nodeId} via out-of-band cloud API?`,
+                  danger: true,
                   onConfirm: async () => {
                     await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
                     toast(`${action} dispatched to ${nodeId}`, "ok");
@@ -560,50 +738,94 @@ export function App() {
                 setAddTrustOpen(true);
               }}
               onDeleteTrust={async (id) => {
-                await api(`/api/trust/${encodeURIComponent(id)}`, { method: "DELETE" });
-                toast("Trust rule removed", "ok");
-                loadNodesAndTrust();
-              }}
-            />
-          </Tabs.Panel>
-
-          <Tabs.Panel value="providers">
-            <ProvidersView
-              provider={provider}
-              testing={testingLLM}
-              onSave={async (payload) => {
-                const res = await api("/api/providers", { method: "PUT", body: payload });
-                setProvider(res);
-                toast("Provider settings saved", "ok");
-              }}
-              onTest={async () => {
-                setTestingLLM(true);
                 try {
-                  const res = await api("/api/providers/test", { method: "POST" });
-                  toast(res.message || (res.ok ? "Connection OK" : "Test failed"), res.ok ? "ok" : "err");
-                } catch (err: any) {
-                  toast(err.message, "err");
-                } finally {
-                  setTestingLLM(false);
+                  await api(`/api/trust/${encodeURIComponent(id)}`, { method: "DELETE" });
+                  toast("Trust rule removed", "ok");
+                  await loadNodesAndTrust();
+                } catch (err) {
+                  handleApiError(err, "Failed to delete trust rule");
                 }
               }}
             />
           </Tabs.Panel>
 
-          <Tabs.Panel value="audit">
-            <AuditView
-              actions={audit}
-              onConfirm={async (id) => {
-                await api(`/api/audit/${encodeURIComponent(id)}/confirm`, { method: "POST" });
-                toast("Change confirmed", "ok");
-                loadAudit();
-              }}
-              onUndo={async (id) => {
-                await api(`/api/audit/${encodeURIComponent(id)}/undo`, { method: "POST" });
-                toast("Action reverted", "ok");
-                loadAudit();
-              }}
-            />
+          <Tabs.Panel value="settings">
+            <Stack gap="md">
+              <Group justify="space-between" wrap="wrap" gap="sm">
+                <SegmentedControl
+                  value={settingsTab}
+                  onChange={(v) => setSettingsTab((v as "providers" | "audit" | "trace") || "providers")}
+                  data={[
+                    { label: "Providers & Budget", value: "providers" },
+                    { label: "Audit", value: "audit" },
+                    { label: "Live Trace", value: "trace" },
+                  ]}
+                />
+              </Group>
+
+              {settingsTab === "providers" && (
+                <ProvidersView
+                  provider={provider}
+                  testing={testingLLM}
+                  onSave={async (payload) => {
+                    try {
+                      const res = await api("/api/providers", { method: "PUT", body: payload });
+                      setProvider(res);
+                      toast("Provider settings saved", "ok");
+                    } catch (err) {
+                      handleApiError(err, "Failed to save provider settings");
+                    }
+                  }}
+                  onTest={async () => {
+                    setTestingLLM(true);
+                    try {
+                      const res = await api("/api/providers/test", { method: "POST" });
+                      toast(
+                        res.message || res.error || (res.ok ? "Connection OK" : "Test failed"),
+                        res.ok ? "ok" : "err"
+                      );
+                    } catch (err) {
+                      handleApiError(err, "Connection test failed");
+                    } finally {
+                      setTestingLLM(false);
+                    }
+                  }}
+                />
+              )}
+
+              {settingsTab === "audit" && (
+                <AuditView
+                  actions={audit}
+                  onConfirm={async (id) => {
+                    try {
+                      await api(`/api/audit/${encodeURIComponent(id)}/confirm`, { method: "POST" });
+                      toast("Change confirmed", "ok");
+                      await loadAudit();
+                    } catch (err) {
+                      handleApiError(err, "Failed to confirm change");
+                    }
+                  }}
+                  onUndo={async (id) => {
+                    try {
+                      await api(`/api/audit/${encodeURIComponent(id)}/undo`, { method: "POST" });
+                      toast("Action reverted", "ok");
+                      await loadAudit();
+                    } catch (err) {
+                      handleApiError(err, "Failed to revert action");
+                    }
+                  }}
+                />
+              )}
+
+              {settingsTab === "trace" && (
+                <TraceView
+                  events={trace}
+                  paused={tracePaused}
+                  onTogglePause={() => setTracePaused((p) => !p)}
+                  onClear={() => setTrace([])}
+                />
+              )}
+            </Stack>
           </Tabs.Panel>
         </Container>
       </Tabs>
@@ -630,8 +852,8 @@ export function App() {
                 try {
                   const res = await api("/api/ask", { method: "POST", body: { prompt: askPrompt.trim() } });
                   setAskAnswer(res.answer || "(empty response)");
-                } catch (err: any) {
-                  toast(err.message, "err");
+                } catch (err) {
+                  handleApiError(err, "Ask failed");
                 } finally {
                   setAskLoading(false);
                 }
@@ -669,8 +891,8 @@ export function App() {
                 try {
                   const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });
                   setNewNodeCmd(res.command || "");
-                } catch (err: any) {
-                  toast(err.message, "err");
+                } catch (err) {
+                  handleApiError(err, "Failed to generate join token");
                 }
               }}
             >
@@ -693,10 +915,17 @@ export function App() {
               c="dark.9"
               onClick={async () => {
                 if (!trustMatch.trim()) return;
-                await api("/api/trust", { method: "POST", body: { scope: trustScope, match_expr: trustMatch.trim(), note: trustNote.trim(), days: 30 } });
-                setAddTrustOpen(false);
-                toast("Trust rule saved", "ok");
-                loadNodesAndTrust();
+                try {
+                  await api("/api/trust", {
+                    method: "POST",
+                    body: { scope: trustScope, match_expr: trustMatch.trim(), note: trustNote.trim(), ttl_days: 30 },
+                  });
+                  setAddTrustOpen(false);
+                  toast("Trust rule saved", "ok");
+                  await loadNodesAndTrust();
+                } catch (err) {
+                  handleApiError(err, "Failed to save trust rule");
+                }
               }}
             >
               Save Rule
@@ -713,16 +942,17 @@ export function App() {
             <Button variant="default" onClick={() => setConfirmState(null)}>Cancel</Button>
             <Button
               variant="filled"
-              color="red"
+              color={confirmState?.danger === false ? "gray.0" : "red"}
+              c={confirmState?.danger === false ? "dark.9" : undefined}
               onClick={async () => {
                 const fn = confirmState?.onConfirm;
                 setConfirmState(null);
                 if (fn) {
-                  try { await fn(); } catch (err: any) { toast(err.message, "err"); }
+                  try { await fn(); } catch (err) { handleApiError(err, "Action failed"); }
                 }
               }}
             >
-              Execute
+              {confirmState?.confirmLabel || "Execute"}
             </Button>
           </Group>
         </Stack>

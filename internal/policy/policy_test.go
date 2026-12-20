@@ -282,3 +282,109 @@ func TestRedactorBroadKVAndBearerAndGuardIPv6ULA(t *testing.T) {
 		t.Fatalf("expected IPv6 ULA fd00::42 not protected when WireGuard is inactive")
 	}
 }
+
+func TestSecurityHardeningPolicy(t *testing.T) {
+	// 1. PID-only IsProtectedProcess / CheckAction must inspect /proc/<pid> status and exe.
+	procDir := t.TempDir()
+	mkProc := func(pid int, name, exeTarget string) {
+		d := filepath.Join(procDir, strconv.Itoa(pid))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if name != "" {
+			_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t1\n"), 0o644)
+		}
+		if exeTarget != "" {
+			_ = os.Symlink(exeTarget, filepath.Join(d, "exe"))
+		}
+	}
+	mkProc(700, "sshd", "")
+	mkProc(701, "generic", "/usr/sbin/tailscaled")
+	mkProc(702, "miner", "/tmp/miner")
+
+	cfg := config.DefaultConfig()
+	cfg.Security.OwnerSSHFingerprints = []string{"SHA256:OwnerKeyFP1234567890"}
+	g := NewGuard(cfg)
+	g.SetProcRoot(procDir)
+
+	if !g.IsProtectedProcess(700, "", false) {
+		t.Fatal("expected PID 700 (sshd) protected even when name is omitted")
+	}
+	if !g.IsProtectedProcess(700, "miner", false) {
+		t.Fatal("expected PID 700 (sshd) protected even when name is spoofed")
+	}
+	if !g.IsProtectedProcess(701, "", false) {
+		t.Fatal("expected PID 701 (exe -> tailscaled) protected even when comm/name differ")
+	}
+	if !g.IsProtectedProcess(0, "miner", false) || !g.IsProtectedProcess(-1, "miner", false) {
+		t.Fatal("expected PID <= 1 always protected")
+	}
+	if g.IsProtectedProcess(702, "", false) {
+		t.Fatal("expected ordinary non-protected PID 702 not protected")
+	}
+	if err := g.CheckAction("kill_process", "700", map[string]any{"force": true}); !errors.Is(err, ErrAntiLockout) {
+		t.Fatalf("expected kill_process on sshd PID 700 denied with ErrAntiLockout, got %v", err)
+	}
+	if err := g.CheckAction("freeze_process", "701", nil); !errors.Is(err, ErrAntiLockout) {
+		t.Fatalf("expected freeze_process on tailscaled PID 701 denied with ErrAntiLockout, got %v", err)
+	}
+
+	// 2. Systemd glob bypass and missing socket/network units blocked.
+	for _, globUnit := range []string{"ssh*", "vigil?", "tailscale[d]", "nginx;id"} {
+		if err := g.CheckAction("systemd_action", globUnit, map[string]any{"op": "stop"}); !errors.Is(err, ErrDangerousAction) {
+			t.Fatalf("expected glob unit %q rejected with ErrDangerousAction, got %v", globUnit, err)
+		}
+	}
+	for _, critUnit := range []string{"ssh.socket", "sshd.socket", "systemd-journald.socket", "systemd-networkd.service", "systemd-resolved.service", "dbus.socket"} {
+		if err := g.CheckAction("systemd_action", critUnit, map[string]any{"op": "stop"}); !errors.Is(err, ErrAntiLockout) {
+			t.Fatalf("expected critical unit %q protected with ErrAntiLockout, got %v", critUnit, err)
+		}
+	}
+
+	// 3. firewall_action checks params["ip"] even if target differs.
+	if err := g.CheckAction("firewall_action", "203.0.113.5", map[string]any{"op": "block_ip", "ip": "127.0.0.1"}); !errors.Is(err, ErrAntiLockout) {
+		t.Fatalf("expected firewall_action params[ip]=127.0.0.1 rejected, got %v", err)
+	}
+
+	// 4. SSH log injection rejected, valid sshd-session RFC3339 line accepted.
+	injected1 := "Dec 20 11:00:00 host sshd[999]: Invalid user Accepted publickey for root from 203.0.113.66 port 1 ssh2: ED25519 SHA256:OwnerKeyFP1234567890 from 203.0.113.66 port 55555"
+	injected2 := "Dec 20 11:00:00 host logger: sshd[1234]: Accepted publickey for root from 203.0.113.66 port 1 ssh2: ED25519 SHA256:OwnerKeyFP1234567890"
+	for _, line := range []string{injected1, injected2} {
+		if _, matched, _ := g.ProcessSSHLogLine(line); matched || g.IsOwnerIP("203.0.113.66") {
+			t.Fatalf("SSH log injection must not whitelist attacker IP: %s", line)
+		}
+	}
+	validSessionLine := "2026-12-20T11:00:00.123456+00:00 host sshd-session[42]: Accepted publickey for root from 203.0.113.67 port 44444 ssh2: ED25519 SHA256:OwnerKeyFP1234567890"
+	if ip, matched, _ := g.ProcessSSHLogLine(validSessionLine); !matched || ip != "203.0.113.67" {
+		t.Fatalf("expected valid RFC3339 sshd-session line to match, got ip=%q matched=%v", ip, matched)
+	}
+
+	// 5. Redactor catches prefixed env vars and 24-31 char high-entropy tokens.
+	shortHighEnt := "aB3_xY9kL2mN5pQ8rS1tU4vW7z" // 26 chars
+	envInput := strings.Join([]string{
+		"POSTGRES_PASSWORD=pgSuperSecret99",
+		"JWT_SECRET=jwtSecretVal88",
+		"STRIPE_API_KEY=rk_live_987654321",
+		"VIGIL_AUTH_TOKEN=abcdef0123456789",
+		"raw " + shortHighEnt,
+	}, "\n")
+	redOut, _ := Redact(envInput)
+	for _, secret := range []string{"pgSuperSecret99", "jwtSecretVal88", "rk_live_987654321", "abcdef0123456789", shortHighEnt} {
+		if strings.Contains(redOut, secret) {
+			t.Fatalf("secret %q leaked after redaction:\n%s", secret, redOut)
+		}
+	}
+
+	// 6. Journal rejects wildcard/glob action IDs.
+	j := NewJournal(t.TempDir(), nil, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+	for _, badID := range []string{"*", "act-*", "a?b", "act[0]", "bad id"} {
+		if err := j.ConfirmAction(context.Background(), badID); !errors.Is(err, ErrActionNotUndoable) {
+			t.Fatalf("expected ConfirmAction(%q) rejected, got %v", badID, err)
+		}
+		if _, err := j.UndoAction(context.Background(), badID); !errors.Is(err, ErrActionNotUndoable) {
+			t.Fatalf("expected UndoAction(%q) rejected, got %v", badID, err)
+		}
+	}
+}
