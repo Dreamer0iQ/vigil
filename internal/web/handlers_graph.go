@@ -242,6 +242,7 @@ func (s *Server) buildNodeSummary(
 	vulns []core.VulnFinding,
 	localServices []core.ServiceStatus,
 	localPorts []core.PortExposure,
+	remoteSnap *core.NodeSnapshot,
 ) graphNodeSummary {
 	isLocal := n.ID == localName || n.Name == localName
 	sum := graphNodeSummary{
@@ -278,17 +279,15 @@ func (s *Server) buildNodeSummary(
 			m := s.deps.SurvivalFn(ctx)
 			sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, m.Timestamp)
 		}
-	} else if s.deps.Store != nil {
-		if snap, err := s.deps.Store.GetNodeSnapshot(ctx, n.ID); err == nil && snap != nil {
-			sum.ServicesCount = len(snap.Services)
-			sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, snap.CollectedAt)
-			for _, sv := range snap.Services {
-				sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, sv.UpdatedAt)
-			}
-			for _, p := range snap.Ports {
-				if p.Public {
-					sum.ExposedPortsCount++
-				}
+	} else if remoteSnap != nil {
+		sum.ServicesCount = len(remoteSnap.Services)
+		sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, remoteSnap.CollectedAt)
+		for _, sv := range remoteSnap.Services {
+			sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, sv.UpdatedAt)
+		}
+		for _, p := range remoteSnap.Ports {
+			if p.Public {
+				sum.ExposedPortsCount++
 			}
 		}
 	}
@@ -386,8 +385,11 @@ func (s *Server) loadGraphBackingData(ctx context.Context) ([]core.Incident, []c
 		if list, err := s.deps.Store.ListActions(ctx, "", "", 200); err == nil {
 			actions = list
 		}
-		if list, err := s.deps.Store.ListVulns(ctx, "", ""); err == nil {
-			vulns = list
+		if list, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
+			vulns = append(vulns, list...)
+		}
+		if list, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusQuarantined); err == nil {
+			vulns = append(vulns, list...)
 		}
 	}
 	if s.deps.ServicesFn != nil {
@@ -404,11 +406,23 @@ func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 	localName, known := s.collectKnownNodes(ctx)
 	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx)
 
+	var snapshots map[string]core.NodeSnapshot
+	if s.deps.Store != nil {
+		if snaps, err := s.deps.Store.ListLatestNodeSnapshots(ctx); err == nil {
+			snapshots = snaps
+		}
+	}
+
 	nodes := make([]graphNodeSummary, 0, len(known))
 	var totals graphTotals
 	var hubLastMon time.Time
 	for _, n := range known {
-		ns := s.buildNodeSummary(ctx, n, localName, incidents, actions, vulns, localServices, localPorts)
+		var snapPtr *core.NodeSnapshot
+		if snap, ok := snapshots[n.ID]; ok {
+			snapCopy := snap
+			snapPtr = &snapCopy
+		}
+		ns := s.buildNodeSummary(ctx, n, localName, incidents, actions, vulns, localServices, localPorts, snapPtr)
 		nodes = append(nodes, ns)
 		totals.NodesTotal++
 		if ns.Status == core.NodeStatusOnline {
@@ -479,7 +493,14 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx)
-	summary := s.buildNodeSummary(ctx, nodeInfo, localName, incidents, actions, vulns, localServices, localPorts)
+	isLocalNode := nodeInfo.ID == localName || nodeInfo.Name == localName
+	var remoteSnap *core.NodeSnapshot
+	if !isLocalNode && s.deps.Store != nil {
+		if snap, err := s.deps.Store.GetNodeSnapshot(ctx, id); err == nil && snap != nil {
+			remoteSnap = snap
+		}
+	}
+	summary := s.buildNodeSummary(ctx, nodeInfo, localName, incidents, actions, vulns, localServices, localPorts, remoteSnap)
 	isLocal := summary.IsLocal
 
 	// Build service list with explicit last_monitored_at timestamps.
@@ -517,11 +538,9 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 	if isLocal {
 		nodeServices = localServices
 		nodePorts = localPorts
-	} else if s.deps.Store != nil {
-		if snap, err := s.deps.Store.GetNodeSnapshot(ctx, id); err == nil && snap != nil {
-			nodeServices = snap.Services
-			nodePorts = snap.Ports
-		}
+	} else if remoteSnap != nil {
+		nodeServices = remoteSnap.Services
+		nodePorts = remoteSnap.Ports
 	}
 
 	for _, sv := range nodeServices {

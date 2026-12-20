@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -443,12 +445,14 @@ func TestWebhookHMACSignature(t *testing.T) {
 	const secret = "webhook-hmac-top-secret"
 	var mu sync.Mutex
 	var gotSig string
+	var gotTS string
 	var gotBody []byte
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		gotSig = r.Header.Get("X-Vigil-Signature-256")
+		gotTS = r.Header.Get("X-Vigil-Timestamp")
 		gotBody = b
 		mu.Unlock()
 		if r.URL.Path == "/err" {
@@ -471,16 +475,34 @@ func TestWebhookHMACSignature(t *testing.T) {
 	}
 
 	mu.Lock()
+	tsSec, tsErr := strconv.ParseInt(gotTS, 10, 64)
+	if tsErr != nil || tsSec <= 0 {
+		mu.Unlock()
+		t.Fatalf("X-Vigil-Timestamp = %q, want valid Unix seconds (err=%v)", gotTS, tsErr)
+	}
+	if diff := time.Since(time.Unix(tsSec, 0)); diff < -10*time.Second || diff > 10*time.Second {
+		mu.Unlock()
+		t.Fatalf("X-Vigil-Timestamp %d too far from now (diff=%v)", tsSec, diff)
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(gotTS))
+	_, _ = mac.Write([]byte("."))
 	_, _ = mac.Write(gotBody)
 	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if gotSig != wantSig {
 		mu.Unlock()
 		t.Fatalf("X-Vigil-Signature-256 = %q, want %q", gotSig, wantSig)
 	}
+	// Ensure legacy body-only HMAC does not match timestamp-bound signature.
+	legacyMac := hmac.New(sha256.New, []byte(secret))
+	_, _ = legacyMac.Write(gotBody)
+	if gotSig == "sha256="+hex.EncodeToString(legacyMac.Sum(nil)) {
+		mu.Unlock()
+		t.Fatal("X-Vigil-Signature-256 must bind X-Vigil-Timestamp, not sign body alone")
+	}
 	mu.Unlock()
 
-	// Without WebhookSecret, signature header must be absent.
+	// Without WebhookSecret, signature header must be absent while X-Vigil-Timestamp is still sent.
 	ctrlUnsigned := New(config.CloudConfig{
 		Provider:   "webhook",
 		WebhookURL: srv.URL + "/hook",
@@ -492,6 +514,10 @@ func TestWebhookHMACSignature(t *testing.T) {
 	if gotSig != "" {
 		mu.Unlock()
 		t.Fatalf("expected empty X-Vigil-Signature-256 when WebhookSecret is empty, got %q", gotSig)
+	}
+	if gotTS == "" {
+		mu.Unlock()
+		t.Fatal("expected non-empty X-Vigil-Timestamp even when WebhookSecret is empty")
 	}
 	mu.Unlock()
 

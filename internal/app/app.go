@@ -328,6 +328,7 @@ type App struct {
 	cfgUpdateMu sync.Mutex
 
 	sub          *Subsystems
+	intrusion    *collector.IntrusionCollector
 	router       *llm.Router
 	engine       *agent.Engine
 	routedEngine *hubRoutingEngine
@@ -358,6 +359,40 @@ type App struct {
 	vulnAssessMu   sync.Mutex
 	vulnAssessSeen map[string]string
 	vulnAssessWG   sync.WaitGroup
+}
+
+func (a *App) intrusionCollector() *collector.IntrusionCollector {
+	if a == nil {
+		return nil
+	}
+	if a.intrusion != nil {
+		return a.intrusion
+	}
+	if a.sub != nil {
+		return a.sub.Intrusion
+	}
+	return nil
+}
+
+func (a *App) suppressSelfWrite(path string, window time.Duration) {
+	if intr := a.intrusionCollector(); intr != nil {
+		intr.SuppressSelfWrite(path, window)
+	}
+}
+
+func (a *App) suppressAutoTLSWrites(tlsDir string, window time.Duration) {
+	intr := a.intrusionCollector()
+	if intr == nil {
+		return
+	}
+	dir := strings.TrimSpace(tlsDir)
+	if dir == "" {
+		return
+	}
+	intr.SuppressSelfWrite(dir, window)
+	for _, name := range []string{"ca.key", "ca.crt", "tls.key", "tls.crt"} {
+		intr.SuppressSelfWrite(filepath.Join(dir, name), window)
+	}
 }
 
 func (a *App) localNodeName() string {
@@ -458,6 +493,9 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				return
 			}
 			cfg.Hub.PinnedHubFP = fp
+			if sub.Intrusion != nil {
+				sub.Intrusion.SuppressSelfWrite(cfgPath, 3*time.Second)
+			}
 			if err := cfg.Save(cfgPath); err != nil {
 				slog.Warn("failed to persist pinned hub fingerprint", "path", cfgPath, "err", err)
 			} else {
@@ -475,6 +513,9 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				return
 			}
 			cfg.Hub.HubTLSCertFP = fp
+			if sub.Intrusion != nil {
+				sub.Intrusion.SuppressSelfWrite(cfgPath, 3*time.Second)
+			}
 			if err := cfg.Save(cfgPath); err != nil {
 				slog.Warn("failed to persist pinned hub TLS cert fingerprint", "path", cfgPath, "err", err)
 			} else {
@@ -565,13 +606,11 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}()
 
-	if sender, ok := any(client).(telemetrySender); ok {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			telemetrySyncLoop(ctx, cfg.NodeName, sender, sub, 5*time.Second, 60*time.Second)
-		}()
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		telemetrySyncLoop(ctx, cfg.NodeName, client, sub, 5*time.Second, 60*time.Second)
+	}()
 
 	<-ctx.Done()
 	slog.Info("shutting down node...")
@@ -641,6 +680,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		cfg:          cfg,
 		cfgPath:      cfgPath,
 		sub:          sub,
+		intrusion:    sub.Intrusion,
 		router:       router,
 		engine:       agent.New(router, sub.Registry, sub.Store, sub.Bus),
 		cloudCtrl:    cloud.New(cfg.Cloud),

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -125,7 +127,38 @@ func isOpenAIOSeries(lowerModel string) bool {
 		base == "o3" || strings.HasPrefix(base, "o3-")
 }
 
-func tier2PricingFor(cfg config.ProviderConfig, t2Model string, override *Pricing) Pricing {
+func isLocalKeylessProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "ollama", "vllm", "lmstudio", "local":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(strings.Trim(strings.ToLower(u.Hostname()), "[]")), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func tier2PricingFor(cfg config.ProviderConfig, t2Provider, t2Base, t2Model string, override *Pricing) Pricing {
 	if override != nil {
 		return *override
 	}
@@ -136,12 +169,27 @@ func tier2PricingFor(cfg config.ProviderConfig, t2Model string, override *Pricin
 			CachedInputCostPerM: cfg.Tier2CachedInputCostPerM,
 		}
 	}
+	if isLocalKeylessProvider(t2Provider) || isLoopbackBaseURL(t2Base) {
+		return Pricing{}
+	}
 	return defaultPricingForModel(t2Model)
 }
 
-func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbModel string) Pricing {
-	switch fbProvider {
-	case "ollama", "vllm", "lmstudio", "local":
+func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbBase, fbModel string) Pricing {
+	if isLocalKeylessProvider(fbProvider) {
+		return Pricing{}
+	}
+	fbPreset := strings.ToLower(strings.TrimSpace(cfg.FallbackPreset))
+	if (fbPreset == "custom" || strings.EqualFold(strings.TrimSpace(fbProvider), "custom")) && isLoopbackBaseURL(fbBase) {
+		if strings.EqualFold(strings.TrimSpace(fbBase), strings.TrimSpace(cfg.BaseURL)) &&
+			strings.EqualFold(strings.TrimSpace(fbModel), strings.TrimSpace(cfg.Model)) &&
+			(cfg.InputCostPerM > 0 || cfg.OutputCostPerM > 0 || cfg.CachedInputCostPerM > 0) {
+			return Pricing{
+				InputCostPerM:       cfg.InputCostPerM,
+				OutputCostPerM:      cfg.OutputCostPerM,
+				CachedInputCostPerM: cfg.CachedInputCostPerM,
+			}
+		}
 		return Pricing{}
 	}
 	if def, ok := config.Presets[fbProvider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
@@ -197,7 +245,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			BaseURL:    fbBase,
 			APIKey:     fbKey,
 			Model:      fbModel,
-			Pricing:    fallbackPricingFor(cfg, fbProvider, fbModel),
+			Pricing:    fallbackPricingFor(cfg, fbProvider, fbBase, fbModel),
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
 	}
@@ -256,7 +304,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			BaseURL:    t2Base,
 			APIKey:     t2Key,
 			Model:      cfg.Tier2Model,
-			Pricing:    tier2PricingFor(cfg, cfg.Tier2Model, t2Override),
+			Pricing:    tier2PricingFor(cfg, t2Provider, t2Base, cfg.Tier2Model, t2Override),
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
 	}

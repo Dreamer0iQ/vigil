@@ -363,7 +363,17 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 		t.Fatalf("after hot-reload Complete: %v", err)
 	}
 
-	// Verify Tier-2 client uses conservative default pricing ($3/$15) for unknown models rather than Tier-1 rates.
+	// Loopback Tier-2 base URL (t2Srv.URL) defaults to $0 unless explicit Tier-2 costs are set.
+	router.mu.RLock()
+	t2LoopbackPricing := router.tier2.Pricing()
+	router.mu.RUnlock()
+	if t2LoopbackPricing.InputCostPerM != 0 || t2LoopbackPricing.OutputCostPerM != 0 {
+		t.Errorf("expected $0 pricing for loopback Tier-2 URL, got %+v", t2LoopbackPricing)
+	}
+
+	// Verify remote Tier-2 client uses conservative default pricing ($3/$15) for unknown models rather than Tier-1 rates.
+	cfg.Tier2BaseURL = "https://api.example.invalid/v1"
+	router.UpdateConfig(cfg)
 	router.mu.RLock()
 	t2Pricing := router.tier2.Pricing()
 	router.mu.RUnlock()
@@ -1786,13 +1796,14 @@ func TestRouterFailoverEscalateWithoutTier2AndFallbackBudgetReservation(t *testi
 		}))
 		defer fallbackSrv.Close()
 
-		// Primary is $0 (free local model), fallback is claude-3.7-sonnet ($3/$15 per M tokens).
+		// Primary is $0 (free local model), fallback is paid OpenRouter claude-3.7-sonnet ($3/$15 per M tokens).
 		router := NewRouter(config.ProviderConfig{
 			Preset:          "custom",
 			BaseURL:         primarySrv.URL,
 			Model:           "local-free",
 			InputCostPerM:   0,
 			OutputCostPerM:  0,
+			FallbackPreset:  "openrouter",
 			FallbackBaseURL: fallbackSrv.URL,
 			FallbackModel:   "claude-3.7-sonnet",
 			FallbackAPIKey:  "fb-key",
@@ -1899,6 +1910,7 @@ func TestRouterFailoverEscalateWithoutTier2AndFallbackBudgetReservation(t *testi
 			Model:           "primary-cheap",
 			InputCostPerM:   0.15,
 			OutputCostPerM:  0.60,
+			FallbackPreset:  "openrouter",
 			FallbackBaseURL: fallbackSrv.URL,
 			FallbackModel:   "claude-3.7-sonnet",
 			FallbackAPIKey:  "fb-key",
@@ -1915,4 +1927,195 @@ func TestRouterFailoverEscalateWithoutTier2AndFallbackBudgetReservation(t *testi
 			t.Fatal("fallback provider should not be called once daily budget is exceeded")
 		}
 	})
+}
+
+func TestRouterLocalTier2AndLoopbackFallbackZeroPricing(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	// 1. Local keyless Tier-2 providers (ollama, vllm, lmstudio, local) inherited from Tier-1
+	//    must resolve to $0 even on a non-loopback LAN URL unless explicit non-zero Tier-2 costs are set.
+	for _, preset := range []string{"ollama", "vllm", "lmstudio", "local"} {
+		r := NewRouter(config.ProviderConfig{
+			Preset:       preset,
+			BaseURL:      "http://192.168.1.50:11434/v1",
+			Model:        "qwen2.5:7b",
+			Tier2Enabled: true,
+			Tier2Model:   "qwen2.5:32b",
+		}, st)
+		r.mu.RLock()
+		p := r.tier2.Pricing()
+		r.mu.RUnlock()
+		if p != (Pricing{}) {
+			t.Errorf("preset=%q inherited Tier-2 pricing = %+v, want $0", preset, p)
+		}
+	}
+
+	// 2. Explicit loopback Tier-2 base URLs (127.0.0.1, localhost, ::1) must resolve to $0
+	//    even when Tier-1 is a paid cloud provider like OpenRouter.
+	for _, base := range []string{
+		"http://127.0.0.1:11434/v1",
+		"http://localhost:8000/v1",
+		"http://[::1]:1234/v1",
+	} {
+		r := NewRouter(config.ProviderConfig{
+			Preset:         "openrouter",
+			BaseURL:        "https://openrouter.ai/api/v1",
+			APIKey:         "sk-or",
+			Model:          "deepseek/deepseek-v4.1-flash-1214",
+			InputCostPerM:  0.15,
+			OutputCostPerM: 0.60,
+			Tier2Enabled:   true,
+			Tier2BaseURL:   base,
+			Tier2Model:     "llama-3.3-70b-local",
+		}, st)
+		r.mu.RLock()
+		p := r.tier2.Pricing()
+		r.mu.RUnlock()
+		if p != (Pricing{}) {
+			t.Errorf("loopback Tier2BaseURL=%q pricing = %+v, want $0", base, p)
+		}
+	}
+
+	// 3. Explicit non-zero Tier-2 costs still override $0 for local/loopback Tier-2.
+	rExplicitLocalT2 := NewRouter(config.ProviderConfig{
+		Preset:                   "ollama",
+		BaseURL:                  "http://127.0.0.1:11434/v1",
+		Model:                    "qwen2.5:7b",
+		Tier2Enabled:             true,
+		Tier2BaseURL:             "http://127.0.0.1:11434/v1",
+		Tier2Model:               "qwen2.5:32b",
+		Tier2InputCostPerM:       0.25,
+		Tier2OutputCostPerM:      0.50,
+		Tier2CachedInputCostPerM: 0.05,
+	}, st)
+	rExplicitLocalT2.mu.RLock()
+	pExp := rExplicitLocalT2.tier2.Pricing()
+	rExplicitLocalT2.mu.RUnlock()
+	if pExp.InputCostPerM != 0.25 || pExp.OutputCostPerM != 0.50 || pExp.CachedInputCostPerM != 0.05 {
+		t.Fatalf("explicit non-zero local Tier-2 pricing = %+v, want 0.25/0.50/0.05", pExp)
+	}
+
+	// 4. Local fallback presets and custom loopback fallbacks (127.0.0.1, localhost, ::1)
+	//    must resolve to $0 instead of defaultPricingForModel ($3/$15) or inheriting cloud primary rates.
+	for _, tc := range []struct {
+		name           string
+		fallbackPreset string
+		fallbackBase   string
+		fallbackModel  string
+	}{
+		{"preset_ollama", "ollama", "http://192.168.1.50:11434/v1", "qwen2.5:14b"},
+		{"preset_vllm", "vllm", "", "default"},
+		{"preset_lmstudio", "lmstudio", "", "local-model"},
+		{"preset_local", "local", "", "local-model"},
+		{"custom_127", "custom", "http://127.0.0.1:11434/v1", "qwen2.5:14b"},
+		{"custom_localhost", "custom", "http://localhost:8000/v1", "deepseek/deepseek-v4.1-flash-1214"},
+		{"custom_ipv6_loopback", "custom", "http://[::1]:1234/v1", "anthropic/claude-3.7-sonnet"},
+		{"unset_preset_loopback", "", "http://127.0.0.1:8080/v1", "llama-3.3-70b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(config.ProviderConfig{
+				Preset:          "openrouter",
+				BaseURL:         "https://openrouter.ai/api/v1",
+				APIKey:          "sk-or",
+				Model:           "deepseek/deepseek-v4.1-flash-1214",
+				InputCostPerM:   0.15,
+				OutputCostPerM:  0.60,
+				FallbackPreset:  tc.fallbackPreset,
+				FallbackBaseURL: tc.fallbackBase,
+				FallbackModel:   tc.fallbackModel,
+			}, st)
+			if r.fallback == nil {
+				t.Fatalf("expected fallback client to be configured for %s", tc.name)
+			}
+			r.mu.RLock()
+			p := r.fallback.Pricing()
+			r.mu.RUnlock()
+			if p != (Pricing{}) {
+				t.Errorf("%s fallback pricing = %+v, want $0", tc.name, p)
+			}
+		})
+	}
+
+	// 5. Explicit non-zero costs on the same loopback custom endpoint and model are honored.
+	rExplicitFB := NewRouter(config.ProviderConfig{
+		Preset:          "custom",
+		BaseURL:         "http://127.0.0.1:8080/v1",
+		Model:           "billed-local",
+		InputCostPerM:   0.40,
+		OutputCostPerM:  0.80,
+		FallbackPreset:  "custom",
+		FallbackBaseURL: "http://127.0.0.1:8080/v1",
+		FallbackModel:   "billed-local",
+	}, st)
+	rExplicitFB.mu.RLock()
+	pExpFB := rExplicitFB.fallback.Pricing()
+	rExplicitFB.mu.RUnlock()
+	if pExpFB.InputCostPerM != 0.40 || pExpFB.OutputCostPerM != 0.80 {
+		t.Fatalf("explicit same-endpoint loopback fallback pricing = %+v, want 0.40/0.80", pExpFB)
+	}
+
+	// 6. End-to-end: local Tier-2 and loopback custom fallback record $0 spend and never consume DailyBudgetUSD.
+	t1FailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"cloud primary down"}}`))
+	}))
+	defer t1FailSrv.Close()
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "qwen2.5:32b",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"local-ok"}}],
+			"usage": {"prompt_tokens": 500000, "completion_tokens": 200000}
+		}`))
+	}))
+	defer localSrv.Close()
+
+	liveRouter := NewRouter(config.ProviderConfig{
+		Preset:          "openrouter",
+		BaseURL:         t1FailSrv.URL,
+		APIKey:          "sk-or",
+		Model:           "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:   0.15,
+		OutputCostPerM:  0.60,
+		Tier2Enabled:    true,
+		Tier2BaseURL:    localSrv.URL,
+		Tier2Model:      "qwen2.5:32b",
+		FallbackPreset:  "custom",
+		FallbackBaseURL: localSrv.URL,
+		FallbackModel:   "qwen2.5:14b",
+		DailyBudgetUSD:  0.50,
+	}, st, WithMaxRetries(0))
+
+	// Call Tier-2 (500k in / 200k out would phantom-bill $4.50 under $3/$15 and blow the $0.50 budget!).
+	t2Resp, err := liveRouter.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "deep triage"}},
+	}, "triage", true)
+	if err != nil {
+		t.Fatalf("local Tier-2 Complete failed: %v", err)
+	}
+	if t2Resp.CostUSD != 0 {
+		t.Fatalf("local Tier-2 CostUSD = %v, want 0", t2Resp.CostUSD)
+	}
+
+	// Call Tier-1 -> fails over to loopback custom fallback; must also record $0 and NOT exhaust DailyBudgetUSD.
+	fbResp, err := liveRouter.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "fallback triage"}},
+	}, "triage", false)
+	if err != nil {
+		t.Fatalf("loopback custom fallback Complete failed: %v", err)
+	}
+	if fbResp.CostUSD != 0 {
+		t.Fatalf("loopback custom fallback CostUSD = %v, want 0", fbResp.CostUSD)
+	}
+
+	today := time.Now().UTC().Format("2006-01-02")
+	spend, err := st.GetDailySpend(context.Background(), today)
+	if err != nil {
+		t.Fatalf("GetDailySpend: %v", err)
+	}
+	if spend != nil && spend.TotalUSD != 0 {
+		t.Fatalf("daily spend after local Tier-2 + loopback fallback = %v, want 0", spend.TotalUSD)
+	}
 }

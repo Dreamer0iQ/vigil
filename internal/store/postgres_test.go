@@ -754,6 +754,72 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 	})
 
+	t.Run("list_latest_node_snapshots", func(t *testing.T) {
+		empty, err := s.ListLatestNodeSnapshots(ctx)
+		if err != nil {
+			t.Fatalf("ListLatestNodeSnapshots (empty): %v", err)
+		}
+		if empty == nil {
+			t.Fatal("expected non-nil map from ListLatestNodeSnapshots")
+		}
+
+		t1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+		t2 := t1.Add(time.Minute)
+
+		if err := s.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+			NodeID:      "snap-a",
+			Services:    []core.ServiceStatus{{Name: "nginx.service", State: "active", Active: true}},
+			Ports:       []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 80, Public: true}},
+			CollectedAt: t1,
+		}); err != nil {
+			t.Fatalf("SaveNodeSnapshot snap-a v1: %v", err)
+		}
+		if err := s.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+			NodeID:      "snap-b",
+			Services:    []core.ServiceStatus{{Name: "postgres.service", State: "active", Active: true}},
+			Ports:       []core.PortExposure{{Proto: "tcp", LocalAddr: "127.0.0.1", Port: 5432, Warnings: []string{"local-only"}}},
+			CollectedAt: t1,
+		}); err != nil {
+			t.Fatalf("SaveNodeSnapshot snap-b: %v", err)
+		}
+		// Upsert snap-a with newer state so ListLatestNodeSnapshots returns only the latest per node.
+		if err := s.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+			NodeID:      "snap-a",
+			Services:    []core.ServiceStatus{{Name: "caddy.service", State: "active", Active: true}},
+			Ports:       []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, Public: true, Warnings: []string{"tls-ok"}}},
+			CollectedAt: t2,
+		}); err != nil {
+			t.Fatalf("SaveNodeSnapshot snap-a v2: %v", err)
+		}
+
+		snaps, err := s.ListLatestNodeSnapshots(ctx)
+		if err != nil {
+			t.Fatalf("ListLatestNodeSnapshots: %v", err)
+		}
+		gotA, ok := snaps["snap-a"]
+		if !ok || len(gotA.Services) != 1 || gotA.Services[0].Name != "caddy.service" || len(gotA.Ports) != 1 || gotA.Ports[0].Port != 443 {
+			t.Fatalf("unexpected latest snapshot for snap-a: ok=%v got=%+v", ok, gotA)
+		}
+		if !gotA.CollectedAt.Equal(t2) {
+			t.Fatalf("snap-a CollectedAt = %v, want %v", gotA.CollectedAt, t2)
+		}
+		gotB, ok := snaps["snap-b"]
+		if !ok || len(gotB.Services) != 1 || gotB.Services[0].Name != "postgres.service" || len(gotB.Ports) != 1 || gotB.Ports[0].Port != 5432 {
+			t.Fatalf("unexpected latest snapshot for snap-b: ok=%v got=%+v", ok, gotB)
+		}
+
+		// Verify returned snapshots are isolated copies (mutations do not leak back into store).
+		gotA.Services[0].Name = "mutated.service"
+		gotA.Ports[0].Warnings[0] = "mutated"
+		reloaded, err := s.ListLatestNodeSnapshots(ctx)
+		if err != nil {
+			t.Fatalf("ListLatestNodeSnapshots reload: %v", err)
+		}
+		if reloaded["snap-a"].Services[0].Name != "caddy.service" || reloaded["snap-a"].Ports[0].Warnings[0] != "tls-ok" {
+			t.Fatalf("mutation leaked into store: %+v", reloaded["snap-a"])
+		}
+	})
+
 	t.Run("deadman_actions_node_isolation", func(t *testing.T) {
 		now := time.Now().UTC()
 		past := now.Add(-2 * time.Minute)

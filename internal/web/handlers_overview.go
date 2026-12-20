@@ -65,12 +65,44 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	openVulns, kevVulns, actionableVulns := 0, 0, 0
 	var dailySpendUSD, cacheHitPct float64
 	if s.deps.Store != nil {
-		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Limit: 500}); err == nil {
-			for _, inc := range incs {
-				if inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving {
-					activeIncidents++
-					if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
-						criticalIncidents++
+		if counts, err := s.deps.Store.CountIncidentsByStatus(ctx); err == nil {
+			openCount := counts[core.IncidentStatusOpen]
+			resolvingCount := counts[core.IncidentStatusResolving]
+			activeIncidents = openCount + resolvingCount
+			if openCount > 0 {
+				limit := openCount
+				if limit < 500 {
+					limit = 500
+				}
+				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusOpen, Limit: limit}); lErr == nil {
+					for _, inc := range incs {
+						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
+							criticalIncidents++
+						}
+					}
+				}
+			}
+			if resolvingCount > 0 {
+				limit := resolvingCount
+				if limit < 500 {
+					limit = 500
+				}
+				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusResolving, Limit: limit}); lErr == nil {
+					for _, inc := range incs {
+						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
+							criticalIncidents++
+						}
+					}
+				}
+			}
+		} else {
+			for _, st := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: st, Limit: 500}); lErr == nil {
+					for _, inc := range incs {
+						activeIncidents++
+						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
+							criticalIncidents++
+						}
 					}
 				}
 			}

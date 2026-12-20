@@ -3,6 +3,7 @@ package policy
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -123,21 +124,22 @@ type whitelistEntry struct {
 // Guard implements core.PolicyGuard with hard-coded anti-lockout invariants,
 // owner SSH key fingerprint whitelisting, and TTY/PPID lineage protection.
 type Guard struct {
-	mu               sync.RWMutex
-	cfg              *config.Config
-	ownerIPs         map[string]whitelistEntry
-	ownerSeenEver    map[string]time.Time
-	ownerKeyLoginIPs map[string]struct{}
-	ownerFPs         map[string]struct{}
-	activeSSHIPsFn   func() []string
-	whoOutputFn      func() (string, error)
-	wgSubnetsFn      func() []netip.Prefix
-	sshPort          int
-	procRoot         string
-	nowFn            func() time.Time
-	selfPID          int
-	selfUID          int
-	selfExe          string
+	mu                sync.RWMutex
+	cfg               *config.Config
+	ownerIPs          map[string]whitelistEntry
+	ownerSeenEver     map[string]time.Time
+	ownerKeyLoginIPs  map[string]struct{}
+	ownerFPs          map[string]struct{}
+	activeSSHIPsFn    func() []string
+	whoOutputFn       func() (string, error)
+	wgSubnetsFn       func() []netip.Prefix
+	tailscaleActiveFn func() bool
+	sshPort           int
+	procRoot          string
+	nowFn             func() time.Time
+	selfPID           int
+	selfUID           int
+	selfExe           string
 }
 
 var _ core.PolicyGuard = (*Guard)(nil)
@@ -168,6 +170,7 @@ func NewGuard(cfg *config.Config) *Guard {
 	}
 	g.activeSSHIPsFn = g.defaultActiveSSHIPs
 	g.wgSubnetsFn = defaultWireGuardSubnets
+	g.tailscaleActiveFn = defaultTailscaleActive
 	return g
 }
 
@@ -218,6 +221,13 @@ func (g *Guard) SetActiveSSHIPsFunc(fn func() []string) {
 func (g *Guard) SetWireGuardSubnetsFunc(fn func() []netip.Prefix) {
 	g.mu.Lock()
 	g.wgSubnetsFn = fn
+	g.mu.Unlock()
+}
+
+// SetTailscaleActiveFunc overrides active Tailscale interface discovery.
+func (g *Guard) SetTailscaleActiveFunc(fn func() bool) {
+	g.mu.Lock()
+	g.tailscaleActiveFn = fn
 	g.mu.Unlock()
 }
 
@@ -356,7 +366,7 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() || tailscalePrefix.Contains(addr) || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
+	if addr.IsLoopback() || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
 		return true
 	}
 
@@ -365,9 +375,13 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	entry, ok := g.ownerIPs[addr.String()]
 	activeFn := g.activeSSHIPsFn
 	wgFn := g.wgSubnetsFn
+	tsFn := g.tailscaleActiveFn
 	g.mu.RUnlock()
 
 	if ok && now.Before(entry.expiresAt) {
+		return true
+	}
+	if tailscalePrefix.Contains(addr) && tsFn != nil && tsFn() {
 		return true
 	}
 	if activeFn != nil {
@@ -663,25 +677,24 @@ func isTrustedRootSSHD(procRoot string, pid int) bool {
 }
 
 func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
-	// Never trust /proc/<pid>/status Name: (prctl-spoofable) and never inspect cur == pid
-	// at depth 0; walk strict ancestors starting from ppid (depth >= 1).
+	// Never trust /proc/<pid>/status Name: (prctl-spoofable), never trust child/shell
+	// /proc/<pid>/environ SSH_CONNECTION (spoofable via `exec env SSH_CONNECTION="127.0.0.1 ..."`),
+	// and never inspect cur == pid at depth 0; walk strict ancestors starting from ppid (depth >= 1).
 	ppid, err := readProcPPID(procRoot, pid)
 	if err != nil || ppid <= 1 || ppid == pid {
 		return false
 	}
 	visited := map[int]struct{}{pid: {}}
-	chain := []int{pid}
 	cur := ppid
-	foundTrustedSSHD := false
+	sshdPID := 0
 	for depth := 1; depth <= 16 && cur > 1; depth++ {
 		if _, seen := visited[cur]; seen {
 			break
 		}
 		visited[cur] = struct{}{}
-		chain = append(chain, cur)
 
 		if isTrustedRootSSHD(procRoot, cur) {
-			foundTrustedSSHD = true
+			sshdPID = cur
 			break
 		}
 
@@ -691,21 +704,25 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 		}
 		cur = nextPPID
 	}
-	if !foundTrustedSSHD {
+	if sshdPID <= 1 {
 		return false
 	}
 
-	// Real OpenSSH root `sshd: user [priv]` lacks SSH_CONNECTION; inspect SSH_CONNECTION /
-	// SSH_CLIENT from the highest verified ancestor (closest to root sshd) down to pid so
-	// intermediate user/shell ancestors are checked and a child cannot override its shell's IP.
-	for i := len(chain) - 1; i >= 0; i-- {
-		if envIP := readSSHClientIP(procRoot, chain[i]); envIP != "" {
-			return g.IsOwnerIP(envIP)
+	// Extract the real SSH client peer IP from the verified root sshd ancestor's
+	// actual established TCP socket fd (/proc/<sshd_pid>/fd/* -> socket:[inode]
+	// matched in /proc/net/tcp and /proc/net/tcp6).
+	peerIPs := readSSHDPeerIPs(procRoot, sshdPID, g.SSHPort())
+	if len(peerIPs) > 0 {
+		for _, peerIP := range peerIPs {
+			if !g.IsOwnerIP(peerIP) {
+				return false
+			}
 		}
+		return true
 	}
 
-	// No SSH_CONNECTION/SSH_CLIENT found anywhere in the verified sshd lineage:
-	// protect only when ownerFPs is empty (fail-closed when owner key fingerprints are configured).
+	// No established TCP socket inode found on the verified root sshd ancestor:
+	// fail closed when owner key fingerprints are configured.
 	g.mu.RLock()
 	hasFPs := len(g.ownerFPs) > 0
 	g.mu.RUnlock()
@@ -759,28 +776,127 @@ func readProcUIDs(procRoot string, pid int) (realUID, effUID int, ok bool) {
 	return -1, -1, false
 }
 
-func readSSHClientIP(procRoot string, pid int) string {
-	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "environ"))
+// readSSHDPeerIPs resolves established TCP peer IPs owned by sshdPID by inspecting
+// /proc/<sshdPID>/fd/* for `socket:[inode]` links and matching those inodes against
+// /proc/<sshdPID>/net/tcp{,6} (falling back to /proc/net/tcp{,6}).
+func readSSHDPeerIPs(procRoot string, sshdPID int, sshPort int) []string {
+	fdDir := filepath.Join(procRoot, strconv.Itoa(sshdPID), "fd")
+	entries, err := os.ReadDir(fdDir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	inodes := make(map[string]struct{})
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(target, "socket:[") && strings.HasSuffix(target, "]") {
+			inode := target[len("socket:[") : len(target)-1]
+			if inode != "" && inode != "0" {
+				inodes[inode] = struct{}{}
+			}
+		}
+	}
+	if len(inodes) == 0 {
+		return nil
+	}
+
+	var sshPortPeers []string
+	var allPeers []string
+	seenSSH := make(map[string]struct{})
+	seenAll := make(map[string]struct{})
+
+	readTable := func(name string, ipv6 bool) {
+		data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(sshdPID), "net", name))
+		if err != nil {
+			data, err = os.ReadFile(filepath.Join(procRoot, "net", name))
+			if err != nil {
+				return
+			}
+		}
+		scanner := bufio.NewScanner(strings.NewReader(string(data)))
+		first := true
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if first {
+				first = false
+				if strings.HasPrefix(line, "sl") {
+					continue
+				}
+			}
+			fields := strings.Fields(line)
+			if len(fields) < 10 {
+				continue
+			}
+			// Column 3 is TCP state ("01" = TCP_ESTABLISHED); column 9 is socket inode.
+			if fields[3] != "01" {
+				continue
+			}
+			if _, ok := inodes[fields[9]]; !ok {
+				continue
+			}
+			_, localPort, lOK := parseProcNetAddr(fields[1], ipv6)
+			remAddr, remPort, rOK := parseProcNetAddr(fields[2], ipv6)
+			if !lOK || !rOK || remPort == 0 || !remAddr.IsValid() || remAddr.IsUnspecified() {
+				continue
+			}
+			peerIP := remAddr.Unmap().String()
+			if _, dup := seenAll[peerIP]; !dup {
+				seenAll[peerIP] = struct{}{}
+				allPeers = append(allPeers, peerIP)
+			}
+			if int(localPort) == sshPort || localPort == 22 {
+				if _, dup := seenSSH[peerIP]; !dup {
+					seenSSH[peerIP] = struct{}{}
+					sshPortPeers = append(sshPortPeers, peerIP)
+				}
+			}
+		}
+	}
+
+	readTable("tcp", false)
+	readTable("tcp6", true)
+
+	if len(sshPortPeers) > 0 {
+		return sshPortPeers
+	}
+	return allPeers
+}
+
+func parseProcNetAddr(hexAddrPort string, ipv6 bool) (netip.Addr, uint16, bool) {
+	ipHex, portHex, ok := strings.Cut(hexAddrPort, ":")
+	if !ok {
+		return netip.Addr{}, 0, false
+	}
+	portVal, err := strconv.ParseUint(portHex, 16, 16)
 	if err != nil {
-		return ""
+		return netip.Addr{}, 0, false
 	}
-	for _, entry := range strings.Split(string(data), "\x00") {
-		if strings.HasPrefix(entry, "SSH_CONNECTION=") {
-			val := strings.TrimPrefix(entry, "SSH_CONNECTION=")
-			fields := strings.Fields(val)
-			if len(fields) >= 1 {
-				return fields[0]
-			}
+	if !ipv6 {
+		if len(ipHex) != 8 {
+			return netip.Addr{}, 0, false
 		}
-		if strings.HasPrefix(entry, "SSH_CLIENT=") {
-			val := strings.TrimPrefix(entry, "SSH_CLIENT=")
-			fields := strings.Fields(val)
-			if len(fields) >= 1 {
-				return fields[0]
-			}
+		v, err := strconv.ParseUint(ipHex, 16, 32)
+		if err != nil {
+			return netip.Addr{}, 0, false
 		}
+		var b [4]byte
+		binary.NativeEndian.PutUint32(b[:], uint32(v))
+		return netip.AddrFrom4(b), uint16(portVal), true
 	}
-	return ""
+	if len(ipHex) != 32 {
+		return netip.Addr{}, 0, false
+	}
+	var b [16]byte
+	for i := 0; i < 4; i++ {
+		w, err := strconv.ParseUint(ipHex[i*8:(i+1)*8], 16, 32)
+		if err != nil {
+			return netip.Addr{}, 0, false
+		}
+		binary.NativeEndian.PutUint32(b[i*4:i*4+4], uint32(w))
+	}
+	return netip.AddrFrom16(b).Unmap(), uint16(portVal), true
 }
 
 var reWhoParenIP = regexp.MustCompile(`\(([0-9a-fA-F.:]+)\)`)
@@ -922,6 +1038,54 @@ func defaultWireGuardSubnets() []netip.Prefix {
 		prefixes = append(prefixes, filterWireGuardAddrs(addrs)...)
 	}
 	return prefixes
+}
+
+// hasTailscaleCGNATAddr reports whether addrs contains at least one IPv4 address
+// in the Tailscale CGNAT range 100.64.0.0/10.
+func hasTailscaleCGNATAddr(addrs []net.Addr) bool {
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			if v != nil {
+				ip = v.IP
+			}
+		case *net.IPAddr:
+			if v != nil {
+				ip = v.IP
+			}
+		}
+		if ip == nil {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok && tailscalePrefix.Contains(addr.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultTailscaleActive() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if !strings.HasPrefix(iface.Name, "tailscale") {
+			continue
+		}
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		if hasTailscaleCGNATAddr(addrs) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanDangerous(s string) error {

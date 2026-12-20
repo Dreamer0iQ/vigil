@@ -151,6 +151,8 @@ export const ACTION_LABEL_MAP: Record<string, string> = {
   cloud_power_off: "Cloud power off",
   cloud_suspend: "Cloud suspend",
   cloud_snap_off: "Cloud snapshot & power off",
+  firewall_lock: "Cloud firewall lock",
+  snap_off: "Cloud snapshot & power off",
 };
 
 export function humanizeActionLabel(raw?: string): string {

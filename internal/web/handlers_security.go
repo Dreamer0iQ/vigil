@@ -60,12 +60,9 @@ func (s *Server) handleVulnScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.Store != nil {
-		for i := range findings {
-			if findings[i].Status == "" {
-				findings[i].Status = core.VulnStatusOpen
-			}
-			_ = s.deps.Store.UpsertVuln(r.Context(), &findings[i])
+	for i := range findings {
+		if findings[i].Status == "" {
+			findings[i].Status = core.VulnStatusOpen
 		}
 	}
 	sortVulns(findings)
@@ -313,7 +310,7 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	var warning string
 	if hubURL == "" {
 		scheme := "ws"
-		if isHTTPS(r) || cfg.Hub.AutoTLS || strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
+		if s.isHTTPS(r) || cfg.Hub.AutoTLS || strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
 			scheme = "wss"
 		}
 		host := r.Host
@@ -744,15 +741,18 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	prev := *s.deps.Config
 	next := prev
 
+	if req.BaseURL != nil {
+		next.Provider.BaseURL = strings.TrimSpace(*req.BaseURL)
+	}
 	if req.Preset != nil && strings.TrimSpace(*req.Preset) != "" {
 		if err := next.ApplyPreset(*req.Preset); err != nil {
 			s.cfgMu.Unlock()
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-	if req.BaseURL != nil {
-		next.Provider.BaseURL = strings.TrimSpace(*req.BaseURL)
+		if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
+			next.Provider.BaseURL = strings.TrimSpace(*req.BaseURL)
+		}
 	}
 	if req.Model != nil {
 		next.Provider.Model = strings.TrimSpace(*req.Model)

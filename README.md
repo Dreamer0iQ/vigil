@@ -130,17 +130,20 @@ VIGIL_TEST_POSTGRES_DSN="postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=dis
 
 ## LLM Provider Configuration
 
-Built-in presets are defined in `internal/config/` (`openrouter`, `deepseek`, `custom`). Any OpenAI-compatible provider works via `preset: custom`.
+Built-in presets are defined in `internal/config/` (`openrouter`, `deepseek`, `opencode`, `ollama`, `vllm`, `lmstudio`, `local`, `custom`). Any OpenAI-compatible provider works via `preset: custom`.
 
 | Provider | Config Preset | Base URL | Model | Pricing (in / out / cached per 1M) |
 | :--- | :--- | :--- | :--- | :--- |
 | OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` | `$0.15 / $0.60 / $0.003` |
 | DeepSeek Direct | `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` | `$0.15 / $0.60 / $0.003` |
-| Fireworks AI | `custom` | `https://api.fireworks.ai/inference/v1` | provider-specific DeepSeek model ID | custom |
-| DeepInfra | `custom` | `https://api.deepinfra.com/v1/openai` | provider-specific DeepSeek model ID | custom |
-| Ollama / vLLM | `custom` | `http://127.0.0.1:11434/v1` | local model ID | `$0.00 / $0.00 / $0.00` |
+| OpenCode Zen | `opencode` | `https://opencode.ai/zen/go/v1` | `deepseek-v4.1-flash-fast` | `$0.15 / $0.60 / $0.003` |
+| Ollama (Local) | `ollama` | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` | `$0.00 / $0.00 / $0.00` |
+| vLLM (Local) | `vllm` | `http://127.0.0.1:8000/v1` | `default` | `$0.00 / $0.00 / $0.00` |
+| LM Studio (Local) | `lmstudio` | `http://127.0.0.1:1234/v1` | `local-model` | `$0.00 / $0.00 / $0.00` |
+| Local OpenAI | `local` | `http://127.0.0.1:8080/v1` | `local-model` | `$0.00 / $0.00 / $0.00` |
+| Custom (Fireworks, DeepInfra, etc.) | `custom` | user-defined OpenAI-compatible URL | user-defined model ID | custom (`$0.00` on loopback) |
 
-Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_FALLBACK_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_LANG` (`en` default or `ru`), `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_WEBHOOK_SECRET`, `VIGIL_ALERT_WEBHOOK_SECRET`, `VIGIL_JOIN_TOKEN`, `VIGIL_LOG_LEVEL` (`debug`/`info`/`warn`/`error`). See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
+Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_FALLBACK_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_LANG` (`en` default or `ru`), `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_WEBHOOK_SECRET`, `VIGIL_ALERT_WEBHOOK_SECRET`, `VIGIL_JOIN_TOKEN`, `VIGIL_LOG_LEVEL` (`debug`/`info`/`warn`/`error`), `VIGIL_LOG_FORMAT` (`text` default or `json`). See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
 
 ## Security & Guardrails
 

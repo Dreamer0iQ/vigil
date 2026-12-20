@@ -309,17 +309,31 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func isHTTPS(r *http.Request) bool {
+func isHTTPSWithTrustedProxies(r *http.Request, trusted []string) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
-		first := strings.TrimSpace(strings.Split(xfp, ",")[0])
-		if strings.EqualFold(first, "https") {
-			return true
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(host); ip != nil && isTrustedProxyIP(ip, trusted) {
+		if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+			first := strings.TrimSpace(strings.Split(xfp, ",")[0])
+			if strings.EqualFold(first, "https") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func (s *Server) isHTTPS(r *http.Request) bool {
+	var trusted []string
+	if s != nil {
+		trusted = s.snapshotConfig().Web.TrustedProxies
+	}
+	return isHTTPSWithTrustedProxies(r, trusted)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -350,28 +364,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginLimiter.reset(ip)
-	// #nosec G124 -- Secure is enabled dynamically via isHTTPS(r) so loopback HTTP dashboard login works
+	// #nosec G124 -- Secure is enabled dynamically via s.isHTTPS(r) so loopback HTTP dashboard login works
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
 		Value:    expected,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   isHTTPS(r),
+		Secure:   s.isHTTPS(r),
 		MaxAge:   7 * 24 * 60 * 60,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	// #nosec G124 -- Secure is enabled dynamically via isHTTPS(r) to match login cookie attributes
+	// #nosec G124 -- Secure is enabled dynamically via s.isHTTPS(r) to match login cookie attributes
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   isHTTPS(r),
+		Secure:   s.isHTTPS(r),
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -495,10 +495,28 @@ func (j *Journal) Close() {
 	j.mu.Unlock()
 }
 
+func isTerminalActionStatus(status string) bool {
+	switch status {
+	case core.ActionStatusUndone, core.ActionStatusAutoReverted, core.ActionStatusConfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (j *Journal) loadAction(ctx context.Context, id string) (*core.ActionRecord, error) {
 	if j.store != nil {
 		rec, err := j.store.GetAction(ctx, id)
 		if err == nil {
+			if rec.Status == core.ActionStatusApplied {
+				if diskRec, dErr := j.readActionFile(id); dErr == nil && isTerminalActionStatus(diskRec.Status) {
+					// Disk snapshot already reached a terminal state during a prior DB outage.
+					// Reconcile DB status to match disk and return the terminal record so
+					// RevertExpiredDeadman / UndoAction never double-revert.
+					_ = j.store.UpdateActionStatus(ctx, id, diskRec.Status)
+					rec.Status = diskRec.Status
+				}
+			}
 			return rec, nil
 		}
 		// Fallback to local 0600 disk snapshot on ANY store error (including live Postgres

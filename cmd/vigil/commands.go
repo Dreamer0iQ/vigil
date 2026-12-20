@@ -237,6 +237,15 @@ func runStatus(cfgPath string, args []string) error {
 		_ = tw.Flush()
 	}
 
+	if openIncidents != nil {
+		st.section(os.Stdout, "Incidents")
+		if *openIncidents > 0 {
+			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.yellow(fmt.Sprintf("%d", *openIncidents)))
+		} else {
+			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.green("0"))
+		}
+	}
+
 	if dailySpend != nil {
 		st.section(os.Stdout, "LLM Spend (UTC Today)")
 		fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
@@ -503,6 +512,59 @@ func runDoctor(cfgPath string) error {
 	failures := 0
 	if cfg.Role == core.RoleNode {
 		st.info(os.Stdout, "PostgreSQL not required for node role")
+
+		// Check 1: hub.url configured & parseable.
+		hubURL := strings.TrimSpace(cfg.Hub.URL)
+		var hubTCPAddr string
+		if hubURL == "" {
+			failures++
+			st.fail(os.Stdout, "hub.url is not configured (run 'vigil setup --join <hub-url>')")
+		} else if u, uErr := url.Parse(hubURL); uErr != nil || strings.TrimSpace(u.Hostname()) == "" {
+			failures++
+			st.fail(os.Stdout, "hub.url %q is invalid", hubURL)
+		} else {
+			st.ok(os.Stdout, "hub.url configured (%s)", hubURL)
+			port := u.Port()
+			if port == "" {
+				switch strings.ToLower(u.Scheme) {
+				case "ws", "http":
+					port = "80"
+				default:
+					port = "443"
+				}
+			}
+			hubTCPAddr = net.JoinHostPort(u.Hostname(), port)
+		}
+
+		// Check 2: Ed25519 node key present with strict 0600/0400 permissions.
+		keyPath := filepath.Clean(app.NodeKeyPath(cfg))
+		// #nosec G703 -- local node key path derived from operator config
+		if kfi, kErr := os.Stat(keyPath); kErr != nil || kfi.IsDir() || kfi.Size() == 0 {
+			failures++
+			st.fail(os.Stdout, "node Ed25519 key missing or empty at %s", keyPath)
+		} else {
+			mode := kfi.Mode().Perm()
+			if mode == 0o600 || mode == 0o400 {
+				st.ok(os.Stdout, "node Ed25519 key %s (mode %04o)", keyPath, mode)
+			} else {
+				failures++
+				st.fail(os.Stdout, "node Ed25519 key %s permissions %04o (expected 0600 or 0400)", keyPath, mode)
+			}
+		}
+
+		// Check 3: Hub endpoint TCP reachability.
+		if hubTCPAddr != "" {
+			dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+			conn, dErr := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dialCtx, "tcp", hubTCPAddr)
+			dialCancel()
+			if dErr != nil {
+				failures++
+				st.fail(os.Stdout, "hub endpoint %s unreachable: %v", hubTCPAddr, dErr)
+			} else {
+				_ = conn.Close()
+				st.ok(os.Stdout, "hub endpoint %s reachable (TCP)", hubTCPAddr)
+			}
+		}
 	} else {
 		redacted := cfg.Database.RedactedDSN()
 		if pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2); pErr != nil {
@@ -765,6 +827,14 @@ func runWork(cfgPath string, args []string) error {
 	return nil
 }
 
+var (
+	undoPrimaryTimeout   = 5 * time.Second
+	undoFallbackTimeout  = 25 * time.Second
+	undoBuildSubsystems  = app.BuildSubsystems
+	rePinPrimaryTimeout  = 5 * time.Second
+	rePinFallbackTimeout = 25 * time.Second
+)
+
 func runUndo(cfgPath string, args []string) error {
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return fmt.Errorf("usage: vigil undo <actionID>")
@@ -776,22 +846,25 @@ func runUndo(cfgPath string, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), undoPrimaryTimeout)
+	sub, err := undoBuildSubsystems(dbCtx, cfg, cfgPath, true)
+	dbCancel()
 
-	sub, err := app.BuildSubsystems(ctx, cfg, cfgPath, true)
+	opCtx, opCancel := context.WithTimeout(context.Background(), undoFallbackTimeout)
+	defer opCancel()
+
 	if err != nil {
 		slog.Warn("undo: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
 		stErr := newStyler(os.Stderr)
 		stErr.warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
-		sub, err = app.BuildSubsystems(ctx, cfg, cfgPath, false)
+		sub, err = undoBuildSubsystems(opCtx, cfg, cfgPath, false)
 		if err != nil {
 			return err
 		}
 	}
 	defer sub.Close()
 
-	rec, err := sub.Journal.UndoAction(ctx, actionID)
+	rec, err := sub.Journal.UndoAction(opCtx, actionID)
 	if err != nil {
 		return fmt.Errorf("undo %s: %w", actionID, err)
 	}
@@ -1183,7 +1256,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 
 	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
 
-	baseURL, dialAddr, client := localWebAPIClient(cfg, 10*time.Second)
+	baseURL, dialAddr, client := localWebAPIClient(cfg, rePinPrimaryTimeout)
 	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/repin"
 	bodyMap := map[string]any{}
 	if sha256Hex != "" {
@@ -1191,12 +1264,12 @@ func runNodesRePin(cfgPath string, args []string) error {
 	}
 	payload, _ := json.Marshal(bodyMap)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), rePinPrimaryTimeout)
 
 	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
+		httpCancel()
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -1207,6 +1280,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
 	resp, reqErr := client.Do(req)
 	if reqErr == nil {
+		defer httpCancel()
 		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1228,16 +1302,20 @@ func runNodesRePin(cfgPath string, args []string) error {
 		}
 		return nil
 	}
+	httpCancel()
 
-	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly.
+	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly with a fresh timeout.
 	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
-	pgStore, pErr := rePinStoreOpenFn(ctx, cfg.Database.EffectiveDSN())
+	fbCtx, fbCancel := context.WithTimeout(context.Background(), rePinFallbackTimeout)
+	defer fbCancel()
+
+	pgStore, pErr := rePinStoreOpenFn(fbCtx, cfg.Database.EffectiveDSN())
 	if pErr != nil {
 		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
 	}
 	defer func() { _ = pgStore.Close() }()
 
-	node, resolved, keptTampered, err := rePinNodeOffline(ctx, pgStore, nodeID, sha256Hex)
+	node, resolved, keptTampered, err := rePinNodeOffline(fbCtx, pgStore, nodeID, sha256Hex)
 	if err != nil {
 		return err
 	}

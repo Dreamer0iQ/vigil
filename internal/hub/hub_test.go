@@ -332,13 +332,13 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 	incs := notif.getIncidents()
 	found := false
 	for _, inc := range incs {
-		if inc.Title == "NODE_IDENTITY_SPOOF_ATTEMPT" && inc.Severity == core.SeverityCritical {
+		if inc.Title == "NODE_IDENTITY_SPOOF_ATTEMPT" && inc.Severity == core.SeverityWarn && inc.RecommendedAction == core.ActionNone {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("expected critical NODE_IDENTITY_SPOOF_ATTEMPT incident, got %+v", incs)
+		t.Fatalf("expected warn/none NODE_IDENTITY_SPOOF_ATTEMPT incident, got %+v", incs)
 	}
 
 	tamperMu.Lock()
@@ -1052,13 +1052,26 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 		return !connected
 	}, "session unregistered after close")
 
-	conn2, nonce2 := dialAndHello(t, ctx, wsURL, "msk-node-1", "", priv, binV4)
-	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV4, 200, nextTS())
-	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV4, 220, nextTS())
-	waitForCondition(t, 3*time.Second, func() bool {
-		n, err := st.GetNode(ctx, "msk-node-1")
-		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 220
-	}, "handshake + heartbeat binV4 mismatch processed")
+	// Reconnect with unplanned binary hash binV4: Hub MUST quarantine the session with
+	// MsgError{Code: "binary_tampered"} and NOT admit it into s.conns, while latching
+	// NodeStatusTampered, recording 1 deduplicated BINARY_SHA256_CHANGED incident, and
+	// firing OnTamper once across repeated handshake retries with the same tampered hash.
+	if err := doSingleHello(ctx, wsURL, "msk-node-1", "", priv, binV4); err == nil || !strings.Contains(err.Error(), "binary_tampered") {
+		t.Fatalf("expected binary_tampered rejection on tampered handshake, got: %v", err)
+	}
+	if err := doSingleHello(ctx, wsURL, "msk-node-1", "", priv, binV4); err == nil || !strings.Contains(err.Error(), "binary_tampered") {
+		t.Fatalf("expected second tampered handshake rejected with binary_tampered, got: %v", err)
+	}
+	srv.mu.RLock()
+	_, tamperedConnected := srv.conns["msk-node-1"]
+	srv.mu.RUnlock()
+	if tamperedConnected {
+		t.Fatal("binary-tampered node must be quarantined and NOT admitted into srv.conns")
+	}
+	tamperedNode, err := st.GetNode(ctx, "msk-node-1")
+	if err != nil || tamperedNode.Status != core.NodeStatusTampered {
+		t.Fatalf("expected NodeStatusTampered after quarantined binV4 handshake, got node=%+v err=%v", tamperedNode, err)
+	}
 
 	openIncs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1", Status: core.IncidentStatusOpen})
 	if err != nil {
@@ -1071,17 +1084,10 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 	gotTamper = len(tamperReasons)
 	tamperMu.Unlock()
 	if gotTamper != 3 {
-		t.Fatalf("expected OnTamper once across handshake+heartbeats for binV4: got %d, want 3", gotTamper)
+		t.Fatalf("expected OnTamper once across repeated tampered handshakes for binV4: got %d, want 3", gotTamper)
 	}
 
-	// Disconnect and re-pin with empty SHA256 (auto-pin on next authenticated handshake/heartbeat).
-	_ = conn2.Close(websocket.StatusNormalClosure, "")
-	waitForCondition(t, 3*time.Second, func() bool {
-		srv.mu.RLock()
-		_, connected := srv.conns["msk-node-1"]
-		srv.mu.RUnlock()
-		return !connected
-	}, "second session unregistered")
+	// Re-pin with empty SHA256 (auto-pin on next authenticated handshake/heartbeat).
 
 	cleared, err := srv.RePinNode(ctx, "msk-node-1", "")
 	if err != nil {
@@ -1751,6 +1757,12 @@ func TestSupersedeSessionPreservesNewPendingCommands(t *testing.T) {
 	// Connect session B (supersedes session A for the same nodeID).
 	connB, nonceB := dialAndHello(t, ctx, wsURL, "sup-node", "", priv, bin)
 	defer connB.CloseNow()
+	waitForCondition(t, 2*time.Second, func() bool {
+		srv.mu.RLock()
+		cur := srv.conns["sup-node"]
+		srv.mu.RUnlock()
+		return cur != nil && cur.nonce == nonceB
+	}, "session B registered after HelloAck")
 
 	// Register a pending command on session B and simultaneously force session A's close/unregister.
 	dispDone := make(chan struct {

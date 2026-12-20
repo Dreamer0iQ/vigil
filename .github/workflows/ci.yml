@@ -89,6 +89,11 @@ jobs:
           go test -run=^$ -fuzz=^FuzzCanonicalVerifySignedEvent$ -fuzztime=1s ./internal/hub
           go test -run=^$ -fuzz=^FuzzParseAuthLogLine$ -fuzztime=1s ./internal/collector
           go test -run=^$ -fuzz=^FuzzCompareVersion$ -fuzztime=1s ./internal/collector
+          go test -run=^$ -fuzz=^FuzzParseNginxAccessLogLine$ -fuzztime=1s ./internal/collector
+          go test -run=^$ -fuzz=^FuzzParseCVSSVector$ -fuzztime=1s ./internal/collector
+
+      - name: Run benchmark smoke tests
+        run: go test -run='^$' -bench=. -benchtime=50ms ./internal/policy ./internal/hub ./internal/collector
 
   web-ui:
     name: Web UI Build & Bundle Sync (Mantine + Phosphor + React Flow)

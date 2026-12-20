@@ -85,8 +85,9 @@ func TestGuardAntiLockoutAndOwnerSSHWhitelist(t *testing.T) {
 	g.SetSSHPort(2222)
 	g.SetActiveSSHIPsFunc(func() []string { return []string{"198.51.100.5"} })
 	g.SetWireGuardSubnetsFunc(func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")} })
+	g.SetTailscaleActiveFunc(func() bool { return true })
 
-	// Loopback, Tailscale, active SSH, active WG assigned subnet must never be bannable.
+	// Loopback, active Tailscale, active SSH, active WG assigned subnet must never be bannable.
 	for _, ip := range []string{"127.0.0.1", "::1", "100.64.0.10", "100.100.100.100", "198.51.100.5", "10.0.0.5"} {
 		if !g.IsOwnerIP(ip) {
 			t.Fatalf("expected %s to be protected owner IP", ip)
@@ -145,10 +146,10 @@ func TestGuardAntiLockoutAndOwnerSSHWhitelist(t *testing.T) {
 
 func TestGuardInteractiveTTYAutoFreezeDenied(t *testing.T) {
 	procDir := t.TempDir()
-	// Synthetic process tree: 500 (sshd) -> 501 (bash on pts/0) -> 502 (vim on pts/0)
-	mkProc := func(pid, ppid int, name, tty, env, exeTarget string) {
+	// Synthetic process tree: 500 (sshd with TCP socket to 203.0.113.55) -> 501 (bash on pts/0) -> 502 (python3 on pts/0)
+	mkProc := func(pid, ppid int, name, tty, exeTarget string) {
 		d := filepath.Join(procDir, strconv.Itoa(pid))
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(d, "fd"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t"+strconv.Itoa(ppid)+"\nUid:\t0\t0\t0\t0\n"), 0o644)
@@ -158,15 +159,24 @@ func TestGuardInteractiveTTYAutoFreezeDenied(t *testing.T) {
 		if tty != "" {
 			_ = os.WriteFile(filepath.Join(d, "tty"), []byte(tty), 0o644)
 		}
-		if env != "" {
-			_ = os.WriteFile(filepath.Join(d, "environ"), []byte(env), 0o644)
-		}
 	}
-	mkProc(500, 1, "sshd", "", "SSH_CONNECTION=203.0.113.55 55555 10.0.0.1 22\x00", "/usr/sbin/sshd")
-	mkProc(501, 500, "bash", "pts/0", "", "/bin/bash")
-	mkProc(502, 501, "python3", "pts/0", "", "/usr/bin/python3")
+	mkProc(500, 1, "sshd", "", "/usr/sbin/sshd")
+	if err := os.Symlink("socket:[10500]", filepath.Join(procDir, "500", "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(procDir, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Local 10.0.0.1:22 -> Remote 203.0.113.55:55555 (ESTABLISHED, inode 10500)
+	tcpContent := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: " + encodeProcIPv4Port("10.0.0.1", 22) + " " + encodeProcIPv4Port("203.0.113.55", 55555) + " 01 00000000:00000000 00:00000000 00000000     0        0 10500 1 0000000000000000\n"
+	if err := os.WriteFile(filepath.Join(procDir, "net", "tcp"), []byte(tcpContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mkProc(501, 500, "bash", "pts/0", "/bin/bash")
+	mkProc(502, 501, "python3", "pts/0", "/usr/bin/python3")
 	// Non-interactive daemon without sshd lineage or PTY.
-	mkProc(600, 1, "miner", "", "", "/tmp/miner")
+	mkProc(600, 1, "miner", "", "/tmp/miner")
 
 	cfg := config.DefaultConfig()
 	g := NewGuard(cfg)

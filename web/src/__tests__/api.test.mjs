@@ -167,16 +167,20 @@ test("WCAG 2.1 AA contrast tokens stay >= 4.5:1 and match styles.css", () => {
   }
 });
 
-test("OverviewView, IncidentsView, VulnsView have keyboard a11y and App lazy-loads GraphView", () => {
+test("OverviewView, IncidentsView, VulnsView, GraphView have keyboard a11y, App lazy-loads GraphView, and ProvidersView exposes all 8 presets", () => {
   const overviewSrc = fs.readFileSync(path.join(webDir, "src/views/OverviewView.tsx"), "utf8");
   const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
   const vulnsSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
+  const graphSrc = fs.readFileSync(path.join(webDir, "src/views/GraphView.tsx"), "utf8");
+  const providersSrc = fs.readFileSync(path.join(webDir, "src/views/ProvidersView.tsx"), "utf8");
   const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const mainSrc = fs.readFileSync(path.join(webDir, "src/main.tsx"), "utf8");
 
   for (const [name, src] of [
     ["OverviewView.tsx", overviewSrc],
     ["IncidentsView.tsx", incidentsSrc],
     ["VulnsView.tsx", vulnsSrc],
+    ["GraphView.tsx", graphSrc],
   ]) {
     assert.match(src, /role=.*"button"/, `${name} must set role="button"`);
     assert.match(src, /tabIndex=/, `${name} must set tabIndex`);
@@ -185,9 +189,20 @@ test("OverviewView, IncidentsView, VulnsView have keyboard a11y and App lazy-loa
 
   assert.match(appSrc, /lazy\(\s*\(\)\s*=>\s*import\("\.\/views\/GraphView"\)\s*\)/);
   assert.match(appSrc, /<Suspense\b/);
+  assert.match(appSrc, /role="status"/, "App toast must declare role=\"status\"");
+  assert.match(appSrc, /aria-live="polite"/, "App toast must declare aria-live=\"polite\"");
+  assert.equal(mainSrc.includes("@xyflow/react"), false, "main.tsx must not eagerly import @xyflow/react CSS or JS");
+  assert.equal(graphSrc.includes("@xyflow/react/dist/style.css"), true, "GraphView.tsx must import @xyflow/react styles");
+
+  for (const preset of ["openrouter", "deepseek", "opencode", "ollama", "vllm", "lmstudio", "local", "custom"]) {
+    assert.ok(
+      providersSrc.includes(`"${preset}"`),
+      `ProvidersView.tsx must expose preset ${preset}`
+    );
+  }
 });
 
-test("embedded static build artifacts exist, split xyflow/GraphView chunks, and have zero CDNs", () => {
+test("embedded static build artifacts exist, lazily split xyflow/GraphView chunks, and have zero CDNs", () => {
   assert.ok(fs.existsSync(path.join(staticDir, "index.html")), "index.html missing");
   assert.ok(fs.existsSync(path.join(staticDir, "app.js")), "app.js missing");
   assert.ok(fs.existsSync(path.join(staticDir, "app.css")), "app.css missing");
@@ -204,7 +219,20 @@ test("embedded static build artifacts exist, split xyflow/GraphView chunks, and 
   );
 
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
   const css = fs.readFileSync(path.join(staticDir, "app.css"), "utf8");
+
+  assert.equal(
+    html.includes("chunk-xyflow"),
+    false,
+    "index.html must NOT preload chunk-xyflow.js eagerly"
+  );
+  assert.equal(
+    /(?:^|[;\n])\s*import\b[^;\n]*chunk-xyflow/m.test(appJs),
+    false,
+    "app.js must NOT statically import chunk-xyflow.js"
+  );
+
   assert.equal(/https?:\/\//i.test(html), false, "index.html must not contain external URLs");
   assert.equal(/https?:\/\//i.test(css), false, "app.css must not contain external URLs");
 

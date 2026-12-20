@@ -14,7 +14,18 @@ export default defineConfig({
         entryFileNames: "app.js",
         chunkFileNames: "chunk-[name].js",
         manualChunks(id) {
-          if (id.includes("node_modules/@xyflow/")) {
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/")
+          ) {
+            return "react";
+          }
+          if (
+            id.includes("node_modules/@xyflow/") ||
+            id.includes("node_modules/d3-") ||
+            id.includes("node_modules/zustand/")
+          ) {
             return "xyflow";
           }
           return undefined;

@@ -332,10 +332,10 @@ func TestStickyTamperLatchOfflineSpoofAndTLSFingerprint(t *testing.T) {
 	if err := doSingleHello(ctx, wsURL, "edge-offline", "", legitPriv, binSHA); err != nil {
 		t.Fatalf("legitimate reconnect after offline spoof failed: %v", err)
 	}
-	reconnected, _ := st.GetNode(ctx, "edge-offline")
-	if reconnected.Status != core.NodeStatusOnline {
-		t.Fatalf("legitimate node status after reconnect = %q, want %q", reconnected.Status, core.NodeStatusOnline)
-	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		reconnected, err := st.GetNode(ctx, "edge-offline")
+		return err == nil && reconnected.Status == core.NodeStatusOnline
+	}, "legitimate node status promoted to online after HelloAck")
 
 	// 3. Sticky tamper latch: CheckHeartbeats MUST NOT downgrade NodeStatusTampered -> NodeStatusOffline,
 	//    and checkBinarySHA256 MUST fail closed even if node.Status is Offline when log_tampering is open or DB errors!

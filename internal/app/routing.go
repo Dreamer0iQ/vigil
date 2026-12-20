@@ -67,14 +67,6 @@ func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRec
 	return nil
 }
 
-func (d *deadmanNotifyStore) ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
-	return d.Store.ListExpiredDeadmanActionsForNode(ctx, nodeID, now)
-}
-
-func (d *deadmanNotifyStore) CountOpenVulnsBySeverity(ctx context.Context) (map[string]int, error) {
-	return d.Store.CountOpenVulnsBySeverity(ctx)
-}
-
 // deadmanActionNotifier is an optional capability implemented by notifiers that
 // deliver structured Dead-Man's Switch armed alerts (Telegram interactive cards
 // and AlertWebhookNotifier).
@@ -484,6 +476,7 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 			"args":          argsMap,
 			"allow_action":  allowAction && spec.Mode == core.ToolModeAction,
 			"scrub_cmdline": allowAction,
+			"fresh_collect": tools.IsFreshCollect(ctx),
 		},
 	}
 	resp, err := r.dispatcher.DispatchCommand(ctx, r.nodeID, req)
@@ -630,6 +623,7 @@ type runToolRequest struct {
 	Args         json.RawMessage `json:"args"`
 	AllowAction  bool            `json:"allow_action"`
 	ScrubCmdline bool            `json:"scrub_cmdline"`
+	FreshCollect bool            `json:"fresh_collect"`
 }
 
 // normalizeUndoActionResult guarantees that successful undo_action executions
@@ -729,6 +723,9 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 		execCtx := ctx
 		if req.ScrubCmdline {
 			execCtx = tools.WithScrubCmdline(execCtx)
+		}
+		if req.FreshCollect {
+			execCtx = tools.WithFreshCollect(execCtx)
 		}
 		if toolName == "undo_action" {
 			if !effectiveAllow {
@@ -1205,11 +1202,23 @@ func (e *hubRoutingEngine) IsPaused() bool {
 }
 
 func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
-	if inc == nil || !e.isRemote(inc.NodeID) {
-		return e.inner.ExecuteResolve(ctx, inc, approvedAction)
+	if inc == nil {
+		if e.inner != nil {
+			return e.inner.ExecuteResolve(ctx, inc, approvedAction)
+		}
+		return nil, errors.New("incident is required")
 	}
 	if e.IsPaused() {
 		return inc, agent.ErrPaused
+	}
+	if !e.isRemote(inc.NodeID) {
+		if e.llmConfigured(ctx) || e.baseTools == nil {
+			if e.inner != nil {
+				return e.inner.ExecuteResolve(ctx, inc, approvedAction)
+			}
+			return inc, errors.New("agent engine unavailable")
+		}
+		return e.executeLocalDeterministicResolve(ctx, inc, approvedAction)
 	}
 
 	// Route through the full agent.Engine PhaseResolve + PhaseVerify loop with remoteNodeRegistry
@@ -1249,6 +1258,58 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 		return inc, fmt.Errorf("remote %s on %s failed: %s", req.Action, inc.NodeID, resp.Error)
 	}
 	mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), inc.NodeID, resp)
+	inc.Status = nextStatus
+	inc.UpdatedAt = now
+	if e.store != nil {
+		_ = e.store.UpdateIncidentStatus(ctx, inc.ID, nextStatus)
+	}
+	if e.bus != nil {
+		e.bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         now,
+		})
+	}
+	return inc, nil
+}
+
+// executeLocalDeterministicResolve runs Tier-0 deterministic remediation directly
+// against the local tool registry when no LLM provider is configured, matching the
+// remote-node Tier-0 fallback instead of failing inside an unconfigured LLM loop.
+func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
+	req, nextStatus, err := BuildRemoteActionRequest(inc, approvedAction)
+	if err != nil {
+		return inc, err
+	}
+	argsJSON := mustMarshalJSON(req.Params)
+	res := e.baseTools.Execute(ctx, core.ToolCall{
+		ID:        req.ID,
+		Name:      req.Action,
+		Arguments: argsJSON,
+	}, true)
+	now := time.Now().UTC()
+	if e.store != nil {
+		_ = e.store.SaveAgentStep(ctx, &core.AgentStep{
+			ID:         newIncidentID(),
+			IncidentID: inc.ID,
+			StepNum:    1,
+			Phase:      core.PhaseResolve,
+			ToolName:   req.Action,
+			ToolArgs:   argsJSON,
+			ToolOutput: truncateStr(res.Content, 2048),
+			Reasoning:  fmt.Sprintf("executed locally in Tier-0 deterministic mode (ok=%v)", !res.IsError),
+			CreatedAt:  now,
+		})
+	}
+	if res.IsError {
+		msg := strings.TrimSpace(res.Content)
+		if msg == "" {
+			msg = "local execution failed"
+		}
+		return inc, fmt.Errorf("local %s on %s failed: %s", req.Action, firstNonEmpty(inc.NodeID, e.localNode), msg)
+	}
 	inc.Status = nextStatus
 	inc.UpdatedAt = now
 	if e.store != nil {

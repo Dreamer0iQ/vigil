@@ -558,10 +558,11 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 	if w.url == "" {
 		return nil, fmt.Errorf("webhook: %w (missing webhook_url)", ErrNotConfigured)
 	}
+	now := time.Now().UTC()
 	payload := webhookPayload{
 		Action:    action,
 		Node:      node,
-		Timestamp: time.Now().UTC(),
+		Timestamp: now,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -571,7 +572,9 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 	if err != nil {
 		return nil, fmt.Errorf("webhook: build request: %w", err)
 	}
+	ts := strconv.FormatInt(now.Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Vigil-Timestamp", ts)
 	hasAuth := false
 	for k, v := range w.cfg.WebhookHeaders {
 		req.Header.Set(k, v)
@@ -584,6 +587,8 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 	}
 	if secret := strings.TrimSpace(w.cfg.WebhookSecret); secret != "" {
 		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(ts))
+		_, _ = mac.Write([]byte("."))
 		_, _ = mac.Write(b)
 		req.Header.Set("X-Vigil-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}

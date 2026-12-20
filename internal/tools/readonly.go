@@ -430,7 +430,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if p.MaxLines <= 0 || p.MaxLines > 120 {
 				p.MaxLines = 120
 			}
-			f, err := os.Open(resolved)
+			f, err := openRegularNoFollow(resolved)
 			if err != nil {
 				return "", err
 			}

@@ -259,7 +259,7 @@ export function NodesView({
                       </Text>
                     </Table.Td>
                     <Table.Td style={{ textAlign: "right" }}>
-                      <ActionIcon variant="subtle" color="gray" size="sm" onClick={() => onDeleteTrust(r.id)} title="Delete rule">
+                      <ActionIcon variant="subtle" color="gray" size="sm" onClick={() => onDeleteTrust(r.id)} title="Delete rule" aria-label="Delete rule">
                         <Trash size={14} />
                       </ActionIcon>
                     </Table.Td>

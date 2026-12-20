@@ -55,7 +55,7 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 
 ## Ed25519 Pinning & `event_chain` Hash-Chain
 
-1. **Bootstrap enrollment**: Operator mints a one-time join token via Telegram (`/addnode`) or the Web UI. The node enrolls with `vigil setup --join <hub-url> --token <one-time-token> --hub-fp <hub-ed25519-fp>`.
+1. **Bootstrap enrollment**: Operator mints a one-time join token via Telegram (`/addnode`) or the Web UI. The node enrolls with `vigil setup --join <hub-url> --token <one-time-token> --hub-fp <hub-ed25519-fp> --tls-fp <hub-ca-tls-fp>`.
 2. **Mutual identity**: Nodes pin the hub's Ed25519 public key fingerprint (`hub.pinned_hub_fp`). The hub records the node's public key on enrollment and rejects any subsequent key mismatch.
 3. **Chained events**: Every `event` carries a strictly increasing `seq` per `node_id` and hashes the previous event's digest.
 4. **Database immutability**: On `solo` and `hub`, PostgreSQL 16 stores events in `event_chain` protected by trigger `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE ON event_chain`), raising an exception if any process attempts to rewrite or delete witness history.

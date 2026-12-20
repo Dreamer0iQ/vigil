@@ -32,7 +32,7 @@ import {
   SpeakerSlash,
   Wrench,
 } from "@phosphor-icons/react";
-import { fmtAgo, fmtUSD, handleKeyboardActivate, sevColor } from "../api";
+import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, sevColor } from "../api";
 
 interface IncidentsViewProps {
   incidents: any[];
@@ -188,7 +188,7 @@ export function IncidentsView({
             onChange={(e) => setSearch(e.currentTarget.value)}
             w={240}
           />
-          <ActionIcon variant="subtle" color="gray" size="md" onClick={onRefresh} title="Refresh incidents">
+          <ActionIcon variant="subtle" color="gray" size="md" onClick={onRefresh} title="Refresh incidents" aria-label="Refresh incidents">
             <ArrowsClockwise size={15} />
           </ActionIcon>
         </Group>
@@ -283,7 +283,7 @@ export function IncidentsView({
                         <Text size="xs" c="dimmed" className="mono" truncate>
                           {row.source || "detector"}
                           {row.recommended_action && row.recommended_action !== "none"
-                            ? ` · ${row.recommended_action}`
+                            ? ` · ${humanizeActionLabel(row.recommended_action)}`
                             : ""}
                         </Text>
                       </Table.Td>

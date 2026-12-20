@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"vigil/internal/collector"
@@ -209,6 +210,37 @@ func hubAutoTLSHosts(cfg *config.Config) []string {
 	return hosts
 }
 
+func wrapAutoTLSGetCertificate(tlsCfg *tls.Config, suppress func()) {
+	if tlsCfg == nil || tlsCfg.GetCertificate == nil || suppress == nil {
+		return
+	}
+	baseGetCert := tlsCfg.GetCertificate
+	var mu sync.RWMutex
+	var notBefore, notAfter time.Time
+	if initial, err := baseGetCert(nil); err == nil && initial != nil && initial.Leaf != nil {
+		notBefore = initial.Leaf.NotBefore
+		notAfter = initial.Leaf.NotAfter
+	}
+	const reuseThreshold = 30 * 24 * time.Hour
+	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		now := time.Now().UTC()
+		mu.RLock()
+		nb, na := notBefore, notAfter
+		mu.RUnlock()
+		if na.IsZero() || now.Before(nb) || na.Sub(now) <= reuseThreshold {
+			suppress()
+		}
+		cert, err := baseGetCert(hello)
+		if err == nil && cert != nil && cert.Leaf != nil {
+			mu.Lock()
+			notBefore = cert.Leaf.NotBefore
+			notAfter = cert.Leaf.NotAfter
+			mu.Unlock()
+		}
+		return cert, err
+	}
+}
+
 func (a *App) initHub(ctx context.Context) error {
 	listenAddr := a.cfg.Hub.Listen
 	if strings.TrimSpace(listenAddr) == "" {
@@ -225,10 +257,14 @@ func (a *App) initHub(ctx context.Context) error {
 	case certPath == "" && keyPath == "":
 		if a.cfg.Hub.AutoTLS {
 			tlsDir := filepath.Join(a.cfg.DataDir, "tls")
+			a.suppressAutoTLSWrites(tlsDir, 3*time.Second)
 			cfgTLS, fp, genCert, tlsErr := hub.NewAutoTLSServerConfig(tlsDir, cleanAutoTLSHosts(hubAutoTLSHosts(a.cfg)))
 			if tlsErr != nil {
 				return fmt.Errorf("hub auto-TLS setup: %w", tlsErr)
 			}
+			wrapAutoTLSGetCertificate(cfgTLS, func() {
+				a.suppressAutoTLSWrites(tlsDir, 3*time.Second)
+			})
 			tlsCfg = cfgTLS
 			caFP = fp
 			certPath = genCert
@@ -385,10 +421,25 @@ func (a *App) wireDeadmanNotifier(ctx context.Context) {
 	})
 }
 
+func (a *App) isTelegramRussian() bool {
+	if a == nil {
+		return false
+	}
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.cfg == nil {
+		return false
+	}
+	return config.NormalizeLang(a.cfg.Telegram.Lang) == "ru"
+}
+
 func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 	return telegram.Callbacks{
 		OnScan: func(sCtx context.Context) (string, error) {
 			sigs := a.sub.Manager.CollectOnce(sCtx)
+			if a.isTelegramRussian() {
+				return fmt.Sprintf("Сканирование завершено: собрано сигналов — %d.", len(sigs)), nil
+			}
 			return fmt.Sprintf("Scan complete: %d signal(s) collected.", len(sigs)), nil
 		},
 		OnDeployWindow: func(_ context.Context, mode string, dur time.Duration) error {
@@ -469,6 +520,9 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			if err := ctrl.FirewallLock(cCtx, n); err != nil {
 				return "", err
 			}
+			if a.isTelegramRussian() {
+				return fmt.Sprintf("Облачный брандмауэр заблокирован для %s (%s)", n.Name, ctrl.ProviderName()), nil
+			}
 			return fmt.Sprintf("Cloud firewall locked for %s (%s)", n.Name, ctrl.ProviderName()), nil
 		},
 		OnCloudSnapOff: func(cCtx context.Context, nodeID string) (string, error) {
@@ -480,6 +534,9 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			}
 			if err := ctrl.PowerOff(cCtx, n); err != nil {
 				return "", fmt.Errorf("snapshot %s taken, poweroff failed: %w", snap, err)
+			}
+			if a.isTelegramRussian() {
+				return fmt.Sprintf("Снимок %s создан, узел %s выключен", snap, n.Name), nil
 			}
 			return fmt.Sprintf("Snapshot %s created and %s powered off", snap, n.Name), nil
 		},
@@ -573,6 +630,7 @@ func (a *App) handleConfigUpdate(updated *config.Config) error {
 	}
 	a.cfgMu.RUnlock()
 
+	a.suppressSelfWrite(a.cfgPath, 3*time.Second)
 	if err := snap.Save(a.cfgPath); err != nil {
 		return err
 	}

@@ -21,7 +21,7 @@ Initial public release of **vigil**.
 - Self-contained **Mantine + Phosphor Icons** Web UI (Vercel/Geist monochrome theme, embedded in `internal/web/static/`, zero external CDN/font requests) featuring an interactive **Hub → Child Node Defense Graph** (`GET /api/graph`, `GET /api/graph/{id}`) with per-service `last_monitored_at` timestamps and mitigation history.
 - Interactive fail-closed Telegram bot with inline incident actions, quiet hours with critical piercing, and one-time node enrollment (`/addnode`).
 - Sentinel Radar branding (`assets/logo.svg`) and selective defense labyrinth animation (`docs/assets/defense-maze.gif`).
-- Multi-stage static `Dockerfile` (`golang:1.26-alpine` → `alpine:3.21`, non-root `vigil` user, built-in `/api/health` healthcheck).
+- Multi-stage static `Dockerfile` (`golang:1.26-alpine` → `gcr.io/distroless/static-debian12:nonroot`, built-in `vigil healthcheck`).
 - GitHub Actions CI (`gofmt`, `go vet`, PostgreSQL 16 race tests + coverage, zero-SQLite guard, `web/` build & bundle sync check, Trivy FS & container image gates, `govulncheck`, `gosec`, static `linux/amd64` + `linux/arm64` cross-builds), Dependabot configuration, and tagged Release workflow publishing archives, `checksums.txt`, CycloneDX SBOM, and provenance attestation.
 
 ### Security

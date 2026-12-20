@@ -57,8 +57,9 @@ var (
 	// Matches JWTs (header.payload.signature).
 	reJWT = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 
-	// Matches Authorization: Bearer <token> and Authorization: Basic <credentials> headers.
-	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"';,}{]{4,})`)
+	// Matches Authorization: Bearer <token> and Authorization: Basic <credentials> headers,
+	// including JSON/YAML-quoted forms such as {"Authorization": "Bearer <token>"}.
+	reBearer = regexp.MustCompile(`(?i)\b(Authorization\\?["']?\s*:\s*\\?["']?(?:Bearer|Basic)\s+)([^\s"';,}{\\]{4,})`)
 
 	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
 	// including JSON-quoted keys ({"password": "..."}) and prefixed env vars such as
