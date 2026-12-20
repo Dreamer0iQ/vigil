@@ -652,3 +652,50 @@ func TestCollectorHardeningOSVStubFanOutSOCKSSSRFCaddyAndOOMDelta(t *testing.T) 
 		t.Fatalf("expected OOM delta=2 Critical, got delta=%d status=%s", sc.Latest().OOMKillsRecent, sc.Latest().Status)
 	}
 }
+
+func TestStartCanaryWatcherTriggersAndCancelsCleanly(t *testing.T) {
+	canary := filepath.Join(t.TempDir(), "secret_canary.env")
+	if err := os.WriteFile(canary, []byte("TOKEN=canary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ic := NewIntrusionCollector("test-node", time.Minute, nil, []string{canary}, nil)
+	hit := make(chan core.Signal, 4)
+	ic.SetMaydayCallback(func(sig core.Signal, _ int, _ bool) {
+		select {
+		case hit <- sig:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ic.StartCanaryWatcher(ctx)
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	if _, err := os.ReadFile(canary); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+
+	select {
+	case sig := <-hit:
+		if sig.Severity != core.SeverityCritical || !sig.ForceImmediate {
+			t.Fatalf("unexpected canary signal: %+v", sig)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for StartCanaryWatcher MAYDAY callback")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on cancel, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartCanaryWatcher did not exit cleanly after context cancellation")
+	}
+}

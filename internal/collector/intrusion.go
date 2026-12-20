@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -729,6 +730,7 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	if marked == 0 {
 		return false
 	}
+	slog.Info("canary watcher active", "backend", "fanotify", "paths", marked)
 
 	selfPID := os.Getpid()
 	c.mu.Lock()
@@ -805,6 +807,7 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 	if len(wdToPath) == 0 {
 		return nil
 	}
+	slog.Info("canary watcher active", "backend", "inotify", "paths", len(wdToPath))
 
 	buf := make([]byte, 4096)
 	ticker := time.NewTicker(50 * time.Millisecond)
