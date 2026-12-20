@@ -17,6 +17,24 @@
 
 All routine monitoring executes deterministically at zero token cost; an optional dual-pass AI engine handles incident triage, threat hunts, and read-only operator Q&A.
 
+<div align="center">
+  <img src="docs/assets/defense-maze.gif" alt="vigil selective defense maze" width="900" />
+</div>
+
+<details>
+<summary>Screenshots</summary>
+<br />
+
+| Overview & survival telemetry | Incident drawer & agent trace |
+| :---: | :---: |
+| ![Overview dashboard](docs/screenshots/overview.png) | ![Incident drawer and agent steps](docs/screenshots/incidents.png) |
+
+| Vulnerabilities (OSV.dev + CISA KEV) | Nodes & Cloud Kill-Switch |
+| :---: | :---: |
+| ![Vulnerabilities table](docs/screenshots/vulns.png) | ![Witness nodes and security rules](docs/screenshots/nodes.png) |
+
+</details>
+
 ## Features
 
 - **4-Layer Defense** — Pairs host perimeter tooling (`UFW`/`nftables` + CrowdSec) with outbound Ed25519 sensors, a separate witness hub, and out-of-band cloud containment.
