@@ -248,24 +248,22 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
 	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
 	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
+	keyPaths := []string{
+		filepath.Join(cfg.DataDir, "keys"),
+		filepath.Join(cfg.DataDir, "tls"),
+	}
 	if kp := strings.TrimSpace(cfg.Hub.KeyPath); kp != "" {
-		if kw, ok := any(intrusion).(interface{ SetKeyPath(string) }); ok {
-			kw.SetKeyPath(kp)
+		keyPaths = append(keyPaths, kp)
+		if kpDir := filepath.Dir(kp); kpDir != "" && kpDir != "." {
+			keyPaths = append(keyPaths, kpDir)
 		}
 	}
+	intrusion.AddKeyPaths(keyPaths...)
 	if st != nil {
-		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.BaselineStore) }); ok {
-			bs.SetBaselineStore(st)
-		} else if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
-			bs.SetBaselineStore(st)
-		}
+		intrusion.SetBaselineStore(st)
 	} else if cfg.Role == core.RoleNode {
 		fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
-		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.BaselineStore) }); ok {
-			bs.SetBaselineStore(fbs)
-		} else if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
-			bs.SetBaselineStore(asLegacyBaselineStore(fbs))
-		}
+		intrusion.SetBaselineStore(fbs)
 	}
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
@@ -596,6 +594,33 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	return runBrainWithSubsystems(ctx, cfg, cfgPath, enableHub, sub)
 }
 
+func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server, string, error) {
+	webAddr := strings.TrimSpace(cfg.Web.Listen)
+	if webAddr == "" {
+		webAddr = "127.0.0.1:9090"
+	}
+	srv := &http.Server{
+		Addr:              webAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	webTLSCert := strings.TrimSpace(cfg.Web.TLSCertPath)
+	webTLSKey := strings.TrimSpace(cfg.Web.TLSKeyPath)
+	switch {
+	case webTLSCert == "" && webTLSKey == "":
+		return srv, "http", nil
+	case webTLSCert == "" || webTLSKey == "":
+		return nil, "", errors.New("web TLS required: both web.tls_cert_path and web.tls_key_path must be set")
+	default:
+		tlsCfg, err := hub.NewStaticTLSServerConfig(webTLSCert, webTLSKey)
+		if err != nil {
+			return nil, "", fmt.Errorf("web static TLS setup: %w", err)
+		}
+		srv.TLSConfig = tlsCfg
+		return srv, "https", nil
+	}
+}
+
 func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, sub *Subsystems) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
@@ -674,28 +699,21 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	})
 
 	webSrv := web.New(a.buildWebDeps())
-	webAddr := strings.TrimSpace(cfg.Web.Listen)
-	if webAddr == "" {
-		webAddr = "127.0.0.1:9090"
+	webHTTP, webScheme, err := buildWebHTTPServer(cfg, webSrv.Handler())
+	if err != nil {
+		return err
 	}
-	webHTTP := &http.Server{
-		Addr:              webAddr,
-		Handler:           webSrv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	webTLSCert := strings.TrimSpace(cfg.Web.TLSCertPath)
-	webTLSKey := strings.TrimSpace(cfg.Web.TLSKeyPath)
-	webScheme := "http"
-	if webTLSCert != "" && webTLSKey != "" {
-		webScheme = "https"
-	}
+	webAddr := webHTTP.Addr
 
 	if strings.TrimSpace(cfg.Web.AuthToken) == "" {
 		slog.Warn("web.auth_token unset; ephemeral token active for this session")
 	} else {
 		slog.Info("dashboard ready", "url", webScheme+"://"+webAddr, "config", cfgPath)
 	}
-	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
+	if webHTTP.TLSConfig != nil {
+		slog.Info("dashboard TLS ready (hot-reload enabled)", "cert", strings.TrimSpace(cfg.Web.TLSCertPath), "addr", webAddr)
+	}
+	if a.hasLLMKey() {
 		slog.Info("llm provider configured", "preset", cfg.Provider.Preset, "model", cfg.Provider.Model)
 	} else {
 		slog.Info("llm provider unconfigured (deterministic Tier-0 mode)")
@@ -794,8 +812,13 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	go func() {
 		defer wg.Done()
 		var serveErr error
-		if webTLSCert != "" && webTLSKey != "" {
-			serveErr = webHTTP.ListenAndServeTLS(webTLSCert, webTLSKey)
+		if webHTTP.TLSConfig != nil {
+			ln, listenErr := net.Listen("tcp", webHTTP.Addr)
+			if listenErr != nil {
+				serveErr = listenErr
+			} else {
+				serveErr = webHTTP.ServeTLS(ln, "", "")
+			}
 		} else {
 			serveErr = webHTTP.ListenAndServe()
 		}

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/hub"
 )
 
 func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +252,38 @@ func (s *Server) hubFingerprint() string {
 	return ""
 }
 
+func (s *Server) hubTLSFingerprint(cfg config.Config) string {
+	if fpProvider, ok := s.deps.HubDispatcher.(interface{ TLSFingerprint() string }); ok {
+		if fp := strings.TrimSpace(fpProvider.TLSFingerprint()); fp != "" {
+			return fp
+		}
+	}
+	if strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
+		return ""
+	}
+	dataDir := strings.TrimSpace(cfg.DataDir)
+	if dataDir == "" {
+		return ""
+	}
+	caPath := filepath.Join(dataDir, "tls", "ca.crt")
+	fp, err := hub.CertSHA256Fingerprint(caPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(fp)
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]"))
+	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 const installScriptURL = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
 
 func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +310,7 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.snapshotConfig()
 	hubURL := strings.TrimSpace(cfg.Hub.URL)
+	var warning string
 	if hubURL == "" {
 		scheme := "ws"
 		if isHTTPS(r) || cfg.Hub.AutoTLS || strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
@@ -286,12 +321,19 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 			host = h
 		}
 		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, s.hubPort(cfg)))
+		if isLoopbackHost(host) {
+			warning = "hub.url is not configured and was derived from a loopback host; remote nodes cannot reach this URL. Configure hub.url (or run vigil setup --role hub --hub-url wss://<public-host>:8443) and update --join before running on a remote host."
+		}
 	}
 	hubFP := s.hubFingerprint()
+	tlsFP := s.hubTLSFingerprint(cfg)
 	cmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --join %s --token %s --node-name %s",
 		installScriptURL, shellQuote(hubURL), shellQuote(tok), shellQuote(name))
 	if hubFP != "" {
 		cmd += " --hub-fp " + shellQuote(hubFP)
+	}
+	if tlsFP != "" {
+		cmd += " --tls-fp " + shellQuote(tlsFP)
 	}
 	resp := map[string]any{
 		"name":    name,
@@ -301,6 +343,12 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if hubFP != "" {
 		resp["hub_fp"] = hubFP
+	}
+	if tlsFP != "" {
+		resp["tls_fp"] = tlsFP
+	}
+	if warning != "" {
+		resp["warning"] = warning
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

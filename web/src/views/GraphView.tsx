@@ -49,7 +49,7 @@ import {
   useReactFlow,
 } from "@xyflow/react";
 import { SentinelLogo } from "../components/SentinelLogo";
-import { fmtAgo, fmtTimeShort, fmtUptime, sevColor } from "../api";
+import { fmtAgo, fmtTimeShort, fmtUptime, humanizeActionLabel, sevColor } from "../api";
 
 interface GraphViewProps {
   overview: any;
@@ -103,9 +103,9 @@ const TONE_HEX_LIGHT = {
   ok: "#15803d",
   blue: "#1d4ed8",
   teal: "#0f766e",
-  crit: "#dc2626",
+  crit: "#b91c1c",
   warn: "#b45309",
-  muted: "#71717a",
+  muted: "#52525b",
 } as const;
 
 type ToneKey = keyof typeof TONE_HEX_DARK;
@@ -139,41 +139,6 @@ function ServiceIcon({ name }: { name?: string }) {
     return <TerminalWindow size={14} color="var(--vigil-muted)" />;
   }
   return <Cpu size={14} color="var(--vigil-muted)" />;
-}
-
-const ACTION_LABEL_MAP: Record<string, string> = {
-  restart_container: "Restart container",
-  block_ip: "Block IP",
-  unblock_ip: "Unblock IP",
-  freeze_process: "Freeze process",
-  unfreeze_process: "Unfreeze process",
-  kill_process: "Kill process",
-  restart_service: "Restart service",
-  stop_service: "Stop service",
-  start_service: "Start service",
-  disable_service: "Disable service",
-  firewall_action: "Firewall action",
-  systemd_action: "Systemd action",
-  docker_action: "Docker action",
-  crowdsec_ban: "CrowdSec ban",
-};
-
-function humanizeActionLabel(raw?: string): string {
-  const trimmed = String(raw || "").trim();
-  if (!trimmed) return "Policy action";
-  const key = trimmed.toLowerCase();
-  if (ACTION_LABEL_MAP[key]) return ACTION_LABEL_MAP[key];
-  const words = trimmed.split("_").filter(Boolean);
-  if (words.length === 0) return trimmed;
-  return words
-    .map((w, idx) => {
-      const lower = w.toLowerCase();
-      if (lower === "ip" || lower === "ips" || lower === "ssh" || lower === "cve" || lower === "pid" || lower === "dns" || lower === "http" || lower === "tls") {
-        return lower.toUpperCase();
-      }
-      return idx === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
-    })
-    .join(" ");
 }
 
 function formatActionSummary(actionType?: string, target?: string, fallback?: string): string {
@@ -1102,7 +1067,7 @@ export function GraphView({
           ...(showOutLabel
             ? {
                 label: grp.edgeLabel,
-                labelStyle: { fill: col },
+                labelStyle: { fill: grp.tone === "muted" ? mutedLabelFill : col },
                 labelBgStyle: { fill: labelBgFill, stroke: col, strokeOpacity: 0.55, strokeWidth: 0.75 },
                 labelBgPadding: [5, 2] as [number, number],
                 labelBgBorderRadius: 3,

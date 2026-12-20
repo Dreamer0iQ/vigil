@@ -61,7 +61,14 @@ ALTER DEFAULT PRIVILEGES FOR ROLE vigil_migrator IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO vigil_runtime;
 ```
 
-Run schema upgrades once with the owner role (`vigil_migrator`), then point the long-running `vigil` service (`VIGIL_DATABASE_URL`) at `vigil_runtime`. Because `vigil_runtime` does not own `event_chain` and holds no `TRIGGER` or `SUPERUSER` privilege, PostgreSQL blocks `DROP TRIGGER`, `DISABLE TRIGGER`, `ALTER TABLE`, `UPDATE`, `DELETE`, and `TRUNCATE` on `event_chain`.
+Run schema upgrades once with the owner role (`vigil_migrator`) via the dedicated `vigil migrate` CLI command, then point the long-running `vigil` service (`VIGIL_DATABASE_URL`) at `vigil_runtime`:
+
+```sh
+# Run idempotent PostgreSQL schema migrations under advisory lock (no statement_timeout) and exit 0
+VIGIL_DATABASE_URL="postgres://vigil_migrator:password@127.0.0.1:5432/vigil?sslmode=prefer" vigil migrate
+```
+
+Because `vigil_runtime` does not own `event_chain` and holds no `TRIGGER` or `SUPERUSER` privilege, PostgreSQL blocks `DROP TRIGGER`, `DISABLE TRIGGER`, `ALTER TABLE`, `UPDATE`, `DELETE`, and `TRUNCATE` on `event_chain`.
 
 ### Automated Backups & `event_chain` Archival
 
@@ -83,7 +90,7 @@ Retention & archival guidance:
 
 ```sh
 # Export an immutable CSV/JSONL archive of event_chain entries for cold storage
-psql "$VIGIL_DATABASE_URL" -c "\copy (SELECT * FROM event_chain WHERE created_at < now() - interval '90 days' ORDER BY id) TO '/var/backups/event_chain-archive.csv' WITH (FORMAT csv, HEADER true)"
+psql "$VIGIL_DATABASE_URL" -c "\copy (SELECT * FROM event_chain WHERE ts < NOW() - INTERVAL '90 days' ORDER BY node_id, seq) TO '/var/backups/event_chain-archive.csv' WITH (FORMAT csv, HEADER true)"
 sha256sum /var/backups/event_chain-archive.csv > /var/backups/event_chain-archive.csv.sha256
 
 # Or dump event_chain as a standalone verifiable pg_dump archive
@@ -92,8 +99,18 @@ pg_dump --format=custom --table=event_chain --file="/var/backups/event_chain-$(d
 
 ## 2. Native TLS, Auto-TLS & Reverse Proxy
 
-- **Hub Auto-TLS (`hub.auto_tls: true`)** — Generates and persists a local TLS certificate automatically for the Hub WebSocket listener (`:8443`). Nodes verify the pinned Ed25519 hub identity (`hub.pinned_hub_fp`) in addition to TLS transport. Plaintext WebSocket requires explicitly setting `hub.allow_insecure_ws: true` (e.g., behind a local TLS reverse proxy or Tailscale).
-- **Native Web UI TLS** — Set `web.tls_cert_path` and `web.tls_key_path` in `/etc/vigil/config.yaml` to serve the Web UI and `/metrics` over HTTPS directly without a separate proxy.
+- **Hub Auto-TLS (`hub.auto_tls: true`)** — Generates and persists a 10-year Root CA (`ca.crt`) and 365-day hot-reloading leaf chain (`tls.crt`) automatically for the Hub WebSocket listener (`:8443`). Nodes verify both the pinned Ed25519 hub identity (`hub.pinned_hub_fp`) and the pinned CA fingerprint (`hub.hub_tls_cert_fp`, passable at enrollment via `--tls-fp`). Plaintext WebSocket requires explicitly setting `hub.allow_insecure_ws: true` (e.g., behind a local TLS reverse proxy or Tailscale).
+- **Native Web UI TLS** — Set `web.tls_cert_path` and `web.tls_key_path` in `/etc/vigil/config.yaml` to serve the Web UI and `/metrics` over HTTPS directly without a separate proxy (certificates hot-reload automatically on renewal).
+- **Trusted Reverse Proxies (`web.trusted_proxies`)** — By default, `X-Forwarded-For` (parsed right-to-left to block leftmost spoofing) is trusted only from loopback (`127.0.0.1` / `::1`). When running behind a containerized or non-loopback reverse proxy (e.g., Docker bridge Caddy/Nginx or load balancer), list its IP or CIDR prefixes explicitly:
+
+```yaml
+web:
+  listen: 0.0.0.0:9090
+  trusted_proxies:
+    - 172.18.0.0/16
+    - 10.0.0.10
+```
+
 - **Prometheus `/metrics`** — Scrape `GET /metrics` with `Authorization: Bearer <VIGIL_WEB_TOKEN>` (default, fail-closed), or set `web.metrics_public: true` only when `web.listen` is bound to loopback/private mesh.
 
 By default, the Web UI listens on `127.0.0.1:9090` and the Hub WebSocket server listens on `:8443` (`/ws`, `/health`). Terminate public TLS with Caddy or Nginx if not using native TLS.

@@ -57,16 +57,18 @@ var defaultDiskPaths = []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"
 // SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
 // file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
 type SurvivalCollector struct {
-	mu              sync.RWMutex
-	nodeID          string
-	interval        time.Duration
-	guard           core.PolicyGuard
-	procRoot        string
-	diskPaths       []string
-	statDevFn       func(path string) (uint64, error)
-	statfsFn        func(path string) (StatfsResult, error)
-	nowFn           func() time.Time
-	initialCPUDelay time.Duration
+	mu                sync.RWMutex
+	nodeID            string
+	interval          time.Duration
+	guard             core.PolicyGuard
+	procRoot          string
+	procMountsPath    string
+	diskPaths         []string
+	diskPathsExplicit bool
+	statDevFn         func(path string) (uint64, error)
+	statfsFn          func(path string) (StatfsResult, error)
+	nowFn             func() time.Time
+	initialCPUDelay   time.Duration
 
 	prevCPU   cpuTotals
 	hasCPU    bool
@@ -115,6 +117,13 @@ func (c *SurvivalCollector) SetProcRoot(root string) {
 	c.mu.Unlock()
 }
 
+// SetProcMountsPath overrides the /proc/mounts file path used for dynamic mount discovery (for tests).
+func (c *SurvivalCollector) SetProcMountsPath(path string) {
+	c.mu.Lock()
+	c.procMountsPath = strings.TrimSpace(path)
+	c.mu.Unlock()
+}
+
 // SetInitialCPUDelay configures the bounded wait for the first /proc/stat CPU delta sample.
 func (c *SurvivalCollector) SetInitialCPUDelay(d time.Duration) {
 	c.mu.Lock()
@@ -127,8 +136,10 @@ func (c *SurvivalCollector) SetDiskPaths(paths []string) {
 	c.mu.Lock()
 	if len(paths) == 0 {
 		c.diskPaths = append([]string(nil), defaultDiskPaths...)
+		c.diskPathsExplicit = false
 	} else {
 		c.diskPaths = append([]string(nil), paths...)
+		c.diskPathsExplicit = true
 	}
 	c.mu.Unlock()
 }
@@ -205,7 +216,9 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 	c.mu.Lock()
 	procRoot := c.procRoot
+	procMountsPath := c.procMountsPath
 	diskPaths := append([]string(nil), c.diskPaths...)
+	diskPathsExplicit := c.diskPathsExplicit
 	statDevFn := c.statDevFn
 	statfsFn := c.statfsFn
 	now := c.nowFn().UTC()
@@ -312,7 +325,17 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		c.mu.Unlock()
 	}
 
-	// Disk & inodes across deduplicated mounted filesystems (/, /var, /var/log, /home, /opt, /tmp)
+	// Disk & inodes across dynamically discovered mounted local block filesystems
+	// (deduplicated by st.Dev), falling back to defaultDiskPaths if /proc/mounts is unreadable/empty.
+	if !diskPathsExplicit {
+		mountsPath := procMountsPath
+		if mountsPath == "" {
+			mountsPath = filepath.Join(procRoot, "mounts")
+		}
+		if discovered := parseProcMounts(mountsPath); len(discovered) > 0 {
+			diskPaths = discovered
+		}
+	}
 	diskMount := "/"
 	if bestDisk, ok := collectWorstDiskMount(diskPaths, statDevFn, statfsFn); ok {
 		diskMount = bestDisk.mount
@@ -897,6 +920,82 @@ func isWorseDiskMount(cand, best diskMountSample) bool {
 		return cand.inodesPct > best.inodesPct
 	}
 	return cand.freeBytes < best.freeBytes
+}
+
+var localBlockFSTypes = map[string]struct{}{
+	"ext2":     {},
+	"ext3":     {},
+	"ext4":     {},
+	"xfs":      {},
+	"btrfs":    {},
+	"zfs":      {},
+	"f2fs":     {},
+	"vfat":     {},
+	"ntfs":     {},
+	"ntfs3":    {},
+	"reiserfs": {},
+	"jfs":      {},
+}
+
+func unescapeProcMountPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) &&
+			s[i+1] >= '0' && s[i+1] <= '7' &&
+			s[i+2] >= '0' && s[i+2] <= '7' &&
+			s[i+3] >= '0' && s[i+3] <= '7' {
+			val := (s[i+1]-'0')*64 + (s[i+2]-'0')*8 + (s[i+3] - '0')
+			b.WriteByte(val)
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// parseProcMounts extracts mounted real local block filesystem mountpoints from a Linux
+// /proc/mounts file. Returns nil if the file is unreadable or has no matching mounts.
+func parseProcMounts(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	var mounts []string
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		fsType := strings.ToLower(fields[2])
+		if _, ok := localBlockFSTypes[fsType]; !ok {
+			continue
+		}
+		mp := unescapeProcMountPath(fields[1])
+		if !strings.HasPrefix(mp, "/") {
+			continue
+		}
+		clean := filepath.Clean(mp)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		mounts = append(mounts, clean)
+	}
+	return mounts
 }
 
 func collectWorstDiskMount(

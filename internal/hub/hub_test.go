@@ -1940,9 +1940,25 @@ func TestCloudInstanceIDHijackRejectedOnReconnect(t *testing.T) {
 		return conn
 	}
 
-	// Enroll with pinned cloud identity.
+	// Enroll attempting to self-report cloud identity: Hub MUST ignore node self-reported values.
 	c1 := dialWithCloud(tok, "hetzner", "11111")
 	_ = c1.Close(websocket.StatusNormalClosure, "")
+
+	enrolled, err := st.GetNode(ctx, "cloud-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enrolled.CloudProvider != "" || enrolled.CloudInstanceID != "" {
+		t.Fatalf("hub must ignore self-reported cloud identity on enroll: got provider=%q instance_id=%q",
+			enrolled.CloudProvider, enrolled.CloudInstanceID)
+	}
+
+	// Hub operator assigns the authoritative cloud binding out-of-band.
+	enrolled.CloudProvider = "hetzner"
+	enrolled.CloudInstanceID = "11111"
+	if err := st.UpsertNode(ctx, enrolled); err != nil {
+		t.Fatal(err)
+	}
 
 	// Reconnect attempting to hijack CloudProvider & CloudInstanceID to another server (e.g. the Hub).
 	c2 := dialWithCloud("", "proxmox", "pve1/qemu/999")
@@ -1953,7 +1969,7 @@ func TestCloudInstanceIDHijackRejectedOnReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.CloudProvider != "hetzner" || got.CloudInstanceID != "11111" {
-		t.Fatalf("cloud identity was hijacked on reconnect: provider=%q instance_id=%q, want hetzner/11111",
+		t.Fatalf("hub-assigned cloud identity was overwritten on reconnect: provider=%q instance_id=%q, want hetzner/11111",
 			got.CloudProvider, got.CloudInstanceID)
 	}
 }

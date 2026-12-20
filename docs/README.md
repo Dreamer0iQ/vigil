@@ -57,4 +57,4 @@ Ensure `proxy_buffering off;` and `proxy_read_timeout 3600s;` are configured on 
 
 ### Daily LLM budget exceeded
 
-Once `llm_usage` spend for the current UTC day reaches `provider.daily_budget_usd`, the router returns `ErrBudgetExceeded` and vigil transparently falls back to deterministic Tier-0 triage. Raise `daily_budget_usd` or inspect token usage with `/cost` in Telegram or **Providers** in the Web UI.
+Once `llm_usage` spend for the current UTC day reaches `provider.daily_budget_usd`, the router returns `ErrBudgetExceeded` and vigil transparently falls back to deterministic Tier-0 triage. Raise `daily_budget_usd` or inspect token usage with `/cost` in Telegram or **Settings → Providers & Budget** in the Web UI.

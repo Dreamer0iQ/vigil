@@ -21,9 +21,16 @@ import (
 	"vigil/internal/policy"
 )
 
+const defaultActionCmdTimeout = 20 * time.Second
+
 var (
 	lookPathFn = exec.LookPath
 	runCmdFn   = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, defaultActionCmdTimeout)
+			defer cancel()
+		}
 		return exec.CommandContext(ctx, name, args...).CombinedOutput()
 	}
 	killFn = syscall.Kill
@@ -557,7 +564,11 @@ func registerActionTools(r *Registry, deps Deps) {
 			if err != nil {
 				return "", err
 			}
-			return mustJSON(rec), nil
+			return mustJSON(map[string]any{
+				"action_id":     rec.ID,
+				"action_record": rec,
+				"status":        rec.Status,
+			}), nil
 		},
 	})
 }

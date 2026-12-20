@@ -40,7 +40,18 @@ const (
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
 	maxConcurrentCommands         = 8
+	maxPriorityMaydayQueue        = 256
 )
+
+type pendingMayday struct {
+	eventType   string
+	payloadJSON string
+	ts          time.Time
+}
+
+func isMaydayEventType(eventType string) bool {
+	return strings.HasPrefix(strings.ToUpper(eventType), "MAYDAY")
+}
 
 var (
 	// ErrNotConnected is returned when an immediate send is attempted while disconnected from the hub.
@@ -134,15 +145,34 @@ func (r *eventRing) find(seq int64) (core.SignedEvent, bool) {
 	return core.SignedEvent{}, false
 }
 
-func (r *eventRing) after(seq int64) []core.SignedEvent {
-	var out []core.SignedEvent
+func (r *eventRing) nextAfter(seq int64) (core.SignedEvent, bool) {
 	for i := 0; i < r.count; i++ {
 		ev := r.buf[(r.head+i)%r.cap]
 		if ev.Seq > seq {
-			out = append(out, ev)
+			return ev, true
 		}
 	}
+	return core.SignedEvent{}, false
+}
+
+func (r *eventRing) all() []core.SignedEvent {
+	out := make([]core.SignedEvent, 0, r.count)
+	for i := 0; i < r.count; i++ {
+		out = append(out, r.buf[(r.head+i)%r.cap])
+	}
 	return out
+}
+
+func (r *eventRing) reset(evs []core.SignedEvent) {
+	r.head = 0
+	r.count = 0
+	if len(evs) > r.cap {
+		evs = evs[len(evs)-r.cap:]
+	}
+	for _, ev := range evs {
+		r.buf[r.count] = ev
+		r.count++
+	}
 }
 
 func (r *eventRing) len() int {
@@ -171,12 +201,15 @@ type NodeClient struct {
 	hubPubKey              ed25519.PublicKey
 	lastAck                HelloAckPayload
 	connected              bool
+	replaying              bool
 	lastSeq                int64
 	ackedSeq               int64
 	ackCh                  chan struct{}
 	ackWaitTimeout         time.Duration
 	lastHash               string
 	ring                   *eventRing
+	maydayQueue            []pendingMayday
+	maydaySeqs             map[int64]struct{}
 	offlineDropped         uint64
 	healthySessionDuration time.Duration
 	seenCmds               map[string]struct{}
@@ -280,6 +313,7 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		ackWaitTimeout:         defaultAckWaitTimeout,
 		lastHash:               GenesisHash,
 		ring:                   newEventRing(cfg.BufferSize),
+		maydaySeqs:             make(map[int64]struct{}),
 		healthySessionDuration: defaultHealthySessionDuration,
 		seenCmds:               make(map[string]struct{}),
 		cmdSem:                 make(chan struct{}, maxConcurrentCommands),
@@ -321,11 +355,11 @@ func (c *NodeClient) PinnedTLSCertFP() string {
 	return c.tlsCertFP
 }
 
-// BufferedCount returns the number of signed events retained in the local ring buffer.
+// BufferedCount returns the number of signed events retained in the local ring buffer plus pending priority MAYDAYs.
 func (c *NodeClient) BufferedCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.ring.len()
+	return c.ring.len() + len(c.maydayQueue)
 }
 
 // OfflineDroppedCount returns how many events were dropped while offline to preserve hash-chain continuity.
@@ -593,6 +627,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	var authAt time.Time
 	defer func() {
 		c.mu.Lock()
+		c.replaying = false
 		if c.conn == conn {
 			c.conn = nil
 			c.sessionNonce = ""
@@ -743,6 +778,22 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 				var ep ErrorPayload
 				_ = json.Unmarshal(env.Payload, &ep)
 				c.log.Warn("hub error", "code", ep.Code, "message", ep.Message)
+				if ep.Code == "store_error" {
+					// Proactively close the WS connection on transient Hub DB errors so Run()
+					// immediately reconnects, learns the Hub's true last_seq in MsgHelloAck,
+					// and replays unacked events in exact sequence order without false LOG_TAMPERING.
+					c.mu.Lock()
+					if c.conn == conn {
+						c.conn = nil
+						c.sessionNonce = ""
+						c.connected = false
+						c.notifyAckLocked()
+					}
+					c.mu.Unlock()
+					_ = conn.Close(websocket.StatusTryAgainLater, "hub store_error resync")
+					readErrCh <- fmt.Errorf("hub store_error: %s", ep.Message)
+					return
+				}
 			}
 		}
 	}()
@@ -751,8 +802,9 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		<-readDone
 	}()
 
-	// Step 4: Hold eventMu across replay and transition to connected=true so live emits
-	// can NEVER race ahead of buffered replay events on the wire.
+	// Step 4: Record authenticated state under brief locks, then replay unacked events
+	// frame-by-frame without holding eventMu across network I/O so urgent SendMayday calls
+	// never starve behind a slow replay.
 	var onPinned func(string)
 	var onTLSPinned func(string)
 	var newlyPinnedTLSFP string
@@ -788,35 +840,14 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		c.ackedSeq = ack.LastSeq
 		c.notifyAckLocked()
 	}
-	toReplay := c.ring.after(ack.LastSeq)
+	c.replaying = true
 	c.mu.Unlock()
+	c.eventMu.Unlock()
 
-	var replayErr error
-	for _, ev := range toReplay {
-		msgType := MsgEvent
-		if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
-			msgType = MsgMayday
-		}
-		env, mErr := marshalEnvelope(msgType, fmt.Sprintf("%s-%d", ev.NodeID, ev.Seq), c.cfg.NodeID, ev, ev.Signature)
-		if mErr != nil {
-			continue
-		}
-		if wErr := c.writeConn(ctx, conn, env); wErr != nil {
-			replayErr = fmt.Errorf("replay event seq %d: %w", ev.Seq, wErr)
-			break
-		}
-	}
-
+	replayErr := c.replayUnacked(ctx, conn, ch.Nonce, ack.LastSeq, ack.LastHash)
 	if replayErr == nil {
-		c.mu.Lock()
-		c.conn = conn
-		c.sessionNonce = ch.Nonce
-		c.connected = true
-		c.notifyAckLocked()
-		c.mu.Unlock()
 		authAt = time.Now()
 	}
-	c.eventMu.Unlock()
 
 	if newlyPinnedTLSFP != "" && c.tlsCertFPPath != "" {
 		if wErr := writeFileAtomic(c.tlsCertFPPath, []byte(newlyPinnedTLSFP+"\n"), 0o600); wErr != nil {
@@ -851,6 +882,232 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 
 	// Step 6: Wait until the inbound reader terminates (disconnect or ctx cancel).
 	return false, <-readErrCh
+}
+
+// replayUnacked drains the priority MAYDAY queue and any buffered unacknowledged events
+// frame-by-frame under brief lock acquisitions (never holding eventMu or mu across writeConn)
+// and atomically transitions the client to live connected mode once caught up.
+func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, sessionNonce string, startSeq int64, startHash string) error {
+	lastSentSeq := startSeq
+	lastSentHash := startHash
+	if lastSentSeq == 0 || lastSentHash == "" {
+		lastSentHash = GenesisHash
+	}
+
+	for {
+		if ctx.Err() != nil {
+			c.mu.Lock()
+			c.replaying = false
+			c.mu.Unlock()
+			return ctx.Err()
+		}
+
+		c.eventMu.Lock()
+		c.mu.Lock()
+
+		if len(c.maydayQueue) > 0 {
+			_, needAck := c.promoteMaydaysLocked(lastSentSeq, lastSentHash)
+			if needAck {
+				ackCh := c.ackCh
+				waitDur := c.ackWaitTimeout
+				if waitDur <= 0 {
+					waitDur = defaultAckWaitTimeout
+				}
+				c.mu.Unlock()
+				c.eventMu.Unlock()
+
+				timer := time.NewTimer(waitDur)
+				select {
+				case <-ackCh:
+					timer.Stop()
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					c.mu.Lock()
+					c.replaying = false
+					c.mu.Unlock()
+					return ctx.Err()
+				case <-timer.C:
+					c.mu.Lock()
+					c.replaying = false
+					c.mu.Unlock()
+					return errors.New("replay stalled waiting for hub ack to drain priority mayday queue")
+				}
+			}
+		}
+
+		ev, hasNext := c.ring.nextAfter(lastSentSeq)
+		if !hasNext && len(c.maydayQueue) == 0 {
+			c.replaying = false
+			c.conn = conn
+			c.sessionNonce = sessionNonce
+			c.connected = true
+			c.notifyAckLocked()
+			c.mu.Unlock()
+			c.eventMu.Unlock()
+			return nil
+		}
+		_, isMaydaySeq := c.maydaySeqs[ev.Seq]
+		c.mu.Unlock()
+		c.eventMu.Unlock()
+
+		if !hasNext {
+			continue
+		}
+
+		msgType := MsgEvent
+		if isMaydaySeq || isMaydayEventType(ev.EventType) {
+			msgType = MsgMayday
+		}
+		env, mErr := marshalEnvelope(msgType, fmt.Sprintf("%s-%d", ev.NodeID, ev.Seq), c.cfg.NodeID, ev, ev.Signature)
+		if mErr != nil {
+			lastSentSeq = ev.Seq
+			lastSentHash = ev.Hash
+			continue
+		}
+		if wErr := c.writeConn(ctx, conn, env); wErr != nil {
+			c.mu.Lock()
+			c.replaying = false
+			c.mu.Unlock()
+			return fmt.Errorf("replay event seq %d: %w", ev.Seq, wErr)
+		}
+		lastSentSeq = ev.Seq
+		lastSentHash = ev.Hash
+	}
+}
+
+func (c *NodeClient) enqueueMaydayLocked(eventType, payloadJSON string, ts time.Time) {
+	if len(c.maydayQueue) >= maxPriorityMaydayQueue {
+		copy(c.maydayQueue, c.maydayQueue[1:])
+		c.maydayQueue = c.maydayQueue[:len(c.maydayQueue)-1]
+	}
+	c.maydayQueue = append(c.maydayQueue, pendingMayday{
+		eventType:   eventType,
+		payloadJSON: payloadJSON,
+		ts:          ts,
+	})
+}
+
+// promoteMaydaysLocked places pending priority MAYDAY events at the head of the unsent suffix
+// (starting at baseSeq+1 with baseHash) and re-chains surviving unsent events behind them,
+// evicting oldest non-MAYDAY unsent events if needed to respect ring capacity while keeping
+// all already-sent unacked events intact. Caller must hold c.eventMu and c.mu.
+func (c *NodeClient) promoteMaydaysLocked(baseSeq int64, baseHash string) (promoted int, needAck bool) {
+	if len(c.maydayQueue) == 0 {
+		return 0, false
+	}
+	all := c.ring.all()
+	sentUnacked := make([]core.SignedEvent, 0, len(all))
+	unsent := make([]core.SignedEvent, 0, len(all))
+	for _, ev := range all {
+		if ev.Seq <= baseSeq {
+			if ev.Seq > c.ackedSeq {
+				sentUnacked = append(sentUnacked, ev)
+			}
+		} else {
+			unsent = append(unsent, ev)
+		}
+	}
+
+	avail := c.ring.cap - len(sentUnacked)
+	if avail <= 0 {
+		return 0, true
+	}
+
+	n := len(c.maydayQueue)
+	if n > avail {
+		n = avail
+	}
+	batch := make([]pendingMayday, n)
+	copy(batch, c.maydayQueue[:n])
+	c.maydayQueue = c.maydayQueue[n:]
+
+	remSlots := avail - len(batch)
+	surviving := unsent
+	if len(surviving) > remSlots {
+		toDrop := len(surviving) - remSlots
+		dropped := 0
+		kept := make([]core.SignedEvent, 0, remSlots)
+		for _, ev := range surviving {
+			_, isM := c.maydaySeqs[ev.Seq]
+			if dropped < toDrop && !isM && !isMaydayEventType(ev.EventType) {
+				dropped++
+				continue
+			}
+			kept = append(kept, ev)
+		}
+		if len(kept) > remSlots {
+			dropped += len(kept) - remSlots
+			kept = kept[len(kept)-remSlots:]
+		}
+		surviving = kept
+		if dropped > 0 {
+			c.offlineDropped += uint64(dropped)
+		}
+	}
+
+	// Preserve MAYDAY markers only for still-live sentUnacked events; re-mark promoted/surviving MAYDAYs below.
+	newMaydaySeqs := make(map[int64]struct{}, len(batch)+len(c.maydaySeqs))
+	for _, ev := range sentUnacked {
+		if _, ok := c.maydaySeqs[ev.Seq]; ok || isMaydayEventType(ev.EventType) {
+			newMaydaySeqs[ev.Seq] = struct{}{}
+		}
+	}
+
+	curSeq := baseSeq
+	curHash := baseHash
+	if curSeq == 0 || curHash == "" {
+		curHash = GenesisHash
+	}
+
+	newUnsent := make([]core.SignedEvent, 0, len(batch)+len(surviving))
+	for _, pm := range batch {
+		curSeq++
+		ev := core.SignedEvent{
+			Seq:         curSeq,
+			NodeID:      c.cfg.NodeID,
+			EventType:   pm.eventType,
+			PrevHash:    curHash,
+			PayloadJSON: pm.payloadJSON,
+			TS:          pm.ts,
+		}
+		if err := SignEvent(c.privKey, &ev); err != nil {
+			continue
+		}
+		curHash = ev.Hash
+		newMaydaySeqs[ev.Seq] = struct{}{}
+		newUnsent = append(newUnsent, ev)
+	}
+
+	for _, oldEv := range surviving {
+		_, wasMayday := c.maydaySeqs[oldEv.Seq]
+		curSeq++
+		ev := core.SignedEvent{
+			Seq:         curSeq,
+			NodeID:      oldEv.NodeID,
+			EventType:   oldEv.EventType,
+			PrevHash:    curHash,
+			PayloadJSON: oldEv.PayloadJSON,
+			TS:          oldEv.TS,
+		}
+		if err := SignEvent(c.privKey, &ev); err != nil {
+			continue
+		}
+		curHash = ev.Hash
+		if wasMayday || isMaydayEventType(ev.EventType) {
+			newMaydaySeqs[ev.Seq] = struct{}{}
+		}
+		newUnsent = append(newUnsent, ev)
+	}
+
+	rebuilt := make([]core.SignedEvent, 0, len(sentUnacked)+len(newUnsent))
+	rebuilt = append(rebuilt, sentUnacked...)
+	rebuilt = append(rebuilt, newUnsent...)
+	c.ring.reset(rebuilt)
+	c.maydaySeqs = newMaydaySeqs
+	c.lastSeq = curSeq
+	c.lastHash = curHash
+	return len(batch), false
 }
 
 func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
@@ -1015,9 +1272,30 @@ func (c *NodeClient) EnqueueEvent(ctx context.Context, eventType string, payload
 }
 
 // SendMayday is the immediate high-priority fast-path for tamper alerts (e.g. fanotify /etc/vigil).
-// The event is always appended to the local ring buffer for guaranteed replay if disconnected.
+// Urgent MAYDAY alerts are NEVER dropped when the offline ring is flooded with normal signals
+// and NEVER starve behind a slow replay: when offline or mid-replay they are queued in a dedicated
+// priority queue drained BEFORE normal replay events.
 func (c *NodeClient) SendMayday(ctx context.Context, eventType string, payload any) error {
-	_, err := c.emitEvent(ctx, MsgMayday, eventType, payload)
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal event payload: %w", err)
+	}
+
+	// Non-blocking fast path under mu (respects lock ordering: never acquires eventMu while holding mu).
+	c.mu.Lock()
+	if c.replaying {
+		c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+		c.mu.Unlock()
+		return nil
+	}
+	if !c.connected || c.conn == nil {
+		c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+		c.mu.Unlock()
+		return ErrNotConnected
+	}
+	c.mu.Unlock()
+
+	_, err = c.emitEvent(ctx, MsgMayday, eventType, payload)
 	return err
 }
 
@@ -1045,6 +1323,7 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	if err != nil {
 		return nil, fmt.Errorf("marshal event payload: %w", err)
 	}
+	isMayday := msgType == MsgMayday || isMaydayEventType(eventType)
 
 	// Serialize seq assignment, signing, buffering, and live wire write under eventMu
 	// so concurrent emitters never transmit events out of seq order.
@@ -1059,8 +1338,26 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	}()
 
 	c.mu.Lock()
-	for c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
+	if isMayday {
+		if c.replaying {
+			c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+			c.mu.Unlock()
+			return nil, nil
+		}
 		if !c.connected || c.conn == nil {
+			c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+			c.mu.Unlock()
+			return nil, ErrNotConnected
+		}
+	}
+
+	for c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
+		if (!c.connected || c.conn == nil) && !c.replaying {
+			if isMayday {
+				c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+				c.mu.Unlock()
+				return nil, ErrNotConnected
+			}
 			c.offlineDropped++
 			dropped := c.offlineDropped
 			capSize := c.ring.cap
@@ -1089,6 +1386,23 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 		case <-waitTimer.C:
 			c.mu.Lock()
 			if c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
+				if isMayday {
+					// Never drop a MAYDAY when the ring is full of unacked normal events on a
+					// stalled connection: preserve it in the priority queue and force reconnect.
+					c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+					stalled := c.conn
+					if c.conn == stalled {
+						c.conn = nil
+						c.sessionNonce = ""
+						c.connected = false
+						c.notifyAckLocked()
+					}
+					c.mu.Unlock()
+					if stalled != nil {
+						_ = stalled.Close(websocket.StatusTryAgainLater, "mayday priority resync")
+					}
+					return nil, ErrNotConnected
+				}
 				c.offlineDropped++
 				dropped := c.offlineDropped
 				capSize := c.ring.cap
@@ -1122,11 +1436,18 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	c.lastSeq = ev.Seq
 	c.lastHash = ev.Hash
 	c.ring.push(ev)
+	if isMayday {
+		if c.maydaySeqs == nil {
+			c.maydaySeqs = make(map[int64]struct{})
+		}
+		c.maydaySeqs[ev.Seq] = struct{}{}
+	}
 	conn := c.conn
 	connected := c.connected
+	replaying := c.replaying
 	c.mu.Unlock()
 
-	if !connected || conn == nil {
+	if replaying || !connected || conn == nil {
 		return &ev, ErrNotConnected
 	}
 

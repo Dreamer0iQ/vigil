@@ -292,8 +292,27 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+type storePinger interface {
+	Ping(context.Context) error
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.cfg.Store != nil {
+		if pinger, ok := s.cfg.Store.(storePinger); ok {
+			pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			err := pinger.Ping(pctx)
+			cancel()
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": false,
+					"db": "unreachable",
+				})
+				return
+			}
+		}
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":         true,
 		"hub_pubkey": s.pubKeyFP,
@@ -484,9 +503,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case MsgHeartbeat:
 			s.handleHeartbeat(ctx, sess, env)
 		case MsgEvent:
-			s.handleSignedEvent(ctx, sess, env, false)
+			if s.handleSignedEvent(ctx, sess, env, false) {
+				return
+			}
 		case MsgMayday:
-			s.handleSignedEvent(ctx, sess, env, true)
+			if s.handleSignedEvent(ctx, sess, env, true) {
+				return
+			}
 		case MsgCommandAck:
 			s.handleCommandAck(ctx, sess, env)
 		case MsgNodeTelemetry:
@@ -508,12 +531,15 @@ func (s *Server) authenticateOrEnroll(
 	now := time.Now().UTC()
 	fp := PubKeyFingerprint(presentedPub)
 
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+	defer dbCancel()
+
 	lock := s.getNodeLock(nodeID)
 	lock.Lock()
 
 	// Check existing pinned identity FIRST so a join token can never overwrite a pinned node.
 	// Fail CLOSED on store errors so transient DB failures never fall through to enrollment.
-	pinnedPub, pinErr := s.getPinnedKey(nodeID)
+	pinnedPub, pinErr := s.getPinnedKey(dbCtx, nodeID)
 	if pinErr != nil {
 		lock.Unlock()
 		s.log.Error("failed to verify pinned node identity", "node_id", nodeID, "err", pinErr)
@@ -521,7 +547,7 @@ func (s *Server) authenticateOrEnroll(
 	}
 
 	if pinnedPub != nil {
-		node := s.getOrLoadNode(ctx, nodeID)
+		node := s.getOrLoadNode(dbCtx, nodeID)
 		if !bytes.Equal(pinnedPub, presentedPub) || sigErr != nil {
 			reason := fmt.Sprintf("node %s presented mismatched Ed25519 key (pinned=%s, got=%s)", nodeID, node.PubKeyFP, fp)
 			if sigErr != nil {
@@ -535,7 +561,7 @@ func (s *Server) authenticateOrEnroll(
 			var createdInc *core.Incident
 			if hasActiveSession {
 				// Do NOT overwrite an active authenticated session's online status or chain head.
-				createdInc = s.saveCriticalIncidentLocked(ctx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
+				createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
 					"node_id":     node.ID,
 					"pubkey_fp":   node.PubKeyFP,
 					"got_fp":      fp,
@@ -545,8 +571,8 @@ func (s *Server) authenticateOrEnroll(
 			} else {
 				node.Status = core.NodeStatusTampered
 				node.UpdatedAt = now
-				s.saveNode(ctx, node)
-				createdInc = s.saveCriticalIncidentLocked(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
+				s.saveNode(dbCtx, node)
+				createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
 					"node_id":     node.ID,
 					"pubkey_fp":   node.PubKeyFP,
 					"got_fp":      fp,
@@ -564,7 +590,7 @@ func (s *Server) authenticateOrEnroll(
 		}
 
 		// Valid reconnect with pinned key. Check binary SHA256 drift (including empty omission).
-		binaryMismatch, binaryTamperReason, notifyBinaryTamper := s.checkBinarySHA256(ctx, &node, hello.BinarySHA256)
+		binaryMismatch, binaryTamperReason, notifyBinaryTamper := s.checkBinarySHA256(dbCtx, &node, hello.BinarySHA256)
 
 		if hello.BootID != "" {
 			node.BootID = hello.BootID
@@ -575,38 +601,34 @@ func (s *Server) authenticateOrEnroll(
 		if hello.NodeName != "" {
 			node.Name = hello.NodeName
 		}
-		// Never allow a reconnecting node to overwrite an already-pinned CloudProvider or CloudInstanceID.
-		if reqProv := strings.TrimSpace(hello.CloudProvider); reqProv != "" {
-			if strings.TrimSpace(node.CloudProvider) == "" {
-				node.CloudProvider = reqProv
-			} else if !strings.EqualFold(strings.TrimSpace(node.CloudProvider), reqProv) {
-				s.log.Warn("ignoring reconnecting node attempt to overwrite cloud_provider",
-					"node_id", nodeID, "pinned", node.CloudProvider, "attempted", reqProv, "remote_addr", remoteAddr)
+		// Never trust or store node self-reported CloudProvider/CloudInstanceID (confused-deputy prevention).
+		// Preserve any Hub-operator-assigned values (refreshing from Store if updated out-of-band).
+		if s.cfg.Store != nil {
+			if stored, err := s.cfg.Store.GetNode(dbCtx, nodeID); err == nil && stored != nil {
+				node.CloudProvider = stored.CloudProvider
+				node.CloudInstanceID = stored.CloudInstanceID
 			}
 		}
-		if reqInst := strings.TrimSpace(hello.CloudInstanceID); reqInst != "" {
-			if strings.TrimSpace(node.CloudInstanceID) == "" {
-				node.CloudInstanceID = reqInst
-			} else if strings.TrimSpace(node.CloudInstanceID) != reqInst {
-				s.log.Warn("ignoring reconnecting node attempt to overwrite cloud_instance_id",
-					"node_id", nodeID, "pinned", node.CloudInstanceID, "attempted", reqInst, "remote_addr", remoteAddr)
-			}
+		if strings.TrimSpace(hello.CloudProvider) != "" || strings.TrimSpace(hello.CloudInstanceID) != "" {
+			s.log.Warn("ignoring self-reported cloud identity from reconnecting node; cloud bindings must be hub-operator-assigned",
+				"node_id", nodeID, "attempted_provider", strings.TrimSpace(hello.CloudProvider),
+				"attempted_instance_id", strings.TrimSpace(hello.CloudInstanceID), "remote_addr", remoteAddr)
 		}
 		node.RemoteAddr = remoteAddr
 		node.LastHeartbeat = now
 		node.UpdatedAt = now
 
 		if s.cfg.Store != nil {
-			if last, err := s.cfg.Store.GetLastSignedEvent(ctx, nodeID); err == nil && last != nil {
+			if last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, nodeID); err == nil && last != nil {
 				node.LastSeq = last.Seq
 				node.LastHash = last.Hash
 			}
 		}
-		s.saveNode(ctx, node)
+		s.saveNode(dbCtx, node)
 
 		var createdInc *core.Incident
 		if binaryMismatch {
-			createdInc = s.saveCriticalIncidentLocked(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, binaryTamperReason, map[string]any{
+			createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, binaryTamperReason, map[string]any{
 				"old_binary_sha256": node.BinarySHA256,
 				"new_binary_sha256": hello.BinarySHA256,
 				"remote_addr":       remoteAddr,
@@ -643,19 +665,23 @@ func (s *Server) authenticateOrEnroll(
 		name = nodeID
 	}
 
+	if strings.TrimSpace(hello.CloudProvider) != "" || strings.TrimSpace(hello.CloudInstanceID) != "" {
+		s.log.Warn("ignoring self-reported cloud identity during node enrollment; cloud bindings must be hub-operator-assigned",
+			"node_id", nodeID, "attempted_provider", strings.TrimSpace(hello.CloudProvider),
+			"attempted_instance_id", strings.TrimSpace(hello.CloudInstanceID), "remote_addr", remoteAddr)
+	}
+
 	node := core.NodeInfo{
-		ID:              nodeID,
-		Name:            name,
-		PubKeyFP:        fp,
-		Status:          core.NodeStatusOnline,
-		LastHeartbeat:   now,
-		BinarySHA256:    strings.ToLower(strings.TrimSpace(hello.BinarySHA256)),
-		RemoteAddr:      remoteAddr,
-		CloudProvider:   strings.TrimSpace(hello.CloudProvider),
-		CloudInstanceID: strings.TrimSpace(hello.CloudInstanceID),
-		BootID:          hello.BootID,
-		UptimeSec:       hello.UptimeSec,
-		UpdatedAt:       now,
+		ID:            nodeID,
+		Name:          name,
+		PubKeyFP:      fp,
+		Status:        core.NodeStatusOnline,
+		LastHeartbeat: now,
+		BinarySHA256:  strings.ToLower(strings.TrimSpace(hello.BinarySHA256)),
+		RemoteAddr:    remoteAddr,
+		BootID:        hello.BootID,
+		UptimeSec:     hello.UptimeSec,
+		UpdatedAt:     now,
 	}
 
 	s.mu.Lock()
@@ -666,10 +692,10 @@ func (s *Server) authenticateOrEnroll(
 	s.mu.Unlock()
 
 	if s.cfg.Store != nil {
-		if err := s.cfg.Store.SetBaseline(ctx, pubkeyBaselinePrefix+nodeID, EncodePublicKey(presentedPub)); err != nil {
+		if err := s.cfg.Store.SetBaseline(dbCtx, pubkeyBaselinePrefix+nodeID, EncodePublicKey(presentedPub)); err != nil {
 			s.log.Error("failed to persist pinned node pubkey", "node_id", nodeID, "err", err)
 		}
-		if err := s.cfg.Store.UpsertNode(ctx, &node); err != nil {
+		if err := s.cfg.Store.UpsertNode(dbCtx, &node); err != nil {
 			s.log.Error("failed to persist enrolled node", "node_id", nodeID, "err", err)
 		}
 	}
@@ -712,8 +738,15 @@ func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, rep
 	s.clearBinaryMismatchAlert(node.ID)
 	if node.Status == core.NodeStatusOffline {
 		node.Status = core.NodeStatusOnline
-	} else if node.Status == core.NodeStatusTampered && !s.hasNonBinaryOpenTamper(ctx, node.ID) && !s.hasBinaryOpenIncident(ctx, node.ID) {
-		node.Status = core.NodeStatusOnline
+	} else if node.Status == core.NodeStatusTampered {
+		hasNonBin, errNonBin := s.hasNonBinaryOpenTamper(ctx, node.ID)
+		hasBin, errBin := s.hasBinaryOpenIncident(ctx, node.ID)
+		if errNonBin != nil || errBin != nil {
+			s.log.Warn("refusing to clear tampered status due to incident lookup error",
+				"node_id", node.ID, "non_binary_err", errNonBin, "binary_err", errBin)
+		} else if !hasNonBin && !hasBin {
+			node.Status = core.NodeStatusOnline
+		}
 	}
 	return false, "", false
 }
@@ -735,6 +768,9 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 		return core.NodeInfo{}, fmt.Errorf("invalid binary_sha256: expected 64-character hex string")
 	}
 
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+	defer dbCancel()
+
 	lock := s.getNodeLock(nodeID)
 	lock.Lock()
 
@@ -748,7 +784,7 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 			lock.Unlock()
 			return core.NodeInfo{}, fmt.Errorf("%w: node %s", core.ErrNotFound, nodeID)
 		}
-		stored, err := s.cfg.Store.GetNode(ctx, nodeID)
+		stored, err := s.cfg.Store.GetNode(dbCtx, nodeID)
 		if err != nil {
 			lock.Unlock()
 			return core.NodeInfo{}, err
@@ -760,13 +796,13 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 	if s.cfg.Store != nil {
 		fp := "binary_sha256:" + nodeID
 		for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
-			if incs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+			if incs, err := s.cfg.Store.ListIncidents(dbCtx, core.IncidentFilter{
 				NodeID: nodeID,
 				Status: status,
 			}); err == nil {
 				for _, inc := range incs {
 					if inc.Fingerprint == fp {
-						if uErr := s.cfg.Store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr != nil {
+						if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, inc.ID, core.IncidentStatusResolved); uErr != nil {
 							s.log.Warn("failed to resolve binary_sha256 incident on re-pin", "node_id", nodeID, "incident_id", inc.ID, "err", uErr)
 						}
 					}
@@ -777,17 +813,23 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 
 	now := time.Now().UTC()
 	node.BinarySHA256 = newBinarySHA256
-	if node.Status == core.NodeStatusTampered && !s.hasNonBinaryOpenTamper(ctx, nodeID) {
-		if hasSession {
-			node.Status = core.NodeStatusOnline
-		} else {
-			node.Status = core.NodeStatusOffline
+	if node.Status == core.NodeStatusTampered {
+		hasNonBin, err := s.hasNonBinaryOpenTamper(dbCtx, nodeID)
+		if err != nil {
+			s.log.Warn("refusing to clear tampered status on re-pin due to incident lookup error",
+				"node_id", nodeID, "err", err)
+		} else if !hasNonBin {
+			if hasSession {
+				node.Status = core.NodeStatusOnline
+			} else {
+				node.Status = core.NodeStatusOffline
+			}
 		}
 	}
 	node.UpdatedAt = now
 
 	if s.cfg.Store != nil {
-		if err := s.cfg.Store.UpsertNode(ctx, &node); err != nil {
+		if err := s.cfg.Store.UpsertNode(dbCtx, &node); err != nil {
 			lock.Unlock()
 			return core.NodeInfo{}, fmt.Errorf("persist re-pinned node %s: %w", nodeID, err)
 		}
@@ -814,9 +856,9 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 	return node, nil
 }
 
-func (s *Server) hasNonBinaryOpenTamper(ctx context.Context, nodeID string) bool {
+func (s *Server) hasNonBinaryOpenTamper(ctx context.Context, nodeID string) (bool, error) {
 	if s.cfg.Store == nil {
-		return false
+		return false, nil
 	}
 	logFP := "log_tampering:" + nodeID
 	idFP := "node_identity_tampered:" + nodeID
@@ -826,20 +868,20 @@ func (s *Server) hasNonBinaryOpenTamper(ctx context.Context, nodeID string) bool
 			Status: status,
 		})
 		if err != nil {
-			continue
+			return false, err
 		}
 		for _, inc := range incs {
 			if inc.Fingerprint == logFP || inc.Fingerprint == idFP {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
-func (s *Server) hasBinaryOpenIncident(ctx context.Context, nodeID string) bool {
+func (s *Server) hasBinaryOpenIncident(ctx context.Context, nodeID string) (bool, error) {
 	if s.cfg.Store == nil {
-		return false
+		return false, nil
 	}
 	binFP := "binary_sha256:" + nodeID
 	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
@@ -848,15 +890,15 @@ func (s *Server) hasBinaryOpenIncident(ctx context.Context, nodeID string) bool 
 			Status: status,
 		})
 		if err != nil {
-			continue
+			return false, err
 		}
 		for _, inc := range incs {
 			if inc.Fingerprint == binFP {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -1031,7 +1073,7 @@ func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 	s.mu.Unlock()
 }
 
-func (s *Server) getPinnedKey(nodeID string) (ed25519.PublicKey, error) {
+func (s *Server) getPinnedKey(ctx context.Context, nodeID string) (ed25519.PublicKey, error) {
 	s.mu.RLock()
 	pk, ok := s.pinnedKeys[nodeID]
 	s.mu.RUnlock()
@@ -1039,8 +1081,8 @@ func (s *Server) getPinnedKey(nodeID string) (ed25519.PublicKey, error) {
 		return pk, nil
 	}
 	if s.cfg.Store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		b, err := s.cfg.Store.GetBaseline(ctx, pubkeyBaselinePrefix+nodeID)
+		bctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		b, err := s.cfg.Store.GetBaseline(bctx, pubkeyBaselinePrefix+nodeID)
 		cancel()
 		if err != nil {
 			if errors.Is(err, core.ErrNotFound) {

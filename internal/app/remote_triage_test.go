@@ -739,9 +739,9 @@ func TestTriageIncidentDeliversAlertAfterTimeout(t *testing.T) {
 
 func TestAutoSelfSignedTLSGeneratesAndReusesCert(t *testing.T) {
 	tlsDir := filepath.Join(t.TempDir(), "tls")
-	certPath, keyPath, err := ensureAutoSelfSignedTLS(tlsDir, []string{"hub.example.com:8443", "10.0.0.5", "0.0.0.0:8443"})
+	certPath, keyPath, _, err := hub.EnsureSelfSignedTLS(tlsDir, cleanAutoTLSHosts([]string{"hub.example.com:8443", "10.0.0.5", "0.0.0.0:8443"}))
 	if err != nil {
-		t.Fatalf("ensureAutoSelfSignedTLS: %v", err)
+		t.Fatalf("hub.EnsureSelfSignedTLS: %v", err)
 	}
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
@@ -765,7 +765,7 @@ func TestAutoSelfSignedTLSGeneratesAndReusesCert(t *testing.T) {
 	}
 
 	// Second call must reuse the existing valid cert without regenerating.
-	certPath2, keyPath2, err := ensureAutoSelfSignedTLS(tlsDir, []string{"hub.example.com"})
+	certPath2, keyPath2, _, err := hub.EnsureSelfSignedTLS(tlsDir, cleanAutoTLSHosts([]string{"hub.example.com"}))
 	if err != nil || certPath2 != certPath || keyPath2 != keyPath {
 		t.Fatalf("expected reuse of cert paths, got (%q, %q, %v)", certPath2, keyPath2, err)
 	}
@@ -938,15 +938,16 @@ func TestAssessVulnsTriggerAndBudgetRespect(t *testing.T) {
 		t.Fatalf("expected duplicate vuln set to be deduplicated, got calls=%d", mockEng.calls)
 	}
 
-	// Exhaust daily budget: new findings on edge-2 must be skipped.
+	// Even when daily budget is exhausted, AssessVulns MUST still run so its
+	// KEV/reachability-aware deterministic fallback executes instead of generic triage.
 	_ = st.RecordLLMUsage(context.Background(), &core.LLMUsage{
 		ID:      "u-cap",
 		CostUSD: 1.5,
 	})
-	a.maybeAssessVulns(context.Background(), "edge-2", findings)
+	handled := a.maybeAssessVulns(context.Background(), "edge-2", findings)
 	a.vulnAssessWG.Wait()
-	if mockEng.calls != 1 {
-		t.Fatalf("expected budget-exhausted AssessVulns to be skipped, got calls=%d", mockEng.calls)
+	if !handled || mockEng.calls != 2 || mockEng.nodeID != "edge-2" {
+		t.Fatalf("expected budget-exhausted AssessVulns to still dispatch for deterministic fallback, got handled=%v calls=%d node=%q", handled, mockEng.calls, mockEng.nodeID)
 	}
 }
 

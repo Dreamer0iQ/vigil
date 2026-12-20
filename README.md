@@ -96,6 +96,7 @@ On the **hub** host (with PostgreSQL 16 running):
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
   --role hub \
   --hub-listen 0.0.0.0:8443 \
+  --hub-url wss://hub.example.com:8443 \
   --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider deepseek \
   --api-key "$DEEPSEEK_API_KEY" \
@@ -103,16 +104,17 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --tg-chat-id 123456789
 ```
 
-> **Transport security:** Hub transport supports out-of-the-box Auto-TLS (`hub.auto_tls: true`, self-signed Ed25519/ECDSA cert verified alongside `hub.pinned_hub_fp`) or explicit certificates (`hub.tls_cert_path` / `hub.tls_key_path`). Plaintext WebSocket is disabled unless `hub.allow_insecure_ws: true` is explicitly opted in (for example, behind a local TLS reverse proxy or Tailscale).
+> **Transport security:** Hub transport supports out-of-the-box Auto-TLS (`hub.auto_tls: true`, 10-year Root CA + hot-reloading leaf cert verified alongside `hub.pinned_hub_fp`) or explicit certificates (`hub.tls_cert_path` / `hub.tls_key_path`). Plaintext WebSocket is disabled unless `hub.allow_insecure_ws: true` is explicitly opted in (for example, behind a local TLS reverse proxy or Tailscale).
 
 Mint a one-time enrollment token via Telegram (`/addnode prod-eu-1`) or the Web UI (**Nodes → Add Node**), then enroll each **node** (no PostgreSQL, no LLM key, no inbound ports):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
-  --join https://hub.example.com:8443 \
+  --join wss://hub.example.com:8443 \
   --token <one-time-token> \
   --node-name prod-eu-1 \
-  --hub-fp <hub-ed25519-fp>
+  --hub-fp <hub-ed25519-fp> \
+  --tls-fp <hub-ca-tls-fp>
 ```
 
 ### Local Development
@@ -138,14 +140,14 @@ Built-in presets are defined in `internal/config/` (`openrouter`, `deepseek`, `c
 | DeepInfra | `custom` | `https://api.deepinfra.com/v1/openai` | provider-specific DeepSeek model ID | custom |
 | Ollama / vLLM | `custom` | `http://127.0.0.1:11434/v1` | local model ID | `$0.00 / $0.00 / $0.00` |
 
-Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_FALLBACK_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_LANG` (`en` default or `ru`), `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_WEBHOOK_SECRET`, `VIGIL_ALERT_WEBHOOK_SECRET`, `VIGIL_JOIN_TOKEN`. See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
+Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_FALLBACK_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_LANG` (`en` default or `ru`), `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_WEBHOOK_SECRET`, `VIGIL_ALERT_WEBHOOK_SECRET`, `VIGIL_JOIN_TOKEN`, `VIGIL_LOG_LEVEL` (`debug`/`info`/`warn`/`error`). See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
 
 ## Security & Guardrails
 
 | Component | Implementation |
 | :--- | :--- |
 | Witness Identity | Ed25519 challenge-response, one-time join token, pinned hub fingerprint (`hub.pinned_hub_fp`), planned-upgrade binary re-pinning (`vigil nodes re-pin`) |
-| Transport TLS | Hub Auto-TLS (`hub.auto_tls`) or custom certs (`hub.tls_cert_path`/`tls_key_path`); native Web UI HTTPS (`web.tls_cert_path`/`tls_key_path`) |
+| Transport TLS | Hub Auto-TLS (`hub.auto_tls`, pre-pinned via `--tls-fp`) or custom certs (`hub.tls_cert_path`/`tls_key_path`); native Web UI HTTPS (`web.tls_cert_path`/`tls_key_path`) |
 | Tamper-Evident Ledger | Append-only `event_chain` table protected by PostgreSQL trigger `trg_event_chain_append_only` |
 | Canary Watcher | Linux `fanotify` with kernel PID attribution on canary paths and `/etc/vigil` (`inotify` fallback) |
 | Tool Sandboxing | 15 typed read-only tools + 8 guarded action tools; intentionally zero arbitrary shell execution |
@@ -161,14 +163,16 @@ Full threat model and private disclosure instructions: [SECURITY.md](SECURITY.md
 
 ```sh
 vigil setup                      # Interactive (no-echo secrets) or flag-driven (--non-interactive) setup + systemd unit
+vigil migrate                    # Run PostgreSQL schema migrations under advisory lock and exit 0 (least-privilege upgrades)
 vigil doctor                     # Verify fanotify/inotify, PSI, config perms, DB, and integrations (non-zero exit on failure)
-vigil status                     # Live survival snapshot, ports, services, and daily LLM spend
+vigil status [--json]            # Live survival snapshot, ports, services, and daily LLM spend
 vigil scan                       # Run immediate deterministic security & survival scan
 vigil hunt                       # On-demand AI threat hunt (or deterministic summary)
 vigil vulns                      # Inventory packages + Go buildinfo against OSV.dev & CISA KEV
 vigil work 30m                   # Open quiet deploy/maintenance window (never mutes critical/tamper)
 vigil undo <id>                  # Revert a journaled remediation action
 vigil nodes re-pin <id> [--sha256 <hex>]  # Authorize a planned node binary upgrade on the hub
+vigil healthcheck                # Role-aware liveness probe (API+DB for solo/hub; daemon+key for node)
 ```
 
 Telegram commands (fail-closed to `telegram.allowed_chat_ids`; set `telegram.lang: en` (default) or `ru`, or `VIGIL_LANG`):

@@ -188,13 +188,6 @@ func cleanAutoTLSHosts(hosts []string) []string {
 	return cleaned
 }
 
-// ensureAutoSelfSignedTLS delegates to hub.EnsureSelfSignedTLS to reuse or generate
-// an ECDSA P-256 self-signed server certificate covering hosts.
-func ensureAutoSelfSignedTLS(tlsDir string, hosts []string) (certPath, keyPath string, err error) {
-	certPath, keyPath, _, err = hub.EnsureSelfSignedTLS(tlsDir, cleanAutoTLSHosts(hosts))
-	return certPath, keyPath, err
-}
-
 func hubAutoTLSHosts(cfg *config.Config) []string {
 	var hosts []string
 	if cfg != nil {

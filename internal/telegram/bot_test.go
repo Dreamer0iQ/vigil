@@ -2,13 +2,24 @@ package telegram
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1713,4 +1724,133 @@ func TestRussianStatusZeroLeakedEnglishLabels(t *testing.T) {
 			t.Errorf("Russian /status leaked English label %q:\n%s", forbidden, text)
 		}
 	}
+}
+
+type fakeHubWithTLS struct {
+	fakeHub
+	tlsFP string
+}
+
+func (f *fakeHubWithTLS) TLSFingerprint() string { return f.tlsFP }
+
+func writeTestCACert(t *testing.T, path string) string {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "vigil-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", path, err)
+	}
+	sum := sha256.Sum256(der)
+	return "SHA256:" + hex.EncodeToString(sum[:])
+}
+
+func TestAddNodeParityWithSudoAndTLSFingerprint(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+
+	runAddNode := func(opts Options) string {
+		srv.resetCalls()
+		opts.Config = config.TelegramConfig{BotToken: srv.tokenStr, AllowedChatIDs: []int64{1001}}
+		opts.Client = NewClient(srv.tokenStr, WithBaseURL(srv.server.URL))
+		opts.HubURL = "wss://hub.example.com:8443"
+		opts.HubFingerprint = "SHA256:hub-ed25519-fp"
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+		if opts.Hub == nil {
+			opts.Hub = &fakeHub{token: "join-tok-42"}
+		}
+		b := New(opts)
+		b.HandleUpdate(context.Background(), Update{
+			UpdateID: 1,
+			Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/addnode prod-eu-1"},
+		})
+		sends := srv.getCalls("sendMessage")
+		if len(sends) != 1 {
+			t.Fatalf("expected 1 sendMessage, got %d", len(sends))
+		}
+		text, _ := sends[0].Body["text"].(string)
+		return text
+	}
+
+	const wantPrefix = "curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sudo sh -s -- --join wss://hub.example.com:8443 --token join-tok-42 --node-name prod-eu-1 --hub-fp SHA256:hub-ed25519-fp"
+
+	t.Run("explicit_HubTLSFingerprint_option", func(t *testing.T) {
+		out := runAddNode(Options{
+			HubTLSFingerprint: "SHA256:ca-pin-explicit",
+		})
+		want := wantPrefix + " --tls-fp SHA256:ca-pin-explicit"
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in output:\n%s", want, out)
+		}
+	})
+
+	t.Run("ca_crt_file_and_dir_and_tls_crt_sibling", func(t *testing.T) {
+		dir := t.TempDir()
+		caPath := filepath.Join(dir, "ca.crt")
+		tlsPath := filepath.Join(dir, "tls.crt")
+		wantFP := writeTestCACert(t, caPath)
+		// Write a distinct leaf cert to tls.crt to verify sibling ca.crt is preferred.
+		_ = writeTestCACert(t, tlsPath)
+
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"direct_ca_crt", caPath},
+			{"tls_dir", dir},
+			{"tls_crt_prefers_sibling_ca_crt", tlsPath},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out := runAddNode(Options{HubTLSCertPath: tc.path})
+				want := wantPrefix + " --tls-fp " + wantFP
+				if !strings.Contains(out, want) {
+					t.Fatalf("expected %q in output:\n%s", want, out)
+				}
+			})
+		}
+	})
+
+	t.Run("callback_and_hub_interface_fallback", func(t *testing.T) {
+		outCB := runAddNode(Options{
+			Callbacks: Callbacks{
+				OnGetHubTLSFingerprint: func() string { return "SHA256:from-callback" },
+			},
+		})
+		if !strings.Contains(outCB, wantPrefix+" --tls-fp SHA256:from-callback") {
+			t.Fatalf("callback TLS FP missing:\n%s", outCB)
+		}
+
+		outHub := runAddNode(Options{
+			Hub: &fakeHubWithTLS{
+				fakeHub: fakeHub{token: "join-tok-42"},
+				tlsFP:   "SHA256:from-hub-iface",
+			},
+		})
+		if !strings.Contains(outHub, wantPrefix+" --tls-fp SHA256:from-hub-iface") {
+			t.Fatalf("hub interface TLS FP missing:\n%s", outHub)
+		}
+	})
+
+	t.Run("omits_tls_fp_when_unavailable_but_keeps_sudo", func(t *testing.T) {
+		out := runAddNode(Options{})
+		if !strings.Contains(out, wantPrefix) {
+			t.Fatalf("expected sudo sh -s -- join command:\n%s", out)
+		}
+		if strings.Contains(out, "--tls-fp") {
+			t.Fatalf("unexpected --tls-fp when no CA pin is configured:\n%s", out)
+		}
+	})
 }

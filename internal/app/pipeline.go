@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"vigil/internal/agent"
 	"vigil/internal/collector"
+	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
 	"vigil/internal/policy"
@@ -134,11 +137,43 @@ func (a *App) activeEngine() core.AgentEngine {
 	return nil
 }
 
+// isKeylessLocalLLM reports whether preset or baseURL targets a local OpenAI-compatible
+// inference server (Ollama, vLLM, LM Studio, or loopback base_url) that runs without an API key.
+func isKeylessLocalLLM(preset, baseURL string) bool {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "ollama", "vllm", "lmstudio", "local":
+		return true
+	}
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.Trim(strings.ToLower(strings.TrimSpace(u.Hostname())), "[]")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isLLMProviderConfigured(cfg config.ProviderConfig) bool {
+	if strings.TrimSpace(cfg.APIKey) != "" {
+		return true
+	}
+	return isKeylessLocalLLM(cfg.Preset, cfg.BaseURL)
+}
+
 func (a *App) hasLLMKey() bool {
 	a.cfgMu.RLock()
-	hasKey := a.cfg != nil && strings.TrimSpace(a.cfg.Provider.APIKey) != ""
+	configured := a.cfg != nil && isLLMProviderConfigured(a.cfg.Provider)
 	a.cfgMu.RUnlock()
-	return hasKey
+	return configured
 }
 
 func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
@@ -253,19 +288,7 @@ func upsertVulns(ctx context.Context, st core.Store, findings []core.VulnFinding
 	if st == nil || len(findings) == 0 {
 		return nil
 	}
-	if batcher, ok := st.(interface {
-		UpsertVulnsBatch(context.Context, []core.VulnFinding) error
-	}); ok {
-		return batcher.UpsertVulnsBatch(ctx, findings)
-	}
-	var firstErr error
-	for i := range findings {
-		fc := findings[i]
-		if err := st.UpsertVuln(ctx, &fc); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return st.UpsertVulnsBatch(ctx, findings)
 }
 
 func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redactor, sig core.Signal) (*core.Incident, bool) {
@@ -476,8 +499,10 @@ func vulnDigest(findings []core.VulnFinding) string {
 	return strings.Join(keys, "|")
 }
 
-// maybeAssessVulns dispatches an asynchronous AI AssessVulns run when findings include
-// high/critical/KEV/exposed vulnerabilities and LLM + budget are available.
+// maybeAssessVulns dispatches an asynchronous AssessVulns run when findings include
+// high/critical/KEV/exposed vulnerabilities and an LLM provider is configured.
+// Daily budget exhaustion is NOT pre-skipped so AssessVulns can execute its
+// KEV/reachability-aware deterministic fallback instead of falling back to generic triage.
 // It returns true when AssessVulns handled (or already assessed) the finding set.
 func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []core.VulnFinding) bool {
 	qualifying := qualifyingVulnsForAssess(findings)
@@ -487,13 +512,6 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 	eng := a.activeEngine()
 	if eng == nil || eng.IsPaused() || !a.hasLLMKey() {
 		return false
-	}
-	if a.router != nil {
-		st := a.router.Status(ctx)
-		if st.DailyBudgetUSD > 0 && st.TodaySpendUSD >= st.DailyBudgetUSD {
-			slog.Debug("skipping AssessVulns: daily LLM budget exhausted", "node", nodeID, "spend", st.TodaySpendUSD, "budget", st.DailyBudgetUSD)
-			return false
-		}
 	}
 
 	if nodeID == "" {
@@ -541,8 +559,9 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 	return true
 }
 
-// retentionLoop prunes expired metrics, agent steps, LLM usage, and closed incidents
-// after initialDelay on startup and every interval thereafter (default 1m / 24h).
+// retentionLoop prunes expired metrics, agent steps, LLM usage, closed/muted incidents,
+// and expired trust rules after initialDelay on startup and every interval thereafter
+// (default 1m / 24h).
 func retentionLoop(ctx context.Context, st core.Store, policy core.RetentionPolicy, initialDelay, interval time.Duration) {
 	if st == nil {
 		return
@@ -571,6 +590,7 @@ func retentionLoop(ctx context.Context, st core.Store, policy core.RetentionPoli
 				"agent_steps", stats.AgentSteps,
 				"llm_usage", stats.LLMUsage,
 				"resolved_incidents", stats.ResolvedIncidents,
+				"expired_trust_rules", stats.ExpiredTrustRules,
 			)
 		}
 	}

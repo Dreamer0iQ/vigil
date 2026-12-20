@@ -298,8 +298,9 @@ type wireMessage struct {
 }
 
 type wireTool struct {
-	Type     string       `json:"type"`
-	Function wireFunction `json:"function"`
+	Type         string        `json:"type"`
+	Function     wireFunction  `json:"function"`
+	CacheControl *cacheControl `json:"cache_control,omitempty"`
 }
 
 type wireFunction struct {
@@ -355,6 +356,14 @@ type apiErrorBody struct {
 type HTTPStatusError struct {
 	StatusCode int
 	Message    string
+	rawMessage string
+}
+
+func (e *HTTPStatusError) diagnosticMessage() string {
+	if e.rawMessage != "" {
+		return e.rawMessage
+	}
+	return e.Message
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -373,6 +382,18 @@ func isBadRequestOrUnprocessable(err error) (*HTTPStatusError, bool) {
 	return nil, false
 }
 
+func errorMentionsThinking(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "thinking") || strings.Contains(m, "reasoning")
+}
+
+func errorMentionsResponseFormat(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "response_format") ||
+		strings.Contains(m, "json_object") ||
+		strings.Contains(m, "structured")
+}
+
 // Chat executes an OpenAI-compatible chat completion request with bounded retries.
 func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
 	if c.baseURL == "" {
@@ -387,25 +408,85 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 	}
 
 	wireReq := c.buildWireRequest(ctx, model, req)
+	origThinking := wireReq.Thinking
+	origRF := wireReq.ResponseFormat
+
 	resp, err := c.doChat(ctx, model, wireReq)
 	droppedThinking := false
 	droppedResponseFormat := false
-	if err != nil && wireReq.Thinking != nil {
+
+	if err != nil {
 		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
-			slog.Debug("llm client: provider rejected thinking control; retrying without it",
-				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-			wireReq.Thinking = nil
-			droppedThinking = true
-			resp, err = c.doChat(ctx, model, wireReq)
-		}
-	}
-	if err != nil && wireReq.ResponseFormat != nil {
-		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
-			slog.Debug("llm client: provider rejected response_format; retrying without it",
-				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-			wireReq.ResponseFormat = nil
-			droppedResponseFormat = true
-			resp, err = c.doChat(ctx, model, wireReq)
+			switch {
+			case origThinking != nil && origRF != nil:
+				diagMsg := statusErr.diagnosticMessage()
+				firstMentionsRF := errorMentionsResponseFormat(diagMsg)
+				firstMentionsThink := errorMentionsThinking(diagMsg)
+				if firstMentionsRF && !firstMentionsThink {
+					slog.Debug("llm client: provider rejected response_format; retrying without it",
+						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+					wireReq.ResponseFormat = nil
+					droppedResponseFormat = true
+					resp, err = c.doChat(ctx, model, wireReq)
+					if err != nil {
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+							slog.Debug("llm client: provider also rejected thinking control; retrying without it",
+								"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+							wireReq.Thinking = nil
+							droppedThinking = true
+							resp, err = c.doChat(ctx, model, wireReq)
+						}
+					}
+				} else {
+					slog.Debug("llm client: provider rejected thinking control; retrying without it",
+						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+					wireReq.Thinking = nil
+					droppedThinking = true
+					resp, err = c.doChat(ctx, model, wireReq)
+					if err != nil {
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+							if !firstMentionsThink {
+								// Ambiguous error: restore thinking and probe dropping ONLY response_format
+								// so disableThinkingUnsupported is never falsely memoized.
+								slog.Debug("llm client: probing response_format removal while restoring thinking control",
+									"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+								wireReq.Thinking = origThinking
+								wireReq.ResponseFormat = nil
+								droppedThinking = false
+								droppedResponseFormat = true
+								resp, err = c.doChat(ctx, model, wireReq)
+								if err != nil {
+									if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
+										slog.Debug("llm client: provider rejected both thinking and response_format; retrying without both",
+											"provider", c.provider, "model", model, "status", statusErr3.StatusCode)
+										wireReq.Thinking = nil
+										droppedThinking = true
+										resp, err = c.doChat(ctx, model, wireReq)
+									}
+								}
+							} else {
+								slog.Debug("llm client: provider also rejected response_format; retrying without it",
+									"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+								wireReq.ResponseFormat = nil
+								droppedResponseFormat = true
+								resp, err = c.doChat(ctx, model, wireReq)
+							}
+						}
+					}
+				}
+			case origThinking != nil:
+				slog.Debug("llm client: provider rejected thinking control; retrying without it",
+					"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+				wireReq.Thinking = nil
+				droppedThinking = true
+				resp, err = c.doChat(ctx, model, wireReq)
+			case origRF != nil:
+				slog.Debug("llm client: provider rejected response_format; retrying without it",
+					"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+				wireReq.ResponseFormat = nil
+				droppedResponseFormat = true
+				resp, err = c.doChat(ctx, model, wireReq)
+			}
 		}
 	}
 	if err == nil {
@@ -490,8 +571,12 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 		}
 
 		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-			msg := c.extractErrorMessage(body)
-			statusErr := &HTTPStatusError{StatusCode: httpResp.StatusCode, Message: msg}
+			rawMsg := extractRawErrorMessage(body)
+			statusErr := &HTTPStatusError{
+				StatusCode: httpResp.StatusCode,
+				Message:    c.redact(rawMsg),
+				rawMessage: rawMsg,
+			}
 			lastErr = statusErr
 			if isRetryableStatus(httpResp.StatusCode) && attempt+1 < maxAttempts {
 				retryAfter := httpResp.Header.Get("Retry-After")
@@ -534,10 +619,11 @@ func isClaudeModel(model string) bool {
 }
 
 func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LLMRequest) chatCompletionReq {
+	claude := isClaudeModel(model)
 	msgs := make([]wireMessage, 0, len(req.Messages)+1)
 	if req.System != "" {
 		var sysContent any = req.System
-		if isClaudeModel(model) {
+		if claude {
 			sysContent = []wireContentPart{{
 				Type:         "text",
 				Text:         req.System,
@@ -576,6 +662,23 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 		}
 		msgs = append(msgs, wm)
 	}
+	if claude && len(msgs) > 2 {
+		// Advance the Anthropic prompt-cache breakpoint onto the latest user/tool turn
+		// so multi-turn tool-calling and chat loops hit KV cache across turns.
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role != "user" && msgs[i].Role != "tool" {
+				continue
+			}
+			if text, ok := msgs[i].Content.(string); ok && text != "" {
+				msgs[i].Content = []wireContentPart{{
+					Type:         "text",
+					Text:         text,
+					CacheControl: &cacheControl{Type: "ephemeral"},
+				}}
+				break
+			}
+		}
+	}
 
 	wr := chatCompletionReq{
 		Model:     model,
@@ -607,6 +710,11 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 					Parameters:  params,
 				},
 			}
+		}
+		if claude {
+			// Pin cache_control on the last tool definition so system + tools prefix
+			// crosses Anthropic's minimum cacheable token threshold.
+			wr.Tools[len(wr.Tools)-1].CacheControl = &cacheControl{Type: "ephemeral"}
 		}
 	}
 	return wr
@@ -719,7 +827,7 @@ func (c *Client) endpointURL() string {
 	return base + "/chat/completions"
 }
 
-func (c *Client) extractErrorMessage(body []byte) string {
+func extractRawErrorMessage(body []byte) string {
 	if len(body) > maxErrorBodyBytes {
 		body = body[:maxErrorBodyBytes]
 	}
@@ -727,9 +835,9 @@ func (c *Client) extractErrorMessage(body []byte) string {
 		Error *apiErrorBody `json:"error"`
 	}
 	if err := json.Unmarshal(body, &parsed); err == nil && parsed.Error != nil && parsed.Error.Message != "" {
-		return c.redact(parsed.Error.Message)
+		return parsed.Error.Message
 	}
-	return c.redact(strings.TrimSpace(string(body)))
+	return strings.TrimSpace(string(body))
 }
 
 func (c *Client) redact(s string) string {

@@ -132,29 +132,54 @@ func (l *loginRateLimiter) reset(ip string) {
 	l.mu.Unlock()
 }
 
-func clientIP(r *http.Request) string {
+func isTrustedProxyIP(ip net.IP, trusted []string) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, raw := range trusted {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+			if ipNet.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		if parsed := net.ParseIP(entry); parsed != nil && parsed.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientIPWithTrustedProxies(r *http.Request, trusted []string) string {
 	host := strings.TrimSpace(r.RemoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	// Trust forwarded client headers only when the immediate peer is loopback (reverse proxy).
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	// Trust forwarded client headers only when the immediate peer is loopback or in web.trusted_proxies.
+	if ip := net.ParseIP(host); ip != nil && isTrustedProxyIP(ip, trusted) {
 		// Parse X-Forwarded-For from RIGHT to LEFT so a reverse proxy (e.g. Caddy/Nginx)
 		// appending the real peer IP cannot be bypassed by a client-spoofed leftmost header
-		// (or an untouched X-Real-IP header).
+		// (or an untouched X-Real-IP header). Skip trailing trusted proxy hops.
 		if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
 			for i := len(xffValues) - 1; i >= 0; i-- {
 				parts := strings.Split(xffValues[i], ",")
 				for j := len(parts) - 1; j >= 0; j-- {
 					cand := strings.TrimSpace(parts[j])
-					if parsed := net.ParseIP(cand); parsed != nil && !parsed.IsLoopback() {
+					if parsed := net.ParseIP(cand); parsed != nil && !isTrustedProxyIP(parsed, trusted) {
 						return parsed.String()
 					}
 				}
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if parsed := net.ParseIP(xri); parsed != nil && !parsed.IsLoopback() {
+			if parsed := net.ParseIP(xri); parsed != nil && !isTrustedProxyIP(parsed, trusted) {
 				return parsed.String()
 			}
 		}
@@ -163,6 +188,18 @@ func clientIP(r *http.Request) string {
 		return "unknown"
 	}
 	return host
+}
+
+func clientIP(r *http.Request) string {
+	return clientIPWithTrustedProxies(r, nil)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	var trusted []string
+	if s != nil {
+		trusted = s.snapshotConfig().Web.TrustedProxies
+	}
+	return clientIPWithTrustedProxies(r, trusted)
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -221,7 +258,7 @@ func constantTimeEqual(a, b string) bool {
 }
 
 func (s *Server) checkAuthWithRateLimit(w http.ResponseWriter, r *http.Request) bool {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	now := time.Now()
 	if allowed, retryAfter := s.loginLimiter.allow(ip, now); !allowed {
 		secs := int(math.Ceil(retryAfter.Seconds()))
@@ -286,7 +323,7 @@ func isHTTPS(r *http.Request) bool {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	now := time.Now()
 	if allowed, retryAfter := s.loginLimiter.allow(ip, now); !allowed {
 		secs := int(math.Ceil(retryAfter.Seconds()))

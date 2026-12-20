@@ -1,6 +1,6 @@
 import { ActionIcon, Group, Menu, Paper, Skeleton, Table, Text } from "@mantine/core";
 import { ArrowCounterClockwise, Check, DotsThree } from "@phosphor-icons/react";
-import { fmtAgo, fmtRemaining } from "../api";
+import { fmtAgo, fmtRemaining, humanizeActionLabel } from "../api";
 
 interface AuditViewProps {
   actions: any[];
@@ -75,7 +75,9 @@ export function AuditView({ actions, loading = false, onConfirm, onUndo }: Audit
                 return (
                   <Table.Tr key={a.id}>
                     <Table.Td>
-                      <Text size="xs" fw={500} className="mono">{a.action_type}</Text>
+                      <Text size="xs" fw={500} title={a.action_type || undefined}>
+                        {humanizeActionLabel(a.action_type)}
+                      </Text>
                     </Table.Td>
                     <Table.Td>
                       <Text size="xs" className="mono" c="dimmed">{a.target || "—"}</Text>

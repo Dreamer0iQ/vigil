@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -359,12 +360,13 @@ func NormalizeLang(lang string) string {
 
 // WebConfig configures the embedded HTTP dashboard server.
 type WebConfig struct {
-	Listen        string `yaml:"listen" json:"listen"`
-	AuthToken     string `yaml:"auth_token" json:"auth_token"`
-	Theme         string `yaml:"theme" json:"theme"`
-	TLSCertPath   string `yaml:"tls_cert_path,omitempty" json:"tls_cert_path,omitempty"`
-	TLSKeyPath    string `yaml:"tls_key_path,omitempty" json:"tls_key_path,omitempty"`
-	MetricsPublic bool   `yaml:"metrics_public,omitempty" json:"metrics_public,omitempty"`
+	Listen         string   `yaml:"listen" json:"listen"`
+	AuthToken      string   `yaml:"auth_token" json:"auth_token"`
+	Theme          string   `yaml:"theme" json:"theme"`
+	TLSCertPath    string   `yaml:"tls_cert_path,omitempty" json:"tls_cert_path,omitempty"`
+	TLSKeyPath     string   `yaml:"tls_key_path,omitempty" json:"tls_key_path,omitempty"`
+	MetricsPublic  bool     `yaml:"metrics_public,omitempty" json:"metrics_public,omitempty"`
+	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
 }
 
 // HubConfig configures hub listener or node-to-hub transport and authentication.
@@ -655,7 +657,34 @@ func Load(path string) (*Config, error) {
 	cfg.Telegram.Lang = NormalizeLang(cfg.Telegram.Lang)
 
 	cfg.ApplyEnvOverrides()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	}
 	return cfg, nil
+}
+
+// Validate checks configuration values for structural correctness, including
+// IP/CIDR syntax for web.trusted_proxies.
+func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("config is nil")
+	}
+	for i, raw := range c.Web.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return fmt.Errorf("web.trusted_proxies[%d]: empty IP or CIDR entry", i)
+		}
+		if strings.Contains(entry, "/") {
+			if _, err := netip.ParsePrefix(entry); err != nil {
+				return fmt.Errorf("web.trusted_proxies[%d] %q: invalid CIDR prefix: %w", i, raw, err)
+			}
+			continue
+		}
+		if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("web.trusted_proxies[%d] %q: invalid IP address: %w", i, raw, err)
+		}
+	}
+	return nil
 }
 
 // Save writes cfg atomically as YAML to path with 0600 permissions,

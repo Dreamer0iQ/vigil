@@ -25,6 +25,26 @@ var (
 	reCmdlineUnterminated = regexp.MustCompile(`(?i)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*|\[[^\]]*|\{[^}]*)$`)
 )
 
+type scrubCmdlineCtxKey struct{}
+
+// WithScrubCmdline returns a context instructing Registry.Execute to strip attacker-controlled
+// "cmdline" fields from tool outputs prior to the 16KB truncation cap even when allowAction is false
+// (e.g. read-only tools invoked during remote PhaseResolve).
+func WithScrubCmdline(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, scrubCmdlineCtxKey{}, true)
+}
+
+func scrubCmdlineFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(scrubCmdlineCtxKey{}).(bool)
+	return v
+}
+
 // Deps bundles subsystem dependencies injected into the default tool set.
 type Deps struct {
 	NodeID    string
@@ -212,7 +232,7 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 
 	output, err := t.Execute(ctx, rawArgs)
 	redacted, _ := r.redactor.Redact(output)
-	if allowAction {
+	if allowAction || scrubCmdlineFromContext(ctx) {
 		redacted = stripCmdlineFromOutput(redacted)
 	}
 	if len(redacted) > 16384 {

@@ -562,3 +562,67 @@ alerting:
 		t.Fatalf("expected invalid lang to normalize to en, got %q", loaded3.Telegram.Lang)
 	}
 }
+
+func TestWebTrustedProxiesValidationAndRoundtrip(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig.Validate() failed: %v", err)
+	}
+	var nilCfg *Config
+	if err := nilCfg.Validate(); err == nil {
+		t.Fatal("expected error validating nil Config")
+	}
+
+	valid := []string{"127.0.0.1", "10.0.0.5", "::1", "fd00::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"}
+	cfg.Web.TrustedProxies = valid
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid trusted_proxies failed Validate(): %v", err)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "trusted.yaml")
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save trusted_proxies: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load trusted_proxies: %v", err)
+	}
+	if len(loaded.Web.TrustedProxies) != len(valid) {
+		t.Fatalf("loaded trusted_proxies len=%d, want %d: %+v", len(loaded.Web.TrustedProxies), len(valid), loaded.Web.TrustedProxies)
+	}
+	for i, want := range valid {
+		if loaded.Web.TrustedProxies[i] != want {
+			t.Errorf("trusted_proxies[%d] = %q, want %q", i, loaded.Web.TrustedProxies[i], want)
+		}
+	}
+
+	invalidCases := []struct {
+		name  string
+		entry string
+	}{
+		{name: "empty", entry: ""},
+		{name: "whitespace", entry: "   "},
+		{name: "hostname", entry: "proxy.internal"},
+		{name: "bad_ipv4_cidr", entry: "10.0.0.0/99"},
+		{name: "bad_ipv6_cidr", entry: "2001:db8::/129"},
+		{name: "ip_with_port", entry: "10.0.0.1:8080"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.Web.TrustedProxies = []string{"10.0.0.0/8", tc.entry}
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for trusted_proxies entry %q", tc.entry)
+			}
+			badPath := filepath.Join(dir, "bad-"+tc.name+".yaml")
+			raw := "web:\n  trusted_proxies:\n    - \"" + tc.entry + "\"\n"
+			if err := os.WriteFile(badPath, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write bad yaml: %v", err)
+			}
+			if _, err := Load(badPath); err == nil {
+				t.Fatalf("expected Load() error for invalid trusted_proxies entry %q", tc.entry)
+			}
+		})
+	}
+}

@@ -633,13 +633,85 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 	})
 
-	t.Run("deadman_actions_node_isolation", func(t *testing.T) {
-		scoped, ok := s.(interface {
-			ListExpiredDeadmanActionsForNode(context.Context, string, time.Time) ([]core.ActionRecord, error)
-		})
-		if !ok {
-			t.Fatal("store does not implement ListExpiredDeadmanActionsForNode")
+	t.Run("ping", func(t *testing.T) {
+		if err := s.Ping(ctx); err != nil {
+			t.Fatalf("Store.Ping: %v", err)
 		}
+	})
+
+	t.Run("count_incidents_by_status", func(t *testing.T) {
+		now := time.Now().UTC()
+		seed := []core.Incident{
+			{ID: "cnt-open-1", NodeID: "cnt-node", Source: "s", Title: "open 1", Severity: core.SeverityHigh, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now},
+			{ID: "cnt-open-2", NodeID: "cnt-node", Source: "s", Title: "open 2", Severity: core.SeverityWarn, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now},
+			{ID: "cnt-rsv-1", NodeID: "cnt-node", Source: "s", Title: "resolving 1", Severity: core.SeverityHigh, Status: core.IncidentStatusResolving, CreatedAt: now, UpdatedAt: now},
+			{ID: "cnt-muted-1", NodeID: "cnt-node", Source: "s", Title: "muted 1", Severity: core.SeverityWarn, Status: core.IncidentStatusMuted, CreatedAt: now, UpdatedAt: now},
+			{ID: "cnt-res-1", NodeID: "cnt-node", Source: "s", Title: "resolved 1", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: now, UpdatedAt: now},
+		}
+		for i := range seed {
+			inc := seed[i]
+			if err := s.SaveIncident(ctx, &inc); err != nil {
+				t.Fatalf("SaveIncident %s: %v", inc.ID, err)
+			}
+		}
+
+		counts, err := s.CountIncidentsByStatus(ctx)
+		if err != nil {
+			t.Fatalf("CountIncidentsByStatus: %v", err)
+		}
+		// Compare against ListIncidents ground truth across the whole store.
+		all, err := s.ListIncidents(ctx, core.IncidentFilter{})
+		if err != nil {
+			t.Fatalf("ListIncidents: %v", err)
+		}
+		want := make(map[string]int)
+		for _, inc := range all {
+			want[inc.Status]++
+		}
+		if len(counts) != len(want) {
+			t.Fatalf("CountIncidentsByStatus = %v, want %v", counts, want)
+		}
+		for status, n := range want {
+			if counts[status] != n {
+				t.Errorf("CountIncidentsByStatus[%q] = %d, want %d", status, counts[status], n)
+			}
+		}
+		if counts[core.IncidentStatusMuted] < 1 || counts[core.IncidentStatusOpen] < 2 || counts[core.IncidentStatusResolving] < 1 {
+			t.Fatalf("unexpected counts for seeded statuses: %v", counts)
+		}
+	})
+
+	t.Run("latest_metrics_all_nodes", func(t *testing.T) {
+		base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Millisecond)
+		samples := []core.SurvivalMetrics{
+			{NodeID: "lat-a", Timestamp: base.Add(2 * time.Minute), CPUPct: 22.0, DiskPct: 30.0, Status: core.SurvivalOK},
+			{NodeID: "lat-a", Timestamp: base.Add(5 * time.Minute), CPUPct: 55.5, DiskPct: 31.0, Status: core.SurvivalPressure},
+			{NodeID: "lat-a", Timestamp: base.Add(1 * time.Minute), CPUPct: 11.0, DiskPct: 29.0, Status: core.SurvivalOK},
+			{NodeID: "lat-b", Timestamp: base.Add(3 * time.Minute), CPUPct: 10.0, DiskPct: 40.0, Status: core.SurvivalOK},
+			{NodeID: "lat-b", Timestamp: base.Add(3 * time.Minute), CPUPct: 77.7, DiskPct: 45.0, Status: core.SurvivalCritical},
+		}
+		for i := range samples {
+			m := samples[i]
+			if err := s.SaveMetrics(ctx, &m); err != nil {
+				t.Fatalf("SaveMetrics %d: %v", i, err)
+			}
+		}
+
+		latest, err := s.LatestMetricsAllNodes(ctx)
+		if err != nil {
+			t.Fatalf("LatestMetricsAllNodes: %v", err)
+		}
+		gotA, ok := latest["lat-a"]
+		if !ok || gotA.CPUPct != 55.5 || gotA.Status != core.SurvivalPressure {
+			t.Fatalf("unexpected latest metrics for lat-a: ok=%v got=%+v", ok, gotA)
+		}
+		gotB, ok := latest["lat-b"]
+		if !ok || gotB.CPUPct != 77.7 || gotB.Status != core.SurvivalCritical {
+			t.Fatalf("unexpected latest metrics for lat-b (same-ts tie break): ok=%v got=%+v", ok, gotB)
+		}
+	})
+
+	t.Run("deadman_actions_node_isolation", func(t *testing.T) {
 		now := time.Now().UTC()
 		past := now.Add(-2 * time.Minute)
 		future := now.Add(5 * time.Minute)
@@ -658,7 +730,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			}
 		}
 
-		hubDue, err := scoped.ListExpiredDeadmanActionsForNode(ctx, "hub-1", now)
+		hubDue, err := s.ListExpiredDeadmanActionsForNode(ctx, "hub-1", now)
 		if err != nil {
 			t.Fatalf("ListExpiredDeadmanActionsForNode(hub-1): %v", err)
 		}
@@ -673,7 +745,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			t.Fatalf("unexpected action leaked into hub-1 deadman sweep: %+v", hubDue)
 		}
 
-		edgeDue, err := scoped.ListExpiredDeadmanActionsForNode(ctx, "edge-1", now)
+		edgeDue, err := s.ListExpiredDeadmanActionsForNode(ctx, "edge-1", now)
 		if err != nil {
 			t.Fatalf("ListExpiredDeadmanActionsForNode(edge-1): %v", err)
 		}
@@ -690,13 +762,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 	})
 
 	t.Run("upsert_vulns_batch", func(t *testing.T) {
-		batcher, ok := s.(interface {
-			UpsertVulnsBatch(context.Context, []core.VulnFinding) error
-		})
-		if !ok {
-			t.Fatal("store does not implement UpsertVulnsBatch")
-		}
-		if err := batcher.UpsertVulnsBatch(ctx, nil); err != nil {
+		if err := s.UpsertVulnsBatch(ctx, nil); err != nil {
 			t.Fatalf("empty UpsertVulnsBatch: %v", err)
 		}
 
@@ -705,7 +771,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			{ID: "vb-2", NodeID: "batch-node", CVE: "CVE-2026-1002", KEV: false, CVSS: 7.5, Pkg: "curl", Version: "8.0.0", Exposed: false, Status: core.VulnStatusAccepted},
 			{ID: "vb-3", NodeID: "batch-node", CVE: "CVE-2026-1003", KEV: false, CVSS: 5.0, Pkg: "zlib", Version: "1.2.13"},
 		}
-		if err := batcher.UpsertVulnsBatch(ctx, seed); err != nil {
+		if err := s.UpsertVulnsBatch(ctx, seed); err != nil {
 			t.Fatalf("UpsertVulnsBatch insert: %v", err)
 		}
 
@@ -714,7 +780,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			{ID: "vb-1", NodeID: "batch-node", CVE: "CVE-2026-1001", KEV: true, CVSS: 9.8, Pkg: "openssl", Version: "3.0.2", Exposed: true, Status: core.VulnStatusFixed},
 			{ID: "vb-2", NodeID: "batch-node", CVE: "CVE-2026-1002", KEV: false, CVSS: 7.5, Pkg: "curl", Version: "8.1.0", Exposed: true, Status: core.VulnStatusOpen},
 		}
-		if err := batcher.UpsertVulnsBatch(ctx, update); err != nil {
+		if err := s.UpsertVulnsBatch(ctx, update); err != nil {
 			t.Fatalf("UpsertVulnsBatch update: %v", err)
 		}
 

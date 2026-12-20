@@ -1,4 +1,14 @@
-import { createTheme, MantineColorsTuple } from "@mantine/core";
+import { createTheme, CSSVariablesResolver, MantineColorsTuple } from "@mantine/core";
+
+export const vigilCssVariablesResolver: CSSVariablesResolver = () => ({
+  variables: {},
+  light: {
+    "--mantine-color-dimmed": "#52525b",
+  },
+  dark: {
+    "--mantine-color-dimmed": "#a1a1aa",
+  },
+});
 
 const vigilDark: MantineColorsTuple = [
   "#ededed", // 0 - primary text
