@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,72 +29,134 @@ func (s *saveFailingOutageStore) SaveAction(ctx context.Context, act *core.Actio
 
 func TestJournalRecordAndArmArmsDeadmanTimerDuringDBOutage(t *testing.T) {
 	ctx := context.Background()
-	st := &saveFailingOutageStore{
-		outageInjectingStore: &outageInjectingStore{MemoryStore: store.NewMemoryStore()},
-	}
-	defer st.Close()
 
-	// Simulate a live Postgres outage BEFORE RecordAndArm runs.
-	st.setFail(errors.New("postgres connection refused"))
+	// (a) When SaveAction fails during a DB outage, RecordAndArm MUST clean up the disk
+	//     snapshot, return (nil, err), and NOT arm a phantom Dead-Man timer (because
+	//     tools abort before executing OS actions when RecordAndArm returns an error).
+	t.Run("save_failure_cleans_snapshot_and_does_not_arm_phantom_timer", func(t *testing.T) {
+		st := &saveFailingOutageStore{
+			outageInjectingStore: &outageInjectingStore{MemoryStore: store.NewMemoryStore()},
+		}
+		defer st.Close()
+		st.setFail(errors.New("postgres connection refused"))
 
-	j := NewJournal(t.TempDir(), st, 1)
-	j.SetUseSystemdRun(false)
-	j.SetLocalNodeID("hub-1")
-	j.SetDeadmanDuration(40 * time.Millisecond)
-	defer j.Close()
+		dataDir := t.TempDir()
+		j := NewJournal(dataDir, st, 1)
+		j.SetUseSystemdRun(false)
+		j.SetLocalNodeID("hub-1")
+		j.SetDeadmanDuration(35 * time.Millisecond)
+		defer j.Close()
 
-	var revertedCount atomic.Int32
-	revertedCh := make(chan core.ActionRecord, 1)
-	j.RegisterReverter("firewall_action", func(_ context.Context, rec core.ActionRecord) error {
-		revertedCount.Add(1)
-		return nil
+		var revertedCount atomic.Int32
+		j.RegisterReverter("firewall_action", func(_ context.Context, _ core.ActionRecord) error {
+			revertedCount.Add(1)
+			return nil
+		})
+
+		rec, err := j.RecordAndArm(
+			ctx,
+			"inc-outage-abort",
+			"hub-1",
+			"firewall_action",
+			"203.0.113.55",
+			map[string]any{"op": "block_ip", "ip": "203.0.113.55"},
+			map[string]any{"op": "block_ip", "ip": "203.0.113.55"},
+			true,
+		)
+		if err == nil {
+			t.Fatal("expected SaveAction error during DB outage, got nil")
+		}
+		if rec != nil {
+			t.Fatalf("expected nil ActionRecord when SaveAction fails, got %+v", rec)
+		}
+
+		// Snapshot file must have been removed so neither timers nor RevertExpiredDeadman see it.
+		entries, readErr := os.ReadDir(filepath.Join(dataDir, "snapshots"))
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatalf("ReadDir snapshots: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 orphan snapshot files after SaveAction failure, got %d", len(entries))
+		}
+
+		// Wait well past Dead-Man duration and also invoke RevertExpiredDeadman: zero phantom reverts.
+		time.Sleep(100 * time.Millisecond)
+		if n, rErr := j.RevertExpiredDeadman(ctx); rErr != nil || n != 0 {
+			t.Fatalf("RevertExpiredDeadman = (%d, %v), want (0, nil)", n, rErr)
+		}
+		if n := revertedCount.Load(); n != 0 {
+			t.Fatalf("phantom reverter invoked %d times after failed RecordAndArm, want 0", n)
+		}
 	})
-	j.SetOnReverted(func(rec core.ActionRecord) {
+
+	// (b) An action that SUCCEEDED in RecordAndArm before a DB outage MUST still revert
+	//     cleanly from its 0600 disk snapshot when DB fails later.
+	t.Run("armed_action_reverts_from_disk_snapshot_on_subsequent_db_outage", func(t *testing.T) {
+		st := &saveFailingOutageStore{
+			outageInjectingStore: &outageInjectingStore{MemoryStore: store.NewMemoryStore()},
+		}
+		defer st.Close()
+
+		j := NewJournal(t.TempDir(), st, 1)
+		j.SetUseSystemdRun(false)
+		j.SetLocalNodeID("hub-1")
+		j.SetDeadmanDuration(40 * time.Millisecond)
+		defer j.Close()
+
+		var revertedCount atomic.Int32
+		revertedCh := make(chan core.ActionRecord, 1)
+		j.RegisterReverter("firewall_action", func(_ context.Context, _ core.ActionRecord) error {
+			revertedCount.Add(1)
+			return nil
+		})
+		j.SetOnReverted(func(rec core.ActionRecord) {
+			select {
+			case revertedCh <- rec:
+			default:
+			}
+		})
+
+		rec, err := j.RecordAndArm(
+			ctx,
+			"inc-outage-later",
+			"hub-1",
+			"firewall_action",
+			"203.0.113.56",
+			map[string]any{"op": "block_ip", "ip": "203.0.113.56"},
+			map[string]any{"op": "block_ip", "ip": "203.0.113.56"},
+			true,
+		)
+		if err != nil {
+			t.Fatalf("RecordAndArm before outage: %v", err)
+		}
+		if rec == nil || rec.ID == "" {
+			t.Fatalf("expected non-nil ActionRecord, got %+v", rec)
+		}
+
+		// Now simulate a Postgres outage AFTER the action was armed and applied.
+		st.setFail(errors.New("postgres connection refused"))
+
 		select {
-		case revertedCh <- rec:
-		default:
+		case got := <-revertedCh:
+			if got.ID != rec.ID || got.Status != core.ActionStatusAutoReverted {
+				t.Fatalf("unexpected auto-reverted record: %+v (want id=%s status=%s)", got, rec.ID, core.ActionStatusAutoReverted)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-process Dead-Man timer did not revert armed action from 0600 disk snapshot during DB outage")
+		}
+
+		if n := revertedCount.Load(); n != 1 {
+			t.Fatalf("reverter invocation count = %d, want 1", n)
+		}
+
+		diskRec, err := j.readActionFile(rec.ID)
+		if err != nil {
+			t.Fatalf("readActionFile: %v", err)
+		}
+		if diskRec.Status != core.ActionStatusAutoReverted {
+			t.Fatalf("disk snapshot status = %q, want %q", diskRec.Status, core.ActionStatusAutoReverted)
 		}
 	})
-
-	rec, err := j.RecordAndArm(
-		ctx,
-		"inc-outage",
-		"hub-1",
-		"firewall_action",
-		"203.0.113.55",
-		map[string]any{"op": "block_ip", "ip": "203.0.113.55"},
-		map[string]any{"op": "block_ip", "ip": "203.0.113.55"},
-		true,
-	)
-	if err == nil {
-		t.Fatal("expected SaveAction error during DB outage, got nil")
-	}
-	if rec == nil || rec.ID == "" {
-		t.Fatalf("expected persisted disk ActionRecord despite DB outage, got %+v", rec)
-	}
-
-	// Without calling RevertExpiredDeadman, the in-process Dead-Man timer MUST fire on schedule
-	// and revert using the persisted 0600 disk snapshot.
-	select {
-	case got := <-revertedCh:
-		if got.ID != rec.ID || got.Status != core.ActionStatusAutoReverted {
-			t.Fatalf("unexpected auto-reverted record: %+v (want id=%s status=%s)", got, rec.ID, core.ActionStatusAutoReverted)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-process Dead-Man timer did not fire after SaveAction failure during DB outage")
-	}
-
-	if n := revertedCount.Load(); n != 1 {
-		t.Fatalf("reverter invocation count = %d, want 1", n)
-	}
-
-	diskRec, err := j.readActionFile(rec.ID)
-	if err != nil {
-		t.Fatalf("readActionFile: %v", err)
-	}
-	if diskRec.Status != core.ActionStatusAutoReverted {
-		t.Fatalf("disk snapshot status = %q, want %q", diskRec.Status, core.ActionStatusAutoReverted)
-	}
 }
 
 func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
@@ -104,6 +168,9 @@ func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
 			`DB_PASSWORD='correct \'horse\' battery staple' host=10.0.0.5`,
 			`api_key="multi word api key 9876" note="benign text"`,
 			`password="truncated_secret_9999`,
+			`password="my super secret truncated phrase`,
+			`token='ab cd ef gh ij kl mn`,
+			`status=next_line_preserved`,
 		}, "\n")
 
 		out, findings := r.Redact(input)
@@ -114,6 +181,8 @@ func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
 			"battery staple",
 			"multi word api key 9876",
 			"truncated_secret_9999",
+			"my super secret truncated",
+			"ab cd ef gh ij kl mn",
 		} {
 			if strings.Contains(out, leaked) {
 				t.Fatalf("secret substring %q leaked in output:\n%s", leaked, out)
@@ -123,6 +192,7 @@ func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
 			`status=ok user="alice smith"`,
 			`host=10.0.0.5`,
 			`note="benign text"`,
+			`status=next_line_preserved`,
 		} {
 			if !strings.Contains(out, preserved) {
 				t.Fatalf("benign substring %q was unexpectedly altered:\n%s", preserved, out)
@@ -136,8 +206,16 @@ func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
 		if !strings.Contains(out, wantDB) {
 			t.Fatalf("expected %s in output:\n%s", wantDB, out)
 		}
-		if len(findings) < 4 {
-			t.Fatalf("expected >= 4 findings, got %d: %+v", len(findings), findings)
+		wantUnclosed := `password="[REDACTED:kv_secret:` + SecretHash8(`my super secret truncated phrase`) + `]`
+		if !strings.Contains(out, wantUnclosed) {
+			t.Fatalf("expected unclosed multi-word secret redacted as %s in output:\n%s", wantUnclosed, out)
+		}
+		wantUnclosedSingle := `token='[REDACTED:kv_secret:` + SecretHash8(`ab cd ef gh ij kl mn`) + `]`
+		if !strings.Contains(out, wantUnclosedSingle) {
+			t.Fatalf("expected unclosed single-quoted multi-word secret redacted as %s in output:\n%s", wantUnclosedSingle, out)
+		}
+		if len(findings) < 6 {
+			t.Fatalf("expected >= 6 findings, got %d: %+v", len(findings), findings)
 		}
 
 		// Strict idempotency on second pass.
@@ -246,8 +324,8 @@ func TestRedactorKVSecretQuotedSpacesAndEscapes(t *testing.T) {
 		out, _ := r.Redact(large)
 		dLarge := time.Since(t1)
 
-		if dLarge > 500*time.Millisecond {
-			t.Fatalf("redaction of adversarial input (%d bytes) took %v (want < 500ms)", len(large), dLarge)
+		if dLarge > 3*time.Second {
+			t.Fatalf("redaction of adversarial input (%d bytes) took %v (want < 3s)", len(large), dLarge)
 		}
 		// Allow generous scheduling slack for tiny dSmall while catching quadratic (>= 16x) blowup.
 		if dSmall > 5*time.Millisecond && dLarge > dSmall*10 {

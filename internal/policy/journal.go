@@ -198,19 +198,15 @@ func (j *Journal) RecordAndArm(
 		return nil, fmt.Errorf("write action journal %s: %w", id, err)
 	}
 
-	var saveErr error
 	if j.store != nil {
-		saveErr = j.store.SaveAction(ctx, rec)
+		if saveErr := j.store.SaveAction(ctx, rec); saveErr != nil {
+			_ = os.Remove(j.actionFilePath(rec.ID))
+			return nil, fmt.Errorf("persist action record: %w", saveErr)
+		}
 	}
 
-	// Arm Dead-Man's Switch immediately once the 0600 disk snapshot is durable,
-	// even if SaveAction failed during a live Postgres outage.
 	if isNetworkAction {
 		j.armDeadman(rec.ID, deadWait)
-	}
-
-	if saveErr != nil {
-		return rec, fmt.Errorf("persist action record: %w", saveErr)
 	}
 
 	return rec, nil

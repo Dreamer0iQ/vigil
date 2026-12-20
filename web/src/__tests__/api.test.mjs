@@ -9,7 +9,9 @@ import {
   fmtUSD,
   handleKeyboardActivate,
   humanizeActionLabel,
+  isIncidentResolutionDisabled,
   sevColor,
+  SSE_EVENTS,
 } from "../api.ts";
 import { buildUrlHash, formatTabCount, parseUrlHash } from "../routes.ts";
 import { VIGIL_WCAG_TOKENS } from "../tokens.ts";
@@ -266,3 +268,41 @@ test("embedded static build artifacts exist, lazily split xyflow/GraphView JS+CS
     assert.equal(cdnPattern.test(content), false, `${jsFile} must not reference external CDNs`);
   }
 });
+
+test("isIncidentResolutionDisabled blocks closed, resolving, and in-flight incidents", () => {
+  for (const closed of ["resolved", "contained", "ignored", "false_positive", "resolving", "RESOLVED"]) {
+    assert.equal(
+      isIncidentResolutionDisabled(closed, "inc-1", new Set()),
+      true,
+      `status ${closed} must disable resolution actions`
+    );
+  }
+  assert.equal(isIncidentResolutionDisabled("open", "inc-1", new Set()), false);
+  assert.equal(isIncidentResolutionDisabled("open", "inc-1", new Set(["inc-1"])), true);
+  assert.equal(isIncidentResolutionDisabled("open", "inc-2", new Set(["inc-1"])), false);
+});
+
+test("Round-9 UI polish: bootError recovery, node_updated SSE, incident guards, a11y labels, and ProvidersView form", () => {
+  assert.equal(SSE_EVENTS.includes("node_updated"), true, "SSE_EVENTS must include node_updated");
+
+  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
+  const vulnsSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
+  const providersSrc = fs.readFileSync(path.join(webDir, "src/views/ProvidersView.tsx"), "utf8");
+
+  assert.match(appSrc, /const \[bootError,\s*setBootError\]/, "App must track bootError state");
+  assert.match(appSrc, /if \(bootError\)/, "App must render bootError recovery panel when authed === null");
+  assert.match(appSrc, /type === "node_updated"/, "App SSE handler must refresh on node_updated");
+  assert.match(appSrc, /<Textarea[\s\S]*?aria-label=/, "Ask modal Textarea must have aria-label");
+
+  assert.match(incidentsSrc, /resolvingIds/, "IncidentsView must track resolvingIds");
+  assert.match(incidentsSrc, /isIncidentResolutionDisabled/, "IncidentsView must guard closed/in-flight incidents");
+  assert.match(incidentsSrc, /<TextInput[\s\S]*?aria-label="Filter incidents"/, "IncidentsView search input must have aria-label");
+
+  assert.match(vulnsSrc, /<TextInput[\s\S]*?aria-label="Search vulnerabilities"/, "VulnsView search input must have aria-label");
+
+  assert.match(providersSrc, /<form onSubmit=\{handleSubmit\}>/, "ProvidersView must wrap settings in <form onSubmit={handleSubmit}>");
+  assert.match(providersSrc, /type="submit"/, "ProvidersView Save Changes button must use type=\"submit\"");
+  assert.match(providersSrc, /type="button"/, "ProvidersView Test Connection button must use type=\"button\"");
+});
+

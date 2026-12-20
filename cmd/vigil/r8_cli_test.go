@@ -3,10 +3,12 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"vigil/internal/core"
 )
 
 func TestRenderSystemdUnitDisablesPrivateTmpForHostInspection(t *testing.T) {
-	unit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml")
+	unit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml", core.RoleSolo)
 	if !strings.Contains(unit, "PrivateTmp=false\n") {
 		t.Fatalf("expected PrivateTmp=false on its own line in rendered systemd unit:\n%s", unit)
 	}

@@ -32,7 +32,7 @@ import {
   SpeakerSlash,
   Wrench,
 } from "@phosphor-icons/react";
-import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, sevColor } from "../api";
+import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, isIncidentResolutionDisabled, sevColor } from "../api";
 
 interface IncidentsViewProps {
   incidents: any[];
@@ -44,7 +44,7 @@ interface IncidentsViewProps {
   drawerOpen: boolean;
   onOpenIncident: (id: string) => void;
   onCloseDrawer: () => void;
-  onAction: (action: string, incident: any) => void;
+  onAction: (action: string, incident: any) => void | Promise<void>;
 }
 
 interface GroupedIncident {
@@ -111,6 +111,46 @@ export function IncidentsView({
 }: IncidentsViewProps) {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
+  const [resolvingActionById, setResolvingActionById] = useState<Record<string, string>>({});
+
+  const runAction = async (action: string, incident: any) => {
+    const id = incident?.id ? String(incident.id) : "";
+    const isResolveAction =
+      action === "resolve" ||
+      action === "contain" ||
+      action === "freeze" ||
+      action === "disable_service";
+    if (isResolveAction && isIncidentResolutionDisabled(incident?.status, id, resolvingIds)) {
+      return;
+    }
+    if (isResolveAction && id) {
+      setResolvingIds((prev) => {
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+      setResolvingActionById((prev) => ({ ...prev, [id]: action }));
+    }
+    try {
+      await onAction(action, incident);
+    } finally {
+      if (isResolveAction && id) {
+        setResolvingIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+        setResolvingActionById((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    }
+  };
 
   const groupedRows = useMemo<GroupedIncident[]>(() => {
     const q = search.trim().toLowerCase();
@@ -163,6 +203,10 @@ export function IncidentsView({
   const inc = activeDetail?.incident;
   const steps: any[] = activeDetail?.agent_steps || [];
   const artifacts: any[] = activeDetail?.evidence || [];
+  const drawerResolveDisabled = inc
+    ? isIncidentResolutionDisabled(inc.status, inc.id, resolvingIds)
+    : true;
+  const drawerInFlightAction = inc?.id ? resolvingActionById[String(inc.id)] : undefined;
 
   const startIdx = groupedRows.length === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1;
   const endIdx = Math.min(safePage * PAGE_SIZE, groupedRows.length);
@@ -182,6 +226,7 @@ export function IncidentsView({
         />
         <Group gap="xs">
           <TextInput
+            aria-label="Filter incidents"
             placeholder="Filter title, source, node…"
             leftSection={<MagnifyingGlass size={14} />}
             value={search}
@@ -237,6 +282,8 @@ export function IncidentsView({
               ) : (
                 pagedRows.map(({ key, latest: row, count }) => {
                   const vColor = verdictTextColor(row.verdict);
+                  const rowResolveDisabled = isIncidentResolutionDisabled(row.status, row.id, resolvingIds);
+                  const rowResolving = Boolean(row.id && resolvingIds.has(String(row.id)));
                   return (
                     <Table.Tr
                       key={key}
@@ -331,7 +378,7 @@ export function IncidentsView({
                       >
                         <Menu position="bottom-end" width={175}>
                           <Menu.Target>
-                            <ActionIcon variant="subtle" color="gray" size="sm" aria-label="Incident actions">
+                            <ActionIcon variant="subtle" color="gray" size="sm" loading={rowResolving} aria-label="Incident actions">
                               <DotsThree size={16} weight="bold" />
                             </ActionIcon>
                           </Menu.Target>
@@ -345,25 +392,27 @@ export function IncidentsView({
                             <Menu.Divider />
                             <Menu.Item
                               leftSection={<Wrench size={14} />}
-                              onClick={() => onAction("resolve", row)}
+                              disabled={rowResolveDisabled}
+                              onClick={() => void runAction("resolve", row)}
                             >
                               Resolve
                             </Menu.Item>
                             <Menu.Item
                               leftSection={<Shield size={14} />}
-                              onClick={() => onAction("contain", row)}
+                              disabled={rowResolveDisabled}
+                              onClick={() => void runAction("contain", row)}
                             >
                               Contain
                             </Menu.Item>
                             <Menu.Item
                               leftSection={<Check size={14} />}
-                              onClick={() => onAction("trust", row)}
+                              onClick={() => void runAction("trust", row)}
                             >
                               Trust 30d
                             </Menu.Item>
                             <Menu.Item
                               leftSection={<SpeakerSlash size={14} />}
-                              onClick={() => onAction("mute", row)}
+                              onClick={() => void runAction("mute", row)}
                             >
                               Mute 24h
                             </Menu.Item>
@@ -461,21 +510,25 @@ export function IncidentsView({
                   variant="filled"
                   className="vigil-btn-primary"
                   leftSection={<Wrench size={14} />}
-                  onClick={() => onAction("resolve", inc)}
+                  disabled={drawerResolveDisabled}
+                  loading={drawerInFlightAction === "resolve"}
+                  onClick={() => void runAction("resolve", inc)}
                 >
                   Resolve
                 </Button>
                 <Button
                   variant="default"
                   leftSection={<Shield size={14} />}
-                  onClick={() => onAction("contain", inc)}
+                  disabled={drawerResolveDisabled}
+                  loading={drawerInFlightAction === "contain"}
+                  onClick={() => void runAction("contain", inc)}
                 >
                   Contain
                 </Button>
                 <Button
                   variant="default"
                   leftSection={<SpeakerSlash size={14} />}
-                  onClick={() => onAction("mute", inc)}
+                  onClick={() => void runAction("mute", inc)}
                 >
                   Mute 24h
                 </Button>
@@ -489,21 +542,21 @@ export function IncidentsView({
                 </Menu.Target>
                 <Menu.Dropdown>
                   <Menu.Label>Remediation</Menu.Label>
-                  <Menu.Item leftSection={<Snowflake size={14} />} onClick={() => onAction("freeze", inc)}>
+                  <Menu.Item leftSection={<Snowflake size={14} />} disabled={drawerResolveDisabled} onClick={() => void runAction("freeze", inc)}>
                     Freeze process
                   </Menu.Item>
-                  <Menu.Item leftSection={<Prohibit size={14} />} onClick={() => onAction("disable_service", inc)}>
+                  <Menu.Item leftSection={<Prohibit size={14} />} disabled={drawerResolveDisabled} onClick={() => void runAction("disable_service", inc)}>
                     Disable service
                   </Menu.Item>
-                  <Menu.Item leftSection={<Check size={14} />} onClick={() => onAction("trust", inc)}>
+                  <Menu.Item leftSection={<Check size={14} />} onClick={() => void runAction("trust", inc)}>
                     Trust for 30d
                   </Menu.Item>
                   <Menu.Divider />
                   <Menu.Label>Out-of-band</Menu.Label>
-                  <Menu.Item color="red" leftSection={<Power size={14} />} onClick={() => onAction("firewall_lock", inc)}>
+                  <Menu.Item color="red" leftSection={<Power size={14} />} onClick={() => void runAction("firewall_lock", inc)}>
                     Cloud Firewall Lock
                   </Menu.Item>
-                  <Menu.Item color="red" leftSection={<Power size={14} />} onClick={() => onAction("snap_off", inc)}>
+                  <Menu.Item color="red" leftSection={<Power size={14} />} onClick={() => void runAction("snap_off", inc)}>
                     Snapshot + Power Off
                   </Menu.Item>
                   <Menu.Divider />

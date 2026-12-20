@@ -125,4 +125,22 @@ func TestReadConfigSnippetOpenRootAndSymlinkEscape(t *testing.T) {
 	if out, err := readConfigSnippetInRoots(fifoPath, 10, roots); err == nil {
 		t.Fatalf("expected FIFO to be rejected without blocking, got %q", out)
 	}
+
+	// 6. htpasswd / .htpasswd files (direct and via symlink) MUST be rejected.
+	for _, name := range []string{".htpasswd", "htpasswd", "admin.htpasswd"} {
+		hp := filepath.Join(nginxDir, name)
+		if err := os.WriteFile(hp, []byte("admin:$apr1$hash$value\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := readConfigSnippetInRoots(hp, 10, roots); err == nil {
+			t.Fatalf("expected %s to be denied by read_config_snippet, got %q", name, out)
+		}
+	}
+	htLink := filepath.Join(confDir, "auth-link.conf")
+	if err := os.Symlink(filepath.Join(nginxDir, ".htpasswd"), htLink); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := readConfigSnippetInRoots(htLink, 10, roots); err == nil {
+		t.Fatalf("expected symlink to .htpasswd to be denied, got %q", out)
+	}
 }

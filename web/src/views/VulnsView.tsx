@@ -362,6 +362,7 @@ export function VulnsView({
 
         <Group gap="xs" wrap="nowrap">
           <TextInput
+            aria-label="Search vulnerabilities"
             placeholder="Search package, CVE, service…"
             leftSection={<MagnifyingGlass size={14} />}
             value={search}

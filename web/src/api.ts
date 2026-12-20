@@ -193,6 +193,7 @@ export const SSE_EVENTS = [
   "node_online",
   "node_offline",
   "node_repinned",
+  "node_updated",
   "heartbeat",
   "mayday",
   "metrics",
@@ -207,6 +208,23 @@ export const SSE_EVENTS = [
   "config_updated",
   "message",
 ];
+
+export const NON_RESOLVABLE_INCIDENT_STATUSES = new Set([
+  "resolved",
+  "contained",
+  "ignored",
+  "false_positive",
+  "resolving",
+]);
+
+export function isIncidentResolutionDisabled(
+  status?: string,
+  id?: string,
+  resolvingIds?: ReadonlySet<string>
+): boolean {
+  if (id && resolvingIds?.has(id)) return true;
+  return NON_RESOLVABLE_INCIDENT_STATUSES.has(String(status || "").trim().toLowerCase());
+}
 
 export interface KeyboardActivationEvent {
   key: string;

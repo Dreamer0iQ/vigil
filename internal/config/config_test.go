@@ -804,12 +804,16 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Load(%s): %v", rawURL, err)
 		}
+		if loaded.Provider.Preset != "local" {
+			t.Fatalf("loopback %s without preset should set Preset=\"local\", got %q", rawURL, loaded.Provider.Preset)
+		}
 		if loaded.Provider.InputCostPerM != 0 || loaded.Provider.OutputCostPerM != 0 || loaded.Provider.CachedInputCostPerM != 0 {
 			t.Fatalf("loopback %s without preset should default to $0 pricing, got %+v", rawURL, loaded.Provider)
 		}
 	}
 
-	// Explicit non-zero pricing on loopback base_url without preset must still be honored.
+	// Explicit non-zero pricing on loopback base_url without preset must still be honored
+	// while still clearing the stale "openrouter" preset to "local".
 	pExplicit := filepath.Join(dir, "loopback-nopreset-explicit.yaml")
 	if err := os.WriteFile(pExplicit, []byte("provider:\n  base_url: http://127.0.0.1:11434/v1\n  model: billed\n  input_cost_per_m: 0.5\n  output_cost_per_m: 1.5\n"), 0o600); err != nil {
 		t.Fatalf("write explicit yaml: %v", err)
@@ -817,6 +821,9 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 	loadedExplicit, err := Load(pExplicit)
 	if err != nil {
 		t.Fatalf("Load explicit: %v", err)
+	}
+	if loadedExplicit.Provider.Preset != "local" {
+		t.Fatalf("preset-less loopback with explicit costs should set Preset=\"local\", got %q", loadedExplicit.Provider.Preset)
 	}
 	if loadedExplicit.Provider.InputCostPerM != 0.5 || loadedExplicit.Provider.OutputCostPerM != 1.5 || loadedExplicit.Provider.CachedInputCostPerM != 0 {
 		t.Fatalf("explicit costs on preset-less loopback should be preserved, got %+v", loadedExplicit.Provider)

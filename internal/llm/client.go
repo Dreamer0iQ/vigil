@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -210,9 +212,118 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 	if c.httpClient == nil {
 		// Leave http.Client.Timeout at 0 so WithTimeout(>60s) is never capped;
 		// Chat enforces c.timeout via context.WithTimeout on each attempt.
-		c.httpClient = &http.Client{}
+		c.httpClient = newSafeLLMHTTPClient()
 	}
 	return c
+}
+
+var (
+	errEgressBlocked = errors.New("llm egress blocked")
+
+	blockedLLMEgressPrefixes = []struct {
+		prefix netip.Prefix
+		reason string
+	}{
+		{netip.MustParsePrefix("169.254.0.0/16"), "link-local / cloud metadata"},
+		{netip.MustParsePrefix("fe80::/10"), "IPv6 link-local"},
+		{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 metadata"},
+		{netip.MustParsePrefix("100.100.100.200/32"), "Alibaba Cloud metadata"},
+		{netip.MustParsePrefix("192.0.0.192/32"), "Oracle Cloud metadata"},
+		{netip.MustParsePrefix("64:ff9b::/96"), "IPv4/IPv6 NAT64 translation"},
+		{netip.MustParsePrefix("0.0.0.0/8"), "unspecified / this-network"},
+	}
+)
+
+// isBlockedLLMEgressIP blocks cloud metadata, link-local, NAT64, and unspecified
+// addresses while deliberately allowing loopback (127.0.0.0/8, ::1) and private LAN
+// (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) for self-hosted Ollama/vLLM endpoints.
+func isBlockedLLMEgressIP(addr netip.Addr) (string, bool) {
+	if !addr.IsValid() {
+		return "invalid IP", true
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsUnspecified() {
+		return "unspecified address", true
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return "link-local address", true
+	}
+	for _, b := range blockedLLMEgressPrefixes {
+		if b.prefix.Contains(addr) {
+			return b.reason, true
+		}
+	}
+	return "", false
+}
+
+func safeLLMDialContext(base *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
+	if base == nil {
+		base = &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("llm dial invalid address %q: %w", address, err)
+		}
+		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+			if reason, blocked := isBlockedLLMEgressIP(ip); blocked {
+				return nil, fmt.Errorf("%w: %s (%s)", errEgressBlocked, ip.Unmap(), reason)
+			}
+			return base.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("llm dial: no IP addresses resolved for %q", host)
+		}
+		validIPs := make([]netip.Addr, 0, len(addrs))
+		for _, ip := range addrs {
+			if reason, blocked := isBlockedLLMEgressIP(ip); blocked {
+				return nil, fmt.Errorf("%w: %s -> %s (%s)", errEgressBlocked, host, ip.Unmap(), reason)
+			}
+			validIPs = append(validIPs, ip.Unmap())
+		}
+		var lastErr error
+		for _, ip := range validIPs {
+			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func newSafeLLMHTTPClient() *http.Client {
+	var tr *http.Transport
+	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		tr = def.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.Proxy = nil
+	tr.DialContext = safeLLMDialContext(&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // ProviderName returns the configured provider identifier.
@@ -650,6 +761,9 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 		if err != nil {
 			if cancel != nil {
 				cancel()
+			}
+			if errors.Is(err, errEgressBlocked) {
+				return nil, fmt.Errorf("LLM request failed: %w: %s", errEgressBlocked, c.redact(err.Error()))
 			}
 			lastErr = fmt.Errorf("LLM request failed: %s", c.redact(err.Error()))
 			if ctx.Err() != nil {

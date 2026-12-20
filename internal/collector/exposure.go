@@ -524,19 +524,47 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 		}
 		_ = root.Close()
 	}
+	const (
+		maxWebAuditDepth = 4
+		maxWebAuditFiles = 256
+	)
 	for _, dir := range webDirs {
-		root, rerr := os.OpenRoot(dir)
+		cleanDir := filepath.Clean(dir)
+		root, rerr := os.OpenRoot(cleanDir)
 		if rerr != nil {
 			continue
 		}
-		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+		auditedFiles := 0
+		_ = filepath.WalkDir(cleanDir, func(path string, d os.DirEntry, err error) error {
+			if auditedFiles >= maxWebAuditFiles {
+				return filepath.SkipAll
+			}
+			if err != nil {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
-			rel, rerr := filepath.Rel(dir, path)
-			if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			rel, rerr := filepath.Rel(cleanDir, path)
+			if rerr != nil || strings.HasPrefix(rel, "..") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
+			if d.IsDir() {
+				if rel != "." {
+					depth := strings.Count(rel, string(filepath.Separator)) + 1
+					if depth > maxWebAuditDepth {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if rel == "." || strings.Count(rel, string(filepath.Separator)) > maxWebAuditDepth {
+				return nil
+			}
+			auditedFiles++
 			data, derr := readBoundedRegularInRoot(root, rel, 256*1024)
 			if derr != nil {
 				return nil

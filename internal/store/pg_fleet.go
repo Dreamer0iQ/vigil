@@ -42,8 +42,6 @@ func (s *PostgresStore) UpsertNode(ctx context.Context, node *core.NodeInfo) err
 			last_hash = EXCLUDED.last_hash,
 			binary_sha256 = EXCLUDED.binary_sha256,
 			remote_addr = EXCLUDED.remote_addr,
-			cloud_provider = CASE WHEN nodes.cloud_provider <> '' THEN nodes.cloud_provider ELSE EXCLUDED.cloud_provider END,
-			cloud_instance_id = CASE WHEN nodes.cloud_instance_id <> '' THEN nodes.cloud_instance_id ELSE EXCLUDED.cloud_instance_id END,
 			boot_id = EXCLUDED.boot_id,
 			uptime_sec = EXCLUDED.uptime_sec,
 			updated_at = EXCLUDED.updated_at

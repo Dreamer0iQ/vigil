@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -591,17 +592,16 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.Name != "prod-1" || n.PubKeyFP != "fp123" {
 			t.Fatalf("GetNode after SetNodeCloudBinding: %+v err=%v", n, err)
 		}
-		if _, isPG := s.(*PostgresStore); isPG {
-			// Subsequent UpsertNode with stale empty cloud fields (e.g. heartbeat/event)
-			// MUST preserve non-empty operator-configured cloud_provider & cloud_instance_id.
-			if err := s.UpsertNode(ctx, &core.NodeInfo{
-				ID: "node-a", Name: "prod-1", PubKeyFP: "fp123", Status: core.NodeStatusOnline, LastSeq: 3, LastHash: "h3",
-			}); err != nil {
-				t.Fatalf("UpsertNode after SetNodeCloudBinding: %v", err)
-			}
-			if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.LastSeq != 3 {
-				t.Fatalf("PostgresStore.UpsertNode clobbered cloud binding: %+v err=%v", n, err)
-			}
+		// Subsequent UpsertNode with stale empty cloud fields (e.g. heartbeat/event)
+		// MUST preserve non-empty operator-configured cloud_provider & cloud_instance_id
+		// in BOTH PostgresStore and MemoryStore.
+		if err := s.UpsertNode(ctx, &core.NodeInfo{
+			ID: "node-a", Name: "prod-1", PubKeyFP: "fp123", Status: core.NodeStatusOnline, LastSeq: 3, LastHash: "h3",
+		}); err != nil {
+			t.Fatalf("UpsertNode after SetNodeCloudBinding: %v", err)
+		}
+		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.LastSeq != 3 {
+			t.Fatalf("UpsertNode clobbered cloud binding: %+v err=%v", n, err)
 		}
 		if err := s.SetNodeCloudBinding(ctx, "node-a", "", ""); err != nil {
 			t.Fatalf("SetNodeCloudBinding clear: %v", err)
@@ -609,6 +609,51 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "" || n.CloudInstanceID != "" {
 			t.Fatalf("GetNode after clearing cloud binding: %+v err=%v", n, err)
 		}
+		// Stale UpsertNode carrying old non-empty cloud binding after explicit clear MUST NEVER resurrect it.
+		if err := s.UpsertNode(ctx, &core.NodeInfo{
+			ID: "node-a", Name: "prod-1", PubKeyFP: "fp123", Status: core.NodeStatusOnline,
+			LastSeq: 4, LastHash: "h4", CloudProvider: "hetzner", CloudInstanceID: "998877",
+		}); err != nil {
+			t.Fatalf("stale UpsertNode after clear: %v", err)
+		}
+		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "" || n.CloudInstanceID != "" || n.LastSeq != 4 {
+			t.Fatalf("stale UpsertNode resurrected cleared cloud binding: %+v err=%v", n, err)
+		}
+
+		// Concurrent race: operator clears binding via SetNodeCloudBinding(id, "", "") while
+		// concurrent heartbeats call UpsertNode with stale cached ("hetzner", "998877").
+		if err := s.SetNodeCloudBinding(ctx, "node-a", "hetzner", "998877"); err != nil {
+			t.Fatalf("re-bind cloud before race: %v", err)
+		}
+		var wg sync.WaitGroup
+		clearDone := make(chan struct{})
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					_ = s.UpsertNode(ctx, &core.NodeInfo{
+						ID: "node-a", Name: "prod-1", PubKeyFP: "fp123", Status: core.NodeStatusOnline,
+						LastSeq: int64(10 + worker*100 + i), LastHash: "h-race",
+						CloudProvider: "hetzner", CloudInstanceID: "998877",
+					})
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.SetNodeCloudBinding(ctx, "node-a", "", ""); err != nil {
+				t.Errorf("concurrent SetNodeCloudBinding clear: %v", err)
+			}
+			close(clearDone)
+		}()
+		<-clearDone
+		wg.Wait()
+		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "" || n.CloudInstanceID != "" {
+			t.Fatalf("concurrent stale UpsertNode resurrected cleared cloud binding: %+v err=%v", n, err)
+		}
+
 		if err := s.SetNodeCloudBinding(ctx, "missing-node", "hetzner", "123"); !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("expected ErrNotFound for SetNodeCloudBinding on missing node, got %v", err)
 		}

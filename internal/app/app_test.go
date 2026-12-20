@@ -95,9 +95,8 @@ func TestExtractServiceUnitAndTargets(t *testing.T) {
 		Title:        "High CPU on worker",
 		ProposedPlan: "Disable suspicious cron helper via systemctl disable evil-miner.service",
 	}
-	unit, err = ExtractServiceUnit(incPlan)
-	if err != nil || unit != "evil-miner.service" {
-		t.Fatalf("expected evil-miner.service from plan, got (%q, %v)", unit, err)
+	if unit, err := ExtractServiceUnit(incPlan); err == nil {
+		t.Fatalf("must ignore untrusted ProposedPlan unit, got %q", unit)
 	}
 	if pid := extractTargetPID(&core.Incident{ID: "inc-pid", Title: "rogue pid=777"}); pid != 777 {
 		t.Fatalf("expected regex pid 777, got %d", pid)
