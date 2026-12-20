@@ -298,6 +298,7 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	var calls []cmdCall
 	avail := map[string]bool{}
 	hasDockerUser := true
+	ufwStatusOut := "Status: active\n"
 	nftChainOut := ""
 
 	lookPathFn = func(file string) (string, error) {
@@ -309,6 +310,9 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
 		calls = append(calls, cmdCall{name: name, args: joined})
+		if name == "ufw" && joined == "status" {
+			return []byte(ufwStatusOut), nil
+		}
 		if (name == "iptables" || name == "ip6tables") && joined == "-L DOCKER-USER -n" {
 			if !hasDockerUser {
 				return nil, fmt.Errorf("iptables: No chain/target/match by that name")
@@ -330,8 +334,9 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 		return false
 	}
 
-	// 1. UFW + DOCKER-USER (block_ip, close_port, and UndoAction reverter -> open_port + DOCKER-USER delete).
-	avail = map[string]bool{"ufw": true, "iptables": true, "ip6tables": true}
+	// 1. Active UFW + DOCKER-USER (block_ip uses `insert 1 deny from <ip> to any`, returns action_record, and Undo deletes it).
+	avail = map[string]bool{"ufw": true, "nft": true, "iptables": true, "ip6tables": true}
+	ufwStatusOut = "Status: active\n"
 	calls = nil
 	tmp := t.TempDir()
 	j := policy.NewJournal(tmp, nil, 5) // store==nil remote node test too!
@@ -347,18 +352,48 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("ufw block_ip failed: %+v", res)
 	}
-	if !hasCall("ufw", "deny from 203.0.113.50") || !hasCall("iptables", "-I DOCKER-USER 1 -s 203.0.113.50 -j DROP") {
-		t.Fatalf("expected ufw + DOCKER-USER calls, got %+v", calls)
+	if !hasCall("ufw", "status") || !hasCall("ufw", "insert 1 deny from 203.0.113.50 to any") || !hasCall("iptables", "-I DOCKER-USER 1 -s 203.0.113.50 -j DROP") {
+		t.Fatalf("expected ufw status + insert 1 + DOCKER-USER calls, got %+v", calls)
 	}
-	var outMap map[string]any
-	_ = json.Unmarshal([]byte(res.Content), &outMap)
-	actID, _ := outMap["action_id"].(string)
+	var outMap struct {
+		ActionID     string             `json:"action_id"`
+		ActionRecord *core.ActionRecord `json:"action_record"`
+	}
+	if err := json.Unmarshal([]byte(res.Content), &outMap); err != nil {
+		t.Fatalf("unmarshal firewall_action output: %v", err)
+	}
+	actID := outMap.ActionID
+	if actID == "" || outMap.ActionRecord == nil || outMap.ActionRecord.ID != actID || outMap.ActionRecord.Target != "203.0.113.50" {
+		t.Fatalf("expected action_id + action_record in firewall_action result, got %+v", outMap)
+	}
 	calls = nil
 	if _, err := j.UndoAction(ctx, actID); err != nil {
 		t.Fatalf("undo ufw block_ip: %v", err)
 	}
-	if !hasCall("ufw", "delete deny from 203.0.113.50") || !hasCall("iptables", "-D DOCKER-USER -s 203.0.113.50 -j DROP") {
+	if !hasCall("ufw", "delete deny from 203.0.113.50 to any") || !hasCall("iptables", "-D DOCKER-USER -s 203.0.113.50 -j DROP") {
 		t.Fatalf("expected ufw unblock + DOCKER-USER delete on undo, got %+v", calls)
+	}
+
+	// 1b. Active UFW close_port uses `insert 1 deny <port>`.
+	calls = nil
+	if _, err := applyFirewall(ctx, "close_port", "", 8443); err != nil {
+		t.Fatalf("ufw close_port: %v", err)
+	}
+	if !hasCall("ufw", "insert 1 deny 8443") {
+		t.Fatalf("expected ufw insert 1 deny 8443, got %+v", calls)
+	}
+
+	// 1c. Installed but INACTIVE UFW MUST fall through to nftables cleanly.
+	ufwStatusOut = "Status: inactive\n"
+	calls = nil
+	if _, err := applyFirewall(ctx, "block_ip", "203.0.113.51", 0); err != nil {
+		t.Fatalf("inactive ufw fallthrough to nft: %v", err)
+	}
+	if hasCall("ufw", "deny") {
+		t.Fatalf("inactive ufw must not be used for deny rules, got %+v", calls)
+	}
+	if !hasCall("nft", "add element inet vigil blocked_v4 { 203.0.113.51 }") {
+		t.Fatalf("expected inactive ufw to fall through to nftables, got %+v", calls)
 	}
 
 	// 2. nftables (when nft available & no ufw) for IPv4, IPv6, and close_port + undo.
@@ -392,8 +427,10 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	if !hasCall("nft", "add element inet vigil blocked_ports { 8080 }") {
 		t.Fatalf("expected nft blocked_ports add, got %+v", calls)
 	}
+	outMap.ActionID = ""
+	outMap.ActionRecord = nil
 	_ = json.Unmarshal([]byte(resPort.Content), &outMap)
-	portActID, _ := outMap["action_id"].(string)
+	portActID := outMap.ActionID
 	calls = nil
 	if _, err := j.UndoAction(ctx, portActID); err != nil {
 		t.Fatalf("undo nft close_port: %v", err)
@@ -717,5 +754,108 @@ func TestReadOnlyToolsCoverage(t *testing.T) {
 	}
 	if rl := reg.Execute(ctx, core.ToolCall{ID: "rl-empty", Name: "read_logs", Arguments: `{}`}, false); !rl.IsError {
 		t.Fatalf("expected read_logs empty args error, got %+v", rl)
+	}
+}
+
+func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) {
+	ctx := context.Background()
+	origLook := lookPathFn
+	origRun := runCmdFn
+	origKill := killFn
+	t.Cleanup(func() {
+		lookPathFn = origLook
+		runCmdFn = origRun
+		killFn = origKill
+	})
+
+	mutatingCalls := 0
+	lookPathFn = func(file string) (string, error) {
+		return "/usr/bin/" + file, nil
+	}
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		// Allow read-only pre-checks (systemctl is-active/is-enabled, ufw status)
+		if name == "systemctl" && (joined == "is-active nginx.service" || joined == "is-enabled nginx.service") {
+			return []byte("active\n"), nil
+		}
+		if name == "ufw" && joined == "status" {
+			return []byte("Status: active\n"), nil
+		}
+		mutatingCalls++
+		return []byte("ok"), nil
+	}
+	killFn = func(_ int, _ syscall.Signal) error {
+		mutatingCalls++
+		return nil
+	}
+
+	// Create a regular file at <tmp>/snapshots so Journal.RecordAndArm MUST fail
+	// (os.MkdirAll / os.CreateTemp fails deterministically regardless of UID/root).
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "snapshots"), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badJournal := policy.NewJournal(badDir, nil, 5)
+	badJournal.SetUseSystemdRun(false)
+	defer badJournal.Close()
+
+	badReg := NewRegistry(Deps{
+		NodeID:  "edge-fail",
+		DataDir: badDir,
+		Guard:   policy.NewGuard(config.DefaultConfig()),
+		Journal: badJournal,
+	})
+
+	cases := []struct {
+		name string
+		args string
+	}{
+		{"systemd_action", `{"op":"restart","unit":"nginx.service","incident_id":"inc-1"}`},
+		{"docker_action", `{"op":"restart","container":"app-worker","incident_id":"inc-1"}`},
+		{"firewall_action", `{"op":"block_ip","ip":"203.0.113.77","incident_id":"inc-1"}`},
+		{"freeze_process", `{"pid":77777,"op":"freeze","name":"miner","incident_id":"inc-1"}`},
+		{"kill_process", `{"pid":77777,"force":true,"name":"miner","incident_id":"inc-1"}`},
+		{"crowdsec_ban", `{"ip":"203.0.113.77","duration":"1h","incident_id":"inc-1"}`},
+	}
+
+	for _, tc := range cases {
+		mutatingCalls = 0
+		res := badReg.Execute(ctx, core.ToolCall{ID: "fail-" + tc.name, Name: tc.name, Arguments: tc.args}, true)
+		if !res.IsError || !strings.Contains(res.Content, "record action journal") {
+			t.Fatalf("%s: expected fail-closed journal error, got %+v", tc.name, res)
+		}
+		if mutatingCalls != 0 {
+			t.Fatalf("%s: destructive action executed (%d calls) despite RecordAndArm failure!", tc.name, mutatingCalls)
+		}
+	}
+
+	// Now verify all 6 tools return BOTH action_id and full action_record JSON when journal succeeds.
+	goodDir := t.TempDir()
+	goodJournal := policy.NewJournal(goodDir, nil, 5)
+	goodJournal.SetUseSystemdRun(false)
+	defer goodJournal.Close()
+
+	goodReg := NewRegistry(Deps{
+		NodeID:  "edge-ok",
+		DataDir: goodDir,
+		Guard:   policy.NewGuard(config.DefaultConfig()),
+		Journal: goodJournal,
+	})
+
+	for _, tc := range cases {
+		res := goodReg.Execute(ctx, core.ToolCall{ID: "ok-" + tc.name, Name: tc.name, Arguments: tc.args}, true)
+		if res.IsError {
+			t.Fatalf("%s: expected success, got %+v", tc.name, res)
+		}
+		var parsed struct {
+			ActionID     string             `json:"action_id"`
+			ActionRecord *core.ActionRecord `json:"action_record"`
+		}
+		if err := json.Unmarshal([]byte(res.Content), &parsed); err != nil {
+			t.Fatalf("%s: unmarshal result: %v (%s)", tc.name, err, res.Content)
+		}
+		if parsed.ActionID == "" || parsed.ActionRecord == nil || parsed.ActionRecord.ID != parsed.ActionID || parsed.ActionRecord.ActionType != tc.name || parsed.ActionRecord.NodeID != "edge-ok" {
+			t.Fatalf("%s: incomplete action_record in result: %+v", tc.name, parsed)
+		}
 	}
 }

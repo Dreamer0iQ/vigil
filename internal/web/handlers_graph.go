@@ -2,13 +2,52 @@ package web
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
 
 	"vigil/internal/core"
 )
+
+const hostServiceID = "svc:__host__"
+
+// isIPOrCIDRTarget reports whether target is a raw IP address, CIDR prefix, or IP:port literal.
+// Attacker IPs/CIDRs banned by firewall actions must attach to host/firewall instead of becoming monitored services.
+func isIPOrCIDRTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+		t = strings.TrimSpace(t[1 : len(t)-1])
+	}
+	if _, err := netip.ParseAddr(t); err == nil {
+		return true
+	}
+	if _, err := netip.ParsePrefix(t); err == nil {
+		return true
+	}
+	if host, _, err := net.SplitHostPort(t); err == nil {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonServiceActionTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return true
+	}
+	if strings.Contains(t, "/tcp") || strings.Contains(t, "/udp") {
+		return true
+	}
+	return isIPOrCIDRTarget(t)
+}
 
 type graphNodeSummary struct {
 	ID                   string    `json:"id"`
@@ -294,7 +333,7 @@ func (s *Server) buildNodeSummary(
 			sum.MitigatedActions++
 			addRecent(a.ActionType + " → " + truncateLabel(a.Target, 28))
 		}
-		if a.Target != "" && !isLocal {
+		if !isLocal && !isNonServiceActionTarget(a.Target) {
 			svcSet[a.Target] = struct{}{}
 		}
 	}
@@ -304,7 +343,7 @@ func (s *Server) buildNodeSummary(
 			continue
 		}
 		sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, v.UpdatedAt, v.DetectedAt)
-		if v.Service != "" && v.Service != "system" && !isLocal {
+		if v.Service != "" && v.Service != "system" && !isIPOrCIDRTarget(v.Service) && !isLocal {
 			svcSet[v.Service] = struct{}{}
 		}
 		switch v.Status {
@@ -539,7 +578,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		if !matchNodeID(v.NodeID, id, localName, isLocal) {
 			continue
 		}
-		if v.Service != "" && v.Service != "system" {
+		if v.Service != "" && v.Service != "system" && !isIPOrCIDRTarget(v.Service) {
 			ts := latestTime(v.UpdatedAt, v.DetectedAt)
 			idx := addOrGetSvc(v.Service, "service", "monitored", v.Status != core.VulnStatusQuarantined, v.Status != core.VulnStatusOpen, ts)
 			if idx >= 0 && v.Exposed {
@@ -553,8 +592,17 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		if !matchNodeID(a.NodeID, id, localName, isLocal) {
 			continue
 		}
-		if !isLocal && a.Target != "" && !strings.Contains(a.Target, "/tcp") && !strings.Contains(a.Target, "/udp") {
-			addOrGetSvc(a.Target, "service", "monitored", true, true, a.CreatedAt)
+		svcID := ""
+		if isIPOrCIDRTarget(a.Target) {
+			svcID = hostServiceID
+		} else {
+			if !isLocal && !isNonServiceActionTarget(a.Target) {
+				addOrGetSvc(a.Target, "service", "monitored", true, true, a.CreatedAt)
+			}
+			svcID = findMatchingServiceID(a.Target)
+			if svcID == "" && isNonServiceActionTarget(a.Target) {
+				svcID = hostServiceID
+			}
 		}
 		canUndo := a.UndoExpiresAt != nil && a.UndoExpiresAt.After(now) &&
 			(a.Status == core.ActionStatusApplied || a.Status == core.ActionStatusConfirmed)
@@ -568,7 +616,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 			Timestamp:  a.CreatedAt,
 			IncidentID: a.IncidentID,
 			CanUndo:    canUndo,
-			ServiceID:  findMatchingServiceID(a.Target),
+			ServiceID:  svcID,
 		})
 	}
 
@@ -578,6 +626,9 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		}
 		ts := latestTime(inc.UpdatedAt, inc.CreatedAt)
 		svcID := findMatchingServiceID(inc.Title + " " + inc.Summary + " " + inc.Evidence)
+		if svcID == "" && isIPOrCIDRTarget(inc.Source) {
+			svcID = hostServiceID
+		}
 		if isClosedIncidentStatus(inc.Status) {
 			mitigations = append(mitigations, graphMitigationItem{
 				ID:         "inc:" + inc.ID,
@@ -718,7 +769,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range mitigations {
 		from := nodeKey
-		if mitigations[i].ServiceID != "" {
+		if mitigations[i].ServiceID != "" && mitigations[i].ServiceID != hostServiceID {
 			if keptSvcIDs[mitigations[i].ServiceID] {
 				from = mitigations[i].ServiceID
 			} else {
@@ -729,7 +780,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range openRisks {
 		from := nodeKey
-		if openRisks[i].ServiceID != "" {
+		if openRisks[i].ServiceID != "" && openRisks[i].ServiceID != hostServiceID {
 			if keptSvcIDs[openRisks[i].ServiceID] {
 				from = openRisks[i].ServiceID
 			} else {

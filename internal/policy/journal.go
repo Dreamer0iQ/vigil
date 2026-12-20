@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ type RevertFunc func(ctx context.Context, rec core.ActionRecord) error
 type Journal struct {
 	mu              sync.Mutex
 	diskMu          sync.Mutex
+	actionLocks     [64]sync.Mutex
 	dataDir         string
 	snapshotsDir    string
 	store           core.Store
@@ -102,6 +104,22 @@ func (j *Journal) SnapshotsDir() string {
 	return j.snapshotsDir
 }
 
+// getActionLock returns a deterministic striped mutex for serializing state transitions
+// and reverter execution on a single action ID.
+// Lock ordering: actionLocks -> mu, actionLocks -> diskMu.
+func (j *Journal) getActionLock(actionID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(actionID))
+	return &j.actionLocks[h.Sum32()%uint32(len(j.actionLocks))]
+}
+
+func (j *Journal) now() time.Time {
+	j.mu.Lock()
+	fn := j.nowFn
+	j.mu.Unlock()
+	return fn().UTC()
+}
+
 // RecordAndArm saves the full core.ActionRecord JSON (0600) under <dataDir>/snapshots/<id>.json,
 // persists it to store if available with a 24h Undo window, and arms a Dead-Man's Switch timer
 // if isNetworkAction is true.
@@ -113,7 +131,7 @@ func (j *Journal) RecordAndArm(
 	isNetworkAction bool,
 ) (*core.ActionRecord, error) {
 	id := newActionID()
-	now := j.nowFn().UTC()
+	now := j.now()
 	undoExp := now.Add(24 * time.Hour)
 
 	paramsBytes, _ := json.Marshal(params)
@@ -205,6 +223,10 @@ func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 }
 
 func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
+	actMu := j.getActionLock(actionID)
+	actMu.Lock()
+	defer actMu.Unlock()
+
 	j.mu.Lock()
 	delete(j.timers, actionID)
 	j.mu.Unlock()
@@ -229,6 +251,10 @@ func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	actMu := j.getActionLock(id)
+	actMu.Lock()
+	defer actMu.Unlock()
+
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 
@@ -248,6 +274,10 @@ func (j *Journal) MarkFailed(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	actMu := j.getActionLock(id)
+	actMu.Lock()
+	defer actMu.Unlock()
+
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 
@@ -264,6 +294,10 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	if !isSafeActionID(id) {
 		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	actMu := j.getActionLock(id)
+	actMu.Lock()
+	defer actMu.Unlock()
+
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 
@@ -275,7 +309,7 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	if rec.Status == core.ActionStatusUndone || rec.Status == core.ActionStatusAutoReverted {
 		return rec, fmt.Errorf("%w: already %s", ErrActionNotUndoable, rec.Status)
 	}
-	if rec.UndoExpiresAt != nil && j.nowFn().UTC().After(*rec.UndoExpiresAt) {
+	if rec.UndoExpiresAt != nil && j.now().After(*rec.UndoExpiresAt) {
 		return rec, fmt.Errorf("%w: undo window expired at %s", ErrActionNotUndoable, rec.UndoExpiresAt.Format(time.RFC3339))
 	}
 
@@ -293,7 +327,7 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 // RevertExpiredDeadman sweeps persisted expired dead-man actions (useful on startup recovery).
 // Works with both PostgreSQL/MemoryStore and disk-only remote nodes (store == nil).
 func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
-	now := j.nowFn().UTC()
+	now := j.now()
 	var expired []core.ActionRecord
 
 	if j.store != nil {
@@ -330,15 +364,31 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 
 	reverted := 0
 	for i := range expired {
-		rec := expired[i]
-		if rec.Status != core.ActionStatusApplied {
+		cand := expired[i]
+		if !isSafeActionID(cand.ID) {
 			continue
 		}
-		if err := j.runReverter(ctx, rec); err != nil {
-			_ = j.persistStatus(ctx, &rec, core.ActionStatusFailed)
+		actMu := j.getActionLock(cand.ID)
+		actMu.Lock()
+		j.cancelTimer(cand.ID)
+		j.cancelSystemdUnit(cand.ID)
+
+		fresh, err := j.loadAction(ctx, cand.ID)
+		if err != nil || fresh.Status != core.ActionStatusApplied {
+			actMu.Unlock()
 			continue
 		}
-		_ = j.persistStatus(ctx, &rec, core.ActionStatusAutoReverted)
+		if fresh.DeadmanExpiresAt == nil || now.Before(*fresh.DeadmanExpiresAt) {
+			actMu.Unlock()
+			continue
+		}
+		if err := j.runReverter(ctx, *fresh); err != nil {
+			_ = j.persistStatus(ctx, fresh, core.ActionStatusFailed)
+			actMu.Unlock()
+			continue
+		}
+		_ = j.persistStatus(ctx, fresh, core.ActionStatusAutoReverted)
+		actMu.Unlock()
 		reverted++
 	}
 	return reverted, nil

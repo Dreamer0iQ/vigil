@@ -352,6 +352,15 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("LLM API HTTP %d", e.StatusCode)
 }
 
+func isBadRequestOrUnprocessable(err error) (*HTTPStatusError, bool) {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) &&
+		(statusErr.StatusCode == http.StatusBadRequest || statusErr.StatusCode == http.StatusUnprocessableEntity) {
+		return statusErr, true
+	}
+	return nil, false
+}
+
 // Chat executes an OpenAI-compatible chat completion request with bounded retries.
 func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
 	if c.baseURL == "" {
@@ -367,13 +376,20 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 
 	wireReq := c.buildWireRequest(ctx, model, req)
 	resp, err := c.doChat(ctx, model, wireReq)
+	if err != nil && wireReq.Thinking != nil {
+		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
+			slog.Debug("llm client: provider rejected thinking control; retrying without it",
+				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+			wireReq.Thinking = nil
+			resp, err = c.doChat(ctx, model, wireReq)
+		}
+	}
 	if err != nil && wireReq.ResponseFormat != nil {
-		var statusErr *HTTPStatusError
-		if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusBadRequest || statusErr.StatusCode == http.StatusUnprocessableEntity) {
+		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
 			slog.Debug("llm client: provider rejected response_format; retrying without it",
 				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
 			wireReq.ResponseFormat = nil
-			return c.doChat(ctx, model, wireReq)
+			resp, err = c.doChat(ctx, model, wireReq)
 		}
 	}
 	return resp, err

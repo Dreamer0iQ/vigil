@@ -72,11 +72,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "systemd_action", unit,
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "systemd_action", unit,
 					map[string]any{"op": p.Op, "unit": unit},
 					map[string]any{"unit": unit, "prev_state": prevState, "prev_enabled": prevEnabled, "op": p.Op},
 					false,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing systemd_action without rollback protection): %w", jErr)
+				}
 			}
 			out, err := runCmdFn(ctx, "systemctl", p.Op, unit)
 			if err != nil {
@@ -87,7 +91,13 @@ func registerActionTools(r *Registry, deps Deps) {
 				}
 				return string(out), fmt.Errorf("systemctl %s %s failed: %w", p.Op, unit, err)
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "unit": unit, "output": strings.TrimSpace(string(out))}), nil
+			return mustJSON(map[string]any{
+				"action_id":     recordID(rec),
+				"action_record": rec,
+				"op":            p.Op,
+				"unit":          unit,
+				"output":        strings.TrimSpace(string(out)),
+			}), nil
 		},
 	})
 
@@ -125,11 +135,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "docker_action", container,
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "docker_action", container,
 					map[string]any{"op": p.Op, "container": container},
 					map[string]any{"container": container, "op": p.Op},
 					false,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing docker_action without rollback protection): %w", jErr)
+				}
 			}
 			out, err := runCmdFn(ctx, "docker", p.Op, container)
 			if err != nil {
@@ -140,7 +154,13 @@ func registerActionTools(r *Registry, deps Deps) {
 				}
 				return string(out), fmt.Errorf("docker %s %s failed: %w", p.Op, container, err)
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "container": container, "output": strings.TrimSpace(string(out))}), nil
+			return mustJSON(map[string]any{
+				"action_id":     recordID(rec),
+				"action_record": rec,
+				"op":            p.Op,
+				"container":     container,
+				"output":        strings.TrimSpace(string(out)),
+			}), nil
 		},
 	})
 
@@ -190,11 +210,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			armDeadman := p.Op != "unblock_ip"
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "firewall_action", target,
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "firewall_action", target,
 					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
 					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
 					armDeadman,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing firewall_action without rollback protection): %w", jErr)
+				}
 			}
 			out, err := applyFirewall(ctx, p.Op, p.IP, p.Port)
 			if err != nil {
@@ -207,6 +231,7 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			return mustJSON(map[string]any{
 				"action_id":     recordID(rec),
+				"action_record": rec,
 				"op":            p.Op,
 				"target":        target,
 				"deadman_armed": armDeadman && rec != nil,
@@ -253,11 +278,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "freeze_process", strconv.Itoa(p.PID),
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "freeze_process", strconv.Itoa(p.PID),
 					map[string]any{"pid": p.PID, "op": p.Op},
 					map[string]any{"pid": p.PID, "op": p.Op},
 					false,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing freeze_process without rollback protection): %w", jErr)
+				}
 			}
 			sig := syscall.SIGSTOP
 			if p.Op == "resume" {
@@ -269,7 +298,12 @@ func registerActionTools(r *Registry, deps Deps) {
 				}
 				return "", err
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "pid": p.PID, "op": p.Op}), nil
+			return mustJSON(map[string]any{
+				"action_id":     recordID(rec),
+				"action_record": rec,
+				"pid":           p.PID,
+				"op":            p.Op,
+			}), nil
 		},
 	})
 
@@ -309,11 +343,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "kill_process", strconv.Itoa(p.PID),
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "kill_process", strconv.Itoa(p.PID),
 					map[string]any{"pid": p.PID, "force": p.Force, "name": p.Name, "signal": sig.String()},
 					map[string]any{"pid": p.PID, "force": p.Force, "name": p.Name, "signal": sig.String()},
 					false,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing kill_process without audit trail): %w", jErr)
+				}
 			}
 			if err := killFn(p.PID, sig); err != nil {
 				if deps.Journal != nil && rec != nil {
@@ -323,7 +361,12 @@ func registerActionTools(r *Registry, deps Deps) {
 				}
 				return "", err
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "pid": p.PID, "signal": sig.String()}), nil
+			return mustJSON(map[string]any{
+				"action_id":     recordID(rec),
+				"action_record": rec,
+				"pid":           p.PID,
+				"signal":        sig.String(),
+			}), nil
 		},
 	})
 
@@ -463,11 +506,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "crowdsec_ban", p.IP,
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "crowdsec_ban", p.IP,
 					map[string]any{"ip": p.IP, "duration": p.Duration, "reason": p.Reason},
 					map[string]any{"ip": p.IP, "duration": p.Duration, "reason": p.Reason},
 					false,
 				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing crowdsec_ban without rollback protection): %w", jErr)
+				}
 			}
 			out, err := runCmdFn(ctx, "cscli", "decisions", "add", "--ip", p.IP, "--duration", p.Duration, "--reason", p.Reason)
 			if err != nil {
@@ -479,10 +526,11 @@ func registerActionTools(r *Registry, deps Deps) {
 				return string(out), fmt.Errorf("cscli ban failed: %w", err)
 			}
 			return mustJSON(map[string]any{
-				"action_id": recordID(rec),
-				"ip":        p.IP,
-				"duration":  p.Duration,
-				"output":    strings.TrimSpace(string(out)),
+				"action_id":     recordID(rec),
+				"action_record": rec,
+				"ip":            p.IP,
+				"duration":      p.Duration,
+				"output":        strings.TrimSpace(string(out)),
 			}), nil
 		},
 	})
@@ -647,9 +695,22 @@ func isIPv6Target(ip string) bool {
 	return addr.Unmap().Is6()
 }
 
+// isUFWActive reports whether ufw is installed AND actively enforcing rules.
+// If ufw is installed but disabled ("Status: inactive"), callers fall through to nft/iptables.
+func isUFWActive(ctx context.Context) bool {
+	if _, err := lookPathFn("ufw"); err != nil {
+		return false
+	}
+	out, err := runCmdFn(ctx, "ufw", "status")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(out), "Status: active")
+}
+
 // applyFirewall enforces block_ip, unblock_ip, close_port, and open_port across:
-//  1. ufw (when installed)
-//  2. nftables (when nft is installed and ufw is absent)
+//  1. ufw (ONLY when installed AND active; uses `insert 1` so deny rules precede ALLOW 22/80/443)
+//  2. nftables (when nft is installed and ufw is absent or inactive)
 //  3. iptables / ip6tables (IPv4/IPv6 aware)
 //
 // In addition, whenever Docker's DOCKER-USER chain exists in iptables/ip6tables, the matching
@@ -657,21 +718,25 @@ func isIPv6Target(ip string) bool {
 func applyFirewall(ctx context.Context, op, ip string, port int) (string, error) {
 	isV6 := isIPv6Target(ip)
 
-	if _, err := lookPathFn("ufw"); err == nil {
+	if isUFWActive(ctx) {
 		var args []string
 		switch op {
 		case "block_ip":
-			args = []string{"deny", "from", ip}
+			args = []string{"insert", "1", "deny", "from", ip, "to", "any"}
 		case "unblock_ip":
-			args = []string{"delete", "deny", "from", ip}
+			args = []string{"delete", "deny", "from", ip, "to", "any"}
 		case "close_port":
-			args = []string{"deny", strconv.Itoa(port)}
+			args = []string{"insert", "1", "deny", strconv.Itoa(port)}
 		case "open_port":
 			args = []string{"delete", "deny", strconv.Itoa(port)}
 		default:
 			return "", fmt.Errorf("unsupported firewall op %q", op)
 		}
 		out, err := runCmdFn(ctx, "ufw", args...)
+		if err != nil && len(args) > 2 && args[0] == "insert" && strings.Contains(strings.ToLower(string(out)), "invalid position") {
+			// Active UFW with zero existing rules rejects `insert 1`; append directly as rule 1.
+			out, err = runCmdFn(ctx, "ufw", args[2:]...)
+		}
 		if err != nil {
 			return strings.TrimSpace(string(out)), err
 		}

@@ -114,7 +114,7 @@ func TestRemoteNodeRegistryDispatchesRunToolAndEnforcesReadOnly(t *testing.T) {
 		},
 	}
 
-	rem := newRemoteNodeRegistry(base, "edge-1", disp)
+	rem := newRemoteNodeRegistry(base, "edge-1", disp, nil)
 	if len(rem.List(core.ToolModeReadOnly)) != 1 || len(rem.List(core.ToolModeAction)) != 1 || len(rem.ListAll()) != 2 {
 		t.Fatalf("unexpected remote tool catalog counts")
 	}
@@ -180,7 +180,7 @@ func TestRemoteNodeRegistryDispatchesRunToolAndEnforcesReadOnly(t *testing.T) {
 	if bad := rem.Execute(context.Background(), core.ToolCall{ID: "c5", Name: "get_survival", Arguments: "{not-json"}, false); !bad.IsError {
 		t.Fatal("expected error for malformed JSON args")
 	}
-	remNilDisp := newRemoteNodeRegistry(base, "edge-1", nil)
+	remNilDisp := newRemoteNodeRegistry(base, "edge-1", nil, nil)
 	if bad := remNilDisp.Execute(context.Background(), core.ToolCall{ID: "c6", Name: "get_survival"}, false); !bad.IsError {
 		t.Fatal("expected error for nil dispatcher")
 	}
@@ -189,7 +189,7 @@ func TestRemoteNodeRegistryDispatchesRunToolAndEnforcesReadOnly(t *testing.T) {
 			return &core.CommandResponse{OK: false, Error: "policy denied"}, nil
 		},
 	}
-	remFail := newRemoteNodeRegistry(base, "edge-1", errDisp)
+	remFail := newRemoteNodeRegistry(base, "edge-1", errDisp, nil)
 	if bad := remFail.Execute(context.Background(), core.ToolCall{ID: "c7", Name: "get_survival"}, false); !bad.IsError || !strings.Contains(bad.Content, "policy denied") {
 		t.Fatalf("expected remote error propagated, got %+v", bad)
 	}
@@ -216,7 +216,7 @@ func TestNodeCommandRegistryHandlesRunToolAndWork(t *testing.T) {
 	})
 
 	svc := collector.NewServicesCollector("edge-1", time.Hour)
-	cmdReg := newNodeCommandRegistry(inner, svc)
+	cmdReg := newNodeCommandRegistry(inner, svc, nil)
 
 	// Virtual control tools must NOT appear in List/ListAll.
 	for _, sp := range cmdReg.ListAll() {
@@ -464,7 +464,7 @@ func TestHubRoutingEngineRemoteAITriageHuntAssessChatAndVerifiedResolve(t *testi
 			return `{"host":"edge-1","action":"restarted"}`, nil
 		},
 	})
-	nodeHandler := newNodeCommandRegistry(remoteNodeTools, collector.NewServicesCollector("edge-1", time.Hour))
+	nodeHandler := newNodeCommandRegistry(remoteNodeTools, collector.NewServicesCollector("edge-1", time.Hour), nil)
 
 	disp := &mockRemoteDispatcher{
 		handler: func(ctx context.Context, _ string, req core.CommandRequest) (*core.CommandResponse, error) {
@@ -1243,6 +1243,8 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 	cfg.NodeName = "hub-e2e"
 	cfg.DataDir = dir
 	cfg.Hub.Listen = "127.0.0.1:0"
+	cfg.Hub.AutoTLS = false
+	cfg.Hub.AllowInsecureWS = true
 	cfg.Provider.APIKey = "test-key"
 
 	mockAssess := &mockAssessEngine{}
@@ -1286,7 +1288,7 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 		JoinToken:         joinTok,
 		PrivateKey:        nodePriv,
 		PinnedHubFP:       a.hubFP,
-		Tools:             newNodeCommandRegistry(remoteReg, remoteSvc),
+		Tools:             newNodeCommandRegistry(remoteReg, remoteSvc, nil),
 		HeartbeatInterval: 500 * time.Millisecond,
 	})
 	if err != nil {
@@ -1319,7 +1321,7 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 	}
 
 	// 1. Remote tool execution via remoteNodeRegistry -> Hub -> signed WS -> nodeCommandRegistry -> remoteReg.
-	remReg := newRemoteNodeRegistry(remoteReg, "node-e2e", a.hubSrv)
+	remReg := newRemoteNodeRegistry(remoteReg, "node-e2e", a.hubSrv, st)
 	res := remReg.Execute(ctx, core.ToolCall{ID: "e2e-1", Name: "get_survival", Arguments: `{}`}, false)
 	if res.IsError || !strings.Contains(res.Content, `"node":"node-e2e"`) {
 		t.Fatalf("end-to-end remote run_tool failed: %+v", res)

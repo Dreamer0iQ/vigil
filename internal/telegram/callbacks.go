@@ -27,7 +27,7 @@ func (b *Bot) callbackData(verb, arg string) string {
 		delete(b.shortIDs, oldest)
 	}
 	b.mu.Unlock()
-	b.logger.Printf("telegram: registered short callback alias %s for verb=%q target_len=%d", tok, verb, len(arg))
+	b.logger.Debug("telegram: registered short callback alias", "alias", tok, "verb", verb, "target_len", len(arg))
 	return prefix + tok
 }
 
@@ -74,12 +74,12 @@ func isDedupCallbackVerb(verb string) bool {
 
 func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 	if cb.Message == nil {
-		b.logger.Printf("telegram: dropped callback query without message id=%s", cb.ID)
+		b.logger.Warn("telegram: dropped callback query without message", "callback_id", cb.ID)
 		return
 	}
 	chatID := cb.Message.Chat.ID
 	if !b.isAllowed(chatID) {
-		b.logger.Printf("telegram: dropped unauthorized callback from chat_id=%d", chatID)
+		b.logger.Warn("telegram: dropped unauthorized callback", "chat_id", chatID)
 		return
 	}
 
@@ -92,7 +92,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 	verb, rawTarget := parts[1], parts[2]
 	target, ok := b.resolveCallbackTarget(rawTarget)
 	if !ok {
-		b.logger.Printf("telegram: rejected unknown/expired short callback alias %q for verb=%q", rawTarget, verb)
+		b.logger.Warn("telegram: rejected unknown or expired short callback alias", "alias", rawTarget, "verb", verb)
 		b.answerCallback(ctx, cb.ID, ui.CbButtonExpired, true)
 		return
 	}

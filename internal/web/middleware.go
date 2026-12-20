@@ -212,10 +212,30 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+func (s *Server) checkAuthWithRateLimit(w http.ResponseWriter, r *http.Request) bool {
+	ip := clientIP(r)
+	now := time.Now()
+	if allowed, retryAfter := s.loginLimiter.allow(ip, now); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, "too many failed authentication attempts; retry later")
+		return false
+	}
+	if !s.isAuthenticated(r) {
+		s.loginLimiter.recordFailure(ip, now)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	s.loginLimiter.reset(ip)
+	return true
+}
+
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.isAuthenticated(r) {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+		if !s.checkAuthWithRateLimit(w, r) {
 			return
 		}
 		next(w, r)

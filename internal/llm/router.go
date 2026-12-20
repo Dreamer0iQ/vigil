@@ -15,6 +15,11 @@ import (
 	"vigil/internal/core"
 )
 
+const (
+	cbFailureThreshold = 3
+	cbOpenCooldown     = 60 * time.Second
+)
+
 // ErrBudgetExceeded is returned when daily LLM spend has reached DailyBudgetUSD.
 var ErrBudgetExceeded = errors.New("daily LLM budget exceeded")
 
@@ -32,6 +37,14 @@ type Router struct {
 	lastOK       bool
 	lastMsg      string
 
+	cbMu        sync.Mutex
+	cbFailures  int
+	cbOpenUntil time.Time
+	cbHalfOpen  bool
+	cbThreshold int
+	cbCooldown  time.Duration
+	now         func() time.Time
+
 	budgetMu      sync.Mutex
 	budgetNotify  chan struct{}
 	reservedUSD   map[string]float64
@@ -43,6 +56,9 @@ func NewRouter(cfg config.ProviderConfig, store core.Store, opts ...ClientOption
 	r := &Router{
 		store:         store,
 		opts:          append([]ClientOption(nil), opts...),
+		cbThreshold:   cbFailureThreshold,
+		cbCooldown:    cbOpenCooldown,
+		now:           func() time.Time { return time.Now().UTC() },
 		budgetNotify:  make(chan struct{}),
 		reservedUSD:   make(map[string]float64),
 		inFlightCalls: make(map[string]int),
@@ -228,6 +244,12 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	r.tier2 = t2
 	r.lastMsg = "configured"
 	r.mu.Unlock()
+
+	r.cbMu.Lock()
+	r.cbFailures = 0
+	r.cbOpenUntil = time.Time{}
+	r.cbHalfOpen = false
+	r.cbMu.Unlock()
 }
 
 // Config returns a copy of the active provider configuration.
@@ -251,6 +273,65 @@ func (r *Router) HasFallback() bool {
 	return r.fallback != nil
 }
 
+func (r *Router) beforePrimaryAttempt(hasFallback bool) (skipPrimary bool, halfOpenProbe bool) {
+	if !hasFallback {
+		return false, false
+	}
+	now := r.now()
+	r.cbMu.Lock()
+	defer r.cbMu.Unlock()
+	if r.cbOpenUntil.IsZero() {
+		return false, false
+	}
+	if now.Before(r.cbOpenUntil) {
+		return true, false
+	}
+	if r.cbHalfOpen {
+		// Another goroutine is already probing primary; route immediately to fallback.
+		return true, false
+	}
+	r.cbHalfOpen = true
+	return false, true
+}
+
+func (r *Router) recordPrimarySuccess(halfOpenProbe bool) {
+	r.cbMu.Lock()
+	r.cbFailures = 0
+	r.cbOpenUntil = time.Time{}
+	if halfOpenProbe {
+		r.cbHalfOpen = false
+	}
+	r.cbMu.Unlock()
+}
+
+func (r *Router) recordPrimaryFailure(ctx context.Context, err error, halfOpenProbe bool) {
+	r.cbMu.Lock()
+	defer r.cbMu.Unlock()
+	if halfOpenProbe {
+		r.cbHalfOpen = false
+	}
+	if !isFailoverEligible(ctx, err) {
+		return
+	}
+	threshold := r.cbThreshold
+	if threshold <= 0 {
+		threshold = cbFailureThreshold
+	}
+	cooldown := r.cbCooldown
+	if cooldown <= 0 {
+		cooldown = cbOpenCooldown
+	}
+	if halfOpenProbe {
+		r.cbFailures = threshold
+		r.cbOpenUntil = r.now().Add(cooldown)
+		return
+	}
+	r.cbFailures++
+	if r.cbFailures >= threshold {
+		r.cbOpenUntil = r.now().Add(cooldown)
+	}
+}
+
 func isFailoverEligible(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
@@ -266,8 +347,9 @@ func isFailoverEligible(ctx context.Context, err error) bool {
 	return true
 }
 
-// Complete enforces the daily USD budget, routes to Tier 1 (with automatic failover on persistent
-// 5xx/429/network errors) or Tier 2 (when escalate && configured), and persists token/cost usage.
+// Complete enforces the daily USD budget, routes to Tier 1 (with automatic failover and a
+// primary circuit breaker on persistent 5xx/429/network errors) or Tier 2 (when escalate && configured),
+// and persists token/cost usage.
 func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string, escalate bool) (*core.LLMResponse, error) {
 	r.mu.RLock()
 	cfg := r.cfg
@@ -278,7 +360,8 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 
 	client := t1
 	tier := "tier1"
-	if escalate && t2 != nil {
+	useTier2 := escalate && t2 != nil
+	if useTier2 {
 		client = t2
 		tier = "tier2"
 		req.Model = t2.ModelName()
@@ -289,6 +372,16 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 		return nil, errors.New("no LLM client configured")
 	}
 
+	skipPrimary := false
+	halfOpenProbe := false
+	if !useTier2 {
+		skipPrimary, halfOpenProbe = r.beforePrimaryAttempt(fb != nil)
+	}
+	pricingClient := client
+	if skipPrimary && fb != nil {
+		pricingClient = fb
+	}
+
 	budgetEnforced := r.store != nil && cfg.DailyBudgetUSD > 0
 	var (
 		budgetDay   string
@@ -296,8 +389,13 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 	)
 	if budgetEnforced {
 		budgetDay = time.Now().UTC().Format("2006-01-02")
-		est := estimateRequestCost(req, client.Pricing())
+		est := estimateRequestCost(req, pricingClient.Pricing())
 		if err := r.reserveBudget(ctx, budgetDay, cfg.DailyBudgetUSD, est); err != nil {
+			if halfOpenProbe {
+				r.cbMu.Lock()
+				r.cbHalfOpen = false
+				r.cbMu.Unlock()
+			}
 			return nil, err
 		}
 		reservedAmt = est
@@ -309,26 +407,53 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 		}
 	}()
 
-	resp, err := client.Chat(ctx, req)
-	usedFallback := false
-	if err != nil && !escalate && fb != nil && isFailoverEligible(ctx, err) {
-		slog.Warn("llm router: primary tier1 failed, failing over to secondary provider",
+	var (
+		resp         *core.LLMResponse
+		err          error
+		usedFallback bool
+	)
+	if skipPrimary && fb != nil {
+		slog.Debug("llm router: primary tier1 circuit open; routing directly to fallback",
 			"task", task,
 			"primary_provider", client.ProviderName(),
 			"fallback_provider", fb.ProviderName(),
 			"fallback_model", fb.ModelName(),
-			"err", err,
 		)
 		fbReq := req
 		fbReq.Model = fb.ModelName()
-		fbResp, fbErr := fb.Chat(ctx, fbReq)
-		if fbErr == nil {
-			resp = fbResp
-			err = nil
+		resp, err = fb.Chat(ctx, fbReq)
+		if err == nil {
 			tier = "tier1_fallback"
 			usedFallback = true
-		} else {
-			err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+		}
+	} else {
+		resp, err = client.Chat(ctx, req)
+		if !useTier2 {
+			if err == nil {
+				r.recordPrimarySuccess(halfOpenProbe)
+			} else {
+				r.recordPrimaryFailure(ctx, err, halfOpenProbe)
+			}
+		}
+		if err != nil && !escalate && fb != nil && isFailoverEligible(ctx, err) {
+			slog.Warn("llm router: primary tier1 failed, failing over to secondary provider",
+				"task", task,
+				"primary_provider", client.ProviderName(),
+				"fallback_provider", fb.ProviderName(),
+				"fallback_model", fb.ModelName(),
+				"err", err,
+			)
+			fbReq := req
+			fbReq.Model = fb.ModelName()
+			fbResp, fbErr := fb.Chat(ctx, fbReq)
+			if fbErr == nil {
+				resp = fbResp
+				err = nil
+				tier = "tier1_fallback"
+				usedFallback = true
+			} else {
+				err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+			}
 		}
 	}
 
@@ -477,6 +602,9 @@ func (r *Router) TestConnection(ctx context.Context) error {
 		return errors.New("no LLM client configured")
 	}
 	err := t1.TestConnection(ctx)
+	if err == nil {
+		r.recordPrimarySuccess(true)
+	}
 	r.mu.Lock()
 	if err != nil {
 		r.lastOK = false

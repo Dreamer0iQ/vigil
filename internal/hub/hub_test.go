@@ -609,11 +609,26 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 	var ackEnv Envelope
 	_ = wsjson.Read(ctx, conn, &ackEnv)
 
-	// Send valid seq=1, then skip directly to seq=3.
+	// Send valid seq=1, verify signed event_ack, then skip directly to seq=3.
 	ev1 := core.SignedEvent{Seq: 1, NodeID: "tamper-chain", EventType: "ok", PrevHash: GenesisHash, PayloadJSON: "{}", TS: time.Now().UTC()}
 	_ = SignEvent(priv2, &ev1)
 	e1, _ := marshalEnvelope(MsgEvent, "1", "tamper-chain", ev1, ev1.Signature)
 	_ = wsjson.Write(ctx, conn, e1)
+
+	var evAckEnv Envelope
+	if err := wsjson.Read(ctx, conn, &evAckEnv); err != nil {
+		t.Fatalf("read event_ack for seq=1: %v", err)
+	}
+	if evAckEnv.Type != MsgEventAck {
+		t.Fatalf("expected event_ack for seq=1, got %+v", evAckEnv)
+	}
+	var evAck EventAckPayload
+	if err := json.Unmarshal(evAckEnv.Payload, &evAck); err != nil || evAck.AckSeq != 1 || evAck.AckHash != ev1.Hash {
+		t.Fatalf("unexpected event_ack payload: %+v err=%v", evAck, err)
+	}
+	if err := VerifyBytes(srv.PublicKey(), canonicalEventAckBytes(evAck), evAckEnv.Signature); err != nil {
+		t.Fatalf("invalid hub event_ack signature: %v", err)
+	}
 
 	ev3 := core.SignedEvent{Seq: 3, NodeID: "tamper-chain", EventType: "skip", PrevHash: ev1.Hash, PayloadJSON: "{}", TS: time.Now().UTC()}
 	_ = SignEvent(priv2, &ev3)
@@ -2312,4 +2327,553 @@ func TestEnsureSelfSignedTLS(t *testing.T) {
 	if fp3 == expFP {
 		t.Fatalf("expected expiring (<30d) cert to be rotated, got same fp %s", fp3)
 	}
+
+	gotFP, err := CertSHA256Fingerprint(certPath)
+	if err != nil {
+		t.Fatalf("CertSHA256Fingerprint: %v", err)
+	}
+	if gotFP != fp3 {
+		t.Fatalf("CertSHA256Fingerprint = %q, want %q", gotFP, fp3)
+	}
+}
+
+func TestAutoTLSNodeClientPinningAndMITMRejection(t *testing.T) {
+	ctx := context.Background()
+
+	// Spin up legitimate Hub with EnsureSelfSignedTLS.
+	hubTLSDir := t.TempDir()
+	certPath, keyPath, hubTLSFP, err := EnsureSelfSignedTLS(hubTLSDir, []string{"127.0.0.1", "localhost"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedTLS (hub): %v", err)
+	}
+	fpFromFile, err := CertSHA256Fingerprint(certPath)
+	if err != nil || fpFromFile != hubTLSFP {
+		t.Fatalf("CertSHA256Fingerprint = (%q, %v), want %q", fpFromFile, err, hubTLSFP)
+	}
+	hubPair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		HeartbeatTimeout: 5 * time.Second,
+		WatchdogInterval: time.Hour,
+		CommandTimeout:   3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	hubTS := httptest.NewUnstartedServer(srv.Handler())
+	hubTS.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{hubPair},
+	}
+	hubTS.StartTLS()
+	defer hubTS.Close()
+
+	// Spin up spoofed MITM server with a DIFFERENT self-signed TLS certificate.
+	mitmTLSDir := t.TempDir()
+	mitmCertPath, mitmKeyPath, mitmTLSFP, err := EnsureSelfSignedTLS(mitmTLSDir, []string{"127.0.0.1", "localhost"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedTLS (mitm): %v", err)
+	}
+	if mitmTLSFP == hubTLSFP {
+		t.Fatal("MITM cert unexpectedly matched hub cert")
+	}
+	mitmPair, err := tls.LoadX509KeyPair(mitmCertPath, mitmKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mitmSrv, err := NewServer(ServerConfig{WatchdogInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mitmSrv.Close()
+	mitmTS := httptest.NewUnstartedServer(mitmSrv.Handler())
+	mitmTS.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{mitmPair},
+	}
+	mitmTS.StartTLS()
+	defer mitmTS.Close()
+
+	// 1. Explicit TLSCertFP pinning succeeds over wss:// against EnsureSelfSignedTLS hub.
+	tok1, err := srv.CreateJoinToken("tls-pinned-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv1, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedClient, err := NewNodeClient(ClientConfig{
+		HubURL:            hubTS.URL, // https:// -> normalized to wss://.../ws
+		NodeID:            "tls-pinned-node",
+		NodeName:          "tls-pinned-node",
+		JoinToken:         tok1,
+		PrivateKey:        priv1,
+		TLSCertFP:         hubTLSFP,
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(pinned): %v", err)
+	}
+	c1Ctx, c1Cancel := context.WithCancel(ctx)
+	c1Done := make(chan struct{})
+	go func() {
+		defer close(c1Done)
+		_ = pinnedClient.Run(c1Ctx)
+	}()
+	waitForCondition(t, 5*time.Second, pinnedClient.Connected, "pinned AutoTLS wss client connected")
+	if _, err := pinnedClient.EnqueueEvent(ctx, "tls_ok", map[string]any{"secure": true}); err != nil {
+		t.Fatalf("EnqueueEvent over AutoTLS wss: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool { return pinnedClient.AckedSeq() >= 1 }, "event_ack received over AutoTLS wss")
+	c1Cancel()
+	<-c1Done
+
+	// 2. Spoofed self-signed TLS cert (MITM) MUST be rejected fail-closed at TLS handshake time!
+	mitmRejectClient, err := NewNodeClient(ClientConfig{
+		HubURL:            mitmTS.URL,
+		NodeID:            "tls-pinned-node",
+		NodeName:          "tls-pinned-node",
+		PrivateKey:        priv1,
+		TLSCertFP:         hubTLSFP, // expects legitimate hub cert, NOT mitm cert
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+	err = mitmRejectClient.runOnce(dialCtx)
+	dialCancel()
+	if err == nil || !strings.Contains(err.Error(), "hub TLS certificate fingerprint mismatch") {
+		t.Fatalf("expected TLS cert fingerprint mismatch against MITM, got %v", err)
+	}
+
+	// 3. Initial JoinToken enrollment TOFU-pins TLS cert fingerprint to <dir(KeyPath)>/hub_tls_fp (0600)
+	// ONLY after Hub's Ed25519 MsgHelloAck signature is verified.
+	nodeKeyDir := t.TempDir()
+	nodeKeyPath := filepath.Join(nodeKeyDir, "node.key")
+	tok2, err := srv.CreateJoinToken("tls-tofu-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv2, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callbackTLSFP string
+	var cbMu sync.Mutex
+	tofuClient, err := NewNodeClient(ClientConfig{
+		HubURL:            hubTS.URL,
+		NodeID:            "tls-tofu-node",
+		NodeName:          "tls-tofu-node",
+		JoinToken:         tok2,
+		PrivateKey:        priv2,
+		KeyPath:           nodeKeyPath,
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+		OnTLSCertPinned: func(fp string) {
+			cbMu.Lock()
+			callbackTLSFP = fp
+			cbMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(tofu): %v", err)
+	}
+	c2Ctx, c2Cancel := context.WithCancel(ctx)
+	c2Done := make(chan struct{})
+	go func() {
+		defer close(c2Done)
+		_ = tofuClient.Run(c2Ctx)
+	}()
+	waitForCondition(t, 5*time.Second, tofuClient.Connected, "TOFU AutoTLS client connected")
+	c2Cancel()
+	<-c2Done
+
+	fpFile := filepath.Join(nodeKeyDir, "hub_tls_fp")
+	fi, err := os.Stat(fpFile)
+	if err != nil {
+		t.Fatalf("expected persisted TOFU TLS fingerprint at %s: %v", fpFile, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("hub_tls_fp perm = %o, want 0600", perm)
+	}
+	savedFPBytes, err := os.ReadFile(fpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(savedFPBytes)); got != hubTLSFP {
+		t.Fatalf("persisted hub_tls_fp = %q, want %q", got, hubTLSFP)
+	}
+	cbMu.Lock()
+	gotCBFP := callbackTLSFP
+	cbMu.Unlock()
+	if gotCBFP != hubTLSFP || tofuClient.PinnedTLSCertFP() != hubTLSFP {
+		t.Fatalf("TOFU TLS pin mismatch: cb=%q getter=%q want=%q", gotCBFP, tofuClient.PinnedTLSCertFP(), hubTLSFP)
+	}
+
+	// Re-instantiating client WITHOUT JoinToken loads persisted hub_tls_fp: connects to real Hub, rejects MITM!
+	restartedOK, err := NewNodeClient(ClientConfig{
+		HubURL:            hubTS.URL,
+		NodeID:            "tls-tofu-node",
+		NodeName:          "tls-tofu-node",
+		PrivateKey:        priv2,
+		KeyPath:           nodeKeyPath,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(restartedOK): %v", err)
+	}
+	c3Ctx, c3Cancel := context.WithCancel(ctx)
+	c3Done := make(chan struct{})
+	go func() {
+		defer close(c3Done)
+		_ = restartedOK.Run(c3Ctx)
+	}()
+	waitForCondition(t, 5*time.Second, restartedOK.Connected, "restarted client using persisted hub_tls_fp connected")
+	c3Cancel()
+	<-c3Done
+
+	restartedMITM, err := NewNodeClient(ClientConfig{
+		HubURL:            mitmTS.URL,
+		NodeID:            "tls-tofu-node",
+		NodeName:          "tls-tofu-node",
+		PrivateKey:        priv2,
+		KeyPath:           nodeKeyPath,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mCtx, mCancel := context.WithTimeout(ctx, 3*time.Second)
+	err = restartedMITM.runOnce(mCtx)
+	mCancel()
+	if err == nil || !strings.Contains(err.Error(), "hub TLS certificate fingerprint mismatch") {
+		t.Fatalf("expected restarted client with persisted hub_tls_fp to reject MITM, got %v", err)
+	}
+
+	// 4. Spoofed hub that fails Ed25519 MsgHelloAck signature during JoinToken enrollment MUST NOT persist hub_tls_fp!
+	badAckTS := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, aErr := websocket.Accept(w, r, nil)
+		if aErr != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		hubPub, _, _ := GenerateKeyPair()
+		ch := ChallengePayload{Nonce: "n1", HubPubKey: EncodePublicKey(hubPub), HubPubKeyFP: PubKeyFingerprint(hubPub)}
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ch, "")
+		_ = wsjson.Write(r.Context(), conn, chEnv)
+		var helloEnv Envelope
+		if err := wsjson.Read(r.Context(), conn, &helloEnv); err != nil {
+			return
+		}
+		var hp HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hp)
+		ack := HelloAckPayload{Accepted: true, NodeID: hp.NodeID, ClientNonce: hp.ClientNonce, HubPubKey: ch.HubPubKey, HubPubKeyFP: ch.HubPubKeyFP}
+		// Forge invalid Ed25519 signature!
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hp.NodeID, ack, "forged-sig")
+		_ = wsjson.Write(r.Context(), conn, ackEnv)
+	}))
+	badAckTS.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{mitmPair}}
+	badAckTS.StartTLS()
+	defer badAckTS.Close()
+
+	badFPPath := filepath.Join(t.TempDir(), "hub_tls_fp")
+	badAckClient, err := NewNodeClient(ClientConfig{
+		HubURL:        badAckTS.URL,
+		NodeID:        "bad-ack-node",
+		JoinToken:     "join-tok",
+		TLSCertFPPath: badFPPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCtx, bCancel := context.WithTimeout(ctx, 3*time.Second)
+	err = badAckClient.runOnce(bCtx)
+	bCancel()
+	if err == nil || !strings.Contains(err.Error(), "invalid hello_ack signature") {
+		t.Fatalf("expected invalid hello_ack signature error, got %v", err)
+	}
+	if _, statErr := os.Stat(badFPPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("hub_tls_fp MUST NOT be persisted when MsgHelloAck signature fails, statErr=%v", statErr)
+	}
+
+	// 5. Custom TLSCAFile succeeds when the self-signed cert is trusted as CA, while unpinned wss:// without JoinToken fails closed.
+	caClient, err := NewNodeClient(ClientConfig{
+		HubURL:            hubTS.URL,
+		NodeID:            "tls-tofu-node",
+		NodeName:          "tls-tofu-node",
+		PrivateKey:        priv2,
+		TLSCAFile:         certPath,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(TLSCAFile): %v", err)
+	}
+	c4Ctx, c4Cancel := context.WithCancel(ctx)
+	c4Done := make(chan struct{})
+	go func() {
+		defer close(c4Done)
+		_ = caClient.Run(c4Ctx)
+	}()
+	waitForCondition(t, 5*time.Second, caClient.Connected, "custom TLSCAFile client connected")
+	c4Cancel()
+	<-c4Done
+
+	unpinnedClient, err := NewNodeClient(ClientConfig{
+		HubURL:            hubTS.URL,
+		NodeID:            "tls-tofu-node",
+		NodeName:          "tls-tofu-node",
+		PrivateKey:        priv2,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uCtx, uCancel := context.WithTimeout(ctx, 3*time.Second)
+	err = unpinnedClient.runOnce(uCtx)
+	uCancel()
+	if err == nil {
+		t.Fatal("expected unpinned wss:// client without JoinToken/TLSCAFile/TLSCertFP to reject self-signed cert")
+	}
+}
+
+func TestSignedEventAckAndBlackholeRingProtection(t *testing.T) {
+	ctx := context.Background()
+
+	// Spin up a mock "blackhole" hub: completes signed Challenge/Hello/HelloAck,
+	// accepts MsgEvent on TCP/WS, sends one FORGED event_ack (must be ignored!) and drops all real acks.
+	hubPub, hubPriv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongPriv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blackholeTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, aErr := websocket.Accept(w, r, nil)
+		if aErr != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		nonce := "bh-nonce-1"
+		ch := ChallengePayload{
+			Nonce:       nonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ch, "")
+		if err := wsjson.Write(r.Context(), conn, chEnv); err != nil {
+			return
+		}
+		var helloEnv Envelope
+		if err := wsjson.Read(r.Context(), conn, &helloEnv); err != nil {
+			return
+		}
+		var hp HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hp)
+		ack := HelloAckPayload{
+			Accepted:    true,
+			NodeID:      hp.NodeID,
+			ClientNonce: hp.ClientNonce,
+			HubPubKey:   ch.HubPubKey,
+			HubPubKeyFP: ch.HubPubKeyFP,
+			LastSeq:     0,
+			LastHash:    GenesisHash,
+		}
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hp.NodeID, ack, SignBytes(hubPriv, canonicalHelloAckBytes(ack)))
+		if err := wsjson.Write(r.Context(), conn, ackEnv); err != nil {
+			return
+		}
+
+		// Read events silently without sending valid acks; on seq 1 send a forged event_ack signed by wrongPriv.
+		for {
+			var evEnv Envelope
+			if err := wsjson.Read(r.Context(), conn, &evEnv); err != nil {
+				return
+			}
+			if evEnv.Type == MsgEvent {
+				var ev core.SignedEvent
+				_ = json.Unmarshal(evEnv.Payload, &ev)
+				if ev.Seq == 1 {
+					forgedAck := EventAckPayload{
+						NodeID:       hp.NodeID,
+						AckSeq:       1,
+						AckHash:      ev.Hash,
+						SessionNonce: nonce,
+						TS:           time.Now().UTC(),
+					}
+					forgedEnv, _ := marshalEnvelope(MsgEventAck, "forged-1", hp.NodeID, forgedAck, SignBytes(wrongPriv, canonicalEventAckBytes(forgedAck)))
+					_ = wsjson.Write(r.Context(), conn, forgedEnv)
+				}
+			}
+		}
+	}))
+	defer blackholeTS.Close()
+
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            blackholeTS.URL,
+		NodeID:            "bh-node",
+		NodeName:          "bh-node",
+		JoinToken:         "tok",
+		BufferSize:        4,
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	client.ackWaitTimeout = 40 * time.Millisecond
+	client.mu.Unlock()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+	waitForCondition(t, 5*time.Second, client.Connected, "client connected to blackhole hub")
+
+	// Fill ring capacity (4 events). Even though TCP socket writes succeed, NO valid event_ack arrives!
+	for i := 1; i <= 4; i++ {
+		if _, err := client.EnqueueEvent(ctx, "bh_ev", map[string]any{"i": i}); err != nil {
+			t.Fatalf("EnqueueEvent %d failed: %v", i, err)
+		}
+	}
+	// Give forged ack time to be processed and rejected.
+	time.Sleep(50 * time.Millisecond)
+	if got := client.AckedSeq(); got != 0 {
+		t.Fatalf("AckedSeq = %d, want 0 (forged ack must be rejected and socket write must not advance ackedSeq)", got)
+	}
+
+	// 5th event MUST return ErrOfflineBufferFull instead of overwriting un-acked seq 1!
+	if _, err := client.EnqueueEvent(ctx, "bh_ev", map[string]any{"i": 5}); !errors.Is(err, ErrOfflineBufferFull) {
+		t.Fatalf("5th event against silent blackhole hub returned %v, want ErrOfflineBufferFull", err)
+	}
+	if client.OfflineDroppedCount() != 1 {
+		t.Fatalf("OfflineDroppedCount = %d, want 1", client.OfflineDroppedCount())
+	}
+
+	runCancel()
+	<-runDone
+}
+
+func TestRemoteDeadmanConfirmAndUndoCommands(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		HeartbeatTimeout: 5 * time.Second,
+		WatchdogInterval: time.Hour,
+		CommandTimeout:   3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, err := srv.CreateJoinToken("deadman-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := newFakeToolRegistry()
+	reg.Register(&fakeTool{
+		spec: core.ToolSpec{Name: CommandActionConfirm, Mode: core.ToolModeAction},
+		fn: func(_ context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				ActionID string `json:"action_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(map[string]any{"action_id": p.ActionID, "status": core.ActionStatusConfirmed})
+			return string(b), nil
+		},
+	})
+	reg.Register(&fakeTool{
+		spec: core.ToolSpec{Name: CommandActionUndo, Mode: core.ToolModeAction},
+		fn: func(_ context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				ActionID string `json:"action_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(core.ActionRecord{ID: p.ActionID, NodeID: "deadman-node", Status: core.ActionStatusUndone})
+			return string(b), nil
+		},
+	})
+
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            ts.URL,
+		NodeID:            "deadman-node",
+		NodeName:          "deadman-node",
+		JoinToken:         tok,
+		Tools:             reg,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+	waitForCondition(t, 5*time.Second, client.Connected, "deadman node connected")
+
+	confirmResp, err := srv.DispatchCommand(ctx, "deadman-node", core.CommandRequest{
+		Action: CommandActionConfirm,
+		Params: map[string]any{"action_id": "act-deadman-1"},
+	})
+	if err != nil || !confirmResp.OK {
+		t.Fatalf("DispatchCommand(confirm_action) = (%+v, %v)", confirmResp, err)
+	}
+	var confirmOut map[string]string
+	if err := json.Unmarshal([]byte(confirmResp.Output), &confirmOut); err != nil {
+		t.Fatalf("confirm_action output not valid JSON: %v (%q)", err, confirmResp.Output)
+	}
+	if confirmOut["action_id"] != "act-deadman-1" || confirmOut["status"] != core.ActionStatusConfirmed {
+		t.Fatalf("unexpected confirm_action JSON output: %+v", confirmOut)
+	}
+
+	undoResp, err := srv.DispatchCommand(ctx, "deadman-node", core.CommandRequest{
+		Action: CommandActionUndo,
+		Params: map[string]any{"action_id": "act-deadman-2"},
+	})
+	if err != nil || !undoResp.OK {
+		t.Fatalf("DispatchCommand(undo_action) = (%+v, %v)", undoResp, err)
+	}
+	var undoRec core.ActionRecord
+	if err := json.Unmarshal([]byte(undoResp.Output), &undoRec); err != nil {
+		t.Fatalf("undo_action output not valid JSON: %v (%q)", err, undoResp.Output)
+	}
+	if undoRec.ID != "act-deadman-2" || undoRec.Status != core.ActionStatusUndone {
+		t.Fatalf("unexpected undo_action JSON output: %+v", undoRec)
+	}
+
+	runCancel()
+	<-runDone
 }

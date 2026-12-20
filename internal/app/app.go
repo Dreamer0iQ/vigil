@@ -249,6 +249,10 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
 			bs.SetBaselineStore(st)
 		}
+	} else if cfg.Role == core.RoleNode {
+		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
+			bs.SetBaselineStore(newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json")))
+		}
 	}
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
@@ -325,9 +329,10 @@ type App struct {
 	hubTLSKey     string
 	signedEventCh chan core.SignedEvent
 
-	tgBot      *telegram.Bot
-	lazyNotif  *lazyNotifier
-	notifierFn func(ctx context.Context, inc *core.Incident)
+	tgBot        *telegram.Bot
+	alertWebhook *AlertWebhookNotifier
+	lazyNotif    *lazyNotifier
+	notifierFn   func(ctx context.Context, inc *core.Incident)
 
 	workMu        sync.RWMutex
 	workUntil     time.Time
@@ -395,6 +400,15 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	}
 	defer sub.Close()
 
+	// Startup recovery sweep for any Dead-Man's Switch timers that expired while node was stopped.
+	if sub.Journal != nil {
+		if reverted, rErr := sub.Journal.RevertExpiredDeadman(ctx); rErr != nil {
+			slog.Warn("node startup deadman sweep failed", "err", rErr)
+		} else if reverted > 0 {
+			slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on node startup", "count", reverted)
+		}
+	}
+
 	keyFile := NodeKeyPath(cfg)
 	pub, priv, err := hub.LoadOrCreateKeyPair(keyFile)
 	if err != nil {
@@ -410,7 +424,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}
 
-	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services)
+	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services, sub.Journal)
 
 	var cfgSaveMu sync.Mutex
 	client, err := hub.NewNodeClient(hub.ClientConfig{
@@ -419,7 +433,10 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		NodeName:        cfg.NodeName,
 		JoinToken:       joinTok,
 		PrivateKey:      priv,
+		KeyPath:         keyFile,
 		PinnedHubFP:     cfg.Hub.PinnedHubFP,
+		TLSCertFP:       cfg.Hub.HubTLSCertFP,
+		TLSCAFile:       cfg.Hub.TLSCAFile,
 		Tools:           nodeCmdReg,
 		CloudProvider:   cfg.Cloud.Provider,
 		CloudInstanceID: cfg.Cloud.InstanceID,
@@ -439,6 +456,23 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				slog.Warn("failed to persist pinned hub fingerprint", "path", cfgPath, "err", err)
 			} else {
 				slog.Info("pinned hub fingerprint (TOFU)", "fp", fp, "path", cfgPath)
+			}
+		},
+		OnTLSCertPinned: func(fp string) {
+			fp = strings.TrimSpace(fp)
+			if fp == "" {
+				return
+			}
+			cfgSaveMu.Lock()
+			defer cfgSaveMu.Unlock()
+			if cfg.Hub.HubTLSCertFP == fp {
+				return
+			}
+			cfg.Hub.HubTLSCertFP = fp
+			if err := cfg.Save(cfgPath); err != nil {
+				slog.Warn("failed to persist pinned hub TLS cert fingerprint", "path", cfgPath, "err", err)
+			} else {
+				slog.Info("pinned hub TLS cert fingerprint (TOFU)", "fp", fp, "path", cfgPath)
 			}
 		},
 		OnEnrolled: func() {
@@ -487,6 +521,11 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("canary watcher exited", "err", err)
 		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		deadmanSweepLoop(ctx, sub.Journal)
 	}()
 	wg.Add(2)
 	go func() {
@@ -544,16 +583,24 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	}
 
 	router := llm.NewRouter(cfg.Provider, sub.Store)
+	webhook := NewAlertWebhookNotifier(cfg.Alerting.AlertWebhookURL, cfg.Alerting.AlertWebhookSecret)
 	a := &App{
-		cfg:        cfg,
-		cfgPath:    cfgPath,
-		sub:        sub,
-		router:     router,
-		engine:     agent.New(router, sub.Registry, sub.Store, sub.Bus),
-		cloudCtrl:  cloud.New(cfg.Cloud),
-		lazyNotif:  &lazyNotifier{},
-		notifierFn: func(context.Context, *core.Incident) {},
-		triage:     newTriagePool(defaultTriageWorkers, defaultTriageBufSize),
+		cfg:          cfg,
+		cfgPath:      cfgPath,
+		sub:          sub,
+		router:       router,
+		engine:       agent.New(router, sub.Registry, sub.Store, sub.Bus),
+		cloudCtrl:    cloud.New(cfg.Cloud),
+		alertWebhook: webhook,
+		lazyNotif:    &lazyNotifier{},
+		triage:       newTriagePool(defaultTriageWorkers, defaultTriageBufSize),
+	}
+	a.notifierFn = func(nCtx context.Context, inc *core.Incident) {
+		if a.alertWebhook != nil {
+			if err := a.alertWebhook.NotifyIncident(nCtx, inc); err != nil {
+				slog.Warn("alert webhook incident notify failed", "incident", inc.ID, "err", err)
+			}
+		}
 	}
 
 	if enableHub {
@@ -570,14 +617,15 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		hubDisp = a.hubSrv
 	}
 	a.routedEngine = &hubRoutingEngine{
-		inner:     a.engine,
-		router:    router,
-		baseTools: sub.Registry,
-		localNode: cfg.NodeName,
-		hub:       hubDisp,
-		store:     sub.Store,
-		bus:       sub.Bus,
-		hasLLMKey: a.hasLLMKey,
+		inner:       a.engine,
+		router:      router,
+		baseTools:   sub.Registry,
+		localNode:   cfg.NodeName,
+		hub:         hubDisp,
+		store:       sub.Store,
+		actionStore: a.actionStore(),
+		bus:         sub.Bus,
+		hasLLMKey:   a.hasLLMKey,
 	}
 
 	a.tgBot = a.initTelegram(runCtx)

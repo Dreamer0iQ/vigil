@@ -43,40 +43,76 @@ import { NodesView } from "./views/NodesView";
 import { ProvidersView } from "./views/ProvidersView";
 import { AuditView } from "./views/AuditView";
 
-const VALID_TABS = new Set(["overview", "graph", "incidents", "vulns", "nodes", "settings"]);
+type SettingsSubTab = "providers" | "audit" | "trace";
 
-function parseUrlHash(rawHash: string): { tab: string; nodeId: string | null } {
+const VALID_TABS = new Set(["overview", "graph", "incidents", "vulns", "nodes", "settings"]);
+const VALID_SETTINGS_TABS = new Set<SettingsSubTab>(["providers", "audit", "trace"]);
+
+interface ParsedHashRoute {
+  tab: string;
+  nodeId: string | null;
+  settingsTab: SettingsSubTab;
+  incidentId: string | null;
+}
+
+function parseUrlHash(rawHash: string): ParsedHashRoute {
   const cleaned = rawHash.replace(/^#\/?/, "").trim();
   if (!cleaned) {
-    return { tab: "overview", nodeId: null };
+    return { tab: "overview", nodeId: null, settingsTab: "providers", incidentId: null };
   }
   const slashIdx = cleaned.indexOf("/");
   if (slashIdx > 0) {
     const head = cleaned.slice(0, slashIdx).toLowerCase();
     const rest = cleaned.slice(slashIdx + 1).trim();
     if (head === "graph" && rest) {
+      let decoded = rest;
       try {
-        return { tab: "graph", nodeId: decodeURIComponent(rest) };
+        decoded = decodeURIComponent(rest);
       } catch {
-        return { tab: "graph", nodeId: rest };
+        // keep raw segment
       }
+      return { tab: "graph", nodeId: decoded, settingsTab: "providers", incidentId: null };
+    }
+    if (head === "settings") {
+      const sub = rest.toLowerCase() as SettingsSubTab;
+      const validSub: SettingsSubTab = VALID_SETTINGS_TABS.has(sub) ? sub : "providers";
+      return { tab: "settings", nodeId: null, settingsTab: validSub, incidentId: null };
+    }
+    if (head === "incidents" && rest) {
+      let decoded = rest;
+      try {
+        decoded = decodeURIComponent(rest);
+      } catch {
+        // keep raw segment
+      }
+      return { tab: "incidents", nodeId: null, settingsTab: "providers", incidentId: decoded };
     }
     if (VALID_TABS.has(head)) {
-      return { tab: head, nodeId: null };
+      return { tab: head, nodeId: null, settingsTab: "providers", incidentId: null };
     }
-    return { tab: "overview", nodeId: null };
+    return { tab: "overview", nodeId: null, settingsTab: "providers", incidentId: null };
   }
   const lower = cleaned.toLowerCase();
   if (VALID_TABS.has(lower)) {
-    return { tab: lower, nodeId: null };
+    return { tab: lower, nodeId: null, settingsTab: "providers", incidentId: null };
   }
-  return { tab: "overview", nodeId: null };
+  return { tab: "overview", nodeId: null, settingsTab: "providers", incidentId: null };
 }
 
-function buildUrlHash(tab: string, nodeId: string | null): string {
+function buildUrlHash(
+  tab: string,
+  opts?: { nodeId?: string | null; settingsTab?: SettingsSubTab; incidentId?: string | null }
+): string {
   const safeTab = VALID_TABS.has(tab) ? tab : "overview";
-  if (safeTab === "graph" && nodeId) {
-    return `#graph/${encodeURIComponent(nodeId)}`;
+  if (safeTab === "graph" && opts?.nodeId) {
+    return `#graph/${encodeURIComponent(opts.nodeId)}`;
+  }
+  if (safeTab === "settings") {
+    const sub = opts?.settingsTab && VALID_SETTINGS_TABS.has(opts.settingsTab) ? opts.settingsTab : "providers";
+    return `#settings/${sub}`;
+  }
+  if (safeTab === "incidents" && opts?.incidentId) {
+    return `#incidents/${encodeURIComponent(opts.incidentId)}`;
   }
   return `#${safeTab}`;
 }
@@ -93,7 +129,7 @@ export function App() {
   const [loginToken, setLoginToken] = useState("");
   const [loginError, setLoginError] = useState("");
   const [tab, setTab] = useState(initialRoute.tab);
-  const [settingsTab, setSettingsTab] = useState<"providers" | "audit" | "trace">("providers");
+  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(initialRoute.settingsTab);
   const [toastMsg, setToastMsg] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
 
   const [overview, setOverview] = useState<any>(null);
@@ -108,6 +144,7 @@ export function App() {
   const [incidents, setIncidents] = useState<any[]>([]);
   const [incidentsLoaded, setIncidentsLoaded] = useState(false);
   const [incidentFilter, setIncidentFilter] = useState("all");
+  const [activeIncidentId, setActiveIncidentId] = useState<string | null>(initialRoute.incidentId);
   const [activeIncidentDetail, setActiveIncidentDetail] = useState<any>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -263,17 +300,32 @@ export function App() {
   }, [handleApiError]);
 
   const openIncident = useCallback(
-    async (id: string) => {
+    async (id: string, syncHash = true) => {
       try {
         const det = await api(`/api/incidents/${encodeURIComponent(id)}`);
         setActiveIncidentDetail(det);
+        setActiveIncidentId(id);
         setDrawerOpen(true);
+        if (syncHash) {
+          const targetHash = buildUrlHash("incidents", { incidentId: id });
+          if (window.location.hash !== targetHash) {
+            window.location.hash = targetHash;
+          }
+        }
       } catch (err) {
         handleApiError(err, "Failed to load incident");
       }
     },
     [handleApiError]
   );
+
+  const closeIncidentDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    setActiveIncidentId(null);
+    if (window.location.hash.startsWith("#incidents/")) {
+      window.location.hash = "#incidents";
+    }
+  }, []);
 
   // Refs for stable SSE subscription (never reconnect on tab switch / node click / filter change)
   const tabRef = useRef(tab);
@@ -322,6 +374,14 @@ export function App() {
     loadProviders,
     loadAudit,
   ]);
+
+  // Open deep-linked incident drawer (#incidents/<id>) once authenticated
+  useEffect(() => {
+    if (!authed || tab !== "incidents" || !activeIncidentId) return;
+    const loadedId = activeIncidentDetail?.incident?.id || activeIncidentDetail?.id;
+    if (drawerOpen && loadedId === activeIncidentId) return;
+    void openIncident(activeIncidentId, false);
+  }, [authed, tab, activeIncidentId, drawerOpen, activeIncidentDetail, openIncident]);
 
   // Live SSE subscription — depends ONLY on [authed]
   useEffect(() => {
@@ -455,25 +515,48 @@ export function App() {
     }
   };
 
-  const navigateRoute = useCallback((nextTab: string, nextNodeId?: string | null) => {
-    const safeTab = VALID_TABS.has(nextTab) ? nextTab : "overview";
-    const resolvedNodeId = safeTab === "graph" ? (nextNodeId !== undefined ? nextNodeId : null) : null;
-    setTab(safeTab);
-    if (safeTab === "graph") {
-      if (nextNodeId !== undefined) {
-        setSelectedGraphNode(resolvedNodeId);
+  const navigateRoute = useCallback(
+    (
+      nextTab: string,
+      opts?: { nodeId?: string | null; settingsTab?: SettingsSubTab; incidentId?: string | null }
+    ) => {
+      const safeTab = VALID_TABS.has(nextTab) ? nextTab : "overview";
+      setTab(safeTab);
+      if (safeTab === "graph" && opts?.nodeId !== undefined) {
+        setSelectedGraphNode(opts.nodeId);
         setGraphDetail(null);
       }
-    }
-    const targetHash = buildUrlHash(safeTab, safeTab === "graph" ? (nextNodeId !== undefined ? nextNodeId : selectedGraphNode) : null);
-    if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
-    }
-  }, [selectedGraphNode]);
+      if (safeTab === "settings" && opts?.settingsTab) {
+        setSettingsTab(opts.settingsTab);
+      }
+      if (safeTab === "incidents") {
+        if (opts?.incidentId !== undefined) {
+          setActiveIncidentId(opts.incidentId);
+          if (!opts.incidentId) setDrawerOpen(false);
+        }
+      } else {
+        setDrawerOpen(false);
+        setActiveIncidentId(null);
+      }
+      const targetHash = buildUrlHash(safeTab, {
+        nodeId: safeTab === "graph" ? (opts?.nodeId !== undefined ? opts.nodeId : selectedGraphNode) : null,
+        settingsTab: safeTab === "settings" ? (opts?.settingsTab ?? settingsTab) : undefined,
+        incidentId: safeTab === "incidents" ? (opts?.incidentId !== undefined ? opts.incidentId : activeIncidentId) : null,
+      });
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    },
+    [selectedGraphNode, settingsTab, activeIncidentId]
+  );
 
   useEffect(() => {
     if (!window.location.hash) {
-      window.history.replaceState(null, "", buildUrlHash(tab, selectedGraphNode));
+      window.history.replaceState(
+        null,
+        "",
+        buildUrlHash(tab, { nodeId: selectedGraphNode, settingsTab, incidentId: activeIncidentId })
+      );
     }
     const onHashChange = () => {
       const parsed = parseUrlHash(window.location.hash);
@@ -484,6 +567,18 @@ export function App() {
         }
         return parsed.nodeId;
       });
+      if (parsed.tab === "settings") {
+        setSettingsTab(parsed.settingsTab);
+      }
+      if (parsed.tab === "incidents") {
+        setActiveIncidentId(parsed.incidentId);
+        if (!parsed.incidentId) {
+          setDrawerOpen(false);
+        }
+      } else {
+        setDrawerOpen(false);
+        setActiveIncidentId(null);
+      }
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
@@ -493,7 +588,7 @@ export function App() {
   const handleSelectGraphNode = async (id: string | null) => {
     setSelectedGraphNode(id);
     setGraphDetail(null);
-    const targetHash = buildUrlHash("graph", id);
+    const targetHash = buildUrlHash("graph", { nodeId: id });
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
@@ -690,8 +785,8 @@ export function App() {
               onSelectNode={handleSelectGraphNode}
               onRefresh={() => loadGraph()}
               onOpenIncident={(id) => {
-                navigateRoute("incidents");
-                openIncident(id);
+                navigateRoute("incidents", { incidentId: id });
+                void openIncident(id, true);
               }}
               onUndoAction={async (id) => {
                 try {
@@ -716,8 +811,8 @@ export function App() {
               onRefresh={() => loadIncidents()}
               activeDetail={activeIncidentDetail}
               drawerOpen={drawerOpen}
-              onOpenIncident={openIncident}
-              onCloseDrawer={() => setDrawerOpen(false)}
+              onOpenIncident={(id) => openIncident(id, true)}
+              onCloseDrawer={closeIncidentDrawer}
               onAction={handleIncidentAction}
             />
           </Tabs.Panel>
@@ -810,7 +905,7 @@ export function App() {
                 });
               }}
               onOpenInGraph={(nodeId) => {
-                navigateRoute("graph", nodeId);
+                navigateRoute("graph", { nodeId });
               }}
               onAddTrust={() => {
                 setTrustMatch("");
@@ -834,7 +929,10 @@ export function App() {
               <Group justify="space-between" wrap="wrap" gap="sm">
                 <SegmentedControl
                   value={settingsTab}
-                  onChange={(v) => setSettingsTab((v as "providers" | "audit" | "trace") || "providers")}
+                  onChange={(v) => {
+                    const next = (v as SettingsSubTab) || "providers";
+                    navigateRoute("settings", { settingsTab: next });
+                  }}
                   data={[
                     { label: "Providers & Budget", value: "providers" },
                     { label: "Audit", value: "audit" },

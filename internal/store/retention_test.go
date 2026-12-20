@@ -212,14 +212,14 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 
 		// Incidents:
 		// - old resolved (pruned)
-		// - old false_positive (pruned)
+		// - old ignored (pruned)
 		// - old contained (pruned)
 		// - old open (MUST NOT be pruned)
 		// - old resolving (MUST NOT be pruned)
 		// - recent resolved (MUST NOT be pruned)
 		incCases := []core.Incident{
 			{ID: "inc-old-res", NodeID: "edge-1", Source: "s", Title: "old res", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: old100d, UpdatedAt: old100d},
-			{ID: "inc-old-fp", NodeID: "edge-1", Source: "s", Title: "old fp", Severity: core.SeverityWarn, Status: "false_positive", CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-ign", NodeID: "edge-1", Source: "s", Title: "old ignored", Severity: core.SeverityWarn, Status: core.IncidentStatusIgnored, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-cnt", NodeID: "edge-1", Source: "s", Title: "old cnt", Severity: core.SeverityWarn, Status: core.IncidentStatusContained, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-open", NodeID: "edge-1", Source: "s", Title: "old open", Severity: core.SeverityHigh, Status: core.IncidentStatusOpen, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-rsv", NodeID: "edge-1", Source: "s", Title: "old resolving", Severity: core.SeverityHigh, Status: core.IncidentStatusResolving, CreatedAt: old100d, UpdatedAt: old100d},
@@ -230,6 +230,35 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 			if err := st.SaveIncident(ctx, &inc); err != nil {
 				t.Fatalf("SaveIncident %s: %v", inc.ID, err)
 			}
+		}
+
+		// Evidence: old evidence tied to pruned incident is cleaned up; evidence for active incident stays.
+		if err := st.SaveEvidence(ctx, &core.EvidenceItem{
+			ID: "ev-orphan", IncidentID: "inc-old-res", NodeID: "edge-1", Kind: "log", CreatedAt: old100d,
+		}); err != nil {
+			t.Fatalf("SaveEvidence orphan: %v", err)
+		}
+		if err := st.SaveEvidence(ctx, &core.EvidenceItem{
+			ID: "ev-live", IncidentID: "inc-old-open", NodeID: "edge-1", Kind: "log", CreatedAt: old100d,
+		}); err != nil {
+			t.Fatalf("SaveEvidence live: %v", err)
+		}
+
+		// Nodes + node_snapshots: enrolled node + local snapshot stay; orphaned snapshot is pruned.
+		if err := st.UpsertNode(ctx, &core.NodeInfo{
+			ID: "edge-1", Name: "edge-1", Status: core.NodeStatusOnline,
+		}); err != nil {
+			t.Fatalf("UpsertNode edge-1: %v", err)
+		}
+		if err := st.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+			NodeID: "local", CollectedAt: now,
+		}); err != nil {
+			t.Fatalf("SaveNodeSnapshot local: %v", err)
+		}
+		if err := st.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+			NodeID: "ghost-deleted-node", CollectedAt: old100d,
+		}); err != nil {
+			t.Fatalf("SaveNodeSnapshot ghost: %v", err)
 		}
 
 		// Event chain: very old entry MUST NEVER be pruned.
@@ -253,6 +282,9 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 		}
 		if zeroStats.Total() != 0 {
 			t.Fatalf("expected 0 rows pruned with zero policy, got %+v", zeroStats)
+		}
+		if _, err := st.GetNodeSnapshot(ctx, "ghost-deleted-node"); err != nil {
+			t.Fatalf("zero policy must not prune snapshots: %v", err)
 		}
 
 		// Real retention policy.
@@ -302,6 +334,28 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 		if err != nil || len(remainingIncs) != 3 {
 			t.Fatalf("expected 3 remaining incidents (old open, old resolving, new resolved), got %d: %+v (err=%v)", len(remainingIncs), remainingIncs, err)
 		}
+		if _, err := st.GetIncident(ctx, "inc-old-ign"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected old ignored incident to be pruned, got err=%v", err)
+		}
+
+		// Orphaned evidence for pruned incident must be removed; live incident evidence must stay.
+		if evs, err := st.ListEvidence(ctx, "inc-old-res"); err != nil || len(evs) != 0 {
+			t.Fatalf("expected orphan evidence removed, got %+v err=%v", evs, err)
+		}
+		if evs, err := st.ListEvidence(ctx, "inc-old-open"); err != nil || len(evs) != 1 {
+			t.Fatalf("expected live incident evidence retained, got %+v err=%v", evs, err)
+		}
+
+		// Orphaned node_snapshot must be pruned; enrolled node and local snapshots must stay.
+		if _, err := st.GetNodeSnapshot(ctx, "ghost-deleted-node"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected orphaned node_snapshot to be pruned, got err=%v", err)
+		}
+		if _, err := st.GetNodeSnapshot(ctx, "edge-1"); err != nil {
+			t.Fatalf("expected enrolled edge-1 snapshot retained, got err=%v", err)
+		}
+		if _, err := st.GetNodeSnapshot(ctx, "local"); err != nil {
+			t.Fatalf("expected local snapshot retained, got err=%v", err)
+		}
 
 		// event_chain MUST remain untouched.
 		evs, err := st.ListSignedEvents(ctx, "edge-1", 0, 10)
@@ -309,4 +363,29 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 			t.Fatalf("event_chain must never be pruned: got %+v err=%v", evs, err)
 		}
 	})
+}
+
+func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
+	queries := map[string]string{
+		"metrics":   pruneMetricsBatchSQL,
+		"steps":     pruneAgentStepsBatchSQL,
+		"usage":     pruneLLMUsageBatchSQL,
+		"incidents": pruneIncidentsBatchSQL,
+		"evidence":  pruneOrphanEvidenceBatchSQL,
+		"snapshots": pruneOrphanSnapshotsBatchSQL,
+	}
+	for name, q := range queries {
+		if !strings.Contains(q, "ctid IN (") || !strings.Contains(q, "LIMIT 1000") {
+			t.Errorf("%s prune SQL must use batched ctid LIMIT 1000 delete: %s", name, q)
+		}
+	}
+	if !strings.Contains(pruneIncidentsBatchSQL, "'ignored'") {
+		t.Errorf("incidents prune SQL must include 'ignored': %s", pruneIncidentsBatchSQL)
+	}
+	if strings.Contains(pruneIncidentsBatchSQL, "false_positive") {
+		t.Errorf("incidents prune SQL must not reference non-existent 'false_positive': %s", pruneIncidentsBatchSQL)
+	}
+	if !strings.Contains(pruneOrphanSnapshotsBatchSQL, "NOT EXISTS") || !strings.Contains(pruneOrphanSnapshotsBatchSQL, "'local'") {
+		t.Errorf("orphan snapshots prune SQL must check NOT EXISTS against nodes and preserve 'local': %s", pruneOrphanSnapshotsBatchSQL)
+	}
 }

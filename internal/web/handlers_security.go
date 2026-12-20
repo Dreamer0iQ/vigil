@@ -596,6 +596,11 @@ func (s *Server) buildProviderPayload(ctx context.Context) map[string]any {
 	if hasTier2Key {
 		tier2Mask = maskedSecretDisplay
 	}
+	fallbackMask := ""
+	hasFallbackKey := cfg.Provider.FallbackAPIKey != ""
+	if hasFallbackKey {
+		fallbackMask = maskedSecretDisplay
+	}
 
 	presets := make(map[string]map[string]any, len(config.Presets))
 	for k, v := range config.Presets {
@@ -609,29 +614,37 @@ func (s *Server) buildProviderPayload(ctx context.Context) map[string]any {
 	}
 
 	return map[string]any{
-		"preset":                  status.Preset,
-		"base_url":                status.BaseURL,
-		"model":                   status.Model,
-		"tier2_enabled":           cfg.Provider.Tier2Enabled,
-		"tier2_base_url":          cfg.Provider.Tier2BaseURL,
-		"tier2_model":             status.Tier2Model,
-		"daily_budget_usd":        status.DailyBudgetUSD,
-		"today_spend_usd":         status.TodaySpendUSD,
-		"cache_hit_pct":           status.CacheHitPct,
-		"calls_today":             todayCalls,
-		"tokens_in_today":         tokensIn,
-		"tokens_out_today":        tokensOut,
-		"cached_tokens_today":     cachedTokens,
-		"input_cost_per_m":        cfg.Provider.InputCostPerM,
-		"output_cost_per_m":       cfg.Provider.OutputCostPerM,
-		"cached_input_cost_per_m": cfg.Provider.CachedInputCostPerM,
-		"has_api_key":             status.HasAPIKey,
-		"api_key_masked":          apiKeyMask,
-		"has_tier2_api_key":       hasTier2Key,
-		"tier2_api_key_masked":    tier2Mask,
-		"ok":                      status.OK,
-		"message":                 status.Message,
-		"presets":                 presets,
+		"preset":                        status.Preset,
+		"base_url":                      status.BaseURL,
+		"model":                         status.Model,
+		"tier2_enabled":                 cfg.Provider.Tier2Enabled,
+		"tier2_base_url":                cfg.Provider.Tier2BaseURL,
+		"tier2_model":                   status.Tier2Model,
+		"tier2_input_cost_per_m":        cfg.Provider.Tier2InputCostPerM,
+		"tier2_output_cost_per_m":       cfg.Provider.Tier2OutputCostPerM,
+		"tier2_cached_input_cost_per_m": cfg.Provider.Tier2CachedInputCostPerM,
+		"fallback_preset":               cfg.Provider.FallbackPreset,
+		"fallback_base_url":             cfg.Provider.FallbackBaseURL,
+		"fallback_model":                cfg.Provider.FallbackModel,
+		"has_fallback_api_key":          hasFallbackKey,
+		"fallback_api_key_masked":       fallbackMask,
+		"daily_budget_usd":              status.DailyBudgetUSD,
+		"today_spend_usd":               status.TodaySpendUSD,
+		"cache_hit_pct":                 status.CacheHitPct,
+		"calls_today":                   todayCalls,
+		"tokens_in_today":               tokensIn,
+		"tokens_out_today":              tokensOut,
+		"cached_tokens_today":           cachedTokens,
+		"input_cost_per_m":              cfg.Provider.InputCostPerM,
+		"output_cost_per_m":             cfg.Provider.OutputCostPerM,
+		"cached_input_cost_per_m":       cfg.Provider.CachedInputCostPerM,
+		"has_api_key":                   status.HasAPIKey,
+		"api_key_masked":                apiKeyMask,
+		"has_tier2_api_key":             hasTier2Key,
+		"tier2_api_key_masked":          tier2Mask,
+		"ok":                            status.OK,
+		"message":                       status.Message,
+		"presets":                       presets,
 	}
 }
 
@@ -652,18 +665,25 @@ func isMaskedOrEmpty(val string) bool {
 
 func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Preset              *string  `json:"preset"`
-		BaseURL             *string  `json:"base_url"`
-		Model               *string  `json:"model"`
-		APIKey              *string  `json:"api_key"`
-		Tier2Enabled        *bool    `json:"tier2_enabled"`
-		Tier2BaseURL        *string  `json:"tier2_base_url"`
-		Tier2Model          *string  `json:"tier2_model"`
-		Tier2APIKey         *string  `json:"tier2_api_key"`
-		DailyBudgetUSD      *float64 `json:"daily_budget_usd"`
-		InputCostPerM       *float64 `json:"input_cost_per_m"`
-		OutputCostPerM      *float64 `json:"output_cost_per_m"`
-		CachedInputCostPerM *float64 `json:"cached_input_cost_per_m"`
+		Preset                   *string  `json:"preset"`
+		BaseURL                  *string  `json:"base_url"`
+		Model                    *string  `json:"model"`
+		APIKey                   *string  `json:"api_key"`
+		Tier2Enabled             *bool    `json:"tier2_enabled"`
+		Tier2BaseURL             *string  `json:"tier2_base_url"`
+		Tier2Model               *string  `json:"tier2_model"`
+		Tier2APIKey              *string  `json:"tier2_api_key"`
+		Tier2InputCostPerM       *float64 `json:"tier2_input_cost_per_m"`
+		Tier2OutputCostPerM      *float64 `json:"tier2_output_cost_per_m"`
+		Tier2CachedInputCostPerM *float64 `json:"tier2_cached_input_cost_per_m"`
+		FallbackPreset           *string  `json:"fallback_preset"`
+		FallbackBaseURL          *string  `json:"fallback_base_url"`
+		FallbackModel            *string  `json:"fallback_model"`
+		FallbackAPIKey           *string  `json:"fallback_api_key"`
+		DailyBudgetUSD           *float64 `json:"daily_budget_usd"`
+		InputCostPerM            *float64 `json:"input_cost_per_m"`
+		OutputCostPerM           *float64 `json:"output_cost_per_m"`
+		CachedInputCostPerM      *float64 `json:"cached_input_cost_per_m"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -702,6 +722,35 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Tier2APIKey != nil && !isMaskedOrEmpty(*req.Tier2APIKey) {
 		next.Provider.Tier2APIKey = strings.TrimSpace(*req.Tier2APIKey)
+	}
+	if req.Tier2InputCostPerM != nil && *req.Tier2InputCostPerM >= 0 {
+		next.Provider.Tier2InputCostPerM = *req.Tier2InputCostPerM
+	}
+	if req.Tier2OutputCostPerM != nil && *req.Tier2OutputCostPerM >= 0 {
+		next.Provider.Tier2OutputCostPerM = *req.Tier2OutputCostPerM
+	}
+	if req.Tier2CachedInputCostPerM != nil && *req.Tier2CachedInputCostPerM >= 0 {
+		next.Provider.Tier2CachedInputCostPerM = *req.Tier2CachedInputCostPerM
+	}
+	if req.FallbackPreset != nil {
+		fp := strings.ToLower(strings.TrimSpace(*req.FallbackPreset))
+		if fp != "" {
+			if _, ok := config.Presets[fp]; !ok {
+				s.cfgMu.Unlock()
+				writeError(w, http.StatusBadRequest, "unknown fallback_preset")
+				return
+			}
+		}
+		next.Provider.FallbackPreset = fp
+	}
+	if req.FallbackBaseURL != nil {
+		next.Provider.FallbackBaseURL = strings.TrimSpace(*req.FallbackBaseURL)
+	}
+	if req.FallbackModel != nil {
+		next.Provider.FallbackModel = strings.TrimSpace(*req.FallbackModel)
+	}
+	if req.FallbackAPIKey != nil && !isMaskedOrEmpty(*req.FallbackAPIKey) {
+		next.Provider.FallbackAPIKey = strings.TrimSpace(*req.FallbackAPIKey)
 	}
 	if req.DailyBudgetUSD != nil && *req.DailyBudgetUSD >= 0 {
 		next.Provider.DailyBudgetUSD = *req.DailyBudgetUSD

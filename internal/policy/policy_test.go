@@ -569,3 +569,119 @@ func TestRedactorBase64WithSlashesVsFilesystemPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactorJSONQuotedKeysAndHex256Secrets(t *testing.T) {
+	hexSecret1 := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	hexSecret2 := "4a7d1ed414474e4033ac29ccb8653d9b2c1743a391305fbf367cf894946854f9"
+	hexSafeFP := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	hexSafePrev := "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+
+	input := strings.Join([]string{
+		`{"password": "MySecret123!", "api_key": "abc987654321"}`,
+		`'client_secret': 'JsonSingleQuoteSecret1'`,
+		`{"hmac_key": "` + hexSecret1 + `"}`,
+		`CUSTOM_KEY=` + hexSecret2,
+		`hub_fp=SHA256:` + hexSafeFP,
+		`image=ghcr.io/vigil/app@sha256:` + hexSafeFP,
+		`{"binary_sha256": "` + hexSafeFP + `", "prev_hash": "` + hexSafePrev + `", "hub_tls_cert_fp": "SHA256:` + hexSafeFP + `"}`,
+	}, "\n")
+
+	out, _ := Redact(input)
+
+	for _, leaked := range []string{"MySecret123!", "abc987654321", "JsonSingleQuoteSecret1", hexSecret1, hexSecret2} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("secret %q leaked in redacted output:\n%s", leaked, out)
+		}
+	}
+	if !strings.Contains(out, `"password": "[REDACTED:kv_secret:`) {
+		t.Fatalf("expected JSON password kv_secret placeholder, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"api_key": "[REDACTED:kv_secret:`) {
+		t.Fatalf("expected JSON api_key kv_secret placeholder, got:\n%s", out)
+	}
+	if !strings.Contains(out, "SHA256:"+hexSafeFP) {
+		t.Fatalf("expected SHA256 fingerprint preserved, got:\n%s", out)
+	}
+	if !strings.Contains(out, "sha256:"+hexSafeFP) {
+		t.Fatalf("expected lowercase sha256 digest preserved, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"binary_sha256": "`+hexSafeFP+`"`) {
+		t.Fatalf("expected binary_sha256 hash preserved, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"prev_hash": "`+hexSafePrev+`"`) {
+		t.Fatalf("expected prev_hash preserved, got:\n%s", out)
+	}
+
+	// Idempotency: redacting already-redacted output must not alter placeholders.
+	out2, findings2 := Redact(out)
+	if out2 != out || len(findings2) != 0 {
+		t.Fatalf("redaction was not idempotent: findings=%+v\nout2=%s", findings2, out2)
+	}
+}
+
+func TestJournalConcurrentRevertSerialization(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	j := NewJournal(tmp, nil, 5)
+	j.SetUseSystemdRun(false)
+	j.SetDeadmanDuration(15 * time.Millisecond)
+	defer j.Close()
+
+	var revertCalls int64
+	reverterEntered := make(chan struct{}, 4)
+	j.RegisterReverter("firewall_action", func(_ context.Context, _ core.ActionRecord) error {
+		revertCalls++
+		select {
+		case reverterEntered <- struct{}{}:
+		default:
+		}
+		time.Sleep(25 * time.Millisecond)
+		return nil
+	})
+
+	rec, err := j.RecordAndArm(ctx, "inc-race", "edge-1", "firewall_action", "203.0.113.99",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.99"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.99"},
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until autoRevertIfUnconfirmed enters the slow reverter, then race UndoAction, ConfirmAction,
+	// and RevertExpiredDeadman concurrently against it.
+	select {
+	case <-reverterEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for auto-revert to start")
+	}
+
+	errCh := make(chan error, 4)
+	go func() {
+		_, uErr := j.UndoAction(ctx, rec.ID)
+		errCh <- uErr
+	}()
+	go func() {
+		errCh <- j.ConfirmAction(ctx, rec.ID)
+	}()
+	go func() {
+		_, sErr := j.RevertExpiredDeadman(ctx)
+		errCh <- sErr
+	}()
+
+	uErr := <-errCh
+	cErr := <-errCh
+	sErr := <-errCh
+	_ = uErr
+	_ = cErr
+	_ = sErr
+
+	// After all concurrent callers finish, reverter MUST have executed strictly once.
+	if revertCalls != 1 {
+		t.Fatalf("expected reverter to execute exactly once under concurrent race, got %d", revertCalls)
+	}
+	if _, err := j.UndoAction(ctx, rec.ID); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected ErrActionNotUndoable after serialized revert, got %v", err)
+	}
+}

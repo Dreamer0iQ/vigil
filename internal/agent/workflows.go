@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"vigil/internal/core"
@@ -318,22 +319,24 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	allowedActionTools := allowedActionToolsFor(approvedAction)
-	targetScope := buildActionTargetScope(inc, sanitized)
+	targetScope := buildActionTargetScope(inc, sanitized, approvedAction)
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
 	sanitizedJSON, _ := json.Marshal(sanitized)
 	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action against verified incident targets.",
 		inc.ID, approvedAction, inc.Verdict, string(sanitizedJSON))
 
+	var mutatingActions atomic.Int32
 	resolveText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:     inc.ID,
-		nodeID:         inc.NodeID,
-		phase:          core.PhaseResolve,
-		systemPrompt:   sysResolve,
-		hostPrefix:     hostPrefix,
-		userPrompt:     resolvePrompt,
-		allowAction:    len(allowedActionTools) > 0,
-		allowedActions: allowedActionTools,
-		targetScope:    targetScope,
+		incidentID:               inc.ID,
+		nodeID:                   inc.NodeID,
+		phase:                    core.PhaseResolve,
+		systemPrompt:             sysResolve,
+		hostPrefix:               hostPrefix,
+		userPrompt:               resolvePrompt,
+		allowAction:              len(allowedActionTools) > 0,
+		allowedActions:           allowedActionTools,
+		targetScope:              targetScope,
+		mutatingActionsSucceeded: &mutatingActions,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
@@ -344,6 +347,19 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		}
 		revertOpen()
 		return inc, err
+	}
+
+	// Never mark an incident resolved/contained if zero mutating action tools actually succeeded.
+	if mutatingActions.Load() == 0 {
+		inc.Status = core.IncidentStatusOpen
+		note := "[resolve incomplete: no mutating action tool succeeded; keeping incident open]"
+		if detail := strings.TrimSpace(resolveText); detail != "" {
+			note = fmt.Sprintf("[resolve incomplete: no mutating action tool succeeded; %s]", truncateString(detail, 512))
+		}
+		inc.Summary = strings.TrimSpace(inc.Summary + "\n" + note)
+		inc.UpdatedAt = time.Now().UTC()
+		e.saveAndPublishIncident(ctx, inc)
+		return inc, nil
 	}
 
 	// Mandatory post-action verification pass (strictly read-only).
@@ -396,7 +412,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 }
 
 // AskChat answers an operator question using read-only server tools while maintaining
-// a bounded rolling per-node conversation history (last 6 exchanges, 30m TTL).
+// a bounded rolling per-node, per-operator conversation history (last 6 exchanges, 30m TTL).
 func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
 	router := e.Router()
 	if router == nil {
@@ -417,7 +433,8 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
-	prior := e.chatHistoryMessages(nodeID)
+	historyKey := chatHistoryKey(nodeID, chatScopeFromContext(ctx))
+	prior := e.chatHistoryMessages(historyKey)
 	incidentID := "chat:" + nodeID
 	respText, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:    incidentID,
@@ -435,7 +452,7 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 		}
 		return "", err
 	}
-	e.appendChatExchange(nodeID, redactedPrompt, respText)
+	e.appendChatExchange(historyKey, redactedPrompt, respText)
 	return respText, nil
 }
 

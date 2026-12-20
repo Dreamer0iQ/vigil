@@ -872,3 +872,207 @@ func TestRouterMultiProviderFailover(t *testing.T) {
 		t.Fatal("HTTP 400 should not trigger failover")
 	}
 }
+
+func TestRouterCircuitBreakerInstantFailoverAndHalfOpenProbe(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var primaryHits, fallbackHits atomic.Int32
+	primaryHealthy := atomic.Bool{}
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		if !primaryHealthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "primary-model",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-primary"}}],
+			"usage": {"prompt_tokens": 50, "completion_tokens": 10}
+		}`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "fb-model",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fallback"}}],
+			"usage": {"prompt_tokens": 50, "completion_tokens": 10}
+		}`))
+	}))
+	defer fallbackSrv.Close()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:          "custom",
+		BaseURL:         primarySrv.URL,
+		APIKey:          "k1",
+		Model:           "primary-model",
+		FallbackBaseURL: fallbackSrv.URL,
+		FallbackModel:   "fb-model",
+		FallbackAPIKey:  "k2",
+		DailyBudgetUSD:  5.0,
+		InputCostPerM:   0.15,
+		OutputCostPerM:  0.60,
+	}, st, WithMaxRetries(0))
+	router.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	req := core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "ping"}}}
+
+	// 1) 3 consecutive primary failures trip the circuit breaker (each fails over to fallback).
+	for i := 1; i <= 3; i++ {
+		resp, err := router.Complete(context.Background(), req, "triage", false)
+		if err != nil || resp.Content != "from-fallback" {
+			t.Fatalf("failure #%d: expected fallback success, got resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if primaryHits.Load() != 3 || fallbackHits.Load() != 3 {
+		t.Fatalf("after 3 failures: primary=%d fallback=%d, want 3/3", primaryHits.Load(), fallbackHits.Load())
+	}
+
+	// 2) Within the 60s open window, calls MUST route immediately to fallback with ZERO primary hits.
+	for i := 0; i < 3; i++ {
+		resp, err := router.Complete(context.Background(), req, "triage", false)
+		if err != nil || resp.Content != "from-fallback" {
+			t.Fatalf("open-circuit call %d: expected instant fallback, got resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if primaryHits.Load() != 3 {
+		t.Fatalf("primary was hit while circuit breaker was open: primaryHits=%d, want 3", primaryHits.Load())
+	}
+	if fallbackHits.Load() != 6 {
+		t.Fatalf("expected 6 fallback hits, got %d", fallbackHits.Load())
+	}
+
+	// 3) Advance 61s: half-open probe hits primary once, fails, re-opens breaker for another 60s.
+	clockMu.Lock()
+	now = now.Add(61 * time.Second)
+	clockMu.Unlock()
+	resp, err := router.Complete(context.Background(), req, "triage", false)
+	if err != nil || resp.Content != "from-fallback" {
+		t.Fatalf("failed half-open probe should still fail over cleanly: resp=%+v err=%v", resp, err)
+	}
+	if primaryHits.Load() != 4 {
+		t.Fatalf("expected 1 half-open probe hit on primary (total 4), got %d", primaryHits.Load())
+	}
+
+	// Immediately after failed probe, circuit is re-opened so primary is skipped again.
+	resp, err = router.Complete(context.Background(), req, "triage", false)
+	if err != nil || resp.Content != "from-fallback" {
+		t.Fatalf("re-opened circuit call failed: resp=%+v err=%v", resp, err)
+	}
+	if primaryHits.Load() != 4 {
+		t.Fatalf("expected primary skipped after failed half-open probe (still 4), got %d", primaryHits.Load())
+	}
+
+	// 4) Primary recovers; advance 61s -> half-open probe succeeds -> circuit closes!
+	primaryHealthy.Store(true)
+	clockMu.Lock()
+	now = now.Add(61 * time.Second)
+	clockMu.Unlock()
+	resp, err = router.Complete(context.Background(), req, "triage", false)
+	if err != nil || resp.Content != "from-primary" {
+		t.Fatalf("expected half-open probe recovery on primary, got resp=%+v err=%v", resp, err)
+	}
+	if primaryHits.Load() != 5 {
+		t.Fatalf("expected primaryHits=5 after recovery probe, got %d", primaryHits.Load())
+	}
+
+	// Subsequent call stays on primary (circuit is closed).
+	resp, err = router.Complete(context.Background(), req, "triage", false)
+	if err != nil || resp.Content != "from-primary" {
+		t.Fatalf("expected closed-circuit primary call, got resp=%+v err=%v", resp, err)
+	}
+	if primaryHits.Load() != 6 {
+		t.Fatalf("expected primaryHits=6 on closed circuit, got %d", primaryHits.Load())
+	}
+}
+
+func TestDisableThinking400And422RetryFallback(t *testing.T) {
+	// Subtest 1: OpenRouter rejects `thinking` with HTTP 422 while accepting `response_format`.
+	t.Run("422_drops_thinking_keeps_response_format", func(t *testing.T) {
+		var attempts atomic.Int32
+		var sawThinkingOnAttempt []bool
+		var sawRFOnAttempt []bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, hasThinking := body["thinking"]
+			_, hasRF := body["response_format"]
+			sawThinkingOnAttempt = append(sawThinkingOnAttempt, hasThinking)
+			sawRFOnAttempt = append(sawRFOnAttempt, hasRF)
+			if attempts.Add(1) == 1 && hasThinking {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"error":{"message":"unsupported parameter: thinking"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "openrouter", BaseURL: srv.URL, APIKey: "k", Model: "m"}, WithMaxRetries(0))
+		resp, err := c.Chat(WithJSONObjectFormat(context.Background()), core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "sanitize"}},
+			DisableThinking: true,
+		})
+		if err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if resp.Content != `{"ok":true}` {
+			t.Fatalf("unexpected content: %q", resp.Content)
+		}
+		if len(sawThinkingOnAttempt) != 2 || !sawThinkingOnAttempt[0] || sawThinkingOnAttempt[1] {
+			t.Fatalf("expected thinking true then false, got %v", sawThinkingOnAttempt)
+		}
+		if !sawRFOnAttempt[0] || !sawRFOnAttempt[1] {
+			t.Fatalf("expected response_format preserved across thinking fallback, got %v", sawRFOnAttempt)
+		}
+	})
+
+	// Subtest 2: Provider rejects both `thinking` and `response_format` with HTTP 400 -> drops both cleanly.
+	t.Run("400_drops_thinking_then_response_format", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			if _, hasThinking := body["thinking"]; hasThinking {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"unknown field thinking"}}`))
+				return
+			}
+			if _, hasRF := body["response_format"]; hasRF {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"unknown field response_format"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"plain-ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "deepseek", BaseURL: srv.URL, APIKey: "k", Model: "m"}, WithMaxRetries(0))
+		resp, err := c.Chat(WithJSONObjectFormat(context.Background()), core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "ping"}},
+			DisableThinking: true,
+		})
+		if err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if resp.Content != "plain-ok" || attempts.Load() != 3 {
+			t.Fatalf("got content=%q attempts=%d, want plain-ok / 3", resp.Content, attempts.Load())
+		}
+	})
+}

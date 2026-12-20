@@ -153,7 +153,7 @@ Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_AP
 | Secret Redaction | Automatic masking of keys, JWTs, bearer tokens, PEM blocks, and DSN passwords (`[REDACTED:<class>:<hash8>]`) |
 | Anti-Lockout | `PolicyGuard` protects loopback, active SSH IPs, Tailscale `100.64.0.0/10`, critical units, and owner SSH keys |
 | Rollback Safety | `0600` rollback snapshots, 24h Undo journal, and Dead-Man's Switch auto-revert (`deadman_minutes`) |
-| Control Plane Auth | Fail-closed Telegram `allowed_chat_ids` (`telegram.lang`: `en`/`ru`); ephemeral random Web UI token when `VIGIL_WEB_TOKEN` is unset; per-IP login rate limiting (`429` + `Retry-After`) |
+| Control Plane Auth | Fail-closed Telegram `allowed_chat_ids` (`telegram.lang`: `en`/`ru`); ephemeral random Web UI token when `VIGIL_WEB_TOKEN` is unset; bounded per-IP login and `/api/*` auth rate limiting (`429` + `Retry-After`) |
 
 Full threat model and private disclosure instructions: [SECURITY.md](SECURITY.md).
 
@@ -161,7 +161,7 @@ Full threat model and private disclosure instructions: [SECURITY.md](SECURITY.md
 
 ```sh
 vigil setup                      # Interactive (no-echo secrets) or flag-driven (--non-interactive) setup + systemd unit
-vigil doctor                     # Verify fanotify/inotify, PSI, config perms, DB, and integrations
+vigil doctor                     # Verify fanotify/inotify, PSI, config perms, DB, and integrations (non-zero exit on failure)
 vigil status                     # Live survival snapshot, ports, services, and daily LLM spend
 vigil scan                       # Run immediate deterministic security & survival scan
 vigil hunt                       # On-demand AI threat hunt (or deterministic summary)
@@ -217,11 +217,11 @@ Repository layout:
 ## Operations
 
 - **Health probe** — `GET /api/health` on the Web UI listener (`127.0.0.1:9090`), and `GET /health` on the Hub WebSocket listener (`:8443`).
-- **Prometheus `/metrics`** — `GET /metrics` exposes `text/plain; version=0.0.4` gauges (`vigil_up`, `vigil_cpu_pct`, `vigil_mem_avail_bytes`, `vigil_disk_pct`, `vigil_incidents_open`, `vigil_vulns_open`, `vigil_vulns_kev`, `vigil_vulns_actionable`, `vigil_nodes_total`, `vigil_nodes_online`, `vigil_nodes_tampered`, `vigil_llm_spend_usd_today`). Authenticated by bearer/cookie by default; set `web.metrics_public: true` only on private scrape networks.
+- **Prometheus `/metrics`** — `GET /metrics` exposes `text/plain; version=0.0.4` gauges (`vigil_up`, `vigil_cpu_pct`, `vigil_mem_avail_bytes`, `vigil_disk_pct`, `vigil_incidents_open`, `vigil_vulns_open`, `vigil_vulns_kev`, `vigil_vulns_actionable`, `vigil_nodes_total`, `vigil_nodes_online`, `vigil_nodes_tampered`, `vigil_node_status{node,status}`, `vigil_llm_spend_usd_today`). Authenticated by bearer/cookie by default; set `web.metrics_public: true` only on private scrape networks.
 - **Live event stream** — `GET /api/stream` (Server-Sent Events; disable proxy buffering when fronting with Nginx or Caddy).
 - **Database retention** — Automatic periodic pruning keeps PostgreSQL disk usage bounded with configurable windows (`database.retention_metrics_days`: 14, `retention_steps_days`: 30, `retention_usage_days`: 90, `retention_incidents_days`: 90) while preserving the append-only `event_chain` witness ledger.
-- **Planned node upgrades** — `install.sh` backs up the existing binary and rolls back if `vigil version` fails. Before restarting an upgraded remote `node`, authorize its new binary on the hub with `vigil nodes re-pin <node-id>` (or **Nodes → Re-pin binary hash** in the Web UI).
-- **systemd limits** — Default unit sets `MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `PrivateTmp=true`.
+- **Planned node upgrades** — `install.sh` backs up the existing binary, verifies `vigil version` and `systemctl restart vigil` (automatically rolling back and restarting the previous binary on failure), and auto-skips `vigil setup` when `/etc/vigil/config.yaml` already exists (or when `--skip-setup` is passed). Before restarting an upgraded remote `node`, authorize its new binary on the hub with `vigil nodes re-pin <node-id>` (or **Nodes → Re-pin binary hash** in the Web UI).
+- **systemd limits** — Default unit sets `MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `ReadWritePaths=/var/lib/vigil /etc/vigil -/etc/ufw -/etc/nftables.conf`, `PrivateTmp=true`.
 - **PostgreSQL backups** — Run `pg_dump --format=custom` on a schedule and verify with `pg_restore --list` (see [docs/deployment.md](docs/deployment.md)).
 - **Diagnostics** — Run `vigil doctor` after installs, upgrades, or firewall changes to verify permissions, `fanotify`/`inotify`, database connectivity, and integrations.
 

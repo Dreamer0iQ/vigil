@@ -68,8 +68,8 @@ func (b *Bot) SendDailyDigest(ctx context.Context) error {
 			fmt.Fprintf(&sb, ui.DigestETAFullFmt, m.DiskETAFullDays)
 		}
 		sb.WriteString(")\n")
-		fmt.Fprintf(&sb, "<b>%s:</b> %.1f / %.1f GB",
-			EscapeHTML(ui.DigestRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
+		fmt.Fprintf(&sb, "<b>%s:</b> %.1f / %.1f %s",
+			EscapeHTML(ui.DigestRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes), EscapeHTML(ui.StatusUnitGB))
 		if m.MemLeakMBPerMin > 0 {
 			fmt.Fprintf(&sb, ui.DigestRAMLeakFmt, m.MemLeakMBPerMin)
 		}
@@ -304,11 +304,12 @@ func formatSurvivalMetrics(m *core.SurvivalMetrics, lang string) string {
 		m.PSI.IO.SomeAvg10, m.PSI.IO.FullAvg10)
 	fmt.Fprintf(&sb, "CPU: %.1f%% | Load: %.2f/%.2f/%.2f (nproc=%d) | Steal: %.1f%% | IOwait: %.1f%%\n",
 		m.CPUPct, m.Load1, m.Load5, m.Load15, m.NProc, m.StealPct, m.IOWaitPct)
-	fmt.Fprintf(&sb, "%s: %.1f / %.1f GB", EscapeHTML(ui.StatusRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
+	fmt.Fprintf(&sb, "%s: %.1f / %.1f %s",
+		EscapeHTML(ui.StatusRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes), EscapeHTML(ui.StatusUnitGB))
 	if m.MemLeakMBPerMin > 0 {
-		fmt.Fprintf(&sb, " (leak +%.1f MB/min", m.MemLeakMBPerMin)
+		fmt.Fprintf(&sb, ui.StatusRAMLeakFmt, m.MemLeakMBPerMin)
 		if m.ETAOMMMin > 0 {
-			fmt.Fprintf(&sb, ", ETA OOM %.0fm", m.ETAOMMMin)
+			fmt.Fprintf(&sb, ui.StatusETAOOMFmt, m.ETAOMMMin)
 		}
 		sb.WriteByte(')')
 	}
@@ -316,9 +317,9 @@ func formatSurvivalMetrics(m *core.SurvivalMetrics, lang string) string {
 	fmt.Fprintf(&sb, "%s: %.1f%% (%s",
 		EscapeHTML(ui.StatusDisk), m.DiskPct, fmt.Sprintf(ui.DigestFreeGBFmt, bytesToGB(m.DiskFreeBytes)))
 	if m.DiskETAFullDays > 0 {
-		fmt.Fprintf(&sb, ", ETA %.1fd", m.DiskETAFullDays)
+		fmt.Fprintf(&sb, ui.StatusDiskETAFmt, m.DiskETAFullDays)
 	}
-	fmt.Fprintf(&sb, ") | Inodes: %.1f%%\n", m.InodesPct)
+	fmt.Fprintf(&sb, ") | %s: %.1f%%\n", EscapeHTML(ui.StatusInodes), m.InodesPct)
 	fmt.Fprintf(&sb, "Conntrack: %d / %d | %s: %d / %d\n",
 		m.ConntrackCount, m.ConntrackMax, EscapeHTML(ui.StatusFiles), m.FileNR, m.FileMax)
 

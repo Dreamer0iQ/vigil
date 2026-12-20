@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -382,7 +384,10 @@ func runSetup(cfgPath string, args []string) error {
 }
 
 func renderSystemdUnit(binPath, cfgPath string) string {
-	rwPaths := mergeUnique([]string{"/var/lib/vigil", "/etc/vigil"}, []string{filepath.Dir(cfgPath)})
+	rwPaths := mergeUnique(
+		[]string{"/var/lib/vigil", "/etc/vigil", "-/etc/ufw", "-/etc/nftables.conf"},
+		[]string{filepath.Dir(cfgPath)},
+	)
 	return fmt.Sprintf(`[Unit]
 Description=vigil autonomous Linux security and survival sentinel
 After=network-online.target
@@ -590,7 +595,8 @@ func promptDefault(r *bufio.Reader, label, def string) string {
 }
 
 // promptSecret reads a secret without echoing keystrokes when attached to a TTY
-// by toggling `stty -echo` on /dev/tty and restoring `stty echo` in defer.
+// by toggling `stty -echo` on /dev/tty and restoring `stty echo` on both normal
+// return and SIGINT/SIGTERM interruption.
 // In non-TTY pipes or when /dev/tty is unavailable, it falls back to reading r cleanly.
 func promptSecret(r *bufio.Reader, out io.Writer, label string, hasExisting bool) string {
 	if out == nil {
@@ -604,7 +610,26 @@ func promptSecret(r *bufio.Reader, out io.Writer, label string, hasExisting bool
 
 	restore, noEcho := disableTTYEcho()
 	if restore != nil {
-		defer restore()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() {
+			select {
+			case sig := <-sigCh:
+				restore()
+				fmt.Fprintln(out)
+				signal.Reset(syscall.SIGINT, syscall.SIGTERM)
+				if proc, pErr := os.FindProcess(os.Getpid()); pErr == nil {
+					_ = proc.Signal(sig)
+				}
+			case <-done:
+			}
+		}()
+		defer func() {
+			signal.Stop(sigCh)
+			close(done)
+			restore()
+		}()
 	}
 
 	line, err := r.ReadString('\n')
@@ -631,11 +656,14 @@ func disableTTYEcho() (restore func(), disabled bool) {
 		_ = tty.Close()
 		return nil, false
 	}
+	var once sync.Once
 	return func() {
-		on := exec.Command("stty", "echo")
-		on.Stdin = tty
-		_ = on.Run()
-		_ = tty.Close()
+		once.Do(func() {
+			on := exec.Command("stty", "echo")
+			on.Stdin = tty
+			_ = on.Run()
+			_ = tty.Close()
+		})
 	}, true
 }
 

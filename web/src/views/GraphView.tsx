@@ -9,6 +9,7 @@ import {
   Paper,
   SegmentedControl,
   SimpleGrid,
+  Skeleton,
   Stack,
   Text,
   useComputedColorScheme,
@@ -89,16 +90,26 @@ type InspectorItem =
   | { kind: "outcome_group"; group: AggregatedOutcome }
   | { kind: "quiet_summary"; services: any[] };
 
-const TONE_HEX = {
+const TONE_HEX_DARK = {
   ok: "#22c55e",
   blue: "#3b82f6",
   teal: "#14b8a6",
-  crit: "#ef4444",
+  crit: "#ff4545",
   warn: "#f5a623",
-  muted: "#3f3f46",
+  muted: "#52525b",
 } as const;
 
-type ToneKey = keyof typeof TONE_HEX;
+const TONE_HEX_LIGHT = {
+  ok: "#15803d",
+  blue: "#1d4ed8",
+  teal: "#0f766e",
+  crit: "#dc2626",
+  warn: "#b45309",
+  muted: "#71717a",
+} as const;
+
+type ToneKey = keyof typeof TONE_HEX_DARK;
+type TonePalette = Record<ToneKey, string>;
 
 const MAX_QUIET_SERVICES_ALL = 20;
 const MAX_OUTCOME_CARDS_PER_SVC = 5;
@@ -112,6 +123,9 @@ function clip(s: string | undefined, max: number): string {
 
 function ServiceIcon({ name }: { name?: string }) {
   const n = (name || "").toLowerCase();
+  if (n.includes("firewall")) {
+    return <ShieldSlash size={14} color="var(--vigil-muted)" />;
+  }
   if (n.includes("postgres") || n.includes("mysql") || n.includes("redis")) {
     return <Database size={14} color="var(--vigil-muted)" />;
   }
@@ -333,6 +347,7 @@ function OutcomeIcon({ icon, color }: { icon: string; color: string }) {
 
 const HubNodeCard = memo(({ data }: NodeProps) => {
   const d = data as any;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
   return (
     <div className="vigil-flow-card" style={{ width: 236, padding: "14px 16px", position: "relative" }}>
       <Group gap={10} wrap="nowrap" mb={10}>
@@ -357,13 +372,13 @@ const HubNodeCard = memo(({ data }: NodeProps) => {
         <Group gap={6} mt={2}>
           <span
             className="vigil-status-dot"
-            style={{ background: d.paused ? TONE_HEX.crit : TONE_HEX.ok }}
+            style={{ background: d.paused ? palette.crit : palette.ok }}
           />
           <Text
             size="xs"
             fw={600}
             className="mono"
-            style={{ color: d.paused ? TONE_HEX.crit : TONE_HEX.ok }}
+            style={{ color: d.paused ? palette.crit : palette.ok }}
           >
             {d.paused ? "Paused" : "Active"}
           </Text>
@@ -384,9 +399,10 @@ const HubNodeCard = memo(({ data }: NodeProps) => {
 
 const ChildNodeCard = memo(({ data }: NodeProps) => {
   const d = data as any;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
   const n = d.node;
   const isBad = n.status === "tampered" || n.status === "offline";
-  const accent = isBad ? TONE_HEX.crit : TONE_HEX.ok;
+  const accent = isBad ? palette.crit : palette.ok;
   const closedCount =
     (n.closed_incidents_count || 0) +
     (n.mitigated_actions_count || 0) +
@@ -426,9 +442,9 @@ const ChildNodeCard = memo(({ data }: NodeProps) => {
 
       <Group gap={12} className="mono num" style={{ fontSize: 11, color: "var(--vigil-muted)" }} mb={4}>
         <span>{n.services_count || 0} svc</span>
-        <span style={{ color: closedCount > 0 ? TONE_HEX.ok : undefined }}>{closedCount} closed</span>
+        <span style={{ color: closedCount > 0 ? palette.ok : undefined }}>{closedCount} closed</span>
         {(n.open_incidents_count || 0) > 0 && (
-          <span style={{ color: TONE_HEX.crit }}>{n.open_incidents_count} open</span>
+          <span style={{ color: palette.crit }}>{n.open_incidents_count} open</span>
         )}
       </Group>
 
@@ -441,9 +457,10 @@ const ChildNodeCard = memo(({ data }: NodeProps) => {
 
 const HostAnchorCard = memo(({ data }: NodeProps) => {
   const d = data as any;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
   const n = d.node || {};
   const isBad = n.status === "tampered" || n.status === "offline";
-  const accent = isBad ? TONE_HEX.crit : TONE_HEX.ok;
+  const accent = isBad ? palette.crit : palette.ok;
 
   return (
     <div
@@ -488,12 +505,13 @@ const HostAnchorCard = memo(({ data }: NodeProps) => {
 
 const ServiceNodeCard = memo(({ data }: NodeProps) => {
   const d = data as any;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
   const sv = d.service;
   const accent = !sv.active
-    ? TONE_HEX.crit
+    ? palette.crit
     : !sv.healthy || d.riskCount > 0
-    ? TONE_HEX.warn
-    : TONE_HEX.ok;
+    ? palette.warn
+    : palette.ok;
 
   return (
     <div
@@ -522,7 +540,7 @@ const ServiceNodeCard = memo(({ data }: NodeProps) => {
           </Text>
         </Group>
         {sv.exposed && (
-          <Text size="xs" fw={500} style={{ color: TONE_HEX.warn, fontSize: 10.5, flexShrink: 0 }}>
+          <Text size="xs" fw={500} style={{ color: palette.warn, fontSize: 10.5, flexShrink: 0 }}>
             Public
           </Text>
         )}
@@ -537,8 +555,8 @@ const ServiceNodeCard = memo(({ data }: NodeProps) => {
 
       <Group gap={10} className="mono num" style={{ fontSize: 10.5 }}>
         <span style={{ color: accent, fontWeight: 500 }}>{sv.state}</span>
-        {d.closedCount > 0 && <span style={{ color: TONE_HEX.ok }}>{d.closedCount} closed</span>}
-        {d.riskCount > 0 && <span style={{ color: TONE_HEX.crit }}>{d.riskCount} open</span>}
+        {d.closedCount > 0 && <span style={{ color: palette.ok }}>{d.closedCount} closed</span>}
+        {d.riskCount > 0 && <span style={{ color: palette.crit }}>{d.riskCount} open</span>}
       </Group>
 
       {d.hasOutcomes && (
@@ -546,7 +564,7 @@ const ServiceNodeCard = memo(({ data }: NodeProps) => {
           id="out"
           type="source"
           position={Position.Right}
-          style={{ borderColor: d.outAccent || TONE_HEX.muted }}
+          style={{ borderColor: d.outAccent || palette.muted }}
         />
       )}
     </div>
@@ -555,7 +573,8 @@ const ServiceNodeCard = memo(({ data }: NodeProps) => {
 
 const OutcomeNodeCard = memo(({ data }: NodeProps) => {
   const d = data as any;
-  const col = TONE_HEX[d.tone as ToneKey] || TONE_HEX.muted;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
+  const col = palette[d.tone as ToneKey] || palette.muted;
 
   return (
     <div
@@ -605,6 +624,7 @@ const OutcomeNodeCard = memo(({ data }: NodeProps) => {
 
 const SummaryCard = memo(({ data }: NodeProps) => {
   const d = data as any;
+  const palette: TonePalette = d.palette || TONE_HEX_DARK;
   return (
     <div
       className="vigil-flow-card"
@@ -623,7 +643,7 @@ const SummaryCard = memo(({ data }: NodeProps) => {
         opacity: d.dimmed ? 0.22 : 1,
       }}
     >
-      <Handle type="target" position={Position.Left} style={{ borderColor: TONE_HEX.muted }} />
+      <Handle type="target" position={Position.Left} style={{ borderColor: palette.muted }} />
       <Group gap={7} wrap="nowrap" style={{ minWidth: 0 }}>
         <StackIcon size={13} color="var(--vigil-subtle)" />
         <Text size="xs" c="dimmed" fw={500} truncate>
@@ -682,6 +702,7 @@ export function GraphView({
 }: GraphViewProps) {
   const colorScheme = useComputedColorScheme("dark");
   const isDark = colorScheme === "dark";
+  const palette: TonePalette = isDark ? TONE_HEX_DARK : TONE_HEX_LIGHT;
   const focusStroke = isDark ? "#ededed" : "#111113";
   const labelBgFill = isDark ? "#09090b" : "#fafafa";
   const labelBgBorder = isDark ? "#27272a" : "#d4d4d8";
@@ -694,6 +715,8 @@ export function GraphView({
   const totals = overview?.totals || {};
   const allNodes: any[] = overview?.nodes || [];
   const activeNode = nodeDetail?.node || null;
+  const isNodeLoading = Boolean(selectedNodeId && !nodeDetail);
+  const isHubLoading = !selectedNodeId && !overview;
 
   const { rfNodes, rfEdges, quietSummaryCount } = useMemo(() => {
     const outNodes: Node[] = [];
@@ -720,6 +743,7 @@ export function GraphView({
           lastMonitoredAt: hub.last_monitored_at,
           paused: hub.agent_paused,
           hasChildren: allNodes.length > 0,
+          palette,
         },
       });
 
@@ -732,7 +756,7 @@ export function GraphView({
           (n.mitigated_actions_count || 0) +
           (n.quarantined_vulns_count || 0);
         const tone: ToneKey = isBad ? "crit" : closedCount > 0 ? "ok" : "muted";
-        const col = TONE_HEX[tone];
+        const col = palette[tone];
         const label = isTampered
           ? `KEY DRIFT · ${n.open_incidents_count || 0} open`
           : isOffline
@@ -748,7 +772,7 @@ export function GraphView({
           id: n.id,
           type: "childNode",
           position: { x: 420, y: idx * (cardH + gapY) },
-          data: { node: n, selected, dimmed: false },
+          data: { node: n, selected, dimmed: false, palette },
         });
 
         outEdges.push({
@@ -814,7 +838,7 @@ export function GraphView({
     const grouped = new Map<string, RawOutcome[]>();
     const unattached: RawOutcome[] = [];
     rawOutcomes.forEach((o) => {
-      if (o.serviceId && svcMap.has(o.serviceId)) {
+      if (o.serviceId && o.serviceId !== "svc:__host__" && svcMap.has(o.serviceId)) {
         const list = grouped.get(o.serviceId) || [];
         list.push(o);
         grouped.set(o.serviceId, list);
@@ -854,6 +878,9 @@ export function GraphView({
 
     if (unattached.length > 0) {
       const vid = "svc:__host__";
+      const hasFirewall = unattached.some(
+        (u) => u.cls.icon === "firewall" || u.serviceId === vid
+      );
       unattached.forEach((u) => {
         u.serviceId = vid;
       });
@@ -863,7 +890,7 @@ export function GraphView({
       attentionBands.push({
         sv: {
           id: vid,
-          name: "host / kernel",
+          name: hasFirewall ? "host / firewall" : "host / kernel",
           kind: "system",
           state: "monitored",
           active: true,
@@ -933,9 +960,9 @@ export function GraphView({
       const outsStartY = Math.round(cursorY + (bandH - outsH) / 2);
 
       const svcCol =
-        !sv.active || rawRiskCount > 0 ? TONE_HEX.warn : sv.exposed ? TONE_HEX.warn : TONE_HEX.muted;
+        !sv.active || rawRiskCount > 0 ? palette.warn : sv.exposed ? palette.warn : palette.muted;
       const outAccent =
-        rawRiskCount > 0 ? TONE_HEX.crit : rawClosedCount > 0 ? TONE_HEX.ok : TONE_HEX.muted;
+        rawRiskCount > 0 ? palette.crit : rawClosedCount > 0 ? palette.ok : palette.muted;
 
       const isSvcFocused = focusSvcId === sv.id;
       const svcDimmed = focusSvcId !== null && !isSvcFocused;
@@ -953,6 +980,7 @@ export function GraphView({
           outAccent,
           selected: inspected?.kind === "service" && inspected.data.id === sv.id,
           dimmed: svcDimmed,
+          palette,
         },
       });
 
@@ -969,7 +997,7 @@ export function GraphView({
         ...(showNsLabel
           ? {
               label: nsLabel,
-              labelStyle: { fill: sv.exposed ? TONE_HEX.warn : mutedLabelFill },
+              labelStyle: { fill: sv.exposed ? palette.warn : mutedLabelFill },
               labelBgStyle: { fill: labelBgFill, stroke: labelBgBorder, strokeWidth: 0.7 },
               labelBgPadding: [5, 2] as [number, number],
               labelBgBorderRadius: 3,
@@ -990,7 +1018,7 @@ export function GraphView({
 
       outcomes.forEach((grp, oi) => {
         const oy = outsStartY + oi * (outH + outGap);
-        const col = TONE_HEX[grp.tone];
+        const col = palette[grp.tone];
         const isGroupFocused = focusGroupId === grp.id || (isSvcFocused && !focusGroupId);
         const outDimmed = focusSvcId !== null && !isGroupFocused;
         const showOutLabel = !hideUnselectedEdgeLabels || isGroupFocused;
@@ -1009,6 +1037,7 @@ export function GraphView({
             timestamp: grp.latestTimestamp,
             selected: focusGroupId === grp.id,
             dimmed: outDimmed,
+            palette,
           },
         });
 
@@ -1053,6 +1082,7 @@ export function GraphView({
           label: `+ ${collapsedQuiet.length} healthy quiet services`,
           selected: inspected?.kind === "quiet_summary",
           dimmed,
+          palette,
         },
       });
       outEdges.push({
@@ -1063,7 +1093,7 @@ export function GraphView({
         type: "default",
         animated: false,
         style: {
-          stroke: TONE_HEX.muted,
+          stroke: palette.muted,
           strokeWidth: 1.1,
           strokeDasharray: "4 3",
           opacity: dimmed ? 0.14 : 0.7,
@@ -1083,6 +1113,7 @@ export function GraphView({
         node: nodeDetail.node,
         hasServices: visibleBands.length > 0 || collapsedQuiet.length > 0,
         selected: inspected?.kind === "node",
+        palette,
       },
     });
 
@@ -1098,6 +1129,7 @@ export function GraphView({
     nodeDetail,
     filter,
     inspected,
+    palette,
     focusStroke,
     labelBgFill,
     labelBgBorder,
@@ -1209,26 +1241,75 @@ export function GraphView({
       {/* Interactive React Flow Canvas */}
       <div className="vigil-flow-wrap">
         <div className="vigil-flow-stage">
-          <ReactFlow
-            key={selectedNodeId ? `node-${selectedNodeId}-${filter}` : "hub"}
-            nodes={rfNodes}
-            edges={rfEdges}
-            nodeTypes={nodeTypes}
-            fitView
-            fitViewOptions={{ padding: 0.16, maxZoom: 1.15 }}
-            minZoom={0.45}
-            maxZoom={1.4}
-            nodesConnectable={false}
-            edgesFocusable={false}
-            onlyRenderVisibleElements
-            proOptions={{ hideAttribution: true }}
-            onNodeClick={handleNodeClick}
-            onPaneClick={() => setInspected(null)}
-          >
-            <FitViewHelper trigger={`${selectedNodeId || "hub"}:${filter}:${rfNodes.length}`} />
-            <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--vigil-dot)" />
-            <Controls showInteractive={false} />
-          </ReactFlow>
+          {isNodeLoading || isHubLoading ? (
+            <div
+              style={{
+                height: "100%",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 24,
+                padding: 24,
+              }}
+            >
+              <Group gap="xl" align="center" wrap="nowrap" style={{ maxWidth: 860, width: "100%", justifyContent: "center" }}>
+                <Paper p="sm" w={204} style={{ background: "var(--vigil-surface)" }}>
+                  <Stack gap="xs">
+                    <Group gap="xs" wrap="nowrap">
+                      <Skeleton height={26} width={26} radius="sm" />
+                      <Stack gap={6} style={{ flex: 1 }}>
+                        <Skeleton height={12} width="75%" radius="xs" />
+                        <Skeleton height={10} width="45%" radius="xs" />
+                      </Stack>
+                    </Group>
+                    <Skeleton height={1} width="100%" />
+                    <Skeleton height={10} width="80%" radius="xs" />
+                    <Skeleton height={10} width="65%" radius="xs" />
+                    <Skeleton height={10} width="70%" radius="xs" />
+                  </Stack>
+                </Paper>
+                <Stack gap="sm" w={256}>
+                  <Skeleton height={76} radius="sm" />
+                  <Skeleton height={76} radius="sm" />
+                  {selectedNodeId && <Skeleton height={76} radius="sm" />}
+                </Stack>
+                {selectedNodeId && (
+                  <Stack gap="xs" w={280} visibleFrom="md">
+                    <Skeleton height={48} radius="sm" />
+                    <Skeleton height={48} radius="sm" />
+                    <Skeleton height={48} radius="sm" />
+                  </Stack>
+                )}
+              </Group>
+              <Text size="xs" c="dimmed" className="mono">
+                {selectedNodeId
+                  ? `Loading defense graph for ${selectedNodeId}…`
+                  : "Loading fleet defense topology…"}
+              </Text>
+            </div>
+          ) : (
+            <ReactFlow
+              key={selectedNodeId ? `node-${selectedNodeId}-${filter}` : "hub"}
+              nodes={rfNodes}
+              edges={rfEdges}
+              nodeTypes={nodeTypes}
+              fitView
+              fitViewOptions={{ padding: 0.16, maxZoom: 1.15 }}
+              minZoom={0.45}
+              maxZoom={1.4}
+              nodesConnectable={false}
+              edgesFocusable={false}
+              onlyRenderVisibleElements
+              proOptions={{ hideAttribution: true }}
+              onNodeClick={handleNodeClick}
+              onPaneClick={() => setInspected(null)}
+            >
+              <FitViewHelper trigger={`${selectedNodeId || "hub"}:${filter}:${rfNodes.length}`} />
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--vigil-dot)" />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          )}
         </div>
 
         {/* Non-overlapping legend footer */}
@@ -1243,23 +1324,25 @@ export function GraphView({
           }}
         >
           <Group gap={6}>
-            <span style={{ width: 14, height: 2, background: TONE_HEX.ok, display: "inline-block" }} />
+            <span style={{ width: 14, height: 2, background: palette.ok, display: "inline-block" }} />
             <Text size="xs" c="dimmed" className="mono">Closed</Text>
           </Group>
           <Group gap={6}>
-            <span style={{ width: 14, height: 2, background: TONE_HEX.blue, display: "inline-block" }} />
+            <span style={{ width: 14, height: 2, background: palette.blue, display: "inline-block" }} />
             <Text size="xs" c="dimmed" className="mono">Action</Text>
           </Group>
           <Group gap={6}>
-            <span style={{ width: 14, height: 2, background: TONE_HEX.teal, display: "inline-block" }} />
+            <span style={{ width: 14, height: 2, background: palette.teal, display: "inline-block" }} />
             <Text size="xs" c="dimmed" className="mono">Quarantine</Text>
           </Group>
           <Group gap={6}>
-            <span style={{ width: 14, height: 0, borderTop: `2px dashed ${TONE_HEX.crit}`, display: "inline-block" }} />
+            <span style={{ width: 14, height: 0, borderTop: `2px dashed ${palette.crit}`, display: "inline-block" }} />
             <Text size="xs" c="dimmed" className="mono">Open Risk</Text>
           </Group>
           <Text size="xs" c="dimmed" ml="auto" className="mono">
-            {selectedNodeId
+            {isNodeLoading
+              ? `Loading ${selectedNodeId}…`
+              : selectedNodeId
               ? `${rfNodes.length} cards${quietSummaryCount > 0 ? ` · ${quietSummaryCount} quiet collapsed` : ""} · Click any card to inspect`
               : "Click any node to drill down into services"}
           </Text>
@@ -1321,12 +1404,12 @@ export function GraphView({
               <Group gap={5} wrap="nowrap">
                 <span
                   className="vigil-inline-dot"
-                  style={{ background: inspected.data.healthy && inspected.data.active ? TONE_HEX.ok : TONE_HEX.warn }}
+                  style={{ background: inspected.data.healthy && inspected.data.active ? palette.ok : palette.warn }}
                 />
                 <Text size="xs" c="dimmed">{inspected.data.state}</Text>
               </Group>
               {inspected.data.exposed && (
-                <Text size="xs" fw={500} style={{ color: TONE_HEX.warn }}>Public</Text>
+                <Text size="xs" fw={500} style={{ color: palette.warn }}>Public</Text>
               )}
             </Group>
             <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
@@ -1365,7 +1448,7 @@ export function GraphView({
                       variant="subtle"
                       color="gray"
                       size="xs"
-                      leftSection={<OutcomeIcon icon={g.icon} color={TONE_HEX[g.tone]} />}
+                      leftSection={<OutcomeIcon icon={g.icon} color={palette[g.tone]} />}
                       onClick={() => setInspected({ kind: "outcome_group", group: g })}
                     >
                       {g.title}
@@ -1401,7 +1484,7 @@ export function GraphView({
                 <Group justify="space-between" wrap="wrap" gap="sm">
                   <Stack gap={4}>
                     <Group gap="xs">
-                      <CheckCircle size={16} color={TONE_HEX.ok} />
+                      <CheckCircle size={16} color={palette.ok} />
                       <Text size="sm" fw={600}>{single.data.summary}</Text>
                       <Badge variant="light" color={sevColor(single.data.status)}>{single.data.status}</Badge>
                     </Group>
@@ -1434,7 +1517,7 @@ export function GraphView({
               <Group justify="space-between" wrap="wrap" gap="sm">
                 <Stack gap={4}>
                   <Group gap="xs">
-                    <WarningCircle size={16} color={TONE_HEX.crit} />
+                    <WarningCircle size={16} color={palette.crit} />
                     <Text size="sm" fw={600}>{single.data.title}</Text>
                     <Badge variant="light" color={sevColor(single.data.severity)}>
                       {single.data.severity}
@@ -1458,7 +1541,7 @@ export function GraphView({
           <Stack gap="xs">
             <Group justify="space-between" wrap="wrap">
               <Group gap="xs">
-                <OutcomeIcon icon={inspected.group.icon} color={TONE_HEX[inspected.group.tone]} />
+                <OutcomeIcon icon={inspected.group.icon} color={palette[inspected.group.tone]} />
                 <Text size="sm" fw={600}>{inspected.group.title}</Text>
                 <span className="vigil-count-chip">{inspected.group.count} events</span>
                 {inspected.group.subtitle && (
@@ -1480,7 +1563,7 @@ export function GraphView({
                   style={{ borderBottom: "1px solid var(--vigil-border-subtle)" }}
                 >
                   <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
-                    <OutcomeIcon icon={item.cls.icon} color={TONE_HEX[item.cls.tone]} />
+                    <OutcomeIcon icon={item.cls.icon} color={palette[item.cls.tone]} />
                     <div style={{ minWidth: 0 }}>
                       <Text size="xs" fw={500} truncate>
                         {item.data.title || item.data.summary || item.cls.shortTitle}

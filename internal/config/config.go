@@ -326,6 +326,8 @@ type HubConfig struct {
 	URL                 string `yaml:"url" json:"url"`
 	KeyPath             string `yaml:"key_path" json:"key_path"`
 	PinnedHubFP         string `yaml:"pinned_hub_fp" json:"pinned_hub_fp"`
+	HubTLSCertFP        string `yaml:"hub_tls_cert_fp,omitempty" json:"hub_tls_cert_fp,omitempty"`
+	TLSCAFile           string `yaml:"tls_ca_file,omitempty" json:"tls_ca_file,omitempty"`
 	HeartbeatTimeoutSec int    `yaml:"heartbeat_timeout_sec" json:"heartbeat_timeout_sec"`
 	TLSCertPath         string `yaml:"tls_cert_path" json:"tls_cert_path"`
 	TLSKeyPath          string `yaml:"tls_key_path" json:"tls_key_path"`
@@ -410,6 +412,8 @@ func DefaultConfig() *Config {
 		Hub: HubConfig{
 			Listen:              "0.0.0.0:8443",
 			HeartbeatTimeoutSec: 60,
+			AutoTLS:             true,
+			AllowInsecureWS:     false,
 		},
 		Security: SecurityConfig{
 			AutoFreezeEnabled: false,

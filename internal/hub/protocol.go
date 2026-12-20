@@ -22,6 +22,8 @@ const (
 	MsgHeartbeat = "heartbeat"
 	// MsgEvent carries a single hash-chained, Ed25519-signed node event.
 	MsgEvent = "event"
+	// MsgEventAck is sent by the hub after durably persisting a signed event to confirm receipt.
+	MsgEventAck = "event_ack"
 	// MsgMayday carries a highest-priority signed tamper/security alert (e.g. fanotify /etc/vigil).
 	MsgMayday = "mayday"
 	// MsgCommand carries a hub-signed remote CommandRequest to execute via the node's ToolRegistry.
@@ -32,6 +34,11 @@ const (
 	MsgNodeTelemetry = "node_telemetry"
 	// MsgError reports protocol, authentication, or integrity validation failures.
 	MsgError = "error"
+
+	// Standard remote Dead-Man's Switch command actions dispatched over MsgCommand / MsgCommandAck.
+	// CommandAck.Output carries structured JSON (e.g. core.ActionRecord or status payload).
+	CommandActionConfirm = "confirm_action"
+	CommandActionUndo    = "undo_action"
 )
 
 // CommandAck is the payload carried in MsgCommandAck frames.
@@ -104,6 +111,15 @@ type TelemetryPayload struct {
 	Snapshot     *core.NodeSnapshot    `json:"snapshot,omitempty"`
 	Metrics      *core.SurvivalMetrics `json:"metrics,omitempty"`
 	Vulns        []core.VulnFinding    `json:"vulns,omitempty"`
+}
+
+// EventAckPayload is sent by the hub in MsgEventAck frames after durably persisting a node's signed event.
+type EventAckPayload struct {
+	NodeID       string    `json:"node_id"`
+	AckSeq       uint64    `json:"ack_seq"`
+	AckHash      string    `json:"ack_hash"`
+	SessionNonce string    `json:"session_nonce"`
+	TS           time.Time `json:"ts"`
 }
 
 // ErrorPayload is carried in MsgError frames.
@@ -210,6 +226,20 @@ func canonicalTelemetryBytes(p TelemetryPayload) []byte {
 	writeLP(p.SessionNonce)
 	writeLP(p.TS.UTC().Format(time.RFC3339Nano))
 	writeLP(string(raw))
+	return h.Sum(nil)
+}
+
+func canonicalEventAckBytes(p EventAckPayload) []byte {
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("event_ack")
+	writeLP(p.NodeID)
+	writeLP(fmt.Sprintf("%d", p.AckSeq))
+	writeLP(p.AckHash)
+	writeLP(p.SessionNonce)
+	writeLP(p.TS.UTC().Format(time.RFC3339Nano))
 	return h.Sum(nil)
 }
 

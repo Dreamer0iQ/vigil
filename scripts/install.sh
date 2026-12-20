@@ -5,6 +5,44 @@ REPO="Dreamer0iQ/vigil"
 INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+SKIP_SETUP=0
+CONFIG_PATH="/etc/vigil/config.yaml"
+
+# Filter installer-only flags (--skip-setup) while preserving remaining args verbatim for vigil setup.
+NEXT_IS_CONFIG=0
+ARG_COUNT=$#
+i=0
+while [ "${i}" -lt "${ARG_COUNT}" ]; do
+  arg="$1"
+  shift
+  if [ "${NEXT_IS_CONFIG}" -eq 1 ]; then
+    CONFIG_PATH="${arg}"
+    NEXT_IS_CONFIG=0
+    set -- "$@" "${arg}"
+  else
+    case "${arg}" in
+      --skip-setup)
+        SKIP_SETUP=1
+        ;;
+      --config|-c)
+        NEXT_IS_CONFIG=1
+        set -- "$@" "${arg}"
+        ;;
+      --config=*)
+        CONFIG_PATH="${arg#--config=}"
+        set -- "$@" "${arg}"
+        ;;
+      -c=*)
+        CONFIG_PATH="${arg#-c=}"
+        set -- "$@" "${arg}"
+        ;;
+      *)
+        set -- "$@" "${arg}"
+        ;;
+    esac
+  fi
+  i=$((i + 1))
+done
 
 printf '◎ vigil installer\n'
 
@@ -35,6 +73,17 @@ run_priv() {
   else
     "$@"
   fi
+}
+
+config_exists() {
+  if [ -f "${CONFIG_PATH}" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo test -f "${CONFIG_PATH}" 2>/dev/null
+    return $?
+  fi
+  return 1
 }
 
 TMPDIR="$(mktemp -d)"
@@ -118,16 +167,45 @@ if [ -f "${BIN_PATH}" ]; then
   printf '● backed up existing %s for safe upgrade\n' "${BIN_PATH}"
 fi
 
+rollback_binary() {
+  if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ]; then
+    run_priv install -m 0755 "${BACKUP_PATH}" "${BIN_PATH}"
+    printf '▲ rolled back %s to previous binary\n' "${BIN_PATH}" >&2
+    return 0
+  fi
+  return 1
+}
+
 run_priv mkdir -p "${INSTALL_DIR}"
 run_priv install -m 0755 "${TMPDIR}/vigil" "${BIN_PATH}"
 
 if ! "${BIN_PATH}" version >/dev/null 2>&1; then
   printf '✕ installed %s failed verification (vigil version)\n' "${BIN_PATH}" >&2
-  if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ]; then
-    run_priv install -m 0755 "${BACKUP_PATH}" "${BIN_PATH}"
-    printf '▲ rolled back %s to previous binary\n' "${BIN_PATH}" >&2
-  fi
+  rollback_binary || true
   exit 1
+fi
+
+# On upgrade, keep the backup intact until systemctl restart vigil succeeds (if running).
+if [ "${IS_UPGRADE}" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+  if run_priv systemctl is-active --quiet vigil 2>/dev/null; then
+    printf '● restarting vigil systemd service to verify upgrade\n'
+    if ! run_priv systemctl restart vigil; then
+      printf '✕ systemctl restart vigil failed after upgrade; rolling back\n' >&2
+      if rollback_binary; then
+        run_priv systemctl restart vigil || true
+      fi
+      exit 1
+    fi
+    sleep 1
+    if ! run_priv systemctl is-active --quiet vigil 2>/dev/null; then
+      printf '✕ vigil service did not stay active after upgrade; rolling back\n' >&2
+      if rollback_binary; then
+        run_priv systemctl restart vigil || true
+      fi
+      exit 1
+    fi
+    printf '✓ vigil service restarted cleanly\n'
+  fi
 fi
 
 VERSION_OUT="$("${BIN_PATH}" version 2>/dev/null || true)"
@@ -136,21 +214,35 @@ if [ "${IS_UPGRADE}" -eq 1 ]; then
   printf '● upgrade note: if this host is a remote node, run "vigil nodes re-pin <node-id>" on the hub before restarting\n'
 fi
 
+if [ "${SKIP_SETUP}" -eq 1 ]; then
+  printf '● skipping setup (--skip-setup)\n'
+  exit 0
+fi
+
+if [ "${IS_UPGRADE}" -eq 1 ] && [ "$#" -eq 0 ] && config_exists; then
+  printf '● existing config found at %s; skipping setup on upgrade (run "vigil setup" to reconfigure)\n' "${CONFIG_PATH}"
+  exit 0
+fi
+
 # Run vigil setup as root (via sudo when invoked unprivileged) so /etc/vigil/config.yaml
 # and /etc/systemd/system/vigil.service are installed cleanly.
+# Do NOT use exec so the EXIT trap always cleans up TMPDIR.
 if [ "$(id -u)" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then
     printf '● elevating setup via sudo to write config and systemd unit\n'
     if [ ! -t 0 ] && [ -r /dev/tty ]; then
-      exec sudo "${BIN_PATH}" setup "$@" </dev/tty
+      sudo "${BIN_PATH}" setup "$@" </dev/tty
+    else
+      sudo "${BIN_PATH}" setup "$@"
     fi
-    exec sudo "${BIN_PATH}" setup "$@"
+    exit $?
   else
     printf '▲ sudo not found; running setup unprivileged (systemd unit will be skipped)\n' >&2
   fi
 fi
 
 if [ ! -t 0 ] && [ -r /dev/tty ]; then
-  exec "${BIN_PATH}" setup "$@" </dev/tty
+  "${BIN_PATH}" setup "$@" </dev/tty
+else
+  "${BIN_PATH}" setup "$@"
 fi
-exec "${BIN_PATH}" setup "$@"

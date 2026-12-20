@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -514,11 +516,25 @@ func TestIntrusionPersistencePathsAndBaselineStoreReload(t *testing.T) {
 	}
 }
 
+func makeValidGzip(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestIntrusionLogrotateCopytruncateAndStaleSibling(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nginx-access.log")
-	if err := os.WriteFile(logPath, []byte(strings.Repeat("203.0.113.1 GET / 200\n", 30)), 0o644); err != nil {
+	initialPayload := []byte(strings.Repeat("203.0.113.1 GET / 200\n", 30))
+	if err := os.WriteFile(logPath, initialPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -530,33 +546,34 @@ func TestIntrusionLogrotateCopytruncateAndStaleSibling(t *testing.T) {
 		t.Fatalf("expected 0 findings on baseline, got %+v", fs)
 	}
 
-	// 1. Legitimate logrotate copytruncate creating <path>.1 within last 120s -> NO false positive!
+	// 1. Legitimate logrotate copytruncate creating <path>.1 with real rotated content (>= prevSize/4, distinct inode) -> NO false positive!
 	rot1 := logPath + ".1"
-	if err := os.WriteFile(rot1, []byte("rotated copy"), 0o644); err != nil {
+	if err := os.WriteFile(rot1, initialPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Truncate(logPath, 5); err != nil {
 		t.Fatal(err)
 	}
 	if fs := ic.AuditLogIntegrity(ctx); len(fs) != 0 {
-		t.Fatalf("expected 0 findings on copytruncate with fresh .1 sibling, got %+v", fs)
+		t.Fatalf("expected 0 findings on copytruncate with fresh real .1 sibling, got %+v", fs)
 	}
 
-	// 2. Legitimate copytruncate creating <path>-YYYYMMDD.gz within last 120s -> NO false positive!
-	if err := os.WriteFile(logPath, []byte(strings.Repeat("line\n", 40)), 0o644); err != nil {
+	// 2. Legitimate copytruncate creating <path>-YYYYMMDD.gz with valid gzip magic and >=20 bytes -> NO false positive!
+	secondPayload := []byte(strings.Repeat("line\n", 40))
+	if err := os.WriteFile(logPath, secondPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_ = ic.AuditLogIntegrity(ctx)
 	_ = os.Remove(rot1)
 	rotDate := fmt.Sprintf("%s-%s.gz", logPath, time.Now().UTC().Format("20060102"))
-	if err := os.WriteFile(rotDate, []byte("gzipped"), 0o644); err != nil {
+	if err := os.WriteFile(rotDate, makeValidGzip(t, secondPayload), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Truncate(logPath, 0); err != nil {
 		t.Fatal(err)
 	}
 	if fs := ic.AuditLogIntegrity(ctx); len(fs) != 0 {
-		t.Fatalf("expected 0 findings on copytruncate with fresh -YYYYMMDD.gz sibling, got %+v", fs)
+		t.Fatalf("expected 0 findings on copytruncate with fresh valid -YYYYMMDD.gz sibling, got %+v", fs)
 	}
 
 	// 3. Stale rotated sibling (mtime 5 minutes ago > 120s) + truncation -> MUST alert CRITICAL!
@@ -572,6 +589,96 @@ func TestIntrusionLogrotateCopytruncateAndStaleSibling(t *testing.T) {
 	fs := ic.AuditLogIntegrity(ctx)
 	if len(fs) != 1 || fs[0].Kind != "truncated" || fs[0].Severity != core.SeverityCritical {
 		t.Fatalf("expected CRITICAL truncated finding when sibling is stale (>120s), got %+v", fs)
+	}
+	_ = os.Remove(rotDate)
+
+	// 4. Bypass regression: `touch <log>.1` (0-byte sibling) + truncation -> MUST STILL alert CRITICAL!
+	if err := os.WriteFile(logPath, []byte(strings.Repeat("auth failed\n", 60)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.WriteFile(rot1, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	fsTouch := ic.AuditLogIntegrity(ctx)
+	if len(fsTouch) != 1 || fsTouch[0].Kind != "truncated" || fsTouch[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected CRITICAL truncated finding despite 0-byte `touch <log>.1`, got %+v", fsTouch)
+	}
+	_ = os.Remove(rot1)
+
+	// 5. Bypass regression: tiny fake `<log>.1` (< prevSize/4) + truncation -> MUST STILL alert CRITICAL!
+	if err := os.WriteFile(logPath, []byte(strings.Repeat("ssh login\n", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.WriteFile(rot1, []byte("tiny"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	fsTiny := ic.AuditLogIntegrity(ctx)
+	if len(fsTiny) != 1 || fsTiny[0].Kind != "truncated" || fsTiny[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected CRITICAL truncated finding despite undersized fake .1 sibling, got %+v", fsTiny)
+	}
+	_ = os.Remove(rot1)
+
+	// 6. Bypass regression: fake `.1.gz` without gzip magic + truncation -> MUST STILL alert CRITICAL!
+	if err := os.WriteFile(logPath, []byte(strings.Repeat("ssh login\n", 100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	fakeGZ := logPath + ".1.gz"
+	if err := os.WriteFile(fakeGZ, []byte(strings.Repeat("not-gzip-header!", 4)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	fsFakeGZ := ic.AuditLogIntegrity(ctx)
+	if len(fsFakeGZ) != 1 || fsFakeGZ[0].Kind != "truncated" || fsFakeGZ[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected CRITICAL truncated finding despite fake .1.gz without valid magic, got %+v", fsFakeGZ)
+	}
+	_ = os.Remove(fakeGZ)
+
+	// 7. Bypass regression: hardlink (`ln <log> <log>.1`, same inode) and symlink (`ln -s bigfile <log>.1`) -> MUST STILL alert CRITICAL!
+	bigPayload := []byte(strings.Repeat("audit record\n", 80))
+	if err := os.WriteFile(logPath, bigPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.Link(logPath, rot1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 250); err != nil {
+		t.Fatal(err)
+	}
+	fsHardlink := ic.AuditLogIntegrity(ctx)
+	if len(fsHardlink) != 1 || fsHardlink[0].Kind != "truncated" || fsHardlink[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected CRITICAL truncated finding despite same-inode hardlink .1 sibling, got %+v", fsHardlink)
+	}
+	_ = os.Remove(rot1)
+
+	decoy := filepath.Join(dir, "decoy.dat")
+	if err := os.WriteFile(decoy, bigPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, bigPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.Symlink(decoy, rot1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	fsSymlink := ic.AuditLogIntegrity(ctx)
+	if len(fsSymlink) != 1 || fsSymlink[0].Kind != "truncated" || fsSymlink[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected CRITICAL truncated finding despite symlink .1 sibling, got %+v", fsSymlink)
 	}
 }
 
@@ -600,7 +707,7 @@ func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
 		t.Fatalf("expected instant wakeup from ppoll, took %v", elapsed)
 	}
 
-	// 2. Test short-lived self-CLI race filtering vs verified external PIDs and modifications.
+	// 2. Test strict self-identity filtering vs short-lived external readers, PID 0, and modifications.
 	procRoot := t.TempDir()
 	binDir := t.TempDir()
 	selfBin := filepath.Join(binDir, "vigil")
@@ -608,7 +715,7 @@ func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
 	_ = os.WriteFile(selfBin, []byte("self"), 0o755)
 	_ = os.WriteFile(extBin, []byte("ext"), 0o755)
 
-	// PID 2001: live self CLI (same exe file).
+	// PID 2001: live self CLI (exact same binary (dev, ino)).
 	pidSelfCLI := filepath.Join(procRoot, "2001")
 	_ = os.MkdirAll(pidSelfCLI, 0o755)
 	_ = os.Symlink(selfBin, filepath.Join(pidSelfCLI, "exe"))
@@ -625,19 +732,28 @@ func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
 	_ = os.MkdirAll(pidExitedExt, 0o755)
 	_ = os.WriteFile(filepath.Join(pidExitedExt, "comm"), []byte("grep\n"), 0o644)
 
-	// PID 2004: completely vanished short-lived process (/proc/2004 does not exist).
+	// PID 2004: completely vanished short-lived process (/proc/2004 does not exist, e.g. fast `cat /etc/vigil/config.yaml`).
 
-	// Same-binary CLI reading config.yaml -> ignored.
+	// PID 2005: vanished/exited process spoofing comm="vigil" with no verifiable /proc/2005/exe.
+	pidSpoofComm := filepath.Join(procRoot, "2005")
+	_ = os.MkdirAll(pidSpoofComm, 0o755)
+	_ = os.WriteFile(filepath.Join(pidSpoofComm, "comm"), []byte("vigil\n"), 0o644)
+
+	// Self daemon PID -> ignored.
+	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 999, 999); !ig {
+		t.Errorf("expected selfPID read of /etc/vigil/config.yaml to be ignored")
+	}
+	// Live same-binary CLI positively matched by (dev, ino) reading config.yaml -> ignored.
 	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2001, 999); !ig {
-		t.Errorf("expected same-binary CLI read of /etc/vigil/config.yaml to be ignored")
+		t.Errorf("expected verified same-binary CLI read of /etc/vigil/config.yaml to be ignored")
 	}
-	// Completely vanished short-lived process reading config.yaml -> ignored (no spurious unknown MAYDAY).
-	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2004, 999); !ig {
-		t.Errorf("expected vanished short-lived process read of /etc/vigil/config.yaml to be ignored")
+	// Short-lived vanished external process (evPID > 0, /proc/2004/exe os.IsNotExist) reading config.yaml -> MUST ALERT!
+	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2004, 999); ig {
+		t.Errorf("expected vanished short-lived evPID>0 reader of /etc/vigil/config.yaml NOT to be ignored")
 	}
-	// PID 0 reading config.yaml -> ignored (no PID 0 unknown MAYDAY).
-	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 0, 999); !ig {
-		t.Errorf("expected PID 0 read of /etc/vigil/config.yaml to be ignored")
+	// Exited process spoofing comm="vigil" without matching (dev, ino) -> MUST ALERT!
+	if ig, comm := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2005, 999); ig || comm != "vigil" {
+		t.Errorf("expected comm-spoofed vanished PID without verified exe identity to alert, got ignore=%v comm=%q", ig, comm)
 	}
 	// Verified live external PID reading config.yaml -> MUST ALERT!
 	if ig, comm := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2002, 999); ig || comm != "cat" {
@@ -647,12 +763,21 @@ func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
 	if ig, comm := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 2003, 999); ig || comm != "grep" {
 		t.Errorf("expected exited external comm (grep) reading config.yaml to alert, got ignore=%v comm=%q", ig, comm)
 	}
-	// ANY fanModify on /etc/vigil/config.yaml (even vanished PID or PID 0) -> MUST ALERT!
-	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanModify, 2004, 999); ig {
-		t.Errorf("expected fanModify on /etc/vigil/config.yaml to ALWAYS alert even if PID vanished")
+	// PID 0 (kernel/pid-ns unavailable) read-only open of /etc/vigil/config.yaml -> skipped.
+	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanOpen, 0, 999); !ig {
+		t.Errorf("expected PID 0 read-only open of /etc/vigil/config.yaml to be skipped")
 	}
-	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanModify, 0, 999); ig {
-		t.Errorf("expected fanModify on /etc/vigil/config.yaml to ALWAYS alert even for PID 0")
+	// PID 0 read-only open of sensitive keys/env or canary files -> ALWAYS ALERT!
+	for _, sensitivePath := range []string{"/etc/vigil/node.key", "/etc/vigil/hub.key", "/etc/vigil/env", "/srv/canary.env"} {
+		if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, sensitivePath, fanOpen, 0, 999); ig {
+			t.Errorf("expected PID 0 read-only open of %s to ALWAYS alert", sensitivePath)
+		}
+	}
+	// ANY fanModify on /etc/vigil/config.yaml (even same-binary CLI, vanished PID, or PID 0) -> ALWAYS ALERT!
+	for _, pid := range []int{2001, 2004, 0} {
+		if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/config.yaml", fanModify, pid, 999); ig {
+			t.Errorf("expected fanModify on /etc/vigil/config.yaml by PID %d to ALWAYS alert", pid)
+		}
 	}
 	// Vanished PID reading private key or external canary -> MUST ALERT!
 	if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, "/etc/vigil/node.key", fanOpen, 2004, 999); ig {
@@ -790,5 +915,125 @@ func TestDDOSLogsSlidingWindowAndJournaldFallback(t *testing.T) {
 	fresh := dcJ.ParseJournaldSSHLines(payload3, time.Now().UTC())
 	if len(fresh) != 1 || fresh[0] != newerLine {
 		t.Fatalf("expected exactly 1 new journald line after cursor advance, got %+v", fresh)
+	}
+}
+
+func TestSurvivalMultiMountDiskMonitoring(t *testing.T) {
+	procDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(procDir, "meminfo"), []byte("MemTotal: 4096000 kB\nMemAvailable: 3500000 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sc := NewSurvivalCollector("node-multi", 10*time.Second, nil)
+	sc.SetProcRoot(procDir)
+
+	// 1. Default candidate list covers /, /var, /var/log, /home, /opt, /tmp.
+	gotDefaults := strings.Join(sc.diskPaths, ",")
+	for _, want := range []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"} {
+		if !strings.Contains(","+gotDefaults+",", ","+want+",") {
+			t.Fatalf("expected defaultDiskPaths to include %s, got %v", want, sc.diskPaths)
+		}
+	}
+
+	// 2. Deduplicate by st.Dev: "/", "/opt", "/var/log" share dev=100; "/var"=200 (96% full), "/home"=300 (60% full), "/tmp"=400 (20% full).
+	devs := map[string]uint64{
+		"/":        100,
+		"/var":     200,
+		"/var/log": 100, // bind/same-fs as / -> must NOT trigger duplicate statfs
+		"/home":    300,
+		"/opt":     100, // same-fs as / -> must NOT trigger duplicate statfs
+		"/tmp":     400,
+	}
+	sc.SetStatDevFunc(func(path string) (uint64, error) {
+		if d, ok := devs[path]; ok {
+			return d, nil
+		}
+		return 0, os.ErrNotExist
+	})
+
+	statfsCalls := make(map[string]int)
+	stats := map[string]StatfsResult{
+		"/":     {TotalBytes: 100 << 30, FreeBytes: 60 << 30, AvailBytes: 60 << 30, InodesTotal: 100000, InodesFree: 90000}, // 40% disk, 10% inodes
+		"/var":  {TotalBytes: 50 << 30, FreeBytes: 2 << 30, AvailBytes: 2 << 30, InodesTotal: 100000, InodesFree: 65000},    // 96% disk, 35% inodes
+		"/home": {TotalBytes: 200 << 30, FreeBytes: 80 << 30, AvailBytes: 80 << 30, InodesTotal: 100000, InodesFree: 80000}, // 60% disk, 20% inodes
+		"/tmp":  {TotalBytes: 10 << 30, FreeBytes: 8 << 30, AvailBytes: 8 << 30, InodesTotal: 50000, InodesFree: 45000},     // 20% disk, 10% inodes
+	}
+	sc.SetStatfsFunc(func(path string) (StatfsResult, error) {
+		statfsCalls[path]++
+		if st, ok := stats[path]; ok {
+			return st, nil
+		}
+		return StatfsResult{}, os.ErrNotExist
+	})
+
+	sigs, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify st.Dev deduplication: /var/log and /opt shared dev=100 with / so statfs was never called on them.
+	if statfsCalls["/"] != 1 || statfsCalls["/var"] != 1 || statfsCalls["/home"] != 1 || statfsCalls["/tmp"] != 1 {
+		t.Fatalf("expected 1 statfs call per distinct device, got %+v", statfsCalls)
+	}
+	if statfsCalls["/var/log"] != 0 || statfsCalls["/opt"] != 0 {
+		t.Fatalf("expected same-dev paths /var/log and /opt to be deduplicated, got %+v", statfsCalls)
+	}
+
+	// Verify worst partition (/var at 96%) is reported with matching free bytes, inodes, mountpoint, and Critical signal.
+	m := sc.Latest()
+	if m.DiskPct != 96.0 || m.DiskFreeBytes != 2<<30 || m.InodesPct != 35.0 || sc.LatestDiskMount() != "/var" {
+		t.Fatalf("expected /var worst-mount metrics (96%%, 2GiB free, 35%% inodes), got pct=%.2f free=%d inodes=%.2f mount=%q",
+			m.DiskPct, m.DiskFreeBytes, m.InodesPct, sc.LatestDiskMount())
+	}
+	if m.Status != core.SurvivalCritical {
+		t.Fatalf("expected SurvivalCritical for 96%% full /var, got %s", m.Status)
+	}
+	if len(sigs) != 1 || sigs[0].RawData["disk_mount"] != "/var" || !strings.Contains(sigs[0].Title, "on /var") {
+		t.Fatalf("expected survival signal identifying /var mountpoint, got %+v", sigs)
+	}
+
+	// 3. When /var recovers and /home is at 88% (Pressure) -> /home is reported!
+	stats["/var"] = StatfsResult{TotalBytes: 50 << 30, FreeBytes: 40 << 30, AvailBytes: 40 << 30, InodesTotal: 100000, InodesFree: 90000}
+	stats["/home"] = StatfsResult{TotalBytes: 200 << 30, FreeBytes: 24 << 30, AvailBytes: 24 << 30, InodesTotal: 100000, InodesFree: 75000} // 88% disk, 25% inodes
+	sigs2, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2 := sc.Latest()
+	if m2.DiskPct != 88.0 || m2.DiskFreeBytes != 24<<30 || m2.InodesPct != 25.0 || sc.LatestDiskMount() != "/home" || m2.Status != core.SurvivalPressure {
+		t.Fatalf("expected /home pressure metrics (88%%, 24GiB free, 25%% inodes), got pct=%.2f free=%d inodes=%.2f mount=%q status=%s",
+			m2.DiskPct, m2.DiskFreeBytes, m2.InodesPct, sc.LatestDiskMount(), m2.Status)
+	}
+	if len(sigs2) != 1 || sigs2[0].RawData["disk_mount"] != "/home" {
+		t.Fatalf("expected /home mountpoint in signal RawData, got %+v", sigs2)
+	}
+
+	// 4. Separate /var/log mount with 97% inode exhaustion (even at 20% blocks) MUST beat healthy 50%-block /!
+	devs["/var/log"] = 500
+	stats["/home"] = StatfsResult{TotalBytes: 200 << 30, FreeBytes: 150 << 30, AvailBytes: 150 << 30, InodesTotal: 100000, InodesFree: 90000}
+	stats["/var/log"] = StatfsResult{TotalBytes: 20 << 30, FreeBytes: 16 << 30, AvailBytes: 16 << 30, InodesTotal: 100000, InodesFree: 3000} // 20% disk, 97% inodes
+	sigs3, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3 := sc.Latest()
+	if sc.LatestDiskMount() != "/var/log" || m3.InodesPct != 97.0 || m3.Status != core.SurvivalCritical {
+		t.Fatalf("expected /var/log inode exhaustion (97%%) to trigger Critical, got mount=%q inodes=%.2f status=%s",
+			sc.LatestDiskMount(), m3.InodesPct, m3.Status)
+	}
+	if len(sigs3) != 1 || sigs3[0].RawData["disk_mount"] != "/var/log" {
+		t.Fatalf("expected /var/log in signal RawData, got %+v", sigs3)
+	}
+
+	// 5. Switching worst mount in the ring buffer must NOT produce a bogus disk ETA from comparing different filesystems.
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	pts := []samplePoint{
+		{ts: t0, memUsedMB: 100, diskUsedB: 10 << 30, diskMount: "/"},
+		{ts: t0.Add(6 * time.Minute), memUsedMB: 100, diskUsedB: 10 << 30, diskMount: "/"},
+		{ts: t0.Add(12 * time.Minute), memUsedMB: 100, diskUsedB: 10 << 30, diskMount: "/"},
+		{ts: t0.Add(18 * time.Minute), memUsedMB: 100, diskUsedB: 90 << 30, diskMount: "/home"},
+	}
+	if _, diskSlope := computeLinearTrends(pts); diskSlope != 0 {
+		t.Fatalf("expected 0 disk slope immediately after switching worst mount, got %.2f", diskSlope)
 	}
 }

@@ -46,6 +46,41 @@ var untrustedContentTools = map[string]struct{}{
 	"inspect_process":     {},
 }
 
+// partialUntrustedTools return structured telemetry that can still carry
+// attacker-influenced strings (e.g. CWD/warnings, cron/unit paths, mount labels, OSV summaries).
+// They remain callable during PhaseResolve for operational context, but their outputs are
+// wrapped inside escaped <untrusted_tool_output> delimiters in every phase including PhaseResolve.
+var partialUntrustedTools = map[string]struct{}{
+	"list_ports":        {},
+	"check_persistence": {},
+	"audit_isolation":   {},
+	"list_vulns":        {},
+}
+
+type chatScopeContextKey struct{}
+
+// WithChatScope attaches an operator/session scope (for example "tg:12345" or "web:sess-1")
+// to ctx so AskChat isolates per-operator rolling conversation history on the same node.
+func WithChatScope(ctx context.Context, scope string) context.Context {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, chatScopeContextKey{}, scope)
+}
+
+func chatScopeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(chatScopeContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+func chatHistoryKey(nodeID, scope string) string {
+	return nodeID + "|" + scope
+}
+
 type chatTurn struct {
 	user      string
 	assistant string
@@ -53,18 +88,19 @@ type chatTurn struct {
 }
 
 type loopParams struct {
-	incidentID     string
-	nodeID         string
-	phase          string
-	systemPrompt   string
-	hostPrefix     string
-	priorMessages  []core.ChatMessage
-	userPrompt     string
-	allowAction    bool
-	allowedActions map[string]struct{}
-	targetScope    *actionTargetScope
-	escalate       bool
-	maxTokens      int
+	incidentID               string
+	nodeID                   string
+	phase                    string
+	systemPrompt             string
+	hostPrefix               string
+	priorMessages            []core.ChatMessage
+	userPrompt               string
+	allowAction              bool
+	allowedActions           map[string]struct{}
+	targetScope              *actionTargetScope
+	mutatingActionsSucceeded *atomic.Int32
+	escalate                 bool
+	maxTokens                int
 }
 
 func isJSONVerdictPhase(phase string) bool {
@@ -229,7 +265,7 @@ func (e *Engine) CancelAll() {
 	}
 }
 
-// ClearChatHistory removes stored /ask conversation history for nodeID (or all nodes if empty).
+// ClearChatHistory removes stored /ask conversation history for nodeID (across all operator scopes) or all nodes if empty.
 func (e *Engine) ClearChatHistory(nodeID string) {
 	e.chatMu.Lock()
 	defer e.chatMu.Unlock()
@@ -237,7 +273,12 @@ func (e *Engine) ClearChatHistory(nodeID string) {
 		clear(e.chatHistory)
 		return
 	}
-	delete(e.chatHistory, nodeID)
+	prefix := nodeID + "|"
+	for k := range e.chatHistory {
+		if k == nodeID || strings.HasPrefix(k, prefix) {
+			delete(e.chatHistory, k)
+		}
+	}
 }
 
 func (e *Engine) chatHistoryMessages(nodeID string) []core.ChatMessage {
@@ -472,10 +513,16 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope)
+		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
-			out := truncateString(res.Content, e.maxToolOutputBytes)
+			rawOut := res.Content
+			if excludeUntrusted {
+				// Strip raw /proc/<pid>/cmdline fields from full JSON BEFORE truncation
+				// so large (>16KB) tool outputs are never truncated into invalid JSON first.
+				rawOut = stripCmdlineFromJSON(rawOut)
+			}
+			out := truncateString(rawOut, e.maxToolOutputBytes)
 			e.recordStep(ctx, p.nodeID, &core.AgentStep{
 				IncidentID: p.incidentID,
 				StepNum:    nextStep(stepNum),
@@ -486,12 +533,14 @@ func (e *Engine) runLoop(
 				DurationMS: res.DurationMS,
 			})
 			msgContent := out
-			if excludeUntrusted {
-				// Strip raw /proc/<pid>/cmdline fields from host metric outputs in PhaseResolve.
-				msgContent = stripCmdlineFromJSON(msgContent)
-			} else if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
-				// Wrap attacker-controlled tool outputs with breakout escaping in read-only phases.
+			if _, isPartial := partialUntrustedTools[call.Name]; isPartial {
+				// Wrap telemetry tools carrying attacker-influenced strings in every phase (including PhaseResolve).
 				msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
+			} else if !excludeUntrusted {
+				if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
+					// Wrap attacker-controlled tool outputs with breakout escaping in read-only phases.
+					msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
+				}
 			}
 			messages = append(messages, core.ChatMessage{
 				Role:       "tool",
@@ -512,6 +561,7 @@ func (e *Engine) executeToolsParallel(
 	allowAction, excludeUntrusted bool,
 	allowedActions map[string]struct{},
 	targetScope *actionTargetScope,
+	mutatingSucceeded *atomic.Int32,
 ) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
@@ -552,8 +602,10 @@ func (e *Engine) executeToolsParallel(
 				}
 			}
 			callAllow := allowAction
+			isMutatingAction := false
 			if callAllow {
 				if t, ok := e.tools.Get(c.Name); ok && t.Spec().Mode == core.ToolModeAction {
+					isMutatingAction = c.Name != "save_evidence"
 					if len(allowedActions) > 0 {
 						if _, permitted := allowedActions[c.Name]; !permitted {
 							results[i] = core.ToolResult{
@@ -578,7 +630,11 @@ func (e *Engine) executeToolsParallel(
 					}
 				}
 			}
-			results[i] = e.tools.Execute(gctx, c, callAllow)
+			res := e.tools.Execute(gctx, c, callAllow)
+			results[i] = res
+			if callAllow && isMutatingAction && !res.IsError && mutatingSucceeded != nil {
+				mutatingSucceeded.Add(1)
+			}
 			return nil
 		})
 	}

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -65,7 +65,7 @@ type Options struct {
 	HubFingerprint string
 	NodeID         string
 	DailyBudget    float64
-	Logger         *log.Logger
+	Logger         *slog.Logger
 	Now            func() time.Time
 	PollTimeout    int
 }
@@ -85,7 +85,7 @@ type Bot struct {
 	hubFP       string
 	nodeID      string
 	dailyBudget float64
-	logger      *log.Logger
+	logger      *slog.Logger
 	now         func() time.Time
 	pollTimeout int
 
@@ -109,7 +109,7 @@ func New(opts Options) *Bot {
 	}
 	logger := opts.Logger
 	if logger == nil {
-		logger = log.Default()
+		logger = slog.Default()
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -226,7 +226,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 			return nil
 		}
 		if b.isQuietHours(b.now()) && !piercesQuietHours(inc) {
-			b.logger.Printf("telegram: suppressing non-critical alert %s during quiet hours", inc.ID)
+			b.logger.Info("telegram: suppressing non-critical alert during quiet hours", "incident_id", inc.ID)
 			return nil
 		}
 	}
@@ -257,7 +257,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 				continue
 			}
 			if !IsMessageNotFound(err) {
-				b.logger.Printf("telegram: edit incident %s for chat %d failed: %v", inc.ID, chatID, err)
+				b.logger.Warn("telegram: edit incident failed", "incident_id", inc.ID, "chat_id", chatID, "err", err)
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -275,7 +275,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 			ReplyMarkup:           markup,
 		})
 		if err != nil {
-			b.logger.Printf("telegram: send incident %s to chat %d failed: %v", inc.ID, chatID, err)
+			b.logger.Warn("telegram: send incident failed", "incident_id", inc.ID, "chat_id", chatID, "err", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -293,7 +293,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		inc.TGMessageID = primaryMsgID
 		if b.store != nil && inc.ID != "" {
 			if err := b.store.SaveIncident(ctx, inc); err != nil {
-				b.logger.Printf("telegram: persist TGMessageID for %s failed: %v", inc.ID, err)
+				b.logger.Warn("telegram: persist TGMessageID failed", "incident_id", inc.ID, "err", err)
 			}
 		}
 	}
@@ -347,7 +347,7 @@ func (b *Bot) NotifyText(ctx context.Context, text string) error {
 			DisableWebPagePreview: true,
 		})
 		if err != nil {
-			b.logger.Printf("telegram: send text to chat %d failed: %v", chatID, err)
+			b.logger.Warn("telegram: send text failed", "chat_id", chatID, "err", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -386,7 +386,7 @@ func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary stri
 			DisableWebPagePreview: true,
 			ReplyMarkup:           markup,
 		}); err != nil {
-			b.logger.Printf("telegram: send tamper alert for %s to chat %d failed: %v", nodeID, chatID, err)
+			b.logger.Warn("telegram: send tamper alert failed", "node_id", nodeID, "chat_id", chatID, "err", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -496,7 +496,7 @@ func (b *Bot) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			b.logger.Printf("telegram: getUpdates error (retry in %s): %v", backoff, err)
+			b.logger.Warn("telegram: getUpdates failed", "retry_in", backoff, "err", err)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -543,7 +543,7 @@ func (b *Bot) Run(ctx context.Context) error {
 			select {
 			case workCh <- upd:
 			default:
-				b.logger.Printf("telegram: worker queue full, dropping update %d", upd.UpdateID)
+				b.logger.Warn("telegram: worker queue full, dropping update", "update_id", upd.UpdateID)
 				if upd.CallbackQuery != nil {
 					wg.Add(1)
 					go func(cbID string) {
@@ -572,14 +572,14 @@ func (b *Bot) isUpdateAllowed(upd Update) bool {
 func (b *Bot) logUnauthorizedUpdate(upd Update) {
 	if upd.CallbackQuery != nil {
 		if upd.CallbackQuery.Message == nil {
-			b.logger.Printf("telegram: dropped callback query without message id=%s", upd.CallbackQuery.ID)
+			b.logger.Warn("telegram: dropped callback query without message", "callback_id", upd.CallbackQuery.ID)
 		} else {
-			b.logger.Printf("telegram: dropped unauthorized callback from chat_id=%d", upd.CallbackQuery.Message.Chat.ID)
+			b.logger.Warn("telegram: dropped unauthorized callback", "chat_id", upd.CallbackQuery.Message.Chat.ID)
 		}
 		return
 	}
 	if upd.Message != nil {
-		b.logger.Printf("telegram: dropped unauthorized message from chat_id=%d", upd.Message.Chat.ID)
+		b.logger.Warn("telegram: dropped unauthorized message", "chat_id", upd.Message.Chat.ID)
 	}
 }
 
@@ -625,7 +625,7 @@ func (b *Bot) answerCallback(ctx context.Context, id, text string, showAlert boo
 		Text:            text,
 		ShowAlert:       showAlert,
 	}); err != nil {
-		b.logger.Printf("telegram: answerCallbackQuery failed: %v", err)
+		b.logger.Warn("telegram: answerCallbackQuery failed", "err", err)
 	}
 }
 
@@ -636,7 +636,7 @@ func (b *Bot) replyHTML(ctx context.Context, chatID int64, text string) {
 		ParseMode:             ParseModeHTML,
 		DisableWebPagePreview: true,
 	}); err != nil {
-		b.logger.Printf("telegram: reply to chat %d failed: %v", chatID, err)
+		b.logger.Warn("telegram: reply failed", "chat_id", chatID, "err", err)
 	}
 }
 

@@ -212,6 +212,31 @@ func hubAutoTLSHosts(cfg *config.Config) []string {
 }
 
 func (a *App) initHub(ctx context.Context) error {
+	listenAddr := a.cfg.Hub.Listen
+	if strings.TrimSpace(listenAddr) == "" {
+		listenAddr = "0.0.0.0:8443"
+	}
+
+	// Enforce fail-closed TLS BEFORE starting hub.Server goroutines so misconfigured
+	// hubs never leak background workers or silently serve plaintext WebSockets.
+	certPath := strings.TrimSpace(a.cfg.Hub.TLSCertPath)
+	keyPath := strings.TrimSpace(a.cfg.Hub.TLSKeyPath)
+	switch {
+	case certPath == "" && keyPath == "":
+		if a.cfg.Hub.AutoTLS {
+			genCert, genKey, tlsErr := ensureAutoSelfSignedTLS(filepath.Join(a.cfg.DataDir, "tls"), hubAutoTLSHosts(a.cfg))
+			if tlsErr != nil {
+				return fmt.Errorf("hub auto-TLS setup: %w", tlsErr)
+			}
+			certPath, keyPath = genCert, genKey
+			slog.Info("hub auto-TLS certificate ready", "cert", certPath, "addr", listenAddr)
+		} else if !a.cfg.Hub.AllowInsecureWS {
+			return errors.New("hub TLS required: configure hub.tls_cert_path/tls_key_path, enable hub.auto_tls, or explicitly set hub.allow_insecure_ws: true")
+		}
+	case certPath == "" || keyPath == "":
+		return errors.New("hub TLS required: both hub.tls_cert_path and hub.tls_key_path must be set")
+	}
+
 	hKeyPath := HubKeyPath(a.cfg)
 	_, priv, err := hub.LoadOrCreateKeyPair(hKeyPath)
 	if err != nil {
@@ -227,9 +252,15 @@ func (a *App) initHub(ctx context.Context) error {
 		HeartbeatTimeout: hbTimeout,
 		Logger:           slog.Default(),
 		OnTamper: func(tCtx context.Context, node core.NodeInfo, reason string) {
+			title := "CRITICAL: NODE_TAMPERED"
 			summary := fmt.Sprintf("Node %s tampered — %s", node.Name, reason)
-			if err := a.lazyNotif.notifyTamperAlert(tCtx, node.ID, "CRITICAL: NODE_TAMPERED", summary); err != nil {
+			if err := a.lazyNotif.notifyTamperAlert(tCtx, node.ID, title, summary); err != nil {
 				slog.Warn("telegram tamper alert failed", "node", node.ID, "err", err)
+			}
+			if a.alertWebhook != nil {
+				if err := a.alertWebhook.NotifyTamper(tCtx, node.ID, title, summary); err != nil {
+					slog.Warn("alert webhook tamper alert failed", "node", node.ID, "err", err)
+				}
 			}
 		},
 		OnMayday: func(mCtx context.Context, node core.NodeInfo, ev core.SignedEvent) {
@@ -237,6 +268,11 @@ func (a *App) initHub(ctx context.Context) error {
 			summary := fmt.Sprintf("MAYDAY from node %s (seq=%d): %s", node.Name, ev.Seq, ev.EventType)
 			if err := a.lazyNotif.notifyTamperAlert(mCtx, node.ID, title, summary); err != nil {
 				slog.Warn("telegram mayday alert failed", "node", node.ID, "err", err)
+			}
+			if a.alertWebhook != nil {
+				if err := a.alertWebhook.NotifyMayday(mCtx, node.ID, title, summary); err != nil {
+					slog.Warn("alert webhook mayday alert failed", "node", node.ID, "err", err)
+				}
 			}
 		},
 		OnNodeTelemetry: func(tCtx context.Context, nodeID string, _ *core.NodeSnapshot, _ *core.SurvivalMetrics, vulns []core.VulnFinding) {
@@ -254,25 +290,10 @@ func (a *App) initHub(ctx context.Context) error {
 	a.hubSrv = hubSrv
 	a.hubFP = hubSrv.Fingerprint()
 
-	listenAddr := a.cfg.Hub.Listen
-	if strings.TrimSpace(listenAddr) == "" {
-		listenAddr = "0.0.0.0:8443"
-	}
 	a.hubHTTP = &http.Server{
 		Addr:              listenAddr,
 		Handler:           hubSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	certPath := strings.TrimSpace(a.cfg.Hub.TLSCertPath)
-	keyPath := strings.TrimSpace(a.cfg.Hub.TLSKeyPath)
-	if (certPath == "" || keyPath == "") && a.cfg.Hub.AutoTLS {
-		genCert, genKey, tlsErr := ensureAutoSelfSignedTLS(filepath.Join(a.cfg.DataDir, "tls"), hubAutoTLSHosts(a.cfg))
-		if tlsErr != nil {
-			return fmt.Errorf("hub auto-TLS setup: %w", tlsErr)
-		}
-		certPath, keyPath = genCert, genKey
-		slog.Info("hub auto-TLS certificate ready", "cert", certPath, "addr", listenAddr)
 	}
 	a.hubTLSCert = certPath
 	a.hubTLSKey = keyPath
@@ -281,7 +302,7 @@ func (a *App) initHub(ctx context.Context) error {
 	if a.hubTLSCert != "" && a.hubTLSKey != "" {
 		slog.Info("hub listening with TLS", "addr", listenAddr)
 	} else {
-		slog.Warn("hub listening plaintext WS; enable hub.auto_tls or configure hub.tls_cert_path/tls_key_path for TLS", "addr", listenAddr)
+		slog.Warn("hub listening plaintext WS (hub.allow_insecure_ws=true); configure TLS for production", "addr", listenAddr)
 	}
 	return nil
 }
@@ -309,10 +330,8 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			a.setWorkWindow(dur)
 			return nil
 		},
-		OnUndo: a.undoActionByID,
-		OnConfirm: func(cCtx context.Context, actionID string) error {
-			return a.sub.Journal.ConfirmAction(cCtx, actionID)
-		},
+		OnUndo:    a.undoActionByID,
+		OnConfirm: a.confirmActionByID,
 		OnUnban: func(uCtx context.Context, ip string) (string, error) {
 			return a.execActionTool(uCtx, a.localNodeName(), "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
 		},
@@ -363,20 +382,9 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 		OnGetServices: func(_ context.Context) ([]core.ServiceStatus, error) {
 			return a.sub.Services.LatestServices(), nil
 		},
-		OnDisableService: func(dCtx context.Context, inc *core.Incident) (string, error) {
-			if inc == nil {
-				return "", errors.New("incident required")
-			}
-			unit, err := ExtractServiceUnit(inc)
-			if err != nil {
-				return "", err
-			}
-			return a.execActionTool(dCtx, inc.NodeID, "systemd_action", map[string]any{
-				"op":          "disable",
-				"unit":        unit,
-				"incident_id": inc.ID,
-			})
-		},
+		// NOTE: OnDisableService is intentionally omitted so Telegram's Disable button
+		// routes through cbResolve -> routedEngine.ExecuteResolve(..., ActionDisableService),
+		// preserving Pass-1 sanitize, target binding, mandatory PhaseVerify, status update, and card edit.
 		OnCloudLock: func(cCtx context.Context, nodeID string) (string, error) {
 			n := a.resolveNodeInfo(cCtx, nodeID)
 			ctrl := a.cloudForNode(n)
@@ -415,13 +423,14 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 		Client:         tgClient,
 		Store:          a.sub.Store,
 		Agent:          a.routedEngine,
+		Router:         a.router,
 		Hub:            hubDisp,
 		HubFingerprint: a.hubFP,
 		Bus:            a.sub.Bus,
 		HubURL:         a.cfg.Hub.URL,
 		NodeID:         a.cfg.NodeName,
 		DailyBudget:    a.cfg.Provider.DailyBudgetUSD,
-		Logger:         slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo),
+		Logger:         slog.Default(),
 		Callbacks:      a.buildTelegramCallbacks(),
 	})
 	a.lazyNotif.set(bot)
@@ -437,6 +446,11 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 	a.notifierFn = func(nCtx context.Context, inc *core.Incident) {
 		if err := bot.NotifyIncident(nCtx, inc); err != nil {
 			slog.Warn("telegram incident notify failed", "err", err)
+		}
+		if a.alertWebhook != nil {
+			if err := a.alertWebhook.NotifyIncident(nCtx, inc); err != nil {
+				slog.Warn("alert webhook incident notify failed", "incident", inc.ID, "err", err)
+			}
 		}
 	}
 	a.sub.DDOSLogs.SetOwnerNewIPCallback(func(ev collector.OwnerLoginEvent) {
@@ -537,9 +551,7 @@ func (a *App) buildWebDeps() web.Deps {
 			_, err := a.undoActionByID(uCtx, actionID)
 			return err
 		},
-		ConfirmFn: func(cCtx context.Context, actionID string) error {
-			return a.sub.Journal.ConfirmAction(cCtx, actionID)
-		},
+		ConfirmFn: a.confirmActionByID,
 		DisableServiceFn: func(dCtx context.Context, nodeID string, service string) error {
 			_, err := a.execActionTool(dCtx, nodeID, "systemd_action", map[string]any{"op": "disable", "unit": service})
 			return err

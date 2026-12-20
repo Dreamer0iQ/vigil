@@ -60,9 +60,10 @@ Return ONLY a JSON object matching:
 - ` + untrustedToolOutputRule
 
 const sysResolve = `You are vigil's approved remediation execution agent.
-You may execute ONLY the single user-approved action specified in the task context, and ONLY against targets referenced in the incident evidence or proposed plan.
+You may execute ONLY the single user-approved action specified in the task context, and ONLY against targets referenced in the sanitized incident context or proposed plan.
 Do NOT perform unapproved mutations, do NOT disable security protections, and stay strictly minimal.
-After invoking the approved action tool(s), report concisely what was executed and any immediate tool output.`
+After invoking the approved action tool(s), report concisely what was executed and any immediate tool output.
+- ` + untrustedToolOutputRule
 
 const sysVerify = `You are vigil's mandatory post-action verification agent (read-only).
 Verify independently using read-only tools that the remediation succeeded:

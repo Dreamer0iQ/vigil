@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/llm"
+	"vigil/internal/policy"
 	"vigil/internal/telegram"
 )
 
@@ -98,6 +100,52 @@ func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, sum
 	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
 }
 
+// extractRemoteActionRecord extracts a mirrored ActionRecord either from the
+// structured CommandResponse.ActionRecord field or from the "action_record"
+// JSON object in CommandResponse.Output.
+func extractRemoteActionRecord(resp *core.CommandResponse) *core.ActionRecord {
+	if resp == nil || !resp.OK {
+		return nil
+	}
+	if resp.ActionRecord != nil && strings.TrimSpace(resp.ActionRecord.ID) != "" {
+		cp := *resp.ActionRecord
+		return &cp
+	}
+	raw := strings.TrimSpace(resp.Output)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return nil
+	}
+	var env struct {
+		ActionRecord *core.ActionRecord `json:"action_record"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err == nil && env.ActionRecord != nil && strings.TrimSpace(env.ActionRecord.ID) != "" {
+		return env.ActionRecord
+	}
+	return nil
+}
+
+// mirrorRemoteActionRecord persists a remote node's ActionRecord into Hub
+// storage (using deadmanNotifyStore when wired so Telegram Confirm/Undo cards
+// fire and /api/audit surfaces remote actions).
+func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID string, resp *core.CommandResponse) {
+	if st == nil {
+		return
+	}
+	rec := extractRemoteActionRecord(resp)
+	if rec == nil {
+		return
+	}
+	if strings.TrimSpace(nodeID) != "" {
+		rec.NodeID = nodeID
+	}
+	if rec.Status == "" {
+		rec.Status = core.ActionStatusApplied
+	}
+	if err := st.SaveAction(ctx, rec); err != nil {
+		slog.Warn("mirror remote action record failed", "action", rec.ID, "node", rec.NodeID, "err", err)
+	}
+}
+
 // remoteDispatcher abstracts Hub->Node signed command dispatch (satisfied by *hub.Server).
 type remoteDispatcher interface {
 	DispatchCommand(ctx context.Context, nodeID string, req core.CommandRequest) (*core.CommandResponse, error)
@@ -107,18 +155,20 @@ type remoteDispatcher interface {
 // the same tool catalog as base while dispatching every tool execution to nodeID
 // via signed Hub->Node CommandRequest{Action: "run_tool"}.
 type remoteNodeRegistry struct {
-	base       core.ToolRegistry
-	nodeID     string
-	dispatcher remoteDispatcher
+	base        core.ToolRegistry
+	nodeID      string
+	dispatcher  remoteDispatcher
+	actionStore core.Store
 }
 
 var _ core.ToolRegistry = (*remoteNodeRegistry)(nil)
 
-func newRemoteNodeRegistry(base core.ToolRegistry, nodeID string, dispatcher remoteDispatcher) *remoteNodeRegistry {
+func newRemoteNodeRegistry(base core.ToolRegistry, nodeID string, dispatcher remoteDispatcher, actionStore core.Store) *remoteNodeRegistry {
 	return &remoteNodeRegistry{
-		base:       base,
-		nodeID:     nodeID,
-		dispatcher: dispatcher,
+		base:        base,
+		nodeID:      nodeID,
+		dispatcher:  dispatcher,
+		actionStore: actionStore,
 	}
 }
 
@@ -247,6 +297,9 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}
+	if allowAction && spec.Mode == core.ToolModeAction {
+		mirrorRemoteActionRecord(ctx, r.actionStore, r.nodeID, resp)
+	}
 	return core.ToolResult{
 		CallID:     call.ID,
 		Name:       call.Name,
@@ -276,19 +329,22 @@ func (p *remoteProxyTool) Execute(ctx context.Context, args json.RawMessage) (st
 }
 
 // nodeCommandRegistry wraps a node's ToolRegistry for hub.NodeClient so signed Hub
-// commands support "run_tool" (routing through inner.Execute with PolicyGuard+Redactor)
-// and "work" (remote deploy/quiet window control) alongside legacy direct tool names.
+// commands support "run_tool" (routing through inner.Execute with PolicyGuard+Redactor),
+// "work" (remote deploy/quiet window control), "confirm_action" (Dead-Man's Switch confirm),
+// and "undo_action" (action rollback) alongside legacy direct tool names.
 type nodeCommandRegistry struct {
 	inner    core.ToolRegistry
 	services *collector.ServicesCollector
+	journal  *policy.Journal
 }
 
 var _ core.ToolRegistry = (*nodeCommandRegistry)(nil)
 
-func newNodeCommandRegistry(inner core.ToolRegistry, services *collector.ServicesCollector) *nodeCommandRegistry {
+func newNodeCommandRegistry(inner core.ToolRegistry, services *collector.ServicesCollector, journal *policy.Journal) *nodeCommandRegistry {
 	return &nodeCommandRegistry{
 		inner:    inner,
 		services: services,
+		journal:  journal,
 	}
 }
 
@@ -310,6 +366,18 @@ func (r *nodeCommandRegistry) Get(name string) (core.Tool, bool) {
 		return &nodeControlTool{spec: core.ToolSpec{
 			Name:        "work",
 			Description: "Hub-dispatched deploy/work quiet window control",
+			Mode:        core.ToolModeAction,
+		}}, true
+	case "confirm_action":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "confirm_action",
+			Description: "Hub-dispatched Dead-Man's Switch confirmation",
+			Mode:        core.ToolModeAction,
+		}}, true
+	case "undo_action":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "undo_action",
+			Description: "Hub-dispatched action rollback/undo",
 			Mode:        core.ToolModeAction,
 		}}, true
 	}
@@ -345,6 +413,11 @@ type workCommandRequest struct {
 	Minutes     int    `json:"minutes"`
 }
 
+type actionIDCommandRequest struct {
+	ActionID string `json:"action_id"`
+	ID       string `json:"id"`
+}
+
 func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
 	start := time.Now()
 	switch call.Name {
@@ -369,7 +442,8 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 			}
 		}
 		toolName := strings.TrimSpace(req.Tool)
-		if toolName == "" || toolName == "run_tool" || toolName == "work" {
+		if toolName == "" || toolName == "run_tool" || toolName == "work" ||
+			toolName == "confirm_action" || toolName == "undo_action" {
 			return core.ToolResult{
 				CallID:     call.ID,
 				Name:       call.Name,
@@ -441,6 +515,128 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 			IsError:    false,
 			DurationMS: time.Since(start).Milliseconds(),
 		}
+
+	case "confirm_action":
+		if !allowAction {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    `error: action "confirm_action" denied in read-only mode`,
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		if r.journal == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: action journal unavailable on node",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		var req actionIDCommandRequest
+		if err := json.Unmarshal([]byte(call.Arguments), &req); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: invalid confirm_action arguments: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		id := strings.TrimSpace(firstNonEmpty(req.ActionID, req.ID))
+		if id == "" {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: action_id is required",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		if err := r.journal.ConfirmAction(ctx, id); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: confirm action %s: %v", id, err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		return core.ToolResult{
+			CallID: call.ID,
+			Name:   call.Name,
+			Content: mustMarshalJSON(map[string]any{
+				"action_id": id,
+				"status":    core.ActionStatusConfirmed,
+				"confirmed": true,
+			}),
+			IsError:    false,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+
+	case "undo_action":
+		if !allowAction {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    `error: action "undo_action" denied in read-only mode`,
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		if r.journal == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: action journal unavailable on node",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		var req actionIDCommandRequest
+		if err := json.Unmarshal([]byte(call.Arguments), &req); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: invalid undo_action arguments: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		id := strings.TrimSpace(firstNonEmpty(req.ActionID, req.ID))
+		if id == "" {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: action_id is required",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		rec, err := r.journal.UndoAction(ctx, id)
+		if err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: undo action %s: %v", id, err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		return core.ToolResult{
+			CallID: call.ID,
+			Name:   call.Name,
+			Content: mustMarshalJSON(map[string]any{
+				"action_id":     id,
+				"status":        rec.Status,
+				"reverted":      true,
+				"action_record": rec,
+			}),
+			IsError:    false,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
 	}
 
 	if r.inner == nil {
@@ -469,17 +665,33 @@ func (t *nodeControlTool) Execute(context.Context, json.RawMessage) (string, err
 // backed by remoteNodeRegistry so all inspection and remediation tools run on the
 // target node rather than on the hub host.
 type hubRoutingEngine struct {
-	inner     core.AgentEngine
-	router    *llm.Router
-	baseTools core.ToolRegistry
-	localNode string
-	hub       remoteDispatcher
-	store     core.Store
-	bus       core.EventBus
-	hasLLMKey func() bool
+	inner       core.AgentEngine
+	router      *llm.Router
+	baseTools   core.ToolRegistry
+	localNode   string
+	hub         remoteDispatcher
+	store       core.Store
+	actionStore core.Store
+	bus         core.EventBus
+	hasLLMKey   func() bool
 
 	mu            sync.Mutex
 	remoteEngines map[string]*agent.Engine
+}
+
+// Router exposes the underlying *llm.Router for live budget status queries.
+func (e *hubRoutingEngine) Router() *llm.Router {
+	if e == nil {
+		return nil
+	}
+	return e.router
+}
+
+func (e *hubRoutingEngine) effectiveActionStore() core.Store {
+	if e.actionStore != nil {
+		return e.actionStore
+	}
+	return e.store
 }
 
 func (e *hubRoutingEngine) isRemote(nodeID string) bool {
@@ -505,7 +717,7 @@ func (e *hubRoutingEngine) engineForNode(nodeID string) core.AgentEngine {
 	if eng, ok := e.remoteEngines[nodeID]; ok {
 		return eng
 	}
-	remReg := newRemoteNodeRegistry(e.baseTools, nodeID, e.hub)
+	remReg := newRemoteNodeRegistry(e.baseTools, nodeID, e.hub, e.effectiveActionStore())
 	eng := agent.New(e.router, remReg, e.store, e.bus)
 	if e.inner != nil && e.inner.IsPaused() {
 		eng.SetPaused(true)
@@ -610,6 +822,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	if !resp.OK {
 		return inc, fmt.Errorf("remote %s on %s failed: %s", req.Action, inc.NodeID, resp.Error)
 	}
+	mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), inc.NodeID, resp)
 	inc.Status = nextStatus
 	inc.UpdatedAt = now
 	if e.store != nil {
@@ -631,6 +844,16 @@ func (a *App) isRemoteNode(nodeID string) bool {
 	return a.hubSrv != nil && nodeID != "" && nodeID != a.localNodeName()
 }
 
+func (a *App) actionStore() core.Store {
+	if a.sub == nil {
+		return nil
+	}
+	if a.sub.deadmanWrapper != nil {
+		return a.sub.deadmanWrapper
+	}
+	return a.sub.Store
+}
+
 func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args map[string]any) (string, error) {
 	if a.isRemoteNode(nodeID) {
 		resp, err := a.hubSrv.DispatchCommand(ctx, nodeID, core.CommandRequest{
@@ -644,6 +867,9 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 		}
 		if !resp.OK {
 			return resp.Output, fmt.Errorf("remote %s on %s failed: %s", toolName, nodeID, resp.Error)
+		}
+		if toolName != "confirm_action" && toolName != "undo_action" {
+			mirrorRemoteActionRecord(ctx, a.actionStore(), nodeID, resp)
 		}
 		return resp.Output, nil
 	}
@@ -662,15 +888,49 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 	return res.Content, nil
 }
 
+func (a *App) confirmActionByID(ctx context.Context, actionID string) error {
+	actionID = strings.TrimSpace(actionID)
+	if actionID == "" {
+		return errors.New("action_id is required")
+	}
+	if a.sub != nil && a.sub.Store != nil && a.hubSrv != nil {
+		if rec, err := a.sub.Store.GetAction(ctx, actionID); err == nil && rec != nil && a.isRemoteNode(rec.NodeID) {
+			if _, err := a.execActionTool(ctx, rec.NodeID, "confirm_action", map[string]any{"action_id": actionID}); err != nil {
+				return err
+			}
+			if err := a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusConfirmed); err != nil {
+				slog.Warn("confirmed remote action but failed to update hub store status", "action", actionID, "node", rec.NodeID, "err", err)
+				return err
+			}
+			return nil
+		}
+	}
+	if a.sub == nil || a.sub.Journal == nil {
+		return errors.New("action journal unavailable")
+	}
+	return a.sub.Journal.ConfirmAction(ctx, actionID)
+}
+
 func (a *App) undoActionByID(ctx context.Context, actionID string) (string, error) {
-	if a.sub.Store != nil && a.hubSrv != nil {
+	actionID = strings.TrimSpace(actionID)
+	if actionID == "" {
+		return "", errors.New("action_id is required")
+	}
+	if a.sub != nil && a.sub.Store != nil && a.hubSrv != nil {
 		if rec, err := a.sub.Store.GetAction(ctx, actionID); err == nil && rec != nil && a.isRemoteNode(rec.NodeID) {
 			out, err := a.execActionTool(ctx, rec.NodeID, "undo_action", map[string]any{"action_id": actionID})
 			if err != nil {
 				return out, err
 			}
+			if err := a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusUndone); err != nil {
+				slog.Warn("reverted remote action but failed to update hub store status", "action", actionID, "node", rec.NodeID, "err", err)
+				return out, err
+			}
 			return fmt.Sprintf("Reverted %s on remote node %s (%s %s)", rec.ID, rec.NodeID, rec.ActionType, rec.Target), nil
 		}
+	}
+	if a.sub == nil || a.sub.Journal == nil {
+		return "", errors.New("action journal unavailable")
 	}
 	rec, err := a.sub.Journal.UndoAction(ctx, actionID)
 	if err != nil {

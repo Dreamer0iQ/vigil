@@ -24,6 +24,7 @@ type samplePoint struct {
 	ts        time.Time
 	memUsedMB float64
 	diskUsedB float64
+	diskMount string
 }
 
 type cpuTotals struct {
@@ -51,6 +52,8 @@ type StatfsResult struct {
 
 const defaultInitialCPUSampleDelay = 120 * time.Millisecond
 
+var defaultDiskPaths = []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"}
+
 // SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
 // file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
 type SurvivalCollector struct {
@@ -59,7 +62,8 @@ type SurvivalCollector struct {
 	interval        time.Duration
 	guard           core.PolicyGuard
 	procRoot        string
-	diskPath        string
+	diskPaths       []string
+	statDevFn       func(path string) (uint64, error)
 	statfsFn        func(path string) (StatfsResult, error)
 	nowFn           func() time.Time
 	initialCPUDelay time.Duration
@@ -72,9 +76,10 @@ type SurvivalCollector struct {
 	hasOOM    bool
 	prevProcs map[int]procIOSample
 
-	ring    []samplePoint
-	ringMax int
-	latest  core.SurvivalMetrics
+	ring            []samplePoint
+	ringMax         int
+	latest          core.SurvivalMetrics
+	latestDiskMount string
 }
 
 var _ core.Collector = (*SurvivalCollector)(nil)
@@ -89,12 +94,14 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 		interval:        interval,
 		guard:           guard,
 		procRoot:        "/proc",
-		diskPath:        "/",
+		diskPaths:       append([]string(nil), defaultDiskPaths...),
+		statDevFn:       defaultStatDev,
 		statfsFn:        defaultStatfs,
 		nowFn:           time.Now,
 		initialCPUDelay: defaultInitialCPUSampleDelay,
 		prevProcs:       make(map[int]procIOSample),
 		ringMax:         120,
+		latestDiskMount: "/",
 	}
 }
 
@@ -112,6 +119,24 @@ func (c *SurvivalCollector) SetProcRoot(root string) {
 func (c *SurvivalCollector) SetInitialCPUDelay(d time.Duration) {
 	c.mu.Lock()
 	c.initialCPUDelay = d
+	c.mu.Unlock()
+}
+
+// SetDiskPaths overrides candidate mount paths inspected for disk saturation.
+func (c *SurvivalCollector) SetDiskPaths(paths []string) {
+	c.mu.Lock()
+	if len(paths) == 0 {
+		c.diskPaths = append([]string(nil), defaultDiskPaths...)
+	} else {
+		c.diskPaths = append([]string(nil), paths...)
+	}
+	c.mu.Unlock()
+}
+
+// SetStatDevFunc overrides filesystem device ID lookup (for tests).
+func (c *SurvivalCollector) SetStatDevFunc(fn func(path string) (uint64, error)) {
+	c.mu.Lock()
+	c.statDevFn = fn
 	c.mu.Unlock()
 }
 
@@ -142,6 +167,16 @@ func (c *SurvivalCollector) Latest() core.SurvivalMetrics {
 	return c.latest
 }
 
+// LatestDiskMount returns the mountpoint corresponding to the worst DiskPct/InodesPct snapshot.
+func (c *SurvivalCollector) LatestDiskMount() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.latestDiskMount == "" {
+		return "/"
+	}
+	return c.latestDiskMount
+}
+
 func computeCPUPercentages(prev, cur cpuTotals) (cpuPct, ioWaitPct, stealPct float64, ok bool) {
 	if cur.total <= prev.total {
 		return 0, 0, 0, false
@@ -170,7 +205,8 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 	c.mu.Lock()
 	procRoot := c.procRoot
-	diskPath := c.diskPath
+	diskPaths := append([]string(nil), c.diskPaths...)
+	statDevFn := c.statDevFn
 	statfsFn := c.statfsFn
 	now := c.nowFn().UTC()
 	guard := c.guard
@@ -276,27 +312,16 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		c.mu.Unlock()
 	}
 
-	// Disk & inodes
-	if statfsFn != nil {
-		if st, err := statfsFn(diskPath); err == nil && st.TotalBytes > 0 {
-			m.DiskTotalBytes = st.TotalBytes
-			m.DiskFreeBytes = st.AvailBytes
-			if m.DiskFreeBytes == 0 && st.FreeBytes == st.TotalBytes {
-				m.DiskFreeBytes = st.FreeBytes
-			}
-			used := uint64(0)
-			if st.TotalBytes > m.DiskFreeBytes {
-				used = st.TotalBytes - m.DiskFreeBytes
-			}
-			m.DiskPct = round2((float64(used) / float64(st.TotalBytes)) * 100)
-			m.InodesTotal = st.InodesTotal
-			if st.InodesTotal > st.InodesFree {
-				m.InodesUsed = st.InodesTotal - st.InodesFree
-			}
-			if st.InodesTotal > 0 {
-				m.InodesPct = round2((float64(m.InodesUsed) / float64(st.InodesTotal)) * 100)
-			}
-		}
+	// Disk & inodes across deduplicated mounted filesystems (/, /var, /var/log, /home, /opt, /tmp)
+	diskMount := "/"
+	if bestDisk, ok := collectWorstDiskMount(diskPaths, statDevFn, statfsFn); ok {
+		diskMount = bestDisk.mount
+		m.DiskTotalBytes = bestDisk.totalBytes
+		m.DiskFreeBytes = bestDisk.freeBytes
+		m.DiskPct = bestDisk.diskPct
+		m.InodesTotal = bestDisk.inodesTotal
+		m.InodesUsed = bestDisk.inodesUsed
+		m.InodesPct = bestDisk.inodesPct
 	}
 
 	// file-nr
@@ -327,7 +352,7 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 
 	c.mu.Lock()
-	c.ring = append(c.ring, samplePoint{ts: now, memUsedMB: memUsedMB, diskUsedB: diskUsedB})
+	c.ring = append(c.ring, samplePoint{ts: now, memUsedMB: memUsedMB, diskUsedB: diskUsedB, diskMount: diskMount})
 	if len(c.ring) > c.ringMax {
 		c.ring = c.ring[len(c.ring)-c.ringMax:]
 	}
@@ -353,9 +378,10 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 
 	c.mu.Lock()
 	c.latest = m
+	c.latestDiskMount = diskMount
 	c.mu.Unlock()
 
-	return buildSurvivalSignals(m), nil
+	return buildSurvivalSignals(m, diskMount), nil
 }
 
 // ComputeSurvivalStatus classifies host saturation into ok, pressure, or critical.
@@ -403,16 +429,19 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 	return core.SurvivalOK
 }
 
-func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
+func buildSurvivalSignals(m core.SurvivalMetrics, diskMount string) []core.Signal {
 	if m.Status == core.SurvivalOK {
 		return nil
+	}
+	if diskMount == "" {
+		diskMount = "/"
 	}
 	sev := core.SeverityWarn
 	if m.Status == core.SurvivalCritical {
 		sev = core.SeverityCritical
 	}
-	title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%%)",
-		m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct)
+	title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%% on %s)",
+		m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct, diskMount)
 	if m.OOMKillsRecent > 0 {
 		title += fmt.Sprintf(" [OOM delta=%d]", m.OOMKillsRecent)
 	}
@@ -436,6 +465,8 @@ func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
 			"mem_avail_bytes":     m.MemAvailBytes,
 			"mem_leak_mb_per_min": m.MemLeakMBPerMin,
 			"eta_oom_min":         m.ETAOMMMin,
+			"disk_mount":          diskMount,
+			"disk_free_bytes":     m.DiskFreeBytes,
 			"disk_pct":            m.DiskPct,
 			"disk_eta_full_days":  m.DiskETAFullDays,
 			"inodes_pct":          m.InodesPct,
@@ -463,25 +494,44 @@ func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPe
 	}
 	t0 := points[0].ts
 	n := float64(len(points))
-	var sumX, sumXX, sumM, sumXM, sumD, sumXD float64
+	var sumX, sumXX, sumM, sumXM float64
 	for _, p := range points {
 		x := p.ts.Sub(t0).Minutes()
 		sumX += x
 		sumXX += x * x
 		sumM += p.memUsedMB
 		sumXM += x * p.memUsedMB
-		sumD += p.diskUsedB
-		sumXD += x * p.diskUsedB
 	}
 	denom := n*sumXX - sumX*sumX
 	if denom <= 1e-9 {
 		return 0, 0
 	}
 	memSlope := (n*sumXM - sumX*sumM) / denom
+
+	// Restrict disk slope regression to the trailing contiguous window on the same mountpoint
+	// so switching worst mount across filesystems of different sizes never produces a bogus ETA.
+	lastMount := points[len(points)-1].diskMount
+	start := len(points) - 1
+	for start > 0 && points[start-1].diskMount == lastMount {
+		start--
+	}
+	diskPts := points[start:]
 	diskSlopeDay := 0.0
-	if span >= 15*time.Minute {
-		diskSlopeMin := (n*sumXD - sumX*sumD) / denom
-		diskSlopeDay = diskSlopeMin * 1440
+	if len(diskPts) >= 4 && diskPts[len(diskPts)-1].ts.Sub(diskPts[0].ts) >= 15*time.Minute {
+		dt0 := diskPts[0].ts
+		dn := float64(len(diskPts))
+		var dSumX, dSumXX, dSumD, dSumXD float64
+		for _, p := range diskPts {
+			x := p.ts.Sub(dt0).Minutes()
+			dSumX += x
+			dSumXX += x * x
+			dSumD += p.diskUsedB
+			dSumXD += x * p.diskUsedB
+		}
+		if dDenom := dn*dSumXX - dSumX*dSumX; dDenom > 1e-9 {
+			diskSlopeMin := (dn*dSumXD - dSumX*dSumD) / dDenom
+			diskSlopeDay = diskSlopeMin * 1440
+		}
 	}
 	return memSlope, diskSlopeDay
 }
@@ -813,6 +863,126 @@ func readCmdline(path string) string {
 		return s[:256]
 	}
 	return s
+}
+
+type diskMountSample struct {
+	mount       string
+	totalBytes  uint64
+	freeBytes   uint64
+	diskPct     float64
+	inodesTotal uint64
+	inodesUsed  uint64
+	inodesPct   float64
+}
+
+func diskSampleSeverityTier(s diskMountSample) int {
+	if s.diskPct >= 95 || s.inodesPct >= 95 {
+		return 2
+	}
+	if s.diskPct >= 85 || s.inodesPct >= 85 {
+		return 1
+	}
+	return 0
+}
+
+func isWorseDiskMount(cand, best diskMountSample) bool {
+	ct, bt := diskSampleSeverityTier(cand), diskSampleSeverityTier(best)
+	if ct != bt {
+		return ct > bt
+	}
+	if cand.diskPct != best.diskPct {
+		return cand.diskPct > best.diskPct
+	}
+	if cand.inodesPct != best.inodesPct {
+		return cand.inodesPct > best.inodesPct
+	}
+	return cand.freeBytes < best.freeBytes
+}
+
+func collectWorstDiskMount(
+	paths []string,
+	statDevFn func(path string) (uint64, error),
+	statfsFn func(path string) (StatfsResult, error),
+) (diskMountSample, bool) {
+	if statfsFn == nil {
+		return diskMountSample{}, false
+	}
+	if len(paths) == 0 {
+		paths = defaultDiskPaths
+	}
+	seenDev := make(map[uint64]struct{}, len(paths))
+	seenPath := make(map[string]struct{}, len(paths))
+	var best diskMountSample
+	hasBest := false
+
+	for _, raw := range paths {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		p := filepath.Clean(raw)
+		if _, dup := seenPath[p]; dup {
+			continue
+		}
+		seenPath[p] = struct{}{}
+
+		if statDevFn != nil {
+			dev, err := statDevFn(p)
+			if err != nil {
+				continue
+			}
+			if _, dupDev := seenDev[dev]; dupDev {
+				continue
+			}
+			seenDev[dev] = struct{}{}
+		}
+
+		st, err := statfsFn(p)
+		if err != nil || st.TotalBytes == 0 {
+			continue
+		}
+		freeBytes := st.AvailBytes
+		if freeBytes == 0 && st.FreeBytes == st.TotalBytes {
+			freeBytes = st.FreeBytes
+		}
+		var used uint64
+		if st.TotalBytes > freeBytes {
+			used = st.TotalBytes - freeBytes
+		}
+		var inodesUsed uint64
+		if st.InodesTotal > st.InodesFree {
+			inodesUsed = st.InodesTotal - st.InodesFree
+		}
+		var inodesPct float64
+		if st.InodesTotal > 0 {
+			inodesPct = round2((float64(inodesUsed) / float64(st.InodesTotal)) * 100)
+		}
+		cand := diskMountSample{
+			mount:       p,
+			totalBytes:  st.TotalBytes,
+			freeBytes:   freeBytes,
+			diskPct:     round2((float64(used) / float64(st.TotalBytes)) * 100),
+			inodesTotal: st.InodesTotal,
+			inodesUsed:  inodesUsed,
+			inodesPct:   inodesPct,
+		}
+		if !hasBest || isWorseDiskMount(cand, best) {
+			best = cand
+			hasBest = true
+		}
+	}
+	return best, hasBest
+}
+
+func defaultStatDev(path string) (uint64, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, fmt.Errorf("missing syscall.Stat_t for %s", path)
+	}
+	return uint64(st.Dev), nil
 }
 
 func defaultStatfs(path string) (StatfsResult, error) {
