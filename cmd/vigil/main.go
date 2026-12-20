@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"vigil/internal/app"
 )
 
 // Build metadata injected via -ldflags.
@@ -35,13 +37,21 @@ func run(args []string) error {
 
 	cmd := rest[0]
 	cmdArgs := rest[1:]
-	cfgPath := resolveConfigPath(cfgFlag)
+	cfgPath := app.ResolveConfigPath(cfgFlag)
 
 	switch cmd {
 	case "start":
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return runStart(ctx, cfgPath, cmdArgs)
+		cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			st := newStyler(os.Stdout)
+			st.warn(os.Stdout, "no config at %s; running with defaults (run 'vigil setup' to persist)", cfgPath)
+		}
+		return app.Run(ctx, cfg, cfgPath)
 	case "setup":
 		return runSetup(cfgPath, cmdArgs)
 	case "status":

@@ -1,43 +1,53 @@
-# ▲ vigil
+<div align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="vigil" />
+  <h1>vigil</h1>
+  <p><strong>Autonomous Linux survival, intrusion witness, and SecOps daemon in a single static Go binary.</strong></p>
 
-Autonomous Linux survival, exposure, vulnerability, and intrusion witness daemon. Single static pure-Go binary (`CGO_ENABLED=0`) with an embedded monochrome dashboard, Telegram operator bot, Ed25519 witness hub, and dual-pass AI triage.
+  <p>
+    <a href="https://github.com/Dreamer0iQ/vigil/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Dreamer0iQ/vigil/ci.yml?style=flat-square&label=CI&color=111111&labelColor=000000" alt="CI" /></a>
+    <a href="https://github.com/Dreamer0iQ/vigil/releases"><img src="https://img.shields.io/github/v/release/Dreamer0iQ/vigil?style=flat-square&label=Release&color=111111&labelColor=000000" alt="Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square&labelColor=000000" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/Go-1.26-111111?style=flat-square&labelColor=000000" alt="Go 1.26" />
+    <img src="https://img.shields.io/badge/PostgreSQL-16-111111?style=flat-square&labelColor=000000" alt="PostgreSQL 16" />
+    <img src="https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-111111?style=flat-square&labelColor=000000" alt="Arch: amd64 | arm64" />
+  </p>
+</div>
+
+**vigil** implements a four-layer defense model — perimeter integration, outbound-only `node` sensors, a tamper-evident `hub` witness, and an out-of-band cloud kill-switch — shipped as a single static pure-Go binary (`CGO_ENABLED=0`) that runs in `solo`, `hub`, or `node` mode.
+
+All routine monitoring executes deterministically at zero token cost; an optional dual-pass AI engine handles incident triage, threat hunts, and read-only operator Q&A.
+
+## Features
+
+- **4-Layer Defense** — Pairs host perimeter tooling (`UFW`/`nftables` + CrowdSec) with outbound Ed25519 sensors, a separate witness hub, and out-of-band cloud containment.
+- **AI Agent-Loop (DeepSeek V4.1 Flash 1214)** — Dual-pass prompt-injection isolation (`Pass 1` strictly tool-free sanitizer → `Pass 2` typed JSON triage) with prefix caching, daily USD budget cap, and deterministic Tier-0 fallback.
+- **Server Survival & PSI** — Zero-token polling of Linux Pressure Stall Information (CPU/memory/IO), load average, CPU steal, memory trends, disk usage, and inode exhaustion.
+- **Intrusion & `fanotify` Canaries** — Watches configured canary paths and `/etc/vigil` with Linux `fanotify` kernel PID attribution (graceful `inotify` fallback), persistence checks, and auth log gap detection.
+- **OSV.dev + CISA KEV Vulnerabilities** — Audits `dpkg`/`apk` packages and Go ELF binaries via `debug/buildinfo` (no binary execution), correlating findings directly against exposed listening sockets.
+- **Anti-Lockout & SSH Key Whitelist** — `PolicyGuard` protects loopback, active SSH client IPs, Tailscale (`100.64.0.0/10`), WireGuard management links, critical PIDs/services, and owner SSH key fingerprints captured during setup.
+- **Witness Hub/Node & Cloud Kill-Switch** — Outbound-only WebSocket sensors sign append-only hash-chained events with Ed25519; hub triggers one-tap Hetzner, Proxmox, or Webhook lock/snapshot/power-off actions.
+- **Telegram Bot & Embedded Web UI** — Fail-closed Telegram bot with in-place incident cards, quiet hours (critical/tamper events always pierce), and a 100% self-contained Vercel/Geist monochrome dashboard served over HTTP + SSE.
+
+## Scope & Trade-offs
+
+- **In-OS defense vs full `root` compromise** — No local agent can stop an attacker who already holds `root` on the monitored host. `vigil-node` limits blast radius by carrying zero DB/LLM/Telegram secrets, emitting `mayday` tamper events while able, and forcing missed-heartbeat / key-drift / seq-gap alerts onto a separate witness `hub` with out-of-band Cloud Kill-Switch actions.
+- **Direct OSV.dev + CISA KEV API vs heavy scanners** — Querying upstream APIs directly avoids bundling 1.4 GB local vulnerability databases, heavy third-party runtimes, and unnecessary supply-chain surface. Trade-off: vulnerability scans require outbound HTTPS access from the host.
+- **PostgreSQL 16 on `solo`/`hub`, stateless `node`** — Persistent state, audit history, and the trigger-protected append-only `event_chain` ledger require PostgreSQL 16 (`pgx/v5`) on `solo` and `hub`. `node` sensors stay completely database-less, LLM-less, and Telegram-token-less.
+- **Human-in-the-loop by default vs opt-in auto-freeze** — Disruptive remediation requires explicit operator confirmation via Telegram or Web UI. Opt-in `security.auto_freeze_enabled` (default `false`) targets non-protected processes only and never touches interactive owner SSH sessions (`pts/*` with `sshd` lineage).
+
+## Quick Start
+
+### Option 1 — Single Host (`solo` + PostgreSQL 16)
+
+Start PostgreSQL 16 (binds to `127.0.0.1:5432` by default):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh
-```
-
----
-
-## Architecture
-
-Four independent defense layers keep monitored hosts observable and recoverable even if one layer is degraded or compromised:
-
-```text
-Layer 1  Perimeter        UFW / nftables · CrowdSec integration
-Layer 2  vigil-node       Outbound-only sensor · zero LLM keys · Ed25519 hash-chained events · inotify canaries
-Layer 3  vigil-hub        Witness server · DeepSeek 1214 dual-pass AI triage · embedded web UI · Telegram bot
-Layer 4  Cloud Kill-Switch Out-of-band Firewall Lock · Snapshot · Power Off (Hetzner, Proxmox, Webhook)
-```
-
-| Role | Binary Footprint | Database | LLM Key | Inbound Ports | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `solo` | Single binary (`CGO_ENABLED=0`) | PostgreSQL (`pgx/v5`) | Optional | `127.0.0.1:9090` (UI) | All-in-one sentinel for one VPS |
-| `hub` | Single binary (`CGO_ENABLED=0`) | PostgreSQL (`pgx/v5`) | Optional | `:8443` (WS), `127.0.0.1:9090` | Central witness, AI brain, Telegram & Web UI |
-| `node` | Single binary (stateless ring buffer) | **None** | None | None (outbound dial) | Hardened sensor for production servers |
-
----
-
-## Quickstart
-
-### 1. Start PostgreSQL (`solo` / `hub` only)
-
-```sh
+cp .env.example .env
+# Edit .env to set POSTGRES_PASSWORD
 docker compose up -d postgres
 ```
 
-> `node` sensors are completely stateless and require **no** PostgreSQL database, no LLM keys, and no inbound ports.
-
-### 2. Solo (single server)
+Install and configure `vigil` in `solo` mode:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
@@ -49,7 +59,15 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --tg-chat-id 123456789
 ```
 
-### 3. Hub (central witness + AI brain)
+Enable the hardened systemd unit generated by `vigil setup`:
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now vigil
+```
+
+### Option 2 — Witness Hub + Remote Nodes
+
+On the **hub** host (with PostgreSQL 16 running):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
@@ -58,22 +76,11 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider deepseek \
   --api-key "$DEEPSEEK_API_KEY" \
-  --tg-token "$TELEGRAM_BOT_TOKEN"
+  --tg-token "$TELEGRAM_BOT_TOKEN" \
+  --tg-chat-id 123456789
 ```
 
-Create a one-time join token from Telegram (`/addnode`) or the Web UI (**Nodes → Add Node**), then enroll each node.
-
-### 4. Node (zero-key outbound sensor)
-
-```sh
-vigil setup \
-  --join https://hub.example.com:8443 \
-  --token <one-time-token> \
-  --node-name prod-eu-1 \
-  --hub-fp <hub-ed25519-fp>
-```
-
-Or via installer pipe:
+Mint a one-time enrollment token via Telegram (`/addnode prod-eu-1`) or the Web UI (**Nodes → Add Node**), then enroll each **node** (no PostgreSQL, no LLM key, no inbound ports):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
@@ -83,90 +90,123 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --hub-fp <hub-ed25519-fp>
 ```
 
-> Enable the generated hardened systemd unit (`MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `PrivateTmp=true`):
-> ```sh
-> sudo systemctl daemon-reload && sudo systemctl enable --now vigil
-> ```
-
----
-
-## LLM Provider Presets
-
-OpenAI-compatible providers with prompt caching, token accounting, and daily USD budget fallback to deterministic Tier-0 triage:
-
-| Preset | Default Base URL | Default Model | Pricing (in / out / cached per 1M) |
-| :--- | :--- | :--- | :--- |
-| `openrouter` | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` | `$0.15 / $0.60 / $0.003` |
-| `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` | `$0.15 / $0.60 / $0.003` |
-| `custom` | `--base-url <url>` | `--model <id>` | custom |
-
-Database flags: `--db-url` (or `--db-host`, `--db-port`, `--db-user`, `--db-pass`, `--db-name`, `--db-sslmode`).
-
-Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_JOIN_TOKEN`.
-
----
-
-## Telegram Commands & Inline Controls
-
-Access is fail-closed via `telegram.allowed_chat_ids`. Alerts are grouped and updated in place; quiet hours suppress low-severity noise while `critical`, `compromise`, canary, and tamper events always pierce.
-
-| Command | Action |
-| :--- | :--- |
-| `/status` | Live survival snapshot (PSI, CPU/load/steal, memory trend, disk/inodes) |
-| `/scan` | Immediate deterministic exposure, service, intrusion, and survival scan |
-| `/hunt` | On-demand AI threat hunt |
-| `/ports` / `/services` | Listening socket audit and systemd/Docker health |
-| `/work [dur]` | Open quiet deploy/maintenance window (never mutes critical/tamper) |
-| `/addnode [name]` | Generate one-time Ed25519 enrollment token (hub role) |
-| `/undo <id>` | Revert a journaled remediation action |
-| `<free text>` | Direct read-only Q&A with the AI engine |
-
-Inline buttons on incident alerts provide one-tap **Resolve**, **Trust**, **Mute**, **Disable Service**, **Undo**, **Not Me (Ban IP)**, and **Cloud Firewall Lock / Snapshot + Power Off**.
-
----
-
-## Security Guarantees
-
-- **Anti-lockout PolicyGuard** — Protects loopback, active SSH client IPs, Tailscale (`100.64.0.0/10`), active WireGuard management networks, PID 1, `sshd`, `systemd`, `vigil`, `tailscaled`, and the detected SSH port.
-- **Owner SSH fingerprint whitelist** — `vigil setup` captures SHA256 fingerprints from `~/.ssh/authorized_keys` and `/root/.ssh/authorized_keys` to distinguish owner logins from intrusion.
-- **No arbitrary shell tool** — The AI engine can only invoke 15 typed read-only tools and 8 guarded, reversible action tools.
-- **Automatic redaction** — API keys, bearer tokens, JWTs, PEM blocks, DSN passwords, and high-entropy secrets are replaced with `[REDACTED:<class>:<hash8>]` before leaving the host or entering logs/exports.
-- **Dead-Man's Switch & Undo journal** — Network mutations persist rollback snapshots (`0600`), keep a 24h Undo window, and auto-revert if unconfirmed.
-- **Dual-pass prompt injection defense** — Pass 1 sanitizes raw evidence strictly tool-free; Pass 2 operates only on structured `SanitizedEvidence` JSON.
-- **Lightweight vulnerability scanning (no Trivy)** — Inspects installed packages and Go binaries via `debug/buildinfo`, querying OSV.dev and CISA KEV directly with exposed-port correlation.
-- **Tamper-evident witness chain** — Nodes sign append-only hash-chained events with Ed25519; key drift, binary SHA256 changes, seq gaps, and missed heartbeats raise critical alerts on the hub.
-
----
-
-## CLI Reference
-
-```text
-▲ vigil <command> [flags]
-
-  start          Run daemon in configured role (solo, hub, or node)
-  setup          Configure vigil interactively or via flags
-  status         Show survival snapshot, ports, services, and spend
-  scan           Run immediate deterministic security & survival scan
-  hunt           Run AI threat hunt (or deterministic summary)
-  vulns          Inventory packages/binaries and check OSV.dev + CISA KEV
-  doctor         Verify host capabilities, config perms, and integrations
-  work [dur]     Open a quiet deploy/maintenance window (default 30m)
-  undo <id>      Revert a journaled remediation action
-  version        Print version, commit, and build date
-
-Global flags:
-  -c, --config <path>   Config path (default /etc/vigil/config.yaml, fallback ~/.config/vigil/config.yaml)
-```
-
----
-
-## Build from Source
+### Local Development
 
 ```sh
 git clone https://github.com/Dreamer0iQ/vigil.git
 cd vigil
-make build        # builds static ./vigil
-make build-linux  # dist/vigil-linux-{amd64,arm64}.tar.gz + checksums.txt
-make test         # go test -race -count=1 ./...
+docker compose up -d postgres
+make build        # static ./vigil (CGO_ENABLED=0)
 make vet          # go vet ./...
+VIGIL_TEST_POSTGRES_DSN="postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" make test
 ```
+
+## LLM Provider Configuration
+
+Built-in presets are defined in `internal/config/` (`openrouter`, `deepseek`, `custom`). Any OpenAI-compatible provider works via `preset: custom`.
+
+| Provider | Config Preset | Base URL | Model | Pricing (in / out / cached per 1M) |
+| :--- | :--- | :--- | :--- | :--- |
+| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` | `$0.15 / $0.60 / $0.003` |
+| DeepSeek Direct | `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` | `$0.15 / $0.60 / $0.003` |
+| Fireworks AI | `custom` | `https://api.fireworks.ai/inference/v1` | provider-specific DeepSeek model ID | custom |
+| DeepInfra | `custom` | `https://api.deepinfra.com/v1/openai` | provider-specific DeepSeek model ID | custom |
+| Ollama / vLLM | `custom` | `http://127.0.0.1:11434/v1` | local model ID | `$0.00 / $0.00 / $0.00` |
+
+Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_JOIN_TOKEN`. See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
+
+## Security & Guardrails
+
+| Component | Implementation |
+| :--- | :--- |
+| Witness Identity | Ed25519 challenge-response, one-time join token, pinned hub fingerprint (`hub.pinned_hub_fp`) |
+| Tamper-Evident Ledger | Append-only `event_chain` table protected by PostgreSQL trigger `trg_event_chain_append_only` |
+| Canary Watcher | Linux `fanotify` with kernel PID attribution on canary paths and `/etc/vigil` (`inotify` fallback) |
+| Tool Sandboxing | 15 typed read-only tools + 8 guarded action tools; intentionally zero arbitrary shell execution |
+| Prompt-Injection Guard | Pass 1 strictly tool-free sanitizer (`<untrusted_evidence>`) → Pass 2 typed `SanitizedEvidence` JSON |
+| Secret Redaction | Automatic masking of keys, JWTs, bearer tokens, PEM blocks, and DSN passwords (`[REDACTED:<class>:<hash8>]`) |
+| Anti-Lockout | `PolicyGuard` protects loopback, active SSH IPs, Tailscale `100.64.0.0/10`, critical units, and owner SSH keys |
+| Rollback Safety | `0600` rollback snapshots, 24h Undo journal, and Dead-Man's Switch auto-revert (`deadman_minutes`) |
+| Control Plane Auth | Fail-closed Telegram `allowed_chat_ids`; ephemeral random Web UI token when `VIGIL_WEB_TOKEN` is unset |
+
+Full threat model and private disclosure instructions: [SECURITY.md](SECURITY.md).
+
+## CLI & Telegram
+
+```sh
+vigil setup              # Interactive or flag-driven configuration + systemd unit
+vigil doctor             # Verify host capabilities, config perms, DB, and integrations
+vigil status             # Live survival snapshot, ports, services, and daily LLM spend
+vigil scan               # Run immediate deterministic security & survival scan
+vigil hunt               # On-demand AI threat hunt (or deterministic summary)
+vigil vulns              # Inventory packages + Go buildinfo against OSV.dev & CISA KEV
+vigil work 30m           # Open quiet deploy/maintenance window (never mutes critical/tamper)
+vigil undo <id>          # Revert a journaled remediation action
+```
+
+Telegram commands (fail-closed to `telegram.allowed_chat_ids`):
+
+| Command | Action |
+| :--- | :--- |
+| `/addnode [name]` | Mint a one-time Ed25519 enrollment token (`hub` role) |
+| `/hunt` | Trigger an on-demand AI threat hunt |
+| `/vulns` | Summarize exposed and KEV-flagged vulnerabilities |
+| `/deploy` / `/work [dur]` | Open a quiet deploy or maintenance window |
+| `/ask <question>` | Read-only Q&A against live host state (or send free text) |
+| `/stop` | Pause automated actions immediately |
+| `/status` / `/scan` / `/ports` / `/services` / `/cost` / `/undo` / `/unban` | Live diagnostics, spend tracking, and remediation controls |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    P["Layer 1: Perimeter<br/>UFW / nftables · CrowdSec"] --> N["Layer 2: vigil-node<br/>0-Token Collectors · fanotify<br/>Typed Action Runner"]
+    N -->|"Outbound TLS/WS<br/>Pinned Ed25519 Hash-Chain"| H["Layer 3: vigil-hub<br/>Witness · PostgreSQL 16<br/>Dual-Pass DeepSeek 1214"]
+    H --> UI["Telegram Bot<br/>Embedded Web UI (SSE)"]
+    H --> K["Layer 4: Cloud Kill-Switch<br/>Hetzner · Proxmox · Webhook"]
+```
+
+Repository layout:
+
+- [cmd/vigil/](cmd/vigil/) — CLI entrypoint, commands, interactive setup wizard, and terminal styling
+- [internal/app/](internal/app/) — Daemon runtime wiring and lifecycle orchestration
+- [internal/agent/](internal/agent/) — Dual-pass prompt-injection-isolated AI triage and hunt engine
+- [internal/bus/](internal/bus/) — In-process pub/sub event bus
+- [internal/cloud/](internal/cloud/) — Out-of-band kill-switch controllers (Hetzner, Proxmox, Webhook)
+- [internal/collector/](internal/collector/) — 0-token survival, exposure, service, intrusion/`fanotify`, DDoS, and OSV/KEV collectors
+- [internal/config/](internal/config/) — YAML config loading, provider presets, env overrides, and atomic `0600` persistence
+- [internal/core/](internal/core/) — Shared domain types and subsystem interfaces
+- [internal/hub/](internal/hub/) — Ed25519 WebSocket witness server, node client, and wire protocol
+- [internal/llm/](internal/llm/) — OpenAI-compatible client, caching metrics, Tier 1/Tier 2 router, and daily USD budget cap
+- [internal/policy/](internal/policy/) — `PolicyGuard` anti-lockout rules, secret redactor, and undo journal
+- [internal/store/](internal/store/) — PostgreSQL 16 (`pgx/v5`) store, migrations, append-only `event_chain` trigger, and memory test store
+- [internal/telegram/](internal/telegram/) — Fail-closed Telegram bot client, alerts, inline buttons, and commands
+- [internal/tools/](internal/tools/) — 15 typed read-only tools and 8 guarded action tools (no shell tool)
+- [internal/web/](internal/web/) — REST API, SSE live stream, and embedded zero-external-URL Vercel/Geist dashboard
+- [scripts/](scripts/) — Cross-arch Linux release installer (`install.sh`)
+- [docs/](docs/) — Architecture, deployment, provider, and troubleshooting documentation
+
+## Operations
+
+- **Health probe** — `GET /api/health` on the Web UI listener (`127.0.0.1:9090`), and `GET /health` on the Hub WebSocket listener (`:8443`).
+- **Live event stream** — `GET /api/stream` (Server-Sent Events; disable proxy buffering when fronting with Nginx or Caddy).
+- **systemd limits** — Default unit sets `MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `PrivateTmp=true`.
+- **PostgreSQL backups** — Run `pg_dump --format=custom` on a schedule and verify with `pg_restore --list` (see [docs/deployment.md](docs/deployment.md)).
+- **Diagnostics** — Run `vigil doctor` after installs, upgrades, or firewall changes to verify permissions, `fanotify`/`inotify`, database connectivity, and integrations.
+
+## Documentation
+
+- [docs/README.md](docs/README.md) — Documentation index, resource footprint table, and troubleshooting FAQ
+- [docs/architecture.md](docs/architecture.md) — 4-layer defense model, wire protocol, Ed25519 pinning, `event_chain`, and Cloud Kill-Switch
+- [docs/deployment.md](docs/deployment.md) — PostgreSQL 16 backups, Caddy & Nginx reverse proxies, Tailscale, systemd, and Docker
+- [docs/providers-and-budget.md](docs/providers-and-budget.md) — LLM presets, custom endpoints, prompt caching, Tier 2 escalation, and daily budget cap
+
+---
+
+<p align="center">
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>

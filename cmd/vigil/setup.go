@@ -16,12 +16,15 @@ import (
 	"time"
 	"unsafe"
 
+	"vigil/internal/app"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
 	"vigil/internal/store"
 	"vigil/internal/telegram"
 )
+
+const systemdUnitPath = "/etc/systemd/system/vigil.service"
 
 func runSetup(cfgPath string, args []string) error {
 	st := newStyler(os.Stdout)
@@ -78,12 +81,12 @@ func runSetup(cfgPath string, args []string) error {
 		reader = bufio.NewReader(os.Stdin)
 	}
 
-	cfg, exists, err := loadConfigOrDefault(cfgPath)
+	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		cfg.DataDir = defaultDataDirForConfig(cfgPath)
+		cfg.DataDir = app.DefaultDataDirForConfig(cfgPath)
 	}
 
 	st.header(os.Stdout, "setup")
@@ -142,7 +145,7 @@ func runSetup(cfgPath string, args []string) error {
 		}
 
 		// Pre-generate node Ed25519 keypair.
-		kPath := nodeKeyPath(cfg)
+		kPath := app.NodeKeyPath(cfg)
 		cfg.Hub.KeyPath = kPath
 		pub, _, err := hub.LoadOrCreateKeyPair(kPath)
 		if err != nil {
@@ -156,7 +159,7 @@ func runSetup(cfgPath string, args []string) error {
 			tok = promptDefault(reader, "One-time join token (optional if already enrolled)", "")
 		}
 		if tok != "" {
-			tPath := joinTokenPath(cfg)
+			tPath := app.JoinTokenPath(cfg)
 			if err := os.MkdirAll(filepath.Dir(tPath), 0o700); err != nil {
 				return fmt.Errorf("create keys dir: %w", err)
 			}
@@ -299,7 +302,7 @@ func runSetup(cfgPath string, args []string) error {
 		if *webToken != "" {
 			cfg.Web.AuthToken = strings.TrimSpace(*webToken)
 		} else if strings.TrimSpace(cfg.Web.AuthToken) == "" {
-			tok, err := generateHexToken(32)
+			tok, err := app.GenerateHexToken(32)
 			if err != nil {
 				return fmt.Errorf("generate web token: %w", err)
 			}
@@ -312,7 +315,7 @@ func runSetup(cfgPath string, args []string) error {
 			if *hubListen != "" {
 				cfg.Hub.Listen = strings.TrimSpace(*hubListen)
 			}
-			hKeyPath := hubKeyPath(cfg)
+			hKeyPath := app.HubKeyPath(cfg)
 			cfg.Hub.KeyPath = hKeyPath
 			pub, _, err := hub.LoadOrCreateKeyPair(hKeyPath)
 			if err != nil {
@@ -345,7 +348,7 @@ func runSetup(cfgPath string, args []string) error {
 	st.ok(os.Stdout, "saved config %s (0600)", cfgPath)
 
 	// Install hardened systemd unit when running as root.
-	if isRoot() && !*noSystemd {
+	if app.IsRoot() && !*noSystemd {
 		binPath, err := os.Executable()
 		if err != nil || binPath == "" {
 			binPath = "/usr/local/bin/vigil"
@@ -357,7 +360,7 @@ func runSetup(cfgPath string, args []string) error {
 			st.ok(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
 			st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable --now vigil")
 		}
-	} else if !*noSystemd && !isRoot() {
+	} else if !*noSystemd && !app.IsRoot() {
 		st.info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
 	}
 

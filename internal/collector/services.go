@@ -267,9 +267,9 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 		args := append([]string{"inspect"}, ids...)
 		if inspOut, err := exec.CommandContext(inspectCtx, "docker", args...).Output(); err == nil {
 			var inspected []struct {
-				ID      string `json:"Id"`
-				Name    string `json:"Name"`
-				Created string `json:"Created"`
+				ID         string `json:"Id"`
+				Name       string `json:"Name"`
+				Created    string `json:"Created"`
 				HostConfig struct {
 					Privileged bool `json:"Privileged"`
 				} `json:"HostConfig"`

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"vigil/internal/agent"
+	"vigil/internal/app"
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/llm"
@@ -28,7 +29,7 @@ import (
 
 func runStatus(cfgPath string) error {
 	st := newStyler(os.Stdout)
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -164,7 +165,7 @@ func runStatus(cfgPath string) error {
 
 func runScan(cfgPath string) error {
 	st := newStyler(os.Stdout)
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -174,7 +175,7 @@ func runScan(cfgPath string) error {
 
 	st.header(os.Stdout, fmt.Sprintf("scan  node=%s", cfg.NodeName))
 	guard := policy.NewGuard(cfg)
-	watchLogs := defaultWatchLogs(cfg)
+	watchLogs := app.DefaultWatchLogs(cfg)
 	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
 	vulns := collector.NewVulnsCollector(cfg.NodeName, 6*time.Hour, filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
@@ -184,7 +185,7 @@ func runScan(cfgPath string) error {
 		exposure,
 		collector.NewServicesCollector(cfg.NodeName, 30*time.Second),
 		collector.NewIntrusionCollector(cfg.NodeName, 60*time.Second, guard, cfg.Security.CanaryPaths, watchLogs),
-		collector.NewDDOSLogsCollector(cfg.NodeName, 15*time.Second, guard, watchLogs, defaultAccessLogs()),
+		collector.NewDDOSLogsCollector(cfg.NodeName, 15*time.Second, guard, watchLogs, app.DefaultAccessLogs()),
 		vulns,
 	}
 
@@ -215,7 +216,7 @@ func runScan(cfgPath string) error {
 
 func runHunt(cfgPath string) error {
 	st := newStyler(os.Stdout)
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -232,14 +233,14 @@ func runHunt(cfgPath string) error {
 		return runScan(cfgPath)
 	}
 
-	sub, err := buildSubsystems(ctx, cfg, cfgPath, true)
+	sub, err := app.BuildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
-	defer sub.close()
+	defer sub.Close()
 
-	router := llm.NewRouter(cfg.Provider, sub.store)
-	engine := agent.New(router, sub.registry, sub.store, sub.bus)
+	router := llm.NewRouter(cfg.Provider, sub.Store)
+	engine := agent.New(router, sub.Registry, sub.Store, sub.Bus)
 	st.info(os.Stdout, "running AI threat hunt via %s (%s)...", cfg.Provider.Preset, cfg.Provider.Model)
 
 	inc, err := engine.RunThreatHunt(ctx, cfg.NodeName)
@@ -263,7 +264,7 @@ func runHunt(cfgPath string) error {
 
 func runVulns(cfgPath string) error {
 	st := newStyler(os.Stdout)
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -347,7 +348,7 @@ func runVulns(cfgPath string) error {
 
 func runDoctor(cfgPath string) error {
 	st := newStyler(os.Stdout)
-	cfg, exists, err := loadConfigOrDefault(cfgPath)
+	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -499,7 +500,7 @@ func runWork(cfgPath string, args []string) error {
 		minutes = 1
 	}
 
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -568,7 +569,7 @@ func runUndo(cfgPath string, args []string) error {
 	}
 	actionID := strings.TrimSpace(args[0])
 	st := newStyler(os.Stdout)
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -576,13 +577,13 @@ func runUndo(cfgPath string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	sub, err := buildSubsystems(ctx, cfg, cfgPath, true)
+	sub, err := app.BuildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
-	defer sub.close()
+	defer sub.Close()
 
-	rec, err := sub.journal.UndoAction(ctx, actionID)
+	rec, err := sub.Journal.UndoAction(ctx, actionID)
 	if err != nil {
 		return fmt.Errorf("undo %s: %w", actionID, err)
 	}

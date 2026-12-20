@@ -1,0 +1,467 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"vigil/internal/core"
+	"vigil/internal/llm"
+)
+
+// --- Core workflows ---
+
+// TriageIncident performs dual-pass sanitization and read-only parallel investigation
+// on inc, escalating to Tier 2 when Tier 1 returns VerdictCompromise and Tier 2 is configured.
+func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.Incident, error) {
+	if inc == nil {
+		return nil, errors.New("incident is nil")
+	}
+	router := e.Router()
+	if router == nil {
+		return nil, errors.New("LLM router is not configured")
+	}
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return inc, err
+	}
+	defer cleanup()
+
+	e.ensureIncidentDefaults(inc)
+	stepNum := 0
+
+	// Pass 1: tool-free prompt-injection sanitizer (secrets redacted first).
+	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicTriage(inc)
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	// Pass 2: privileged read-only loop using ONLY typed sanitized facts.
+	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
+	sanitizedJSON, _ := json.Marshal(sanitized)
+	userMsg := fmt.Sprintf("Incident ID: %s\nSource: %s\nInitial Severity: %s\nSanitized Evidence JSON:\n%s",
+		inc.ID, inc.Source, inc.Severity, string(sanitizedJSON))
+
+	respText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysTriage, hostPrefix, userMsg, false, nil, false, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicTriage(inc)
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	verdict := parseVerdict(respText, inc.Severity)
+
+	// Escalate to Tier 2 when compromise is detected and Tier 2 is available.
+	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
+		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
+			inc.ID, inc.Source, string(sanitizedJSON), mustMarshalJSON(verdict))
+		escText, escErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
+		if escErr == nil {
+			verdict = parseVerdict(escText, verdict.Severity)
+		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
+			return inc, escErr
+		} else {
+			// Keep Tier-1 compromise verdict so alerting is never blinded.
+			e.recordStep(ctx, inc.NodeID, &core.AgentStep{
+				IncidentID: inc.ID,
+				StepNum:    nextStep(&stepNum),
+				Phase:      core.PhaseTriage,
+				Reasoning:  fmt.Sprintf("tier2 escalation failed (%v); retaining tier1 compromise verdict", escErr),
+			})
+		}
+	}
+
+	applyVerdictToIncident(inc, verdict)
+	e.saveAndPublishIncident(ctx, inc)
+	return inc, nil
+}
+
+// RunThreatHunt executes a full read-only server cleanliness hunt on nodeID.
+func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
+	router := e.Router()
+	if router == nil {
+		return nil, errors.New("LLM router is not configured")
+	}
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	now := time.Now().UTC()
+	inc := &core.Incident{
+		ID:          newID("inc"),
+		NodeID:      nodeID,
+		Source:      "threat_hunt",
+		Title:       "Threat Hunt: " + nodeID,
+		Severity:    core.SeverityInfo,
+		Verdict:     core.VerdictBenignNoise,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: fmt.Sprintf("hunt:%s:%d", nodeID, now.Unix()),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	stepNum := 0
+
+	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
+	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysThreatHunt, hostPrefix, userMsg, false, nil, false, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	verdict := parseVerdict(respText, core.SeverityInfo)
+
+	// Escalate to Tier 2 when threat hunt identifies compromise and Tier 2 is available.
+	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
+		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
+			nodeID, mustMarshalJSON(verdict))
+		escText, escErr := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
+		if escErr == nil {
+			verdict = parseVerdict(escText, verdict.Severity)
+		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
+			return inc, escErr
+		} else {
+			e.recordStep(ctx, nodeID, &core.AgentStep{
+				IncidentID: inc.ID,
+				StepNum:    nextStep(&stepNum),
+				Phase:      core.PhaseHunt,
+				Reasoning:  fmt.Sprintf("tier2 escalation failed (%v); retaining tier1 compromise verdict", escErr),
+			})
+		}
+	}
+
+	applyVerdictToIncident(inc, verdict)
+	e.saveAndPublishIncident(ctx, inc)
+	return inc, nil
+}
+
+// AssessVulns sanitizes vulnerability findings and evaluates reachability, applicability,
+// and patch vs quarantine remediation on nodeID.
+func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
+	router := e.Router()
+	if router == nil {
+		return nil, errors.New("LLM router is not configured")
+	}
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	now := time.Now().UTC()
+	inc := &core.Incident{
+		ID:          newID("inc"),
+		NodeID:      nodeID,
+		Source:      "vuln_scan",
+		Title:       fmt.Sprintf("Vulnerability Assessment (%d findings)", len(vulns)),
+		Severity:    core.SeverityWarn,
+		Verdict:     core.VerdictVulnRisk,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: fmt.Sprintf("vuln:%s:%d", nodeID, now.Unix()),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	stepNum := 0
+
+	rawVulns, _ := json.Marshal(vulns)
+	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, nodeID, string(rawVulns), &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicVulnFallback(inc, vulns)
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	sanitizedJSON, _ := json.Marshal(sanitized)
+	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nSanitized Vulnerability Summary JSON:\n%s",
+		nodeID, len(vulns), string(sanitizedJSON))
+
+	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseVuln, sysVulnAssess, hostPrefix, userMsg, false, nil, false, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicVulnFallback(inc, vulns)
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	verdict := parseVerdict(respText, core.SeverityWarn)
+	if verdict.Verdict == "" {
+		verdict.Verdict = core.VerdictVulnRisk
+	}
+	applyVerdictToIncident(inc, verdict)
+	e.saveAndPublishIncident(ctx, inc)
+	return inc, nil
+}
+
+// ExecuteResolve executes the user-approved action using action tools scoped to approvedAction
+// and then runs a mandatory read-only verification pass confirming recovery or containment.
+func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
+	if inc == nil {
+		return nil, errors.New("incident is nil")
+	}
+	router := e.Router()
+	if router == nil {
+		return nil, errors.New("LLM router is not configured")
+	}
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return inc, err
+	}
+	defer cleanup()
+
+	e.ensureIncidentDefaults(inc)
+	inc.Status = core.IncidentStatusResolving
+	inc.UpdatedAt = time.Now().UTC()
+	e.saveAndPublishIncident(ctx, inc)
+
+	revertOpen := func() {
+		inc.Status = core.IncidentStatusOpen
+		inc.UpdatedAt = time.Now().UTC()
+		e.saveAndPublishIncident(ctx, inc)
+	}
+
+	stepNum := 0
+
+	// Sanitize evidence/plan before entering the action-capable loop.
+	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID,
+		"title: "+inc.Title+"\nplan: "+inc.ProposedPlan+"\nevidence:\n"+inc.Evidence, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			inc.Status = core.IncidentStatusOpen
+			applyDeterministicBudgetFallback(inc, "resolve skipped")
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		revertOpen()
+		return inc, err
+	}
+
+	allowedActionTools := allowedActionToolsFor(approvedAction)
+	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
+	sanitizedJSON, _ := json.Marshal(sanitized)
+	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action.",
+		inc.ID, approvedAction, inc.Verdict, string(sanitizedJSON))
+
+	resolveText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseResolve, sysResolve, hostPrefix, resolvePrompt, len(allowedActionTools) > 0, allowedActionTools, false, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			inc.Status = core.IncidentStatusOpen
+			applyDeterministicBudgetFallback(inc, "resolve halted")
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		revertOpen()
+		return inc, err
+	}
+
+	// Mandatory post-action verification pass (strictly read-only).
+	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools that the issue is resolved or contained.",
+		inc.ID, approvedAction, truncateString(resolveText, 4096))
+
+	verifyText, verifyErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseVerify, sysVerify, hostPrefix, verifyPrompt, false, nil, false, &stepNum)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			revertOpen()
+			return inc, verifyErr
+		}
+		if errors.Is(verifyErr, llm.ErrBudgetExceeded) {
+			inc.Status = core.IncidentStatusOpen
+			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; LLM post-verify skipped due to budget cap]")
+			inc.UpdatedAt = time.Now().UTC()
+			e.saveAndPublishIncident(ctx, inc)
+			return inc, nil
+		}
+		inc.Status = core.IncidentStatusOpen
+		inc.Summary = strings.TrimSpace(inc.Summary + "\n[verify failed: " + verifyErr.Error() + "]")
+		inc.UpdatedAt = time.Now().UTC()
+		e.saveAndPublishIncident(ctx, inc)
+		return inc, nil
+	}
+
+	vr := parseVerifyResult(verifyText)
+	if vr.Verified {
+		switch approvedAction {
+		case core.ActionContain, core.ActionDisableService, core.ActionFreeze, core.ActionCloudKill:
+			inc.Status = core.IncidentStatusContained
+		default:
+			inc.Status = core.IncidentStatusResolved
+		}
+		inc.Summary = strings.TrimSpace(inc.Summary + "\n[verified: " + vr.Summary + "]")
+	} else {
+		inc.Status = core.IncidentStatusOpen
+		inc.Summary = strings.TrimSpace(inc.Summary + "\n[verification unconfirmed: " + vr.Summary + "]")
+	}
+	inc.UpdatedAt = time.Now().UTC()
+	e.saveAndPublishIncident(ctx, inc)
+	return inc, nil
+}
+
+// AskChat answers an operator question using read-only server tools.
+func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
+	router := e.Router()
+	if router == nil {
+		return "", errors.New("LLM router is not configured")
+	}
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+
+	stepNum := 0
+	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	incidentID := "chat:" + nodeID
+	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, prompt, false, nil, false, &stepNum)
+	if err != nil {
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			return "[tier-0 fallback] Daily LLM budget exceeded; AI chat is paused until reset (UTC midnight).", nil
+		}
+		return "", err
+	}
+	return respText, nil
+}
+
+func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} {
+	var names []string
+	switch approved {
+	case core.ActionDisableService:
+		names = []string{"systemd_action", "docker_action"}
+	case core.ActionFreeze:
+		names = []string{"freeze_process"}
+	case core.ActionContain:
+		names = []string{"freeze_process", "firewall_action", "save_evidence", "crowdsec_ban"}
+	case core.ActionResolve:
+		names = []string{"systemd_action", "docker_action", "firewall_action", "undo_action"}
+	default:
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		set[n] = struct{}{}
+	}
+	return set
+}
+
+// --- Deterministic Tier-0 fallbacks & verdict application ---
+
+func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
+	if v.Severity != "" {
+		inc.Severity = v.Severity
+	}
+	if v.Verdict != "" {
+		inc.Verdict = v.Verdict
+	}
+	inc.Summary = v.Summary
+	inc.CanResolve = v.CanResolve
+	inc.RecommendedAction = v.RecommendedAction
+	inc.ProposedPlan = v.ProposedPlan
+	inc.RiskLevel = v.RiskLevel
+	inc.UpdatedAt = time.Now().UTC()
+}
+
+func applyDeterministicTriage(inc *core.Incident) {
+	lower := strings.ToLower(inc.Title + " " + inc.Source + " " + inc.Evidence)
+	switch {
+	case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
+		inc.Severity = core.SeverityCritical
+		inc.Verdict = core.VerdictCompromise
+	case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion"):
+		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+			inc.Severity = core.SeverityHigh
+		}
+		inc.Verdict = core.VerdictAttack
+	case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash"):
+		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+			inc.Severity = core.SeverityHigh
+		}
+		inc.Verdict = core.VerdictOutage
+	case strings.Contains(lower, "cve-") || strings.Contains(lower, "vuln"):
+		inc.Verdict = core.VerdictVulnRisk
+	default:
+		if inc.Verdict == "" {
+			inc.Verdict = core.VerdictMisconfig
+		}
+	}
+	applyDeterministicBudgetFallback(inc, "deterministic tier-0 triage")
+}
+
+func applyDeterministicVulnFallback(inc *core.Incident, vulns []core.VulnFinding) {
+	hasKEV := false
+	hasCriticalExposed := false
+	for _, v := range vulns {
+		if v.KEV {
+			hasKEV = true
+		}
+		if v.Exposed && v.CVSS >= 9.0 {
+			hasCriticalExposed = true
+		}
+	}
+	inc.Verdict = core.VerdictVulnRisk
+	if hasKEV || hasCriticalExposed {
+		inc.Severity = core.SeverityCritical
+		inc.RecommendedAction = core.ActionDisableService
+		inc.RiskLevel = "high"
+	} else {
+		inc.Severity = core.SeverityHigh
+		inc.RecommendedAction = core.ActionManual
+		inc.RiskLevel = "medium"
+	}
+	inc.CanResolve = false
+	inc.Summary = fmt.Sprintf("[tier-0 fallback: daily LLM budget exceeded] %d vulnerability findings require review (kev=%v, exposed_critical=%v).", len(vulns), hasKEV, hasCriticalExposed)
+	inc.UpdatedAt = time.Now().UTC()
+}
+
+func applyDeterministicBudgetFallback(inc *core.Incident, note string) {
+	if inc.Severity == "" {
+		inc.Severity = core.SeverityWarn
+	}
+	if inc.RecommendedAction == "" {
+		inc.RecommendedAction = core.ActionManual
+	}
+	inc.CanResolve = false
+	inc.RiskLevel = riskFromSeverity(inc.Severity)
+	prefix := "[tier-0 fallback: daily LLM budget exceeded]"
+	if note != "" {
+		prefix = "[tier-0 fallback: daily LLM budget exceeded — " + note + "]"
+	}
+	base := strings.TrimSpace(inc.Title)
+	if base != "" {
+		inc.Summary = prefix + " " + base
+	} else {
+		inc.Summary = prefix
+	}
+	inc.UpdatedAt = time.Now().UTC()
+}
+
+func riskFromSeverity(sev core.Severity) string {
+	switch sev {
+	case core.SeverityCritical, core.SeverityHigh:
+		return "high"
+	case core.SeverityWarn:
+		return "medium"
+	default:
+		return "low"
+	}
+}

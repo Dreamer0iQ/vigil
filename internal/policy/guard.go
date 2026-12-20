@@ -66,18 +66,18 @@ var (
 	}
 
 	protectedServices = map[string]struct{}{
-		"ssh":              {},
-		"sshd":             {},
-		"ssh.service":      {},
-		"sshd.service":     {},
-		"systemd":          {},
-		"systemd-journald": {},
-		"vigil":            {},
-		"vigil.service":    {},
-		"tailscaled":       {},
+		"ssh":                {},
+		"sshd":               {},
+		"ssh.service":        {},
+		"sshd.service":       {},
+		"systemd":            {},
+		"systemd-journald":   {},
+		"vigil":              {},
+		"vigil.service":      {},
+		"tailscaled":         {},
 		"tailscaled.service": {},
-		"networking":       {},
-		"networkmanager":   {},
+		"networking":         {},
+		"networkmanager":     {},
 	}
 )
 
@@ -89,17 +89,17 @@ type whitelistEntry struct {
 // Guard implements core.PolicyGuard with hard-coded anti-lockout invariants,
 // owner SSH key fingerprint whitelisting, and TTY/PPID lineage protection.
 type Guard struct {
-	mu               sync.RWMutex
-	cfg              *config.Config
-	ownerIPs         map[string]whitelistEntry
-	ownerSeenEver    map[string]time.Time
-	ownerFPs         map[string]struct{}
-	activeSSHIPsFn   func() []string
-	wgActiveFn       func() bool
-	sshPort          int
-	procRoot         string
-	nowFn            func() time.Time
-	selfPID          int
+	mu             sync.RWMutex
+	cfg            *config.Config
+	ownerIPs       map[string]whitelistEntry
+	ownerSeenEver  map[string]time.Time
+	ownerFPs       map[string]struct{}
+	activeSSHIPsFn func() []string
+	wgActiveFn     func() bool
+	sshPort        int
+	procRoot       string
+	nowFn          func() time.Time
+	selfPID        int
 }
 
 var _ core.PolicyGuard = (*Guard)(nil)
