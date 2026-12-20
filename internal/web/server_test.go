@@ -537,11 +537,12 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 	cmdStr, _ := tokResp["command"].(string)
 	hubURLStr, _ := tokResp["hub_url"].(string)
 	if r.StatusCode != http.StatusOK ||
-		!strings.Contains(cmdStr, "vigil setup --join ") ||
+		!strings.Contains(cmdStr, "curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sudo sh -s -- --join ") ||
 		strings.Contains(cmdStr, "vigil join ") ||
 		!strings.Contains(cmdStr, "tok-prod-us-1") ||
 		!strings.Contains(cmdStr, "--node-name 'prod-us-1'") ||
 		!strings.Contains(cmdStr, "--hub-fp 'SHA256:test-web-hub-fp'") ||
+		!strings.HasPrefix(hubURLStr, "wss://") ||
 		!strings.Contains(hubURLStr, ":8443") {
 		t.Fatalf("unexpected join token response: %d %+v", r.StatusCode, tokResp)
 	}

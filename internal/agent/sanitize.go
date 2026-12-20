@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"path/filepath"
 	"regexp"
@@ -24,7 +25,7 @@ import (
 var (
 	reUntrustedDelim     = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
 	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?untrusted_tool_output[^>]*>`)
-	reCmdlineJSONField   = regexp.MustCompile(`(?i)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\})`)
+	reCmdlineJSONField   = regexp.MustCompile(`(?is)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\}|".*$|\[.*$|\{.*$)`)
 
 	rePIDPattern             = regexp.MustCompile(`(?i)\b(?:pid|ppid|process(?:[_\s-]?id)?)\s*(?:=|:|#|\s)\s*(\d{1,7})\b`)
 	rePortKeywordPattern     = regexp.MustCompile(`(?i)\b(?:port|dport|sport|tcp|udp)\s*(?:=|:|/|\s)\s*(\d{1,5})\b`)
@@ -115,34 +116,54 @@ func scrubCmdlineValue(v any) bool {
 }
 
 // actionTargetScope binds destructive/mutating PhaseResolve actions to entities
-// explicitly referenced in trusted/sanitized incident metadata (never raw inc.Evidence)
-// and enforces per-action operation and forensic-root restrictions.
+// explicitly referenced in immutable collector-originated metadata and (only when
+// no prompt-injection signals were detected) tool-free Pass-1 sanitized facts.
+// Pass-2-authored prose (inc.Summary, inc.ProposedPlan) and raw untrusted text
+// (inc.Title, free-text inc.Evidence) are NEVER admitted into the target allowlist.
 type actionTargetScope struct {
-	approved core.RecommendedAction
-	rawLower string
-	services map[string]struct{}
-	ips      map[string]struct{}
-	ports    map[int]struct{}
-	pids     map[int]struct{}
-	entities map[string]struct{}
+	approved        core.RecommendedAction
+	injectionLocked bool
+	rawLower        string
+	services        map[string]struct{}
+	ips             map[string]struct{}
+	ports           map[int]struct{}
+	pids            map[int]struct{}
+	entities        map[string]struct{}
 }
 
 func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, approved core.RecommendedAction) *actionTargetScope {
 	s := &actionTargetScope{
-		approved: approved,
-		services: make(map[string]struct{}),
-		ips:      make(map[string]struct{}),
-		ports:    make(map[int]struct{}),
-		pids:     make(map[int]struct{}),
-		entities: make(map[string]struct{}),
+		approved:        approved,
+		injectionLocked: len(sanitized.InjectionSignals) > 0,
+		services:        make(map[string]struct{}),
+		ips:             make(map[string]struct{}),
+		ports:           make(map[int]struct{}),
+		pids:            make(map[int]struct{}),
+		entities:        make(map[string]struct{}),
 	}
-	var parts []string
+
+	// 1. Immutable collector-originated structured metadata ONLY.
+	//    Strictly exclude Pass-2-authored inc.Summary/inc.ProposedPlan, raw inc.Title,
+	//    and free-text inc.Evidence so second-order prompt injection cannot smuggle targets.
 	if inc != nil {
-		// Strictly exclude raw attacker-controlled inc.Evidence from the target allowlist;
-		// only trusted/sanitized incident metadata and Pass-1 facts may populate target scope.
-		parts = append(parts, inc.Title, inc.Summary, inc.ProposedPlan, inc.NodeID)
+		if node := strings.ToLower(strings.TrimSpace(inc.NodeID)); node != "" {
+			s.entities[node] = struct{}{}
+		}
+		s.extractFingerprintTargets(inc.Fingerprint)
+		s.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 	}
-	parts = append(parts, sanitized.Summary)
+
+	// 2. Pass-1 tool-free sanitized facts ONLY when zero prompt-injection signals were detected.
+	//    When InjectionSignals is non-empty, drop all LLM-extracted entities/facts and lock
+	//    the action allowlist strictly to immutable collector metadata above.
+	if len(sanitized.InjectionSignals) > 0 {
+		return s
+	}
+
+	var parts []string
+	if strings.TrimSpace(sanitized.Summary) != "" {
+		parts = append(parts, sanitized.Summary)
+	}
 	for _, svc := range sanitized.ObservedServices {
 		if norm := normalizeServiceToken(svc); norm != "" {
 			s.services[norm] = struct{}{}
@@ -175,6 +196,211 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 	s.rawLower = strings.ToLower(trustedText)
 	s.extractStructuredTargets(trustedText)
 	return s
+}
+
+func (s *actionTargetScope) extractFingerprintTargets(fp string) {
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return
+	}
+	// Collector fingerprints follow "<kind>:<node>:<rest>" (where rest may hold IPv6 with colons).
+	parts := strings.SplitN(fp, ":", 3)
+	if len(parts) < 3 {
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(parts[0]))
+	rest := strings.TrimSpace(parts[2])
+	if rest == "" {
+		return
+	}
+	switch kind {
+	case "ssh_brute", "path_traversal", "http_brute", "id_enum", "high_egress":
+		if norm, ok := normalizeIPToken(rest); ok {
+			s.ips[norm] = struct{}{}
+		}
+	case "service_down":
+		// service_down:<node>:<kind>:<name>
+		if sub := strings.SplitN(rest, ":", 2); len(sub) == 2 {
+			name := strings.TrimSpace(sub[1])
+			if isValidCollectorTargetIdent(name) {
+				if norm := normalizeServiceToken(name); norm != "" {
+					s.services[norm] = struct{}{}
+				}
+			}
+		}
+	case "docker_risk":
+		// docker_risk:<node>:<name>
+		if isValidCollectorTargetIdent(rest) {
+			if norm := normalizeServiceToken(rest); norm != "" {
+				s.services[norm] = struct{}{}
+			}
+		}
+	case "open_proxy", "unauth_redis", "unauth_docker", "http_exposure":
+		// <kind>:<node>:<port>
+		if port, err := strconv.Atoi(rest); err == nil && port >= 1 && port <= 65535 {
+			s.ports[port] = struct{}{}
+		}
+	case "proxy_fanout":
+		// proxy_fanout:<node>:<pid>:<port>
+		if sub := strings.SplitN(rest, ":", 2); len(sub) == 2 {
+			if pid, err := strconv.Atoi(strings.TrimSpace(sub[0])); err == nil && pid > 1 {
+				s.pids[pid] = struct{}{}
+			}
+			if port, err := strconv.Atoi(strings.TrimSpace(sub[1])); err == nil && port >= 1 && port <= 65535 {
+				s.ports[port] = struct{}{}
+			}
+		}
+	case "vuln":
+		// vuln:<node>:<cve>:<pkg>
+		if sub := strings.SplitN(rest, ":", 2); len(sub) == 2 && !strings.EqualFold(sub[0], "summary") {
+			if pkg := strings.ToLower(strings.TrimSpace(sub[1])); isValidCollectorTargetIdent(pkg) {
+				s.entities[pkg] = struct{}{}
+			}
+		}
+	}
+}
+
+// extractCollectorJSONTargets extracts strictly typed top-level collector fields from
+// JSON-serialized sig.RawData (produced by upsertSignalIncident). Free-text evidence
+// and untrusted prose keys (e.g. detail/warnings/findings/cmdline/message) are ignored.
+func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string) {
+	trimmed := strings.TrimSpace(evidence)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || len(obj) == 0 {
+		return
+	}
+	for _, key := range []string{"ip", "source_ip", "remote_ip"} {
+		if raw, ok := obj[key].(string); ok {
+			if norm, ok := normalizeIPToken(raw); ok {
+				s.ips[norm] = struct{}{}
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(source), "ddos_logs") {
+		if list, ok := obj["top_sources"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if norm, ok := normalizeIPToken(v); ok {
+						s.ips[norm] = struct{}{}
+					}
+				case map[string]any:
+					if raw, ok := v["ip"].(string); ok {
+						if norm, ok := normalizeIPToken(raw); ok {
+							s.ips[norm] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+	if port, ok := jsonIntValue(obj["port"]); ok && port >= 1 && port <= 65535 {
+		s.ports[port] = struct{}{}
+	}
+	if pid, ok := jsonIntValue(obj["pid"]); ok && pid > 1 {
+		s.pids[pid] = struct{}{}
+	}
+	svcKeys := []string{"unit", "service", "container"}
+	if strings.EqualFold(strings.TrimSpace(source), "services") {
+		svcKeys = append(svcKeys, "name")
+	}
+	for _, key := range svcKeys {
+		if raw, ok := obj[key].(string); ok && isValidCollectorTargetIdent(raw) {
+			if norm := normalizeServiceToken(raw); norm != "" {
+				s.services[norm] = struct{}{}
+			}
+		}
+	}
+}
+
+func jsonIntValue(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		i := int(n)
+		if float64(i) == n {
+			return i, true
+		}
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+	}
+	return 0, false
+}
+
+func isValidCollectorTargetIdent(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '-' || b == '@' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func formatInjectionWarningBanner(signals []string) string {
+	cleaned := make([]string, 0, len(signals))
+	for _, sig := range signals {
+		s := strings.TrimSpace(sanitizeControlChars(sig))
+		if s != "" {
+			cleaned = append(cleaned, truncateString(s, 128))
+		}
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[WARNING: prompt injection signals detected during sanitize pass (%s); action target scope locked to immutable collector metadata]", strings.Join(cleaned, "; "))
+}
+
+func appendWarningBanner(summary, banner string) string {
+	if banner == "" {
+		return summary
+	}
+	if strings.Contains(summary, banner) {
+		return summary
+	}
+	return strings.TrimSpace(summary + "\n" + banner)
+}
+
+func (e *Engine) handleInjectionSignals(ctx context.Context, inc *core.Incident, phase string, sanitized SanitizedEvidence, stepNum *int) string {
+	if len(sanitized.InjectionSignals) == 0 {
+		return ""
+	}
+	incID := ""
+	nodeID := ""
+	if inc != nil {
+		incID = inc.ID
+		nodeID = inc.NodeID
+	}
+	slog.Warn("prompt injection signals detected during sanitize pass",
+		"incident_id", incID,
+		"node_id", nodeID,
+		"phase", phase,
+		"signals", sanitized.InjectionSignals,
+	)
+	banner := formatInjectionWarningBanner(sanitized.InjectionSignals)
+	if banner != "" {
+		e.recordStep(ctx, nodeID, &core.AgentStep{
+			IncidentID: incID,
+			StepNum:    nextStep(stepNum),
+			Phase:      core.PhaseSanitize,
+			Reasoning:  banner,
+		})
+	}
+	return banner
 }
 
 func normalizeIPToken(raw string) (string, bool) {
@@ -401,6 +627,36 @@ func isDeniedForensicPath(clean string) bool {
 func (s *actionTargetScope) verifyActionOp(toolName, op string) error {
 	opNorm := strings.ToLower(strings.TrimSpace(op))
 	switch s.approved {
+	case core.ActionResolve:
+		if opNorm == "unblock_ip" || opNorm == "disable" {
+			return fmt.Errorf("error: action tool %q op %q is explicitly denied for %s", toolName, op, s.approved)
+		}
+		switch toolName {
+		case "firewall_action":
+			if opNorm != "block_ip" && opNorm != "close_port" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: block_ip, close_port)", toolName, op, s.approved)
+			}
+		case "systemd_action":
+			if opNorm != "restart" && opNorm != "stop" && opNorm != "start" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: restart, stop, start)", toolName, op, s.approved)
+			}
+		case "docker_action":
+			if opNorm != "restart" && opNorm != "stop" && opNorm != "start" && opNorm != "pause" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: restart, stop, start, pause)", toolName, op, s.approved)
+			}
+		case "freeze_process":
+			if opNorm != "" && opNorm != "freeze" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: freeze)", toolName, op, s.approved)
+			}
+		case "kill_process":
+			if opNorm != "" && opNorm != "kill" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: kill)", toolName, op, s.approved)
+			}
+		case "undo_action":
+			if opNorm != "" && opNorm != "undo" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: undo)", toolName, op, s.approved)
+			}
+		}
 	case core.ActionContain:
 		switch toolName {
 		case "firewall_action":

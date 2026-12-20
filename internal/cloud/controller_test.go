@@ -506,3 +506,48 @@ func TestWebhookHMACSignature(t *testing.T) {
 		t.Fatalf("expected error with redacted webhook secret, got %v", err)
 	}
 }
+
+func TestCloudControllerBlocksMetadataSSRF(t *testing.T) {
+	ctx := context.Background()
+	node := core.NodeInfo{ID: "n1", Name: "node-1", CloudInstanceID: "12345"}
+
+	blockedURLs := []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://[fe80::1]/",
+		"http://0.0.0.0/",
+	}
+
+	for _, u := range blockedURLs {
+		// Webhook controller via New(...)
+		wh := New(config.CloudConfig{
+			Provider:   "webhook",
+			WebhookURL: u,
+		})
+		if err := wh.PowerOff(ctx, node); err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
+			t.Fatalf("webhook(%s): expected egress SSRF blocked error, got: %v", u, err)
+		}
+
+		// Hetzner controller via NewWithClient(cfg, &http.Client{})
+		hz := NewWithClient(config.CloudConfig{
+			Provider: "hetzner",
+			APIToken: "tok",
+			Endpoint: u,
+		}, &http.Client{})
+		if err := hz.PowerOff(ctx, node); err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
+			t.Fatalf("hetzner(%s): expected egress SSRF blocked error, got: %v", u, err)
+		}
+
+		// Proxmox controller via New(...)
+		px := New(config.CloudConfig{
+			Provider:   "proxmox",
+			APIToken:   "root@pam!t=secret",
+			Endpoint:   u,
+			InstanceID: "pve1/100",
+		})
+		if err := px.PowerOff(ctx, core.NodeInfo{ID: "n1", Name: "node-1", CloudInstanceID: "pve1/100"}); err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
+			t.Fatalf("proxmox(%s): expected egress SSRF blocked error, got: %v", u, err)
+		}
+	}
+}

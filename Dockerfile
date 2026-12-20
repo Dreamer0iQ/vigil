@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 WORKDIR /src
 
@@ -14,28 +14,24 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 
-RUN CGO_ENABLED=0 go build -trimpath \
+RUN mkdir -p /out/etc-vigil /out/var-lib-vigil \
+    && CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
     -o /out/vigil ./cmd/vigil
 
-FROM alpine:3.22
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
-RUN apk update && apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates wget \
-    && addgroup -S vigil \
-    && adduser -S -G vigil -h /var/lib/vigil -s /sbin/nologin vigil \
-    && mkdir -p /etc/vigil /var/lib/vigil \
-    && chown -R vigil:vigil /etc/vigil /var/lib/vigil
+COPY --from=builder --chown=65532:65532 /out/etc-vigil /etc/vigil
+COPY --from=builder --chown=65532:65532 /out/var-lib-vigil /var/lib/vigil
+COPY --from=builder /out/vigil /bin/vigil
 
-COPY --from=builder /out/vigil /usr/local/bin/vigil
-
-USER vigil
+USER nonroot:nonroot
 WORKDIR /var/lib/vigil
 
 EXPOSE 9090 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget --no-check-certificate -qO- https://127.0.0.1:9090/api/health >/dev/null 2>&1 || wget -qO- http://127.0.0.1:9090/api/health >/dev/null 2>&1 || exit 1
+    CMD ["/bin/vigil", "healthcheck"]
 
-ENTRYPOINT ["/usr/local/bin/vigil"]
+ENTRYPOINT ["/bin/vigil"]
 CMD ["start"]

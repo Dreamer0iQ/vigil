@@ -116,10 +116,11 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 
 	const secret = "super-secret-hmac-key"
 	type capturedReq struct {
-		Event   string
-		Sig     string
-		RawBody []byte
-		Payload AlertWebhookPayload
+		Event     string
+		Timestamp string
+		Sig       string
+		RawBody   []byte
+		Payload   AlertWebhookPayload
 	}
 	var mu sync.Mutex
 	var got []capturedReq
@@ -130,10 +131,11 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 		_ = json.Unmarshal(body, &p)
 		mu.Lock()
 		got = append(got, capturedReq{
-			Event:   r.Header.Get("X-Vigil-Event"),
-			Sig:     r.Header.Get("X-Vigil-Signature-256"),
-			RawBody: body,
-			Payload: p,
+			Event:     r.Header.Get("X-Vigil-Event"),
+			Timestamp: r.Header.Get("X-Vigil-Timestamp"),
+			Sig:       r.Header.Get("X-Vigil-Signature-256"),
+			RawBody:   body,
+			Payload:   p,
 		})
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
@@ -183,7 +185,12 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 		if req.Event != wantEvents[i] || req.Payload.Event != wantEvents[i] {
 			t.Errorf("req[%d] event = (%q, %q), want %q", i, req.Event, req.Payload.Event, wantEvents[i])
 		}
+		if req.Timestamp == "" {
+			t.Errorf("req[%d] missing X-Vigil-Timestamp header", i)
+		}
 		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(req.Timestamp))
+		_, _ = mac.Write([]byte("."))
 		_, _ = mac.Write(req.RawBody)
 		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 		if req.Sig != wantSig {
@@ -198,6 +205,7 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 	}))
 	defer errSrv.Close()
 	errNotifier := NewAlertWebhookNotifier(errSrv.URL, secret)
+	errNotifier.retryBase = time.Millisecond
 	if err := errNotifier.NotifyTamper(ctx, "edge-1", "t", "s"); err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("expected redacted error on HTTP 502, got %v", err)
 	}
@@ -361,6 +369,7 @@ func TestRemoteActionMirroringConfirmAndUndoEndToEnd(t *testing.T) {
 		JoinToken:         joinTok,
 		PrivateKey:        nodePriv,
 		PinnedHubFP:       a.hubFP,
+		AllowInsecureWS:   true,
 		Tools:             nodeCmdReg,
 		HeartbeatInterval: 500 * time.Millisecond,
 	})
@@ -463,22 +472,22 @@ func TestNodeCommandRegistryRejectsReadOnlyAndNestedConfirmUndo(t *testing.T) {
 	if res := reg.Execute(context.Background(), core.ToolCall{ID: "2", Name: "undo_action", Arguments: `{"action_id":"act-1"}`}, false); !res.IsError {
 		t.Fatalf("expected undo_action denied in read-only mode, got %+v", res)
 	}
-	// run_tool must not allow invoking confirm_action or undo_action as nested tools.
+	// run_tool must not allow invoking confirm_action as a nested tool, and must deny undo_action in read-only mode.
 	if res := reg.Execute(context.Background(), core.ToolCall{ID: "3", Name: "run_tool", Arguments: `{"tool":"confirm_action","args":{},"allow_action":true}`}, true); !res.IsError {
 		t.Fatalf("expected nested confirm_action blocked in run_tool, got %+v", res)
 	}
-	if res := reg.Execute(context.Background(), core.ToolCall{ID: "4", Name: "run_tool", Arguments: `{"tool":"undo_action","args":{},"allow_action":true}`}, true); !res.IsError {
-		t.Fatalf("expected nested undo_action blocked in run_tool, got %+v", res)
+	if res := reg.Execute(context.Background(), core.ToolCall{ID: "4", Name: "run_tool", Arguments: `{"tool":"undo_action","args":{"action_id":"act-1"},"allow_action":false}`}, true); !res.IsError {
+		t.Fatalf("expected nested undo_action denied when req.allow_action=false, got %+v", res)
+	}
+	if res := reg.Execute(context.Background(), core.ToolCall{ID: "5", Name: "run_tool", Arguments: `{"tool":"undo_action","args":{"action_id":"act-1"},"allow_action":true}`}, false); !res.IsError {
+		t.Fatalf("expected nested undo_action denied when outer allowAction=false, got %+v", res)
 	}
 }
 
 func TestSignedEventBusNonBlockingDropsWhenFull(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	// Tiny buffer with NO consumer: Publish MUST NEVER block.
 	ch := make(chan core.SignedEvent, 2)
-	b := newSignedEventBus(ctx, bus.New(), ch)
+	b := newSignedEventBus(bus.New(), ch)
 
 	done := make(chan struct{})
 	go func() {

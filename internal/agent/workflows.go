@@ -45,6 +45,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}
 		return inc, err
 	}
+	injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseTriage, sanitized, &stepNum)
 
 	// Pass 2: privileged read-only loop using ONLY typed sanitized facts.
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
@@ -63,6 +64,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicTriage(inc)
+			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
@@ -109,6 +111,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	}
 
 	applyVerdictToIncident(inc, verdict)
+	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
 }
@@ -240,6 +243,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		}
 		return inc, err
 	}
+	injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseVuln, sanitized, &stepNum)
 
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	sanitizedJSON, _ := json.Marshal(sanitized)
@@ -257,6 +261,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicVulnFallback(inc, vulns)
+			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
@@ -268,6 +273,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		verdict.Verdict = core.VerdictVulnRisk
 	}
 	applyVerdictToIncident(inc, verdict)
+	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
 }
@@ -304,9 +310,10 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 	stepNum := 0
 
-	// Sanitize evidence/plan before entering the action-capable loop.
+	// Sanitize raw incident title/source/evidence before entering the action-capable loop.
+	// Deliberately exclude Pass-2-authored Summary/ProposedPlan to prevent second-order taint.
 	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID,
-		"title: "+inc.Title+"\nplan: "+inc.ProposedPlan+"\nevidence:\n"+inc.Evidence, &stepNum)
+		"title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			inc.Status = core.IncidentStatusOpen
@@ -316,6 +323,9 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		}
 		revertOpen()
 		return inc, err
+	}
+	if injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseResolve, sanitized, &stepNum); injectionBanner != "" {
+		inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	}
 
 	allowedActionTools := allowedActionToolsFor(approvedAction)
@@ -362,17 +372,20 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		return inc, nil
 	}
 
-	// Mandatory post-action verification pass (strictly read-only).
+	// Mandatory post-action verification pass (strictly read-only; must execute >= 1 read-only tool call).
 	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools that the issue is resolved or contained.",
 		inc.ID, approvedAction, truncateString(resolveText, 4096))
 
+	var verifyReadOnlyTools atomic.Int32
 	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
-		incidentID:   inc.ID,
-		nodeID:       inc.NodeID,
-		phase:        core.PhaseVerify,
-		systemPrompt: sysVerify,
-		hostPrefix:   hostPrefix,
-		userPrompt:   verifyPrompt,
+		incidentID:              inc.ID,
+		nodeID:                  inc.NodeID,
+		phase:                   core.PhaseVerify,
+		systemPrompt:            sysVerify,
+		hostPrefix:              hostPrefix,
+		userPrompt:              verifyPrompt,
+		readOnlyToolsExecuted:   &verifyReadOnlyTools,
+		requireReadOnlyToolCall: true,
 	}, &stepNum)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
@@ -394,6 +407,10 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	vr := parseVerifyResult(verifyText)
+	if vr.Verified && verifyReadOnlyTools.Load() == 0 {
+		vr.Verified = false
+		vr.Summary = "verification skipped: no read-only tool call executed"
+	}
 	if vr.Verified {
 		switch approvedAction {
 		case core.ActionContain, core.ActionDisableService, core.ActionFreeze, core.ActionCloudKill:

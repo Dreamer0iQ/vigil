@@ -3,12 +3,15 @@ package collector
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -53,16 +56,19 @@ type MaydayCallback func(sig core.Signal, pid int, froze bool)
 // IntrusionCollector checks persistence drift, cross-user isolation, log integrity,
 // and watches canary / /etc/vigil paths via inotify/fanotify with graceful fallback.
 type IntrusionCollector struct {
-	mu            sync.Mutex
-	nodeID        string
-	interval      time.Duration
-	guard         core.PolicyGuard
-	procRoot      string
-	envRoots      []string
-	canaryPaths   []string
-	watchLogPaths []string
-	onMayday      MaydayCallback
-	autoFreeze    bool
+	mu             sync.Mutex
+	nodeID         string
+	interval       time.Duration
+	guard          core.PolicyGuard
+	procRoot       string
+	envRoots       []string
+	canaryPaths    []string
+	keyPaths       []string
+	vigilConfigDir string
+	defaultKeyDir  string
+	watchLogPaths  []string
+	onMayday       MaydayCallback
+	autoFreeze     bool
 
 	baselineStore          core.Store
 	baselineLoaded         bool
@@ -102,12 +108,39 @@ func NewIntrusionCollector(
 		procRoot:          "/proc",
 		envRoots:          []string{"/srv", "/var/www", "/opt"},
 		canaryPaths:       append([]string(nil), canaryPaths...),
+		vigilConfigDir:    "/etc/vigil",
+		defaultKeyDir:     "/var/lib/vigil/keys",
 		watchLogPaths:     append([]string(nil), watchLogPaths...),
 		persistenceHashes: make(map[string]string),
 		logStates:         make(map[string]LogState),
 		journaldCheckFn:   defaultJournaldActive,
 		freezePIDFn:       defaultFreezePID,
 	}
+}
+
+// SetKeyPath configures an Ed25519 identity key file or directory (such as cfg.Hub.KeyPath)
+// whose directory is watched by StartCanaryWatcher for immediate MAYDAY alerts.
+func (c *IntrusionCollector) SetKeyPath(keyPath string) {
+	c.mu.Lock()
+	trimmed := strings.TrimSpace(keyPath)
+	if trimmed == "" {
+		c.keyPaths = nil
+	} else {
+		c.keyPaths = []string{trimmed}
+	}
+	c.mu.Unlock()
+}
+
+// AddKeyPaths appends additional Ed25519 key files or directories to watch alongside
+// /etc/vigil and /var/lib/vigil/keys.
+func (c *IntrusionCollector) AddKeyPaths(paths ...string) {
+	c.mu.Lock()
+	for _, p := range paths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			c.keyPaths = append(c.keyPaths, trimmed)
+		}
+	}
+	c.mu.Unlock()
 }
 
 // SetBaselineStore attaches an optional persistent Store for saving and reloading
@@ -718,8 +751,24 @@ func isCompressedLogSibling(path string) bool {
 		strings.HasSuffix(lower, ".bz2")
 }
 
+func openRegularReadOnly(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.ErrInvalid
+	}
+	return f, nil
+}
+
 func hasValidCompressionMagic(path string) bool {
-	f, err := os.Open(path)
+	f, err := openRegularReadOnly(path)
 	if err != nil {
 		return false
 	}
@@ -744,6 +793,81 @@ func hasValidCompressionMagic(path string) bool {
 	}
 }
 
+// minGzipUncompressedBytes computes the minimum number of real decompressed bytes a
+// rotated .gz sibling must yield so 20-byte magic stubs and empty gzip archives are rejected.
+func minGzipUncompressedBytes(prevSize int64) int64 {
+	if prevSize < 256 {
+		req := prevSize / 2
+		if req < 16 {
+			req = 16
+		}
+		return req
+	}
+	req := prevSize / 4
+	if req < 256 {
+		req = 256
+	}
+	if req > 65536 {
+		req = 65536
+	}
+	return req
+}
+
+// hasValidGzipSibling opens path as a regular file, decompresses it via compress/gzip.NewReader,
+// and confirms it yields at least minGzipUncompressedBytes(prevSize) real uncompressed bytes
+// without header or DEFLATE stream errors. Reading is bounded to minRequired bytes (<=64 KiB)
+// so large rotated logs or gzip bombs cannot cause excessive CPU or memory usage.
+func hasValidGzipSibling(path string, prevSize int64) bool {
+	f, err := openRegularReadOnly(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = gz.Close() }()
+
+	minReq := minGzipUncompressedBytes(prevSize)
+	var total int64
+	buf := make([]byte, 8192)
+	for total < minReq {
+		want := minReq - total
+		if want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+		n, rerr := gz.Read(buf[:want])
+		if n > 0 {
+			total += int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total >= minReq
+			}
+			return false
+		}
+	}
+	return total >= minReq
+}
+
+// minCompressedSiblingSize computes the minimum on-disk compressed byte floor for
+// non-gzip rotated siblings (.zst/.xz/.bz2) so tiny header-only stubs are rejected.
+func minCompressedSiblingSize(prevSize int64) int64 {
+	req := int64(128)
+	if prevSize > 4096 {
+		scaled := prevSize / 64
+		if scaled > 4096 {
+			scaled = 4096
+		}
+		if scaled > req {
+			req = scaled
+		}
+	}
+	return req
+}
+
 func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration, liveInode uint64, prevSize int64) bool {
 	today := now.Format("20060102")
 	yesterday := now.AddDate(0, 0, -1).Format("20060102")
@@ -752,6 +876,7 @@ func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration, l
 		path + ".1.gz",
 		path + ".1.xz",
 		path + ".1.zst",
+		path + ".1.bz2",
 		path + ".0",
 		path + "-" + today,
 		path + "-" + yesterday,
@@ -781,7 +906,13 @@ func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration, l
 			continue
 		}
 		if isCompressedLogSibling(cand) {
-			if fi.Size() < 20 || !hasValidCompressionMagic(cand) {
+			if strings.HasSuffix(strings.ToLower(cand), ".gz") {
+				if !hasValidGzipSibling(cand, prevSize) {
+					continue
+				}
+				return true
+			}
+			if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidCompressionMagic(cand) {
 				continue
 			}
 			return true
@@ -806,11 +937,13 @@ func defaultJournaldActive(ctx context.Context) bool {
 	return err == nil
 }
 
-// CheckCanaryEvent processes a canary or /etc/vigil tamper event, optionally executing
+// CheckCanaryEvent processes a canary, /etc/vigil, or Ed25519 key tamper event, optionally executing
 // <100ms Pre-Root Auto-Freeze (cgroup.freeze / SIGSTOP) if allowed by PolicyGuard.CanAutoFreeze.
 func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName string) core.Signal {
 	now := time.Now().UTC()
-	isMayday := isVigilConfigPath(path)
+	isConfigMayday := c.isWatchedConfigPath(path)
+	isKeyMayday := c.isProtectedKeyPath(path)
+	isMayday := isConfigMayday || isKeyMayday
 
 	c.mu.Lock()
 	guard := c.guard
@@ -834,8 +967,11 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 
 	title := fmt.Sprintf("Canary touched: %s by PID %d (%s)", path, pid, procName)
 	fp := fmt.Sprintf("canary:%s:%s:%d", c.nodeID, path, pid)
-	if isMayday {
+	if isConfigMayday {
 		title = fmt.Sprintf("MAYDAY: /etc/vigil accessed (%s) by PID %d (%s)", path, pid, procName)
+		fp = fmt.Sprintf("mayday:%s:%s:%d", c.nodeID, path, pid)
+	} else if isKeyMayday {
+		title = fmt.Sprintf("MAYDAY: vigil Ed25519 key accessed (%s) by PID %d (%s)", path, pid, procName)
 		fp = fmt.Sprintf("mayday:%s:%s:%d", c.nodeID, path, pid)
 	}
 	if froze {
@@ -958,12 +1094,27 @@ func sysFanotifyMark(fd int, flags uint, mask uint64, dirfd int, path string) er
 	return nil
 }
 
-func isVigilConfigPath(p string) bool {
-	if p == "" {
+func pathWithinDir(path, dir string) bool {
+	if path == "" || dir == "" {
 		return false
 	}
-	clean := filepath.Clean(p)
-	return clean == "/etc/vigil" || strings.HasPrefix(clean, "/etc/vigil/")
+	cleanPath := filepath.Clean(path)
+	cleanDir := filepath.Clean(dir)
+	if cleanPath == cleanDir {
+		return true
+	}
+	if cleanDir == string(filepath.Separator) {
+		return false
+	}
+	return strings.HasPrefix(cleanPath, cleanDir+string(filepath.Separator))
+}
+
+func isVigilConfigPath(p string) bool {
+	return pathWithinDir(p, "/etc/vigil")
+}
+
+func isVigilKeyPath(p string) bool {
+	return pathWithinDir(p, "/var/lib/vigil/keys")
 }
 
 func isVigilConfigReadSafePath(p string) bool {
@@ -972,6 +1123,47 @@ func isVigilConfigReadSafePath(p string) bool {
 	}
 	clean := filepath.Clean(p)
 	return clean == "/etc/vigil" || clean == "/etc/vigil/config.yaml"
+}
+
+func (c *IntrusionCollector) isWatchedConfigPath(p string) bool {
+	if isVigilConfigPath(p) {
+		return true
+	}
+	c.mu.Lock()
+	vigilDir := c.vigilConfigDir
+	c.mu.Unlock()
+	return vigilDir != "" && pathWithinDir(p, vigilDir)
+}
+
+func (c *IntrusionCollector) isProtectedKeyPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if isVigilKeyPath(p) {
+		return true
+	}
+	c.mu.Lock()
+	defaultKeyDir := c.defaultKeyDir
+	keyPaths := append([]string(nil), c.keyPaths...)
+	c.mu.Unlock()
+	if defaultKeyDir != "" && pathWithinDir(p, defaultKeyDir) {
+		return true
+	}
+	for _, kp := range keyPaths {
+		kp = strings.TrimSpace(kp)
+		if kp == "" {
+			continue
+		}
+		cleanKP := filepath.Clean(kp)
+		if pathWithinDir(p, cleanKP) {
+			return true
+		}
+		parent := filepath.Dir(cleanKP)
+		if parent != "" && parent != "." && parent != string(filepath.Separator) && pathWithinDir(p, parent) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameFileIdentity(a, b string) bool {
@@ -993,9 +1185,9 @@ func sameFileIdentity(a, b string) bool {
 
 // shouldIgnoreFanotifyEvent evaluates whether a fanotify event should be suppressed as a
 // verified self-access.
-// Modifications (fanModify), canary files outside /etc/vigil, sensitive /etc/vigil files
-// (node.key, hub.key, env) without verified self identity, and short-lived external PIDs
-// whose /proc/<pid>/exe has already vanished are NEVER ignored.
+// Modifications (fanModify), canary files outside /etc/vigil, Ed25519 key files
+// (/var/lib/vigil/keys/*, /etc/vigil/keys/*, /etc/vigil/*.key, env), and short-lived
+// external PIDs whose /proc/<pid>/exe has already vanished are NEVER ignored.
 func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, evPID, selfPID int) (ignore bool, comm string) {
 	if selfPID > 0 && evPID == selfPID {
 		return true, ""
@@ -1009,14 +1201,11 @@ func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, 
 		}
 	}
 
-	if isVigilConfigPath(path) && mask&fanModify == 0 {
+	if isVigilConfigReadSafePath(path) && mask&fanModify == 0 {
 		if evPID == 0 {
 			// When kernel/pid-ns cannot attribute a PID (evPID == 0), skip ONLY read-only
 			// opens of /etc/vigil or /etc/vigil/config.yaml; keys, env, and canaries ALWAYS alert.
-			if isVigilConfigReadSafePath(path) {
-				return true, comm
-			}
-			return false, comm
+			return true, comm
 		}
 		if evPID > 0 {
 			exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
@@ -1066,27 +1255,92 @@ func waitFDReadable(fd int, timeout time.Duration) (bool, error) {
 	return int(n) > 0 && (pfd.Revents&pollIN) != 0, nil
 }
 
-// StartCanaryWatcher watches configured canaryPaths and /etc/vigil using Linux fanotify
-// for real kernel PID attribution (ignoring self PID), gracefully falling back to inotify
-// when fanotify is unavailable or unprivileged. Returns nil on graceful exit.
-func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
-	paths := append([]string(nil), c.canaryPaths...)
-	paths = append(paths, "/etc/vigil")
+// candidateCanaryWatchPaths returns the deduplicated candidate paths that should be monitored
+// by fanotify/inotify: configured canaryPaths, /etc/vigil and its existing immediate subdirectories,
+// /var/lib/vigil/keys (and any immediate subdirectories), and any configured KeyPath parent dirs.
+func (c *IntrusionCollector) candidateCanaryWatchPaths() []string {
+	c.mu.Lock()
+	canaryPaths := append([]string(nil), c.canaryPaths...)
+	keyPaths := append([]string(nil), c.keyPaths...)
+	vigilDir := c.vigilConfigDir
+	defaultKeyDir := c.defaultKeyDir
+	c.mu.Unlock()
 
-	var existing []string
+	if vigilDir == "" {
+		vigilDir = "/etc/vigil"
+	}
+	if defaultKeyDir == "" {
+		defaultKeyDir = "/var/lib/vigil/keys"
+	}
+
+	var candidates []string
 	seen := make(map[string]struct{})
-	for _, p := range paths {
+	add := func(p string) {
+		p = strings.TrimSpace(p)
 		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		candidates = append(candidates, clean)
+	}
+	addDirAndSubdirs := func(dir string) {
+		add(dir)
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					add(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
+	}
+
+	for _, p := range canaryPaths {
+		add(p)
+	}
+	addDirAndSubdirs(vigilDir)
+	addDirAndSubdirs(defaultKeyDir)
+
+	for _, kp := range keyPaths {
+		clean := filepath.Clean(kp)
+		if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
+			add(clean)
 			continue
 		}
-		if _, ok := seen[p]; ok {
-			continue
+		parent := filepath.Dir(clean)
+		if parent != "" && parent != "." && parent != string(filepath.Separator) {
+			add(parent)
+		} else {
+			add(clean)
 		}
+	}
+
+	return candidates
+}
+
+// resolveCanaryWatchPaths returns the deduplicated list of existing paths to watch with
+// fanotify/inotify, covering canaryPaths, /etc/vigil + immediate subdirectories,
+// /var/lib/vigil/keys, and any configured keyPath parent directories.
+func (c *IntrusionCollector) resolveCanaryWatchPaths() []string {
+	candidates := c.candidateCanaryWatchPaths()
+	var existing []string
+	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
-			seen[p] = struct{}{}
 			existing = append(existing, p)
 		}
 	}
+	return existing
+}
+
+// StartCanaryWatcher watches configured canaryPaths, /etc/vigil (plus immediate subdirectories),
+// /var/lib/vigil/keys, and any configured key directories using Linux fanotify for real kernel
+// PID attribution (ignoring self PID), gracefully falling back to inotify when fanotify is
+// unavailable or unprivileged. Returns nil on graceful exit.
+func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
+	existing := c.resolveCanaryWatchPaths()
 	if len(existing) == 0 {
 		return nil
 	}
@@ -1094,7 +1348,7 @@ func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
 	if c.runFanotifyWatcher(ctx, existing) {
 		return nil
 	}
-	slog.Warn("canary watcher falling back to inotify without PID attribution; /etc/vigil read-only opens cannot distinguish self")
+	slog.Warn("canary watcher falling back to inotify without PID attribution; /etc/vigil/config.yaml read-only opens cannot distinguish self")
 	return c.runInotifyWatcher(ctx, existing, false)
 }
 
@@ -1129,7 +1383,7 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	slog.Info("canary watcher active", "backend", "fanotify", "paths", marked)
 
 	// Run auxiliary metadata-only inotify watcher alongside fanotify so create/delete/rename/attrib
-	// events on /etc/vigil and canary paths are caught in addition to fanotify open/modify.
+	// events on /etc/vigil, key directories, and canary paths are caught in addition to fanotify open/modify.
 	var auxWG sync.WaitGroup
 	auxWG.Add(1)
 	go func() {
@@ -1181,8 +1435,8 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 					}
 					_ = syscall.Close(evFD)
 				}
-				// Ignore vigil's own accesses (and read-only CLI opens from the exact same binary (dev, ino))
-				// so /etc/vigil never triggers self-inflicted MAYDAY storms.
+				// Ignore vigil's own accesses (and read-only CLI opens of /etc/vigil/config.yaml
+				// from the exact same binary (dev, ino)) so /etc/vigil never triggers self-inflicted MAYDAY storms.
 				if meta.Vers == fanMetadataVer && path != "" {
 					ignore, comm := shouldIgnoreFanotifyEvent(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID)
 					if !ignore {
@@ -1260,9 +1514,9 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 					full = filepath.Join(full, name)
 				}
 				if full != "" {
-					// inotify cannot attribute PIDs; avoid false MAYDAY storms on /etc/vigil read-only opens from self,
-					// while still alerting on any modify/create/delete/move/attrib event.
-					if isVigilConfigPath(full) && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&writeOrMetaMask == 0 {
+					// inotify cannot attribute PIDs; avoid false MAYDAY storms on /etc/vigil/config.yaml
+					// read-only opens from self, while still alerting on key reads and any modify/create/delete/move/attrib event.
+					if isVigilConfigReadSafePath(full) && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&writeOrMetaMask == 0 {
 						offset = end
 						continue
 					}

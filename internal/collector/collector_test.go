@@ -243,6 +243,19 @@ func TestLogIntegrityTruncationAndInodeSwap(t *testing.T) {
 func TestCanaryMaydayRespectsAutoFreezeGuard(t *testing.T) {
 	cfg := config.DefaultConfig()
 	g := policy.NewGuard(cfg)
+	procRoot := t.TempDir()
+	sshdDir := filepath.Join(procRoot, "999")
+	if err := os.MkdirAll(sshdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/sbin/sshd", filepath.Join(sshdDir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshdDir, "status"), []byte("Name:\tsshd\nUid:\t0\t0\t0\t0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.SetProcRoot(procRoot)
+
 	ic := NewIntrusionCollector("node-1", time.Minute, g, nil, nil)
 	ic.SetAutoFreeze(true)
 
@@ -256,7 +269,7 @@ func TestCanaryMaydayRespectsAutoFreezeGuard(t *testing.T) {
 		gotMayday = true
 	})
 
-	// Protected PID (sshd) must NOT be frozen
+	// Protected PID (verified root /usr/sbin/sshd via /proc) must NOT be frozen
 	sigProt := ic.CheckCanaryEvent("/etc/vigil/config.yaml", 999, "sshd")
 	if frozenPID != 0 || !strings.Contains(sigProt.Title, "MAYDAY") || !gotMayday {
 		t.Fatalf("expected MAYDAY without freezing sshd, frozenPID=%d sig=%+v", frozenPID, sigProt)

@@ -532,6 +532,14 @@ func (p PruneStats) Total() int64 {
 	return p.Metrics + p.AgentSteps + p.LLMUsage + p.ResolvedIncidents
 }
 
+// BaselineStore defines persistent key-value storage for collector baselines.
+type BaselineStore interface {
+	SetBaseline(ctx context.Context, key, valueJSON string) error
+	GetBaseline(ctx context.Context, key string) (*Baseline, error)
+	ListBaselines(ctx context.Context, prefix string) ([]Baseline, error)
+	DeleteBaseline(ctx context.Context, key string) error
+}
+
 // Store defines persistent storage operations across all vigil domain tables.
 type Store interface {
 	// Incidents
@@ -562,10 +570,7 @@ type Store interface {
 	IsTrusted(ctx context.Context, scope, value string) (bool, error)
 
 	// Baselines
-	SetBaseline(ctx context.Context, key, valueJSON string) error
-	GetBaseline(ctx context.Context, key string) (*Baseline, error)
-	ListBaselines(ctx context.Context, prefix string) ([]Baseline, error)
-	DeleteBaseline(ctx context.Context, key string) error
+	BaselineStore
 
 	// Vulnerabilities
 	UpsertVuln(ctx context.Context, v *VulnFinding) error

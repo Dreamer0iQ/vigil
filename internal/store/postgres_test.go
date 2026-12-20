@@ -632,6 +632,105 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			t.Fatalf("ListMetrics future since: %+v err=%v", empty, err)
 		}
 	})
+
+	t.Run("deadman_actions_node_isolation", func(t *testing.T) {
+		scoped, ok := s.(interface {
+			ListExpiredDeadmanActionsForNode(context.Context, string, time.Time) ([]core.ActionRecord, error)
+		})
+		if !ok {
+			t.Fatal("store does not implement ListExpiredDeadmanActionsForNode")
+		}
+		now := time.Now().UTC()
+		past := now.Add(-2 * time.Minute)
+		future := now.Add(5 * time.Minute)
+
+		actions := []core.ActionRecord{
+			{ID: "dm-hub-exp", NodeID: "hub-1", ActionType: "firewall_action", Target: "198.51.100.1", Status: core.ActionStatusApplied, DeadmanExpiresAt: &past},
+			{ID: "dm-edge-exp", NodeID: "edge-1", ActionType: "firewall_action", Target: "198.51.100.2", Status: core.ActionStatusApplied, DeadmanExpiresAt: &past},
+			{ID: "dm-legacy-exp", NodeID: "", ActionType: "firewall_action", Target: "198.51.100.3", Status: core.ActionStatusApplied, DeadmanExpiresAt: &past},
+			{ID: "dm-hub-future", NodeID: "hub-1", ActionType: "firewall_action", Target: "198.51.100.4", Status: core.ActionStatusApplied, DeadmanExpiresAt: &future},
+			{ID: "dm-hub-conf", NodeID: "hub-1", ActionType: "firewall_action", Target: "198.51.100.5", Status: core.ActionStatusConfirmed, DeadmanExpiresAt: &past},
+		}
+		for i := range actions {
+			a := actions[i]
+			if err := s.SaveAction(ctx, &a); err != nil {
+				t.Fatalf("SaveAction %s: %v", a.ID, err)
+			}
+		}
+
+		hubDue, err := scoped.ListExpiredDeadmanActionsForNode(ctx, "hub-1", now)
+		if err != nil {
+			t.Fatalf("ListExpiredDeadmanActionsForNode(hub-1): %v", err)
+		}
+		hubIDs := make(map[string]bool, len(hubDue))
+		for _, a := range hubDue {
+			hubIDs[a.ID] = true
+		}
+		if !hubIDs["dm-hub-exp"] || !hubIDs["dm-legacy-exp"] {
+			t.Fatalf("expected hub-1 + legacy expired actions, got %+v", hubDue)
+		}
+		if hubIDs["dm-edge-exp"] || hubIDs["dm-hub-future"] || hubIDs["dm-hub-conf"] {
+			t.Fatalf("unexpected action leaked into hub-1 deadman sweep: %+v", hubDue)
+		}
+
+		edgeDue, err := scoped.ListExpiredDeadmanActionsForNode(ctx, "edge-1", now)
+		if err != nil {
+			t.Fatalf("ListExpiredDeadmanActionsForNode(edge-1): %v", err)
+		}
+		edgeIDs := make(map[string]bool, len(edgeDue))
+		for _, a := range edgeDue {
+			edgeIDs[a.ID] = true
+		}
+		if !edgeIDs["dm-edge-exp"] || !edgeIDs["dm-legacy-exp"] {
+			t.Fatalf("expected edge-1 + legacy expired actions, got %+v", edgeDue)
+		}
+		if edgeIDs["dm-hub-exp"] {
+			t.Fatalf("hub-1 action leaked into edge-1 deadman sweep: %+v", edgeDue)
+		}
+	})
+
+	t.Run("upsert_vulns_batch", func(t *testing.T) {
+		batcher, ok := s.(interface {
+			UpsertVulnsBatch(context.Context, []core.VulnFinding) error
+		})
+		if !ok {
+			t.Fatal("store does not implement UpsertVulnsBatch")
+		}
+		if err := batcher.UpsertVulnsBatch(ctx, nil); err != nil {
+			t.Fatalf("empty UpsertVulnsBatch: %v", err)
+		}
+
+		seed := []core.VulnFinding{
+			{ID: "vb-1", NodeID: "batch-node", CVE: "CVE-2026-1001", KEV: true, CVSS: 9.8, Pkg: "openssl", Version: "3.0.1", Exposed: true, Status: core.VulnStatusOpen},
+			{ID: "vb-2", NodeID: "batch-node", CVE: "CVE-2026-1002", KEV: false, CVSS: 7.5, Pkg: "curl", Version: "8.0.0", Exposed: false, Status: core.VulnStatusAccepted},
+			{ID: "vb-3", NodeID: "batch-node", CVE: "CVE-2026-1003", KEV: false, CVSS: 5.0, Pkg: "zlib", Version: "1.2.13"},
+		}
+		if err := batcher.UpsertVulnsBatch(ctx, seed); err != nil {
+			t.Fatalf("UpsertVulnsBatch insert: %v", err)
+		}
+
+		// Re-batch with updated version and Status=open: accepted status on vb-2 must be preserved.
+		update := []core.VulnFinding{
+			{ID: "vb-1", NodeID: "batch-node", CVE: "CVE-2026-1001", KEV: true, CVSS: 9.8, Pkg: "openssl", Version: "3.0.2", Exposed: true, Status: core.VulnStatusFixed},
+			{ID: "vb-2", NodeID: "batch-node", CVE: "CVE-2026-1002", KEV: false, CVSS: 7.5, Pkg: "curl", Version: "8.1.0", Exposed: true, Status: core.VulnStatusOpen},
+		}
+		if err := batcher.UpsertVulnsBatch(ctx, update); err != nil {
+			t.Fatalf("UpsertVulnsBatch update: %v", err)
+		}
+
+		v1, err := s.GetVuln(ctx, "vb-1")
+		if err != nil || v1.Version != "3.0.2" || v1.Status != core.VulnStatusFixed {
+			t.Fatalf("unexpected vb-1: %+v err=%v", v1, err)
+		}
+		v2, err := s.GetVuln(ctx, "vb-2")
+		if err != nil || v2.Version != "8.1.0" || !v2.Exposed || v2.Status != core.VulnStatusAccepted {
+			t.Fatalf("expected vb-2 accepted status preserved, got %+v err=%v", v2, err)
+		}
+		v3, err := s.GetVuln(ctx, "vb-3")
+		if err != nil || v3.Status != core.VulnStatusOpen {
+			t.Fatalf("expected vb-3 defaulted to open, got %+v err=%v", v3, err)
+		}
+	})
 }
 
 func TestParsePoolConfigClampsMinConns(t *testing.T) {
@@ -653,5 +752,129 @@ func TestParsePoolConfigClampsMinConns(t *testing.T) {
 
 	if _, err := parsePoolConfig("   ", 2); err == nil {
 		t.Fatal("expected error for empty DSN")
+	}
+}
+
+func TestMemoryStoreConcurrentUpsertSignalIncidentRace(t *testing.T) {
+	st := NewMemoryStore()
+	defer func() { _ = st.Close() }()
+	runConcurrentUpsertSignalIncidentStress(t, st)
+}
+
+func TestPostgresConcurrentMigrationAndUpsertSignalIncidentRace(t *testing.T) {
+	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL concurrent migration + upsert stress test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Concurrent Open() / migrate() callers must serialize cleanly on pg_advisory_xact_lock.
+	const openers = 6
+	openErrs := make(chan error, openers)
+	stores := make(chan *PostgresStore, openers)
+	for i := 0; i < openers; i++ {
+		go func() {
+			st, err := Open(ctx, dsn, 4)
+			if err != nil {
+				openErrs <- err
+				return
+			}
+			stores <- st
+			openErrs <- nil
+		}()
+	}
+	var opened []*PostgresStore
+	for i := 0; i < openers; i++ {
+		if err := <-openErrs; err != nil {
+			t.Fatalf("concurrent Open/migrate failed: %v", err)
+		}
+	}
+	close(stores)
+	for st := range stores {
+		opened = append(opened, st)
+	}
+	defer func() {
+		for _, st := range opened {
+			_ = st.Close()
+		}
+	}()
+
+	// Verify migration v4 index exists in pg_indexes.
+	var idxCount int
+	if err := opened[0].pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'evidence' AND indexname = 'idx_evidence_created_at'`,
+	).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("expected idx_evidence_created_at in pg_indexes, count=%d err=%v", idxCount, err)
+	}
+
+	// Clean incidents table before concurrent UpsertSignalIncident stress.
+	if _, err := opened[0].pool.Exec(ctx, `DELETE FROM incidents WHERE node_id = 'race-node'`); err != nil {
+		t.Fatalf("cleanup race-node incidents: %v", err)
+	}
+
+	runConcurrentUpsertSignalIncidentStress(t, opened[0])
+}
+
+func runConcurrentUpsertSignalIncidentStress(t *testing.T, st core.Store) {
+	t.Helper()
+	ctx := context.Background()
+	const workers = 16
+	const fingerprints = 4
+
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	newCounts := make([]int64, fingerprints)
+	countsCh := make(chan int, workers)
+
+	for w := 0; w < workers; w++ {
+		w := w
+		go func() {
+			<-start
+			fpIdx := w % fingerprints
+			fp := "race-fp-" + string(rune('a'+fpIdx))
+			_, isNew, err := st.UpsertSignalIncident(ctx, &core.Incident{
+				ID:          "race-inc-" + string(rune('A'+w)),
+				NodeID:      "race-node",
+				Source:      "intrusion",
+				Title:       "Concurrent signal " + fp,
+				Severity:    core.SeverityHigh,
+				Fingerprint: fp,
+				Status:      core.IncidentStatusOpen,
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if isNew {
+				countsCh <- fpIdx
+			} else {
+				countsCh <- -1
+			}
+			errCh <- nil
+		}()
+	}
+
+	close(start)
+	for i := 0; i < workers; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent UpsertSignalIncident failed: %v", err)
+		}
+		if idx := <-countsCh; idx >= 0 {
+			newCounts[idx]++
+		}
+	}
+
+	for fpIdx, c := range newCounts {
+		if c != 1 {
+			t.Fatalf("fingerprint %d reported isNew=%d times, want exactly 1", fpIdx, c)
+		}
+	}
+	incs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "race-node", Status: core.IncidentStatusOpen})
+	if err != nil {
+		t.Fatalf("ListIncidents race-node: %v", err)
+	}
+	if len(incs) != fingerprints {
+		t.Fatalf("expected exactly %d deduplicated open incidents, got %d", fingerprints, len(incs))
 	}
 }

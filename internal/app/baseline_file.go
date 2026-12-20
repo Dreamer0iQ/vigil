@@ -14,29 +14,54 @@ import (
 	"time"
 
 	"vigil/internal/core"
-	"vigil/internal/store"
 )
 
-// fileBaselineStore is a lightweight JSON file-backed baseline store (mode 0600)
+// fileBaselineStore is a lightweight JSON file-backed core.BaselineStore (mode 0600)
 // for stateless RoleNode agents so IntrusionCollector persistence hash baselines
 // survive node restarts and reboots without requiring PostgreSQL.
 type fileBaselineStore struct {
-	*store.MemoryStore
 	mu   sync.RWMutex
 	path string
 	data map[string]core.Baseline
 }
 
-var _ core.Store = (*fileBaselineStore)(nil)
+var _ core.BaselineStore = (*fileBaselineStore)(nil)
 
 func newFileBaselineStore(path string) *fileBaselineStore {
 	s := &fileBaselineStore{
-		MemoryStore: store.NewMemoryStore(),
-		path:        path,
-		data:        make(map[string]core.Baseline),
+		path: path,
+		data: make(map[string]core.Baseline),
 	}
 	s.loadFromDisk()
 	return s
+}
+
+// legacyBaselineStore adapts a narrow core.BaselineStore to core.Store solely for
+// callers whose setter signature still accepts core.Store (without allocating a
+// 36-method MemoryStore).
+type legacyBaselineStore struct {
+	core.Store
+	bs core.BaselineStore
+}
+
+func asLegacyBaselineStore(bs core.BaselineStore) core.Store {
+	return &legacyBaselineStore{bs: bs}
+}
+
+func (l *legacyBaselineStore) SetBaseline(ctx context.Context, key, valueJSON string) error {
+	return l.bs.SetBaseline(ctx, key, valueJSON)
+}
+
+func (l *legacyBaselineStore) GetBaseline(ctx context.Context, key string) (*core.Baseline, error) {
+	return l.bs.GetBaseline(ctx, key)
+}
+
+func (l *legacyBaselineStore) ListBaselines(ctx context.Context, prefix string) ([]core.Baseline, error) {
+	return l.bs.ListBaselines(ctx, prefix)
+}
+
+func (l *legacyBaselineStore) DeleteBaseline(ctx context.Context, key string) error {
+	return l.bs.DeleteBaseline(ctx, key)
 }
 
 func (s *fileBaselineStore) loadFromDisk() {

@@ -490,6 +490,10 @@ func TestHubRoutingEngineRemoteAITriageHuntAssessChatAndVerifiedResolve(t *testi
 	}
 
 	localEngine := agent.New(router, hubReg, st, evBus)
+	ctx := context.Background()
+	if err := st.UpsertNode(ctx, &core.NodeInfo{ID: "edge-1", Name: "edge-1", Status: core.NodeStatusOnline}); err != nil {
+		t.Fatalf("UpsertNode edge-1: %v", err)
+	}
 	routed := &hubRoutingEngine{
 		inner:     localEngine,
 		router:    router,
@@ -499,8 +503,6 @@ func TestHubRoutingEngineRemoteAITriageHuntAssessChatAndVerifiedResolve(t *testi
 		store:     st,
 		bus:       evBus,
 	}
-
-	ctx := context.Background()
 
 	// 1. Remote TriageIncident must inspect edge-1, NEVER hub-1.
 	inc := &core.Incident{
@@ -1028,44 +1030,15 @@ func TestRetentionLoopTelemetrySyncAndHandleNodeTelemetry(t *testing.T) {
 	}
 	sender.mu.Unlock()
 
-	// 3. handleNodeTelemetry persists snapshot, metrics, and vulns and publishes bus event.
-	evBus := bus.New()
-	evCh, unsub := evBus.Subscribe(8)
-	defer unsub()
-
-	cfg := config.DefaultConfig()
-	cfg.NodeName = "hub-1"
-	a := &App{
-		cfg: cfg,
-		sub: &Subsystems{Store: st, Bus: evBus},
-	}
-	a.handleNodeTelemetry(ctx, "edge-1",
-		&core.NodeSnapshot{
-			Services: []core.ServiceStatus{{Name: "nginx.service", Kind: core.ServiceKindSystemd, State: "active", Active: true}},
-			Ports:    []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, ProcessName: "nginx", Public: true}},
-		},
-		&core.SurvivalMetrics{Status: core.SurvivalOK, CPUPct: 22.5, Timestamp: time.Now().UTC()},
-		[]core.VulnFinding{{ID: "v-r1", CVE: "CVE-2026-9999", CVSS: 8.1, Pkg: "openssl", Status: core.VulnStatusOpen}},
-	)
-	gotSnap, err := st.GetNodeSnapshot(ctx, "edge-1")
-	if err != nil || len(gotSnap.Services) != 1 || len(gotSnap.Ports) != 1 {
-		t.Fatalf("expected persisted remote snapshot, got %+v err=%v", gotSnap, err)
-	}
-	gotMet, err := st.ListMetrics(ctx, "edge-1", time.Time{}, 5)
-	if err != nil || len(gotMet) != 1 || gotMet[0].CPUPct != 22.5 {
-		t.Fatalf("expected persisted remote metrics, got %+v err=%v", gotMet, err)
+	// 3. Batch vuln persistence helper + maybeAssessVulns live path.
+	if err := upsertVulns(ctx, st, []core.VulnFinding{
+		{ID: "v-r1", NodeID: "edge-1", CVE: "CVE-2026-9999", CVSS: 8.1, Pkg: "openssl", Status: core.VulnStatusOpen},
+	}); err != nil {
+		t.Fatalf("upsertVulns: %v", err)
 	}
 	gotVulns, err := st.ListVulns(ctx, "edge-1", core.VulnStatusOpen)
 	if err != nil || len(gotVulns) != 1 || gotVulns[0].CVE != "CVE-2026-9999" {
 		t.Fatalf("expected persisted remote vuln, got %+v err=%v", gotVulns, err)
-	}
-	select {
-	case ev := <-evCh:
-		if ev.Type != "node_telemetry" || ev.NodeID != "edge-1" {
-			t.Fatalf("unexpected telemetry bus event: %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected node_telemetry bus event")
 	}
 }
 
@@ -1288,6 +1261,7 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 		JoinToken:         joinTok,
 		PrivateKey:        nodePriv,
 		PinnedHubFP:       a.hubFP,
+		AllowInsecureWS:   true,
 		Tools:             newNodeCommandRegistry(remoteReg, remoteSvc, nil),
 		HeartbeatInterval: 500 * time.Millisecond,
 	})
@@ -1350,20 +1324,28 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 		t.Fatalf("SendTelemetry: %v", err)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
+	// Poll deterministically until BOTH the snapshot is persisted AND OnNodeTelemetry has
+	// invoked AssessVulns (hub persists snapshot before calling OnNodeTelemetry, so waiting
+	// only on GetNodeSnapshot + vulnAssessWG.Wait() races with vulnAssessWG.Add(1)).
+	var assessCalls int
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if snap, err := st.GetNodeSnapshot(ctx, "node-e2e"); err == nil && len(snap.Services) == 1 {
+		snap, snapErr := st.GetNodeSnapshot(ctx, "node-e2e")
+		mockAssess.mu.Lock()
+		assessCalls = mockAssess.calls
+		mockAssess.mu.Unlock()
+		if snapErr == nil && len(snap.Services) == 1 && assessCalls >= 1 {
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
+	a.vulnAssessWG.Wait()
 	snap, err := st.GetNodeSnapshot(ctx, "node-e2e")
 	if err != nil || len(snap.Services) != 1 || len(snap.Ports) != 1 {
 		t.Fatalf("expected persisted e2e node snapshot, got %+v err=%v", snap, err)
 	}
-	a.vulnAssessWG.Wait()
 	mockAssess.mu.Lock()
-	assessCalls := mockAssess.calls
+	assessCalls = mockAssess.calls
 	assessNode := mockAssess.nodeID
 	mockAssess.mu.Unlock()
 	if assessCalls != 1 || assessNode != "node-e2e" {

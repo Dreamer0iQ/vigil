@@ -99,6 +99,8 @@ type loopParams struct {
 	allowedActions           map[string]struct{}
 	targetScope              *actionTargetScope
 	mutatingActionsSucceeded *atomic.Int32
+	readOnlyToolsExecuted    *atomic.Int32
+	requireReadOnlyToolCall  bool
 	escalate                 bool
 	maxTokens                int
 }
@@ -446,6 +448,7 @@ func (e *Engine) runLoop(
 		maxTokens = defaultMaxTokens
 	}
 	jsonPhase := isJSONVerdictPhase(p.phase)
+	verifyReprompted := false
 
 	for turn := 0; turn < e.maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
@@ -498,6 +501,27 @@ func (e *Engine) runLoop(
 		})
 
 		if len(resp.ToolCalls) == 0 {
+			if p.requireReadOnlyToolCall &&
+				p.readOnlyToolsExecuted != nil &&
+				p.readOnlyToolsExecuted.Load() == 0 &&
+				len(toolSpecs) > 0 &&
+				!verifyReprompted &&
+				!isFinalTurn &&
+				parseVerifyResult(resp.Content).Verified {
+				verifyReprompted = true
+				messages = append(messages,
+					core.ChatMessage{
+						Role:             "assistant",
+						Content:          resp.Content,
+						ReasoningContent: resp.ReasoningContent,
+					},
+					core.ChatMessage{
+						Role:    "user",
+						Content: "Verification rejected: you returned verified=true without executing any read-only verification tool. You MUST invoke at least one read-only tool to independently verify host state before returning your final JSON verdict.",
+					},
+				)
+				continue
+			}
 			return resp.Content, nil
 		}
 		if isFinalTurn {
@@ -513,7 +537,7 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded)
+		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
 			rawOut := res.Content
@@ -562,6 +586,7 @@ func (e *Engine) executeToolsParallel(
 	allowedActions map[string]struct{},
 	targetScope *actionTargetScope,
 	mutatingSucceeded *atomic.Int32,
+	readOnlyExecuted *atomic.Int32,
 ) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
@@ -603,8 +628,11 @@ func (e *Engine) executeToolsParallel(
 			}
 			callAllow := allowAction
 			isMutatingAction := false
-			if callAllow {
-				if t, ok := e.tools.Get(c.Name); ok && t.Spec().Mode == core.ToolModeAction {
+			isReadOnlyTool := false
+			if t, ok := e.tools.Get(c.Name); ok {
+				if t.Spec().Mode == core.ToolModeReadOnly {
+					isReadOnlyTool = true
+				} else if callAllow && t.Spec().Mode == core.ToolModeAction {
 					isMutatingAction = c.Name != "save_evidence"
 					if len(allowedActions) > 0 {
 						if _, permitted := allowedActions[c.Name]; !permitted {
@@ -634,6 +662,9 @@ func (e *Engine) executeToolsParallel(
 			results[i] = res
 			if callAllow && isMutatingAction && !res.IsError && mutatingSucceeded != nil {
 				mutatingSucceeded.Add(1)
+			}
+			if isReadOnlyTool && !res.IsError && readOnlyExecuted != nil {
+				readOnlyExecuted.Add(1)
 			}
 			return nil
 		})

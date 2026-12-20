@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,20 +18,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	autoTLSReuseThreshold = 30 * 24 * time.Hour
-	autoTLSValidity       = 365 * 24 * time.Hour
+	autoTLSReuseThreshold   = 30 * 24 * time.Hour
+	autoTLSValidity         = 365 * 24 * time.Hour
+	autoTLSCALifetime       = 10 * 365 * 24 * time.Hour
+	autoTLSCAReuseThreshold = 30 * 24 * time.Hour
 )
 
-// EnsureSelfSignedTLS loads an existing self-signed TLS certificate/key pair from dir
-// (tls.crt / tls.key) if it is valid and has more than 30 days remaining, or generates
-// a fresh ECDSA P-256 self-signed certificate covering hosts (plus localhost/127.0.0.1/::1).
-// Private key permissions are enforced at 0600. Returns (certPath, keyPath, "SHA256:<hex>", err).
-func EnsureSelfSignedTLS(dir string, hosts []string) (certPath, keyPath string, fp string, err error) {
-	dir = strings.TrimSpace(dir)
+// EnsureAutoTLS generates or reuses a 10-year ECDSA P-256 Hub Root CA (ca.crt / ca.key)
+// and a 365-day CA-signed server leaf certificate (tls.crt / tls.key) covering extraHosts
+// (plus hostname, localhost, 127.0.0.1, ::1).
+//
+// tls.crt is written as the full PEM chain [leaf PEM, ca PEM] so the TLS handshake sends
+// both leaf and CA. Private key permissions are enforced at 0600.
+// Returns (certPath, keyPath, caFingerprint, err) where caFingerprint is the 10-year CA's
+// canonical "SHA256:<hex>" fingerprint so nodes pin the CA and survive leaf rotations.
+func EnsureAutoTLS(tlsDir string, extraHosts []string) (certPath, keyPath, fingerprint string, err error) {
+	dir := strings.TrimSpace(tlsDir)
 	if dir == "" {
 		return "", "", "", errors.New("tls directory is required")
 	}
@@ -38,68 +46,345 @@ func EnsureSelfSignedTLS(dir string, hosts []string) (certPath, keyPath string, 
 		return "", "", "", fmt.Errorf("create tls dir %s: %w", dir, err)
 	}
 
+	caCertPath := filepath.Join(dir, "ca.crt")
+	caKeyPath := filepath.Join(dir, "ca.key")
 	certPath = filepath.Join(dir, "tls.crt")
 	keyPath = filepath.Join(dir, "tls.key")
 
-	// Reuse an existing valid keypair if it still has >30 days remaining.
-	if existingFP, ok := tryLoadValidTLS(certPath, keyPath, time.Now().UTC()); ok {
+	now := time.Now().UTC()
+	caCert, caPriv, caPEM, err := ensureAutoTLSCA(caCertPath, caKeyPath, now)
+	if err != nil {
+		return "", "", "", err
+	}
+	caFP := CertSHA256FromDER(caCert.Raw)
+
+	// Reuse an existing valid CA-signed leaf chain if it still has >30 days remaining.
+	if tryLoadValidAutoTLSLeaf(certPath, keyPath, caCert, now) {
 		_ = os.Chmod(keyPath, 0o600)
-		return certPath, keyPath, existingFP, nil
+		return certPath, keyPath, caFP, nil
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return "", "", "", fmt.Errorf("generate ecdsa key: %w", err)
+		return "", "", "", fmt.Errorf("generate leaf ecdsa key: %w", err)
 	}
 
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
-		return "", "", "", fmt.Errorf("generate serial number: %w", err)
+		return "", "", "", fmt.Errorf("generate leaf serial number: %w", err)
 	}
 
-	dnsNames, ipAddrs, cn := collectSANs(hosts)
-	now := time.Now().UTC()
+	dnsNames, ipAddrs, cn := collectSANs(extraHosts)
 	tmpl := x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   cn,
-			Organization: []string{"Vigil Self-Signed"},
+			Organization: []string{"Vigil Auto-TLS"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(autoTLSValidity),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
+		IsCA:                  false,
 		DNSNames:              dnsNames,
 		IPAddresses:           ipAddrs,
 	}
 
-	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	leafDER, err := x509.CreateCertificate(rand.Reader, &tmpl, caCert, &leafPriv.PublicKey, caPriv)
 	if err != nil {
-		return "", "", "", fmt.Errorf("create self-signed certificate: %w", err)
+		return "", "", "", fmt.Errorf("create CA-signed server certificate: %w", err)
 	}
 
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafPriv)
 	if err != nil {
 		return "", "", "", fmt.Errorf("marshal tls private key: %w", err)
 	}
 
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	chainPEM := make([]byte, 0, len(leafPEM)+len(caPEM))
+	chainPEM = append(chainPEM, leafPEM...)
+	chainPEM = append(chainPEM, caPEM...)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 
 	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return "", "", "", fmt.Errorf("write tls key %s: %w", keyPath, err)
 	}
-	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+	if err := writeFileAtomic(certPath, chainPEM, 0o644); err != nil {
 		return "", "", "", fmt.Errorf("write tls cert %s: %w", certPath, err)
 	}
 
-	fp = CertSHA256FromDER(derBytes)
-	return certPath, keyPath, fp, nil
+	return certPath, keyPath, caFP, nil
 }
 
-// CertSHA256Fingerprint computes the "SHA256:<hex>" fingerprint of the leaf X.509 certificate
+// EnsureSelfSignedTLS is a backward-compatible alias for EnsureAutoTLS.
+func EnsureSelfSignedTLS(dir string, hosts []string) (certPath, keyPath string, fp string, err error) {
+	return EnsureAutoTLS(dir, hosts)
+}
+
+func ensureAutoTLSCA(caCertPath, caKeyPath string, now time.Time) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	if caCert, caPriv, caPEM, ok := tryLoadValidCA(caCertPath, caKeyPath, now); ok {
+		_ = os.Chmod(caKeyPath, 0o600)
+		return caCert, caPriv, caPEM, nil
+	}
+
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("generate ca ecdsa key: %w", err)
+	}
+
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("generate ca serial number: %w", err)
+	}
+
+	caTmpl := x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   "Vigil Hub Root CA",
+			Organization: []string{"Vigil Auto-TLS"},
+		},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(autoTLSCALifetime),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+	}
+
+	caDER, err := x509.CreateCertificate(rand.Reader, &caTmpl, &caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create hub root CA certificate: %w", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("parse hub root CA certificate: %w", err)
+	}
+
+	caKeyDER, err := x509.MarshalPKCS8PrivateKey(caPriv)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal hub root CA private key: %w", err)
+	}
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caKeyDER})
+
+	if err := writeFileAtomic(caKeyPath, caKeyPEM, 0o600); err != nil {
+		return nil, nil, nil, fmt.Errorf("write hub root CA key %s: %w", caKeyPath, err)
+	}
+	if err := writeFileAtomic(caCertPath, caPEM, 0o644); err != nil {
+		return nil, nil, nil, fmt.Errorf("write hub root CA cert %s: %w", caCertPath, err)
+	}
+
+	return caCert, caPriv, caPEM, nil
+}
+
+func tryLoadValidCA(caCertPath, caKeyPath string, now time.Time) (*x509.Certificate, *ecdsa.PrivateKey, []byte, bool) {
+	pair, err := tls.LoadX509KeyPair(caCertPath, caKeyPath)
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil, nil, nil, false
+	}
+	caPriv, ok := pair.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	caCert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	if !caCert.IsCA || !caCert.BasicConstraintsValid || caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, nil, nil, false
+	}
+	if now.Before(caCert.NotBefore) || caCert.NotAfter.Sub(now) <= autoTLSCAReuseThreshold {
+		return nil, nil, nil, false
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw})
+	return caCert, caPriv, caPEM, true
+}
+
+func tryLoadValidAutoTLSLeaf(certPath, keyPath string, caCert *x509.Certificate, now time.Time) bool {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil || len(pair.Certificate) < 2 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return false
+	}
+	if leaf.IsCA || now.Before(leaf.NotBefore) || leaf.NotAfter.Sub(now) <= autoTLSReuseThreshold {
+		return false
+	}
+	if err := leaf.CheckSignatureFrom(caCert); err != nil {
+		return false
+	}
+	if !bytes.Equal(pair.Certificate[1], caCert.Raw) {
+		return false
+	}
+	return true
+}
+
+type fileStatSig struct {
+	modTime time.Time
+	size    int64
+}
+
+func statFileSig(path string) (fileStatSig, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStatSig{}, err
+	}
+	return fileStatSig{modTime: fi.ModTime(), size: fi.Size()}, nil
+}
+
+type tlsCertReloader struct {
+	mu         sync.RWMutex
+	autoTLS    bool
+	tlsDir     string
+	extraHosts []string
+	certPath   string
+	keyPath    string
+	cert       *tls.Certificate
+	leaf       *x509.Certificate
+	certStat   fileStatSig
+	keyStat    fileStatSig
+}
+
+func (r *tlsCertReloader) loadCurrentLocked() (*tls.Certificate, error) {
+	pair, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
+	if err != nil {
+		return nil, err
+	}
+	var leaf *x509.Certificate
+	if len(pair.Certificate) > 0 {
+		if parsed, pErr := x509.ParseCertificate(pair.Certificate[0]); pErr == nil {
+			leaf = parsed
+			pair.Leaf = parsed
+		}
+	}
+	cs, _ := statFileSig(r.certPath)
+	ks, _ := statFileSig(r.keyPath)
+	r.cert = &pair
+	r.leaf = leaf
+	r.certStat = cs
+	r.keyStat = ks
+	return r.cert, nil
+}
+
+func (r *tlsCertReloader) needsReload(now time.Time, cert *tls.Certificate, leaf *x509.Certificate, prevCertStat, prevKeyStat fileStatSig) bool {
+	if cert == nil {
+		return true
+	}
+	if r.autoTLS && leaf != nil {
+		if now.Before(leaf.NotBefore) || leaf.NotAfter.Sub(now) <= autoTLSReuseThreshold {
+			return true
+		}
+	}
+	cs, errC := statFileSig(r.certPath)
+	ks, errK := statFileSig(r.keyPath)
+	if errC == nil && cs != prevCertStat {
+		return true
+	}
+	if errK == nil && ks != prevKeyStat {
+		return true
+	}
+	return false
+}
+
+func (r *tlsCertReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	now := time.Now().UTC()
+
+	r.mu.RLock()
+	cert := r.cert
+	leaf := r.leaf
+	prevCertStat := r.certStat
+	prevKeyStat := r.keyStat
+	r.mu.RUnlock()
+
+	if !r.needsReload(now, cert, leaf, prevCertStat, prevKeyStat) {
+		return cert, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.needsReload(now, r.cert, r.leaf, r.certStat, r.keyStat) {
+		return r.cert, nil
+	}
+
+	if r.autoTLS {
+		if _, _, _, err := EnsureAutoTLS(r.tlsDir, r.extraHosts); err != nil {
+			if r.cert != nil && (r.leaf == nil || now.Before(r.leaf.NotAfter)) {
+				return r.cert, nil
+			}
+			return nil, fmt.Errorf("auto-TLS rotate/reload: %w", err)
+		}
+	}
+
+	reloaded, err := r.loadCurrentLocked()
+	if err != nil {
+		if r.cert != nil && (r.leaf == nil || now.Before(r.leaf.NotAfter)) {
+			return r.cert, nil
+		}
+		return nil, err
+	}
+	return reloaded, nil
+}
+
+// NewAutoTLSServerConfig prepares a CA-backed Auto-TLS certificate chain in tlsDir and returns
+// a *tls.Config (MinVersion TLS 1.2) whose GetCertificate callback automatically hot-reloads
+// or rotates the 365-day leaf cert when <30 days remain or when files change on disk while
+// keeping the same 10-year Hub Root CA.
+func NewAutoTLSServerConfig(tlsDir string, extraHosts []string) (tlsCfg *tls.Config, caFingerprint string, certPath string, err error) {
+	certPath, keyPath, caFingerprint, err := EnsureAutoTLS(tlsDir, extraHosts)
+	if err != nil {
+		return nil, "", "", err
+	}
+	hostsCopy := make([]string, len(extraHosts))
+	copy(hostsCopy, extraHosts)
+	reloader := &tlsCertReloader{
+		autoTLS:    true,
+		tlsDir:     strings.TrimSpace(tlsDir),
+		extraHosts: hostsCopy,
+		certPath:   certPath,
+		keyPath:    keyPath,
+	}
+	if _, err := reloader.loadCurrentLocked(); err != nil {
+		return nil, "", "", fmt.Errorf("load auto-TLS keypair: %w", err)
+	}
+	tlsCfg = &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: reloader.getCertificate,
+	}
+	return tlsCfg, caFingerprint, certPath, nil
+}
+
+// NewStaticTLSServerConfig loads a custom/Let's Encrypt TLS certificate and key and returns
+// a *tls.Config (MinVersion TLS 1.2) whose GetCertificate callback automatically hot-reloads
+// the keypair whenever certPath or keyPath changes on disk.
+func NewStaticTLSServerConfig(certPath, keyPath string) (*tls.Config, error) {
+	certPath = strings.TrimSpace(certPath)
+	keyPath = strings.TrimSpace(keyPath)
+	if certPath == "" || keyPath == "" {
+		return nil, errors.New("both TLS cert path and key path are required")
+	}
+	reloader := &tlsCertReloader{
+		autoTLS:  false,
+		certPath: certPath,
+		keyPath:  keyPath,
+	}
+	if _, err := reloader.loadCurrentLocked(); err != nil {
+		return nil, fmt.Errorf("load static TLS keypair: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: reloader.getCertificate,
+	}, nil
+}
+
+// CertSHA256Fingerprint computes the "SHA256:<hex>" fingerprint of the first X.509 certificate
 // stored in PEM format at certPath.
 func CertSHA256Fingerprint(certPath string) (string, error) {
 	data, err := os.ReadFile(strings.TrimSpace(certPath))
@@ -147,21 +432,6 @@ func NormalizeCertFingerprint(raw string) (string, error) {
 		return "", fmt.Errorf("invalid TLS certificate SHA-256 fingerprint: %w", err)
 	}
 	return "SHA256:" + lower, nil
-}
-
-func tryLoadValidTLS(certPath, keyPath string, now time.Time) (string, bool) {
-	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if err != nil || len(pair.Certificate) == 0 {
-		return "", false
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return "", false
-	}
-	if now.Before(leaf.NotBefore) || leaf.NotAfter.Sub(now) <= autoTLSReuseThreshold {
-		return "", false
-	}
-	return CertSHA256FromDER(leaf.Raw), true
 }
 
 func collectSANs(hosts []string) (dnsNames []string, ipAddrs []net.IP, cn string) {

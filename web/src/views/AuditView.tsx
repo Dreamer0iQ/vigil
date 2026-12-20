@@ -1,9 +1,10 @@
-import { ActionIcon, Group, Menu, Paper, Table, Text } from "@mantine/core";
+import { ActionIcon, Group, Menu, Paper, Skeleton, Table, Text } from "@mantine/core";
 import { ArrowCounterClockwise, Check, DotsThree } from "@phosphor-icons/react";
 import { fmtAgo, fmtRemaining } from "../api";
 
 interface AuditViewProps {
   actions: any[];
+  loading?: boolean;
   onConfirm: (id: string) => void;
   onUndo: (id: string) => void;
 }
@@ -24,12 +25,16 @@ function actionDotColor(status?: string): string {
   }
 }
 
-export function AuditView({ actions, onConfirm, onUndo }: AuditViewProps) {
+export function AuditView({ actions, loading = false, onConfirm, onUndo }: AuditViewProps) {
   return (
     <Paper p={0} style={{ overflow: "hidden" }}>
       <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
         <Text size="sm" fw={600}>Reversible Action Journal</Text>
-        <Text size="xs" c="dimmed" className="mono num">{actions.length}</Text>
+        {loading ? (
+          <Skeleton height={14} width={22} radius="xs" />
+        ) : (
+          <Text size="xs" c="dimmed" className="mono num">{actions.length}</Text>
+        )}
       </Group>
       <Table.ScrollContainer minWidth={640}>
         <Table>
@@ -45,7 +50,19 @@ export function AuditView({ actions, onConfirm, onUndo }: AuditViewProps) {
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {actions.length === 0 ? (
+            {loading ? (
+              Array.from({ length: 4 }).map((_, idx) => (
+                <Table.Tr key={`audit-skel-${idx}`}>
+                  <Table.Td><Skeleton height={12} width="70%" radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={12} width="65%" radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={12} width={68} radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={12} width={62} radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={12} width={54} radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={12} width={48} radius="xs" /></Table.Td>
+                  <Table.Td><Skeleton height={18} width={18} radius="xs" ml="auto" /></Table.Td>
+                </Table.Tr>
+              ))
+            ) : actions.length === 0 ? (
               <Table.Tr>
                 <Table.Td colSpan={7}>
                   <Text size="xs" c="dimmed" ta="center" py="lg">No remediation actions recorded.</Text>

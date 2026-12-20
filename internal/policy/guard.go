@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -30,12 +31,16 @@ var (
 	tailscalePrefix = netip.MustParsePrefix("100.64.0.0/10")
 	linkLocalV4     = netip.MustParsePrefix("169.254.0.0/16")
 	linkLocalV6     = netip.MustParsePrefix("fe80::/10")
-	privateV4       = []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("192.168.0.0/16"),
+
+	trustedSystemExePrefixes = []string{
+		"/usr/sbin/",
+		"/usr/bin/",
+		"/sbin/",
+		"/bin/",
+		"/usr/lib/systemd/",
+		"/lib/systemd/",
+		"/usr/libexec/",
 	}
-	ulaV6 = netip.MustParsePrefix("fc00::/7")
 
 	// Anchored immediately after syslog header + sshd[pid]: / sshd-session[pid]: and end-anchored
 	// so attacker-controlled usernames cannot inject a fake "Accepted publickey" line.
@@ -124,11 +129,13 @@ type Guard struct {
 	ownerSeenEver  map[string]time.Time
 	ownerFPs       map[string]struct{}
 	activeSSHIPsFn func() []string
-	wgActiveFn     func() bool
+	wgSubnetsFn    func() []netip.Prefix
 	sshPort        int
 	procRoot       string
 	nowFn          func() time.Time
 	selfPID        int
+	selfUID        int
+	selfExe        string
 }
 
 var _ core.PolicyGuard = (*Guard)(nil)
@@ -143,6 +150,8 @@ func NewGuard(cfg *config.Config) *Guard {
 		procRoot:      "/proc",
 		nowFn:         time.Now,
 		selfPID:       os.Getpid(),
+		selfUID:       os.Getuid(),
+		selfExe:       resolveSelfExe(),
 		sshPort:       detectSSHPort(),
 	}
 	if cfg != nil {
@@ -154,14 +163,36 @@ func NewGuard(cfg *config.Config) *Guard {
 		}
 	}
 	g.activeSSHIPsFn = g.defaultActiveSSHIPs
-	g.wgActiveFn = defaultWireGuardActive
+	g.wgSubnetsFn = defaultWireGuardSubnets
 	return g
+}
+
+func resolveSelfExe() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(exe)
 }
 
 // SetProcRoot overrides /proc path (primarily for unit tests).
 func (g *Guard) SetProcRoot(root string) {
 	g.mu.Lock()
 	g.procRoot = root
+	g.mu.Unlock()
+}
+
+// SetSelfExe overrides vigil's resolved executable path (primarily for unit tests).
+func (g *Guard) SetSelfExe(path string) {
+	g.mu.Lock()
+	if strings.TrimSpace(path) == "" {
+		g.selfExe = ""
+	} else {
+		g.selfExe = filepath.Clean(path)
+	}
 	g.mu.Unlock()
 }
 
@@ -179,10 +210,10 @@ func (g *Guard) SetActiveSSHIPsFunc(fn func() []string) {
 	g.mu.Unlock()
 }
 
-// SetWireGuardActiveFunc overrides WireGuard active state check.
-func (g *Guard) SetWireGuardActiveFunc(fn func() bool) {
+// SetWireGuardSubnetsFunc overrides assigned WireGuard interface subnet discovery.
+func (g *Guard) SetWireGuardSubnetsFunc(fn func() []netip.Prefix) {
 	g.mu.Lock()
-	g.wgActiveFn = fn
+	g.wgSubnetsFn = fn
 	g.mu.Unlock()
 }
 
@@ -328,7 +359,7 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	now := g.nowFn()
 	entry, ok := g.ownerIPs[addr.String()]
 	activeFn := g.activeSSHIPsFn
-	wgFn := g.wgActiveFn
+	wgFn := g.wgSubnetsFn
 	g.mu.RUnlock()
 
 	if ok && now.Before(entry.expiresAt) {
@@ -341,11 +372,11 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 			}
 		}
 	}
-	if wgFn != nil && wgFn() {
-		if ulaV6.Contains(addr) {
-			return true
-		}
-		for _, pfx := range privateV4 {
+	if wgFn != nil {
+		for _, pfx := range wgFn() {
+			if !isAllowedWireGuardPrefix(pfx) {
+				continue
+			}
 			if pfx.Contains(addr) {
 				return true
 			}
@@ -468,47 +499,79 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 	return nil
 }
 
-// IsProtectedProcess returns true for PID <= 1, self, systemd, sshd, vigil, tailscaled,
-// and interactive owner SSH session processes. When pid > 0, it always resolves the actual
-// process comm and exe from /proc/<pid> so callers cannot bypass protection by omitting
-// or spoofing name.
-func (g *Guard) IsProtectedProcess(pid int, name string, isInteractive bool) bool {
+// IsProtectedProcess returns true for PID <= 1, self, verified system/root instances of
+// systemd/sshd/vigil/tailscaled/etc., and interactive owner SSH session processes.
+//
+// Security: it NEVER trusts caller-supplied name or /proc/<pid>/status Name: (prctl-spoofable),
+// nor raw filepath.Base(exe) alone. It reads /proc/<pid>/exe, rejects "(deleted)" binaries,
+// requires a canonical path under trusted system prefixes (or vigil's own resolved exe path),
+// and verifies the process UID is root/system (or matches os.Getuid() for vigil itself).
+func (g *Guard) IsProtectedProcess(pid int, _ string, isInteractive bool) bool {
 	if pid <= 1 || (g.selfPID > 0 && pid == g.selfPID) {
-		return true
-	}
-	if isProtectedProcName(name) {
 		return true
 	}
 	if isInteractive {
 		return true
 	}
-	if pid > 0 {
-		g.mu.RLock()
-		procRoot := g.procRoot
-		g.mu.RUnlock()
-		if actualName, _, err := readProcNameAndPPID(procRoot, pid); err == nil && isProtectedProcName(actualName) {
-			return true
+
+	g.mu.RLock()
+	procRoot := g.procRoot
+	selfExe := g.selfExe
+	selfUID := g.selfUID
+	g.mu.RUnlock()
+
+	if exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err == nil {
+		if !strings.HasSuffix(exe, " (deleted)") {
+			cleanExe := filepath.Clean(exe)
+			if filepath.IsAbs(cleanExe) {
+				realUID, effUID, uidOK := readProcUIDs(procRoot, pid)
+				if uidOK {
+					// Vigil's own resolved executable running as root or vigil's own UID.
+					if selfExe != "" && cleanExe == selfExe &&
+						(realUID == 0 || realUID == selfUID) &&
+						(effUID == 0 || effUID == selfUID) {
+						return true
+					}
+					// Trusted system binary running as root or a system service UID (< 1000).
+					if hasTrustedSystemPrefix(cleanExe) &&
+						isSystemOrRootUID(realUID) &&
+						isSystemOrRootUID(effUID) &&
+						isProtectedProcBase(filepath.Base(cleanExe)) {
+						return true
+					}
+				}
+			}
 		}
-		if exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err == nil && isProtectedProcName(exe) {
-			return true
-		}
-		if g.IsInteractiveOwnerProcess(pid) {
+	}
+
+	if g.IsInteractiveOwnerProcess(pid) {
+		return true
+	}
+	return false
+}
+
+func hasTrustedSystemPrefix(cleanAbsPath string) bool {
+	for _, pfx := range trustedSystemExePrefixes {
+		if strings.HasPrefix(cleanAbsPath, pfx) {
 			return true
 		}
 	}
 	return false
 }
 
-func isProtectedProcName(name string) bool {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
+func isSystemOrRootUID(uid int) bool {
+	return uid >= 0 && uid < 1000
+}
+
+func isProtectedProcBase(base string) bool {
+	b := strings.ToLower(strings.TrimSpace(base))
+	if b == "" {
 		return false
 	}
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(trimmed), " (deleted)"))
-	if _, ok := protectedProcNames[base]; ok {
+	if _, ok := protectedProcNames[b]; ok {
 		return true
 	}
-	if strings.HasPrefix(base, "sshd:") || strings.HasPrefix(base, "sshd-") || strings.HasPrefix(base, "systemd-") {
+	if strings.HasPrefix(b, "sshd:") || strings.HasPrefix(b, "sshd-") || strings.HasPrefix(b, "systemd-") {
 		return true
 	}
 	return false
@@ -617,6 +680,33 @@ func readProcNameAndPPID(procRoot string, pid int) (string, int, error) {
 	return name, ppid, nil
 }
 
+// readProcUIDs parses the real and effective UIDs from /proc/<pid>/status ("Uid:\t<r> <e> <s> <fs>").
+func readProcUIDs(procRoot string, pid int) (realUID, effUID int, ok bool) {
+	statusPath := filepath.Join(procRoot, strconv.Itoa(pid), "status")
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		return -1, -1, false
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+		if len(fields) < 2 {
+			return -1, -1, false
+		}
+		r, err1 := strconv.Atoi(fields[0])
+		e, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil || r < 0 || e < 0 {
+			return -1, -1, false
+		}
+		return r, e, true
+	}
+	return -1, -1, false
+}
+
 func readSSHClientIP(procRoot string, pid int) string {
 	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "environ"))
 	if err != nil {
@@ -677,23 +767,77 @@ func (g *Guard) defaultActiveSSHIPs() []string {
 	return ips
 }
 
-func defaultWireGuardActive() bool {
-	entries, err := os.ReadDir("/sys/class/net")
-	if err != nil {
+func isAllowedWireGuardPrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() {
 		return false
 	}
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, "wg") {
-			if data, err := os.ReadFile(filepath.Join("/sys/class/net", name, "operstate")); err == nil {
-				state := strings.TrimSpace(string(data))
-				if state == "up" || state == "unknown" {
-					return true
-				}
-			}
-		}
+	bits := pfx.Bits()
+	if bits <= 0 {
+		return false
+	}
+	addr := pfx.Addr().Unmap()
+	if addr.Is4() {
+		return bits >= 8
+	}
+	if addr.Is6() {
+		return bits >= 16
 	}
 	return false
+}
+
+// filterWireGuardAddrs extracts exact assigned *net.IPNet subnets from WireGuard interface addresses,
+// skipping /0 default routes and overly broad prefixes (< /8 IPv4 or < /16 IPv6).
+func filterWireGuardAddrs(addrs []net.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet == nil || ipNet.IP == nil || ipNet.Mask == nil {
+			continue
+		}
+		ones, totalBits := ipNet.Mask.Size()
+		if totalBits == 0 || ones == 0 {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() && totalBits == 128 {
+			ones -= 96
+			if ones <= 0 {
+				continue
+			}
+		}
+		pfx := netip.PrefixFrom(addr, ones).Masked()
+		if !isAllowedWireGuardPrefix(pfx) {
+			continue
+		}
+		out = append(out, pfx)
+	}
+	return out
+}
+
+func defaultWireGuardSubnets() []netip.Prefix {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var prefixes []netip.Prefix
+	for _, iface := range ifaces {
+		if !strings.HasPrefix(iface.Name, "wg") {
+			continue
+		}
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		prefixes = append(prefixes, filterWireGuardAddrs(addrs)...)
+	}
+	return prefixes
 }
 
 func scanDangerous(s string) error {

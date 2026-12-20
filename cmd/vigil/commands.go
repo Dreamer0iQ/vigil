@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -658,7 +659,7 @@ func runWork(cfgPath string, args []string) error {
 		fmt.Fprintf(os.Stdout, "  %s start daemon: vigil start -c %s\n", glyphArrow, cfgPath)
 		fmt.Fprintf(os.Stdout, "  %s or via Telegram: /work %s\n", glyphArrow, dur)
 		fmt.Fprintf(os.Stdout, "  %s note: critical, canary, and tamper alerts are never muted.\n", glyphArrow)
-		return nil
+		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -703,7 +704,13 @@ func runUndo(cfgPath string, args []string) error {
 
 	sub, err := app.BuildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
-		return err
+		slog.Warn("undo: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
+		stErr := newStyler(os.Stderr)
+		stErr.warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
+		sub, err = app.BuildSubsystems(ctx, cfg, cfgPath, false)
+		if err != nil {
+			return err
+		}
 	}
 	defer sub.Close()
 
@@ -712,6 +719,82 @@ func runUndo(cfgPath string, args []string) error {
 		return fmt.Errorf("undo %s: %w", actionID, err)
 	}
 	st.ok(os.Stdout, "reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	return nil
+}
+
+func runHealthcheck(cfgPath string, args []string) error {
+	timeout := 4 * time.Second
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--timeout" && i+1 < len(args):
+			d, err := time.ParseDuration(strings.TrimSpace(args[i+1]))
+			if err != nil || d <= 0 {
+				return fmt.Errorf("invalid --timeout %q", args[i+1])
+			}
+			timeout = d
+			i++
+		case strings.HasPrefix(a, "--timeout="):
+			raw := strings.TrimSpace(strings.TrimPrefix(a, "--timeout="))
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("invalid --timeout %q", raw)
+			}
+			timeout = d
+		case a == "--timeout":
+			return fmt.Errorf("--timeout requires a duration value")
+		default:
+			return fmt.Errorf("unknown argument %q (usage: vigil healthcheck [--timeout 4s])", a)
+		}
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	baseURL, dialAddr, client := localWebAPIClient(cfg, timeout)
+	probe := func(targetURL string, c *http.Client) (int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		// #nosec G704 -- CLI healthcheck probes locally configured vigil daemon API
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if reqErr != nil {
+			return 0, reqErr
+		}
+		// #nosec G704 -- CLI healthcheck probes locally configured vigil daemon API
+		resp, doErr := c.Do(req)
+		if doErr != nil {
+			return 0, doErr
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, nil
+	}
+
+	endpoint := baseURL + "/api/health"
+	status, err := probe(endpoint, client)
+	// When no local TLS cert path is configured in YAML (e.g. distroless container without mounted config),
+	// retry over loopback HTTPS if plain HTTP fails or hits an HTTPS-only listener (HTTP 400).
+	if (err != nil || status == http.StatusBadRequest) && strings.TrimSpace(cfg.Web.TLSCertPath) == "" && isLoopbackDialAddr(dialAddr) {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		// #nosec G402 -- loopback-only healthcheck fallback when TLS cert path is unavailable
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+		}
+		httpsClient := &http.Client{Timeout: timeout, Transport: tr}
+		httpsEndpoint := "https://" + dialAddr + "/api/health"
+		if hStatus, hErr := probe(httpsEndpoint, httpsClient); hErr == nil && hStatus == http.StatusOK {
+			return nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("healthcheck %s failed: %w", endpoint, err)
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("healthcheck %s returned HTTP %d", endpoint, status)
+	}
 	return nil
 }
 

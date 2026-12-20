@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,9 +84,9 @@ func TestGuardAntiLockoutAndOwnerSSHWhitelist(t *testing.T) {
 	g := NewGuard(cfg)
 	g.SetSSHPort(2222)
 	g.SetActiveSSHIPsFunc(func() []string { return []string{"198.51.100.5"} })
-	g.SetWireGuardActiveFunc(func() bool { return true })
+	g.SetWireGuardSubnetsFunc(func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")} })
 
-	// Loopback, Tailscale, active SSH, active WG private mgmt must never be bannable.
+	// Loopback, Tailscale, active SSH, active WG assigned subnet must never be bannable.
 	for _, ip := range []string{"127.0.0.1", "::1", "100.64.0.10", "100.100.100.100", "198.51.100.5", "10.0.0.5"} {
 		if !g.IsOwnerIP(ip) {
 			t.Fatalf("expected %s to be protected owner IP", ip)
@@ -145,12 +146,15 @@ func TestGuardAntiLockoutAndOwnerSSHWhitelist(t *testing.T) {
 func TestGuardInteractiveTTYAutoFreezeDenied(t *testing.T) {
 	procDir := t.TempDir()
 	// Synthetic process tree: 500 (sshd) -> 501 (bash on pts/0) -> 502 (vim on pts/0)
-	mkProc := func(pid, ppid int, name, tty, env string) {
+	mkProc := func(pid, ppid int, name, tty, env, exeTarget string) {
 		d := filepath.Join(procDir, strconv.Itoa(pid))
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t"+strconv.Itoa(ppid)+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t"+strconv.Itoa(ppid)+"\nUid:\t0\t0\t0\t0\n"), 0o644)
+		if exeTarget != "" {
+			_ = os.Symlink(exeTarget, filepath.Join(d, "exe"))
+		}
 		if tty != "" {
 			_ = os.WriteFile(filepath.Join(d, "tty"), []byte(tty), 0o644)
 		}
@@ -158,11 +162,11 @@ func TestGuardInteractiveTTYAutoFreezeDenied(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(d, "environ"), []byte(env), 0o644)
 		}
 	}
-	mkProc(500, 1, "sshd", "", "SSH_CONNECTION=203.0.113.55 55555 10.0.0.1 22\x00")
-	mkProc(501, 500, "bash", "pts/0", "")
-	mkProc(502, 501, "python3", "pts/0", "")
+	mkProc(500, 1, "sshd", "", "SSH_CONNECTION=203.0.113.55 55555 10.0.0.1 22\x00", "/usr/sbin/sshd")
+	mkProc(501, 500, "bash", "pts/0", "", "/bin/bash")
+	mkProc(502, 501, "python3", "pts/0", "", "/usr/bin/python3")
 	// Non-interactive daemon without sshd lineage or PTY.
-	mkProc(600, 1, "miner", "", "")
+	mkProc(600, 1, "miner", "", "", "/tmp/miner")
 
 	cfg := config.DefaultConfig()
 	g := NewGuard(cfg)
@@ -273,18 +277,18 @@ func TestRedactorBroadKVAndBearerAndGuardIPv6ULA(t *testing.T) {
 	}
 
 	g := NewGuard(config.DefaultConfig())
-	g.SetWireGuardActiveFunc(func() bool { return true })
+	g.SetWireGuardSubnetsFunc(func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("fd00::/64")} })
 	if !g.IsOwnerIP("fd00::42") {
-		t.Fatalf("expected IPv6 ULA fd00::42 protected when WireGuard is active")
+		t.Fatalf("expected IPv6 ULA fd00::42 protected when WireGuard subnet fd00::/64 is assigned")
 	}
-	g.SetWireGuardActiveFunc(func() bool { return false })
+	g.SetWireGuardSubnetsFunc(func() []netip.Prefix { return nil })
 	if g.IsOwnerIP("fd00::42") {
 		t.Fatalf("expected IPv6 ULA fd00::42 not protected when WireGuard is inactive")
 	}
 }
 
 func TestSecurityHardeningPolicy(t *testing.T) {
-	// 1. PID-only IsProtectedProcess / CheckAction must inspect /proc/<pid> status and exe.
+	// 1. PID-only IsProtectedProcess / CheckAction must inspect /proc/<pid> exe and UID.
 	procDir := t.TempDir()
 	mkProc := func(pid int, name, exeTarget string) {
 		d := filepath.Join(procDir, strconv.Itoa(pid))
@@ -292,13 +296,13 @@ func TestSecurityHardeningPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 		if name != "" {
-			_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t1\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(d, "status"), []byte("Name:\t"+name+"\nPPid:\t1\nUid:\t0\t0\t0\t0\n"), 0o644)
 		}
 		if exeTarget != "" {
 			_ = os.Symlink(exeTarget, filepath.Join(d, "exe"))
 		}
 	}
-	mkProc(700, "sshd", "")
+	mkProc(700, "sshd", "/usr/sbin/sshd")
 	mkProc(701, "generic", "/usr/sbin/tailscaled")
 	mkProc(702, "miner", "/tmp/miner")
 

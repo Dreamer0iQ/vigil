@@ -9,6 +9,7 @@ import {
   Menu,
   Paper,
   SegmentedControl,
+  Skeleton,
   Stack,
   Table,
   Text,
@@ -35,6 +36,7 @@ import { fmtAgo, fmtUSD, sevColor } from "../api";
 
 interface IncidentsViewProps {
   incidents: any[];
+  loading?: boolean;
   filter: string;
   onFilterChange: (f: string) => void;
   onRefresh: () => void;
@@ -97,6 +99,7 @@ function statusDotColor(status?: string): string {
 
 export function IncidentsView({
   incidents,
+  loading = false,
   filter,
   onFilterChange,
   onRefresh,
@@ -206,7 +209,24 @@ export function IncidentsView({
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {pagedRows.length === 0 ? (
+              {loading ? (
+                Array.from({ length: 5 }).map((_, idx) => (
+                  <Table.Tr key={`inc-skel-${idx}`}>
+                    <Table.Td><Skeleton height={12} width={64} radius="xs" /></Table.Td>
+                    <Table.Td>
+                      <Stack gap={6}>
+                        <Skeleton height={12} width="68%" radius="xs" />
+                        <Skeleton height={10} width="38%" radius="xs" />
+                      </Stack>
+                    </Table.Td>
+                    <Table.Td><Skeleton height={12} width={76} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={68} radius="xs" /></Table.Td>
+                    {showStatusCol && <Table.Td><Skeleton height={12} width={58} radius="xs" /></Table.Td>}
+                    <Table.Td><Skeleton height={12} width={48} radius="xs" ml="auto" /></Table.Td>
+                    <Table.Td><Skeleton height={18} width={18} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))
+              ) : pagedRows.length === 0 ? (
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 7 : 6}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">

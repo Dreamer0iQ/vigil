@@ -9,12 +9,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"vigil/internal/app"
 	"vigil/internal/core"
@@ -610,7 +614,7 @@ func TestCLICommandsDispatchAndDiagnostics(t *testing.T) {
 		}
 	}
 
-	// Unreachable daemon for runWork on solo role should return nil with guidance.
+	// Unreachable daemon for runWork on solo role must return a non-zero error.
 	soloCfg := filepath.Join(tmp, "solo-work.yaml")
 	if err := runSetup(soloCfg, []string{
 		"--role", "solo",
@@ -620,8 +624,8 @@ func TestCLICommandsDispatchAndDiagnostics(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runWork(soloCfg, []string{"10m"}); err != nil {
-		t.Fatalf("runWork unreachable daemon should return nil, got %v", err)
+	if err := runWork(soloCfg, []string{"10m"}); err == nil {
+		t.Fatalf("expected runWork to return non-zero error when daemon is unreachable, got nil")
 	}
 }
 
@@ -712,5 +716,190 @@ func TestWorkAndRePinUseHTTPSWhenTLSCertConfigured(t *testing.T) {
 	}
 	if !repinCalled {
 		t.Fatalf("expected runNodesRePin to hit HTTPS /api/nodes/edge-tls-1/repin")
+	}
+}
+
+func TestRunUndoFallsBackToDiskWhenPostgresUnreachable(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	snapshotsDir := filepath.Join(dataDir, "snapshots")
+	if err := os.MkdirAll(snapshotsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a harmless sleep child process and pause it so the real freeze_process reverter can SIGCONT it.
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		t.Fatalf("SIGSTOP child: %v", err)
+	}
+
+	actionID := "act-deadman-pg-down"
+	undoExp := time.Now().UTC().Add(1 * time.Hour)
+	rec := core.ActionRecord{
+		ID:            actionID,
+		NodeID:        "solo-host",
+		ActionType:    "freeze_process",
+		Target:        fmt.Sprintf("pid:%d", cmd.Process.Pid),
+		ParamsJSON:    fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
+		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
+		Status:        core.ActionStatusApplied,
+		UndoExpiresAt: &undoExp,
+		CreatedAt:     time.Now().UTC(),
+	}
+	raw, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath := filepath.Join(snapshotsDir, actionID+".json")
+	if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure solo role pointing at an unreachable PostgreSQL port.
+	cfgPath := filepath.Join(tmp, "solo-undo.yaml")
+	if err := runSetup(cfgPath, []string{
+		"--role", "solo",
+		"--db-host", "127.0.0.1",
+		"--db-port", "1",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// runUndo must succeed by falling back to disk-snapshot Journal when PostgreSQL is unreachable.
+	if err := runUndo(cfgPath, []string{actionID}); err != nil {
+		t.Fatalf("runUndo failed when Postgres unreachable: %v", err)
+	}
+
+	updatedRaw, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read updated snapshot: %v", err)
+	}
+	var updated core.ActionRecord
+	if err := json.Unmarshal(updatedRaw, &updated); err != nil {
+		t.Fatalf("unmarshal updated snapshot: %v", err)
+	}
+	if updated.Status != core.ActionStatusUndone {
+		t.Fatalf("expected action status %q after disk fallback undo, got %q", core.ActionStatusUndone, updated.Status)
+	}
+}
+
+func TestRunHealthcheckHTTPAndHTTPSAndErrors(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Healthy HTTP /api/health -> exit 0 (nil error).
+	httpOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer httpOK.Close()
+
+	cfgHTTP := filepath.Join(tmp, "http-ok.yaml")
+	if err := runSetup(cfgHTTP, []string{
+		"--role", "solo",
+		"--web-listen", strings.TrimPrefix(httpOK.URL, "http://"),
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-c", cfgHTTP, "healthcheck", "--timeout", "2s"}); err != nil {
+		t.Fatalf("expected HTTP healthcheck to succeed, got %v", err)
+	}
+
+	// 2. Unhealthy HTTP 503 -> non-zero error.
+	http503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer http503.Close()
+
+	cfg503 := filepath.Join(tmp, "http-503.yaml")
+	if err := runSetup(cfg503, []string{
+		"--role", "solo",
+		"--web-listen", strings.TrimPrefix(http503.URL, "http://"),
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHealthcheck(cfg503, nil); err == nil {
+		t.Fatalf("expected HTTP 503 healthcheck to fail, got nil")
+	}
+
+	// 3. Healthy HTTPS with pinned local TLS certificate -> exit 0 (nil error).
+	httpsOK := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer httpsOK.Close()
+
+	certPath := filepath.Join(tmp, "health.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: httpsOK.Certificate().Raw})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgHTTPS := filepath.Join(tmp, "https-ok.yaml")
+	if err := runSetup(cfgHTTPS, []string{
+		"--role", "solo",
+		"--web-listen", strings.TrimPrefix(httpsOK.URL, "https://"),
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := app.LoadConfigOrDefault(cfgHTTPS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Web.TLSCertPath = certPath
+	if err := cfg.Save(cfgHTTPS); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHealthcheck(cfgHTTPS, []string{"--timeout=2s"}); err != nil {
+		t.Fatalf("expected HTTPS healthcheck to succeed, got %v", err)
+	}
+
+	// 4. Unreachable daemon & bad flags -> non-zero error.
+	cfgDown := filepath.Join(tmp, "down.yaml")
+	if err := runSetup(cfgDown, []string{
+		"--role", "solo",
+		"--web-listen", "127.0.0.1:1",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHealthcheck(cfgDown, nil); err == nil {
+		t.Fatalf("expected unreachable healthcheck to fail, got nil")
+	}
+	if err := runHealthcheck(cfgHTTP, []string{"--bad-flag"}); err == nil {
+		t.Fatalf("expected invalid flag to fail, got nil")
+	}
+	if err := runHealthcheck(cfgHTTP, []string{"--timeout", "not-a-dur"}); err == nil {
+		t.Fatalf("expected invalid timeout to fail, got nil")
 	}
 }

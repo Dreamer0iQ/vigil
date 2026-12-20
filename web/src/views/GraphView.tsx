@@ -141,6 +141,49 @@ function ServiceIcon({ name }: { name?: string }) {
   return <Cpu size={14} color="var(--vigil-muted)" />;
 }
 
+const ACTION_LABEL_MAP: Record<string, string> = {
+  restart_container: "Restart container",
+  block_ip: "Block IP",
+  unblock_ip: "Unblock IP",
+  freeze_process: "Freeze process",
+  unfreeze_process: "Unfreeze process",
+  kill_process: "Kill process",
+  restart_service: "Restart service",
+  stop_service: "Stop service",
+  start_service: "Start service",
+  disable_service: "Disable service",
+  firewall_action: "Firewall action",
+  systemd_action: "Systemd action",
+  docker_action: "Docker action",
+  crowdsec_ban: "CrowdSec ban",
+};
+
+function humanizeActionLabel(raw?: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "Policy action";
+  const key = trimmed.toLowerCase();
+  if (ACTION_LABEL_MAP[key]) return ACTION_LABEL_MAP[key];
+  const words = trimmed.split("_").filter(Boolean);
+  if (words.length === 0) return trimmed;
+  return words
+    .map((w, idx) => {
+      const lower = w.toLowerCase();
+      if (lower === "ip" || lower === "ips" || lower === "ssh" || lower === "cve" || lower === "pid" || lower === "dns" || lower === "http" || lower === "tls") {
+        return lower.toUpperCase();
+      }
+      return idx === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
+    })
+    .join(" ");
+}
+
+function formatActionSummary(actionType?: string, target?: string, fallback?: string): string {
+  const label = humanizeActionLabel(actionType);
+  const tgt = String(target || "").trim();
+  if (tgt) return `${label} → ${tgt}`;
+  if (actionType) return label;
+  return String(fallback || label);
+}
+
 function classifyOutcome(
   kind: "mitigation" | "risk",
   data: any
@@ -160,17 +203,25 @@ function classifyOutcome(
   }
   const act = String(data.action_type || "").toLowerCase();
   if (data.kind === "action") {
-    const tgt = clip(data.target || data.action_type, 22);
+    const label = humanizeActionLabel(data.action_type);
+    const tgt = clip(data.target || "", 18);
+    const shortTitle = tgt ? clip(`${label} → ${tgt}`, 30) : clip(label, 30);
     if (act.includes("freeze")) {
-      return { edgeLabel: "FREEZE", tone: "blue", dashed: false, shortTitle: `Froze ${tgt}`, icon: "freeze" };
+      return { edgeLabel: "FREEZE", tone: "blue", dashed: false, shortTitle, icon: "freeze" };
     }
     if (act.includes("disable")) {
-      return { edgeLabel: "DISABLE", tone: "blue", dashed: false, shortTitle: `Disabled ${tgt}`, icon: "disable" };
+      return { edgeLabel: "DISABLE", tone: "blue", dashed: false, shortTitle, icon: "disable" };
     }
     if (act.includes("drop") || act.includes("block") || act.includes("ban")) {
-      return { edgeLabel: "FIREWALL", tone: "blue", dashed: false, shortTitle: `Blocked ${tgt}`, icon: "firewall" };
+      return { edgeLabel: "FIREWALL", tone: "blue", dashed: false, shortTitle, icon: "firewall" };
     }
-    return { edgeLabel: "POLICY", tone: "blue", dashed: false, shortTitle: clip(data.summary, 28), icon: "shield" };
+    if (act.includes("kill")) {
+      return { edgeLabel: "KILL", tone: "blue", dashed: false, shortTitle, icon: "disable" };
+    }
+    if (act.includes("restart")) {
+      return { edgeLabel: "RESTART", tone: "blue", dashed: false, shortTitle, icon: "shield" };
+    }
+    return { edgeLabel: "POLICY", tone: "blue", dashed: false, shortTitle, icon: "shield" };
   }
   if (data.kind === "vuln") {
     const cve = String(data.summary || "").match(/CVE-\d{4}-\d+/i)?.[0] || "CVE";
@@ -264,7 +315,7 @@ function aggregateServiceOutcomes(serviceId: string, rawItems: RawOutcome[]): Ag
       } else if (act.includes("disable")) {
         title = `Disabled services (${items.length})`;
       } else {
-        title = `${clip(lead.data.action_type || "Actions", 22)} (${items.length})`;
+        title = `${clip(humanizeActionLabel(lead.data.action_type), 22)} (${items.length})`;
       }
     } else if (groupLabel && items.length > 1) {
       title = `${groupLabel} (${items.length})`;
@@ -1480,16 +1531,20 @@ export function GraphView({
           (() => {
             const single = inspected.group.items[0];
             if (single.kind === "mitigation") {
+              const singleTitle =
+                single.data.kind === "action"
+                  ? formatActionSummary(single.data.action_type, single.data.target, single.data.summary)
+                  : single.data.summary;
               return (
                 <Group justify="space-between" wrap="wrap" gap="sm">
                   <Stack gap={4}>
                     <Group gap="xs">
                       <CheckCircle size={16} color={palette.ok} />
-                      <Text size="sm" fw={600}>{single.data.summary}</Text>
+                      <Text size="sm" fw={600}>{singleTitle}</Text>
                       <Badge variant="light" color={sevColor(single.data.status)}>{single.data.status}</Badge>
                     </Group>
                     <Text size="xs" c="dimmed" className="mono num">
-                      {single.data.kind} · action={single.data.action_type || "—"} · target={single.data.target || "—"} ·{" "}
+                      {single.data.kind} · action={single.data.action_type ? humanizeActionLabel(single.data.action_type) : "—"} · target={single.data.target || "—"} ·{" "}
                       {fmtAgo(single.data.timestamp)} ({fmtTimeShort(single.data.timestamp)} UTC)
                     </Text>
                   </Stack>
@@ -1566,10 +1621,12 @@ export function GraphView({
                     <OutcomeIcon icon={item.cls.icon} color={palette[item.cls.tone]} />
                     <div style={{ minWidth: 0 }}>
                       <Text size="xs" fw={500} truncate>
-                        {item.data.title || item.data.summary || item.cls.shortTitle}
+                        {item.data.kind === "action"
+                          ? formatActionSummary(item.data.action_type, item.data.target, item.data.summary)
+                          : item.data.title || item.data.summary || item.cls.shortTitle}
                       </Text>
                       <Text size="xs" c="dimmed" className="mono" truncate>
-                        {item.data.target || item.data.action_type || item.data.kind || "event"}
+                        {item.data.target || (item.data.action_type ? humanizeActionLabel(item.data.action_type) : "") || item.data.kind || "event"}
                         {item.data.severity ? ` · ${item.data.severity}` : ""}
                         {item.data.status ? ` · ${item.data.status}` : ""}
                       </Text>

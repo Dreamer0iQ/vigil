@@ -17,6 +17,20 @@ func promEscapeLabel(val string) string {
 	return val
 }
 
+func survivalMemPercent(m core.SurvivalMetrics) float64 {
+	if m.MemTotalBytes == 0 || m.MemAvailBytes >= m.MemTotalBytes {
+		return 0
+	}
+	return float64(m.MemTotalBytes-m.MemAvailBytes) / float64(m.MemTotalBytes) * 100.0
+}
+
+type nodeResourceSample struct {
+	nodeID  string
+	cpuPct  float64
+	memPct  float64
+	diskPct float64
+}
+
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
 	if !cfg.Web.MetricsPublic && !s.checkAuthWithRateLimit(w, r) {
@@ -76,6 +90,38 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var nodeResources []nodeResourceSample
+	if s.deps.Store != nil && len(nodes) > 0 {
+		seen := make(map[string]struct{}, len(nodes))
+		for _, n := range nodes {
+			nodeID := strings.TrimSpace(n.ID)
+			if nodeID == "" {
+				nodeID = strings.TrimSpace(n.Name)
+			}
+			if nodeID == "" {
+				continue
+			}
+			if _, dup := seen[nodeID]; dup {
+				continue
+			}
+			seen[nodeID] = struct{}{}
+
+			hist, err := s.deps.Store.ListMetrics(ctx, nodeID, time.Time{}, 1)
+			if (err != nil || len(hist) == 0) && strings.TrimSpace(n.Name) != "" && strings.TrimSpace(n.Name) != nodeID {
+				hist, err = s.deps.Store.ListMetrics(ctx, strings.TrimSpace(n.Name), time.Time{}, 1)
+			}
+			if err == nil && len(hist) > 0 {
+				latest := hist[0]
+				nodeResources = append(nodeResources, nodeResourceSample{
+					nodeID:  nodeID,
+					cpuPct:  latest.CPUPct,
+					memPct:  survivalMemPercent(latest),
+					diskPct: latest.DiskPct,
+				})
+			}
+		}
+	}
+
 	var b strings.Builder
 	writeGauge := func(name, help, val string) {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, val)
@@ -108,6 +154,23 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				st = "unknown"
 			}
 			fmt.Fprintf(&b, "vigil_node_status{node=\"%s\",status=\"%s\"} 1\n", promEscapeLabel(nodeID), promEscapeLabel(st))
+		}
+	}
+	if len(nodeResources) > 0 {
+		b.WriteString("# HELP vigil_node_cpu_percent Latest persisted CPU utilization percentage for an enrolled witness node.\n")
+		b.WriteString("# TYPE vigil_node_cpu_percent gauge\n")
+		for _, nr := range nodeResources {
+			fmt.Fprintf(&b, "vigil_node_cpu_percent{node=\"%s\"} %.2f\n", promEscapeLabel(nr.nodeID), nr.cpuPct)
+		}
+		b.WriteString("# HELP vigil_node_mem_percent Latest persisted memory utilization percentage for an enrolled witness node.\n")
+		b.WriteString("# TYPE vigil_node_mem_percent gauge\n")
+		for _, nr := range nodeResources {
+			fmt.Fprintf(&b, "vigil_node_mem_percent{node=\"%s\"} %.2f\n", promEscapeLabel(nr.nodeID), nr.memPct)
+		}
+		b.WriteString("# HELP vigil_node_disk_percent Latest persisted root filesystem disk usage percentage for an enrolled witness node.\n")
+		b.WriteString("# TYPE vigil_node_disk_percent gauge\n")
+		for _, nr := range nodeResources {
+			fmt.Fprintf(&b, "vigil_node_disk_percent{node=\"%s\"} %.2f\n", promEscapeLabel(nr.nodeID), nr.diskPct)
 		}
 	}
 	writeGauge("vigil_llm_spend_usd_today", "Total LLM API spend in USD for the current UTC day.", fmt.Sprintf("%.6f", spendTodayUSD))

@@ -1076,3 +1076,353 @@ func TestDisableThinking400And422RetryFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestCapabilityFallbackMemoization(t *testing.T) {
+	t.Run("thinking_422_memoized_zero_extra_roundtrips", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			if _, hasThinking := body["thinking"]; hasThinking {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"error":{"message":"unsupported thinking"}}`))
+				return
+			}
+			if _, hasRF := body["response_format"]; !hasRF {
+				t.Errorf("expected response_format to remain enabled when only thinking was rejected")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "openrouter", BaseURL: srv.URL, APIKey: "k", Model: "m"}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		req := core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "call"}},
+			DisableThinking: true,
+		}
+
+		// 1st call: 2 HTTP requests (rejected with thinking -> retried without thinking).
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("first Chat: %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("first call attempts = %d, want 2", attempts.Load())
+		}
+
+		// 2nd call: MUST make ONLY 1 HTTP request because thinking rejection is memoized.
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("second Chat: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1 (memoized thinking fallback)", attempts.Load())
+		}
+	})
+
+	t.Run("response_format_400_memoized_zero_extra_roundtrips", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			if _, hasRF := body["response_format"]; hasRF {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"unsupported response_format"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, APIKey: "k", Model: "m"}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		req := core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "call"}}}
+
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("first Chat: %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("first call attempts = %d, want 2", attempts.Load())
+		}
+
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("second Chat: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1 (memoized response_format fallback)", attempts.Load())
+		}
+	})
+
+	t.Run("both_thinking_and_response_format_memoized", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			if _, ok := body["thinking"]; ok {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"no thinking"}}`))
+				return
+			}
+			if _, ok := body["response_format"]; ok {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"no response_format"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "deepseek", BaseURL: srv.URL, APIKey: "k", Model: "m"}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		req := core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "call"}},
+			DisableThinking: true,
+		}
+
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("first Chat: %v", err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("first call attempts = %d, want 3", attempts.Load())
+		}
+
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("second Chat: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1 (both fallbacks memoized)", attempts.Load())
+		}
+	})
+}
+
+func TestClaudeCacheControlOnSystemMessage(t *testing.T) {
+	var capturedBodies sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		model, _ := body["model"].(string)
+		raw, _ := json.Marshal(body)
+		capturedBodies.Store(model, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"` + model + `","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":10}}`))
+	}))
+	defer srv.Close()
+
+	claudeClient := NewClient(ClientConfig{
+		Provider: "openrouter",
+		BaseURL:  srv.URL,
+		APIKey:   "k",
+		Model:    "anthropic/claude-3.7-sonnet",
+	}, WithMaxRetries(0))
+	if _, err := claudeClient.Chat(context.Background(), core.LLMRequest{
+		System:   "You are vigil's Tier-2 analyst.",
+		Messages: []core.ChatMessage{{Role: "user", Content: "check host"}},
+	}); err != nil {
+		t.Fatalf("Claude Chat: %v", err)
+	}
+
+	rawClaude, ok := capturedBodies.Load("anthropic/claude-3.7-sonnet")
+	if !ok {
+		t.Fatal("missing captured Claude request")
+	}
+	var claudeReq map[string]any
+	if err := json.Unmarshal([]byte(rawClaude.(string)), &claudeReq); err != nil {
+		t.Fatalf("unmarshal Claude request: %v", err)
+	}
+	msgs, _ := claudeReq["messages"].([]any)
+	if len(msgs) < 2 {
+		t.Fatalf("expected >=2 messages, got %d", len(msgs))
+	}
+	sysMsg := msgs[0].(map[string]any)
+	if sysMsg["role"] != "system" {
+		t.Fatalf("first message role = %v, want system", sysMsg["role"])
+	}
+	parts, ok := sysMsg["content"].([]any)
+	if !ok || len(parts) != 1 {
+		t.Fatalf("Claude system message content should be 1-element array with cache_control, got %#v", sysMsg["content"])
+	}
+	block := parts[0].(map[string]any)
+	if block["type"] != "text" || block["text"] != "You are vigil's Tier-2 analyst." {
+		t.Fatalf("unexpected Claude system content block: %#v", block)
+	}
+	cc, ok := block["cache_control"].(map[string]any)
+	if !ok || cc["type"] != "ephemeral" {
+		t.Fatalf("expected cache_control={type:ephemeral}, got %#v", block["cache_control"])
+	}
+
+	// Non-Claude model must keep plain string system content (no cache_control).
+	dsClient := NewClient(ClientConfig{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "k",
+		Model:    "deepseek-chat",
+	}, WithMaxRetries(0))
+	if _, err := dsClient.Chat(context.Background(), core.LLMRequest{
+		System:   "plain system prompt",
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	}); err != nil {
+		t.Fatalf("DeepSeek Chat: %v", err)
+	}
+	rawDS, _ := capturedBodies.Load("deepseek-chat")
+	if strings.Contains(rawDS.(string), "cache_control") {
+		t.Fatalf("non-Claude model should not emit cache_control: %s", rawDS.(string))
+	}
+}
+
+func TestRouterZeroCostCallsRunConcurrently(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	const workers = 5
+	var inFlight atomic.Int32
+	allArrived := make(chan struct{})
+	var closeOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inFlight.Add(1) == workers {
+			closeOnce.Do(func() { close(allArrived) })
+		}
+		select {
+		case <-allArrived:
+		case <-time.After(2 * time.Second):
+			t.Errorf("concurrent $0 calls were serialized (inFlight=%d, want %d)", inFlight.Load(), workers)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"local-llama","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":10}}`))
+	}))
+	defer srv.Close()
+
+	// DailyBudgetUSD > 0 with $0 pricing (local/free model): must NEVER serialize concurrent calls!
+	router := NewRouter(config.ProviderConfig{
+		Preset:         "custom",
+		BaseURL:        srv.URL,
+		Model:          "local-llama",
+		DailyBudgetUSD: 5.0,
+		InputCostPerM:  0,
+		OutputCostPerM: 0,
+	}, st, WithMaxRetries(0))
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := router.Complete(context.Background(), core.LLMRequest{
+				Messages: []core.ChatMessage{{Role: "user", Content: "ping"}},
+			}, "triage", false)
+			if err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent $0 call failed: %v", err)
+	}
+
+	// Verify $0 calls still respect DailyBudgetUSD once actual spend reaches the cap.
+	now := time.Now().UTC()
+	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
+		ID:        "cap-hit",
+		Date:      now.Format("2006-01-02"),
+		Provider:  "custom",
+		Model:     "paid-model",
+		Tier:      "tier2",
+		CostUSD:   5.0,
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("RecordLLMUsage: %v", err)
+	}
+	if _, err := router.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "after cap"}},
+	}, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded after cap reached, got %v", err)
+	}
+}
+
+func TestRouterHungPrimaryFailoverWithinDeadline(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	// 1. Default failover configuration caps primary timeout <= 25s and maxRetries <= 1.
+	defaultRouter := NewRouter(config.ProviderConfig{
+		Preset:          "custom",
+		BaseURL:         "http://127.0.0.1:1",
+		Model:           "primary-m",
+		FallbackBaseURL: "http://127.0.0.1:2",
+		FallbackModel:   "fb-m",
+	}, st)
+	defaultRouter.mu.RLock()
+	pTimeout := defaultRouter.tier1.timeout
+	pRetries := defaultRouter.tier1.maxRetries
+	defaultRouter.mu.RUnlock()
+	if pTimeout <= 0 || pTimeout > 25*time.Second {
+		t.Fatalf("primary timeout with fallback = %v, want <= 25s", pTimeout)
+	}
+	if pRetries > 1 {
+		t.Fatalf("primary maxRetries with fallback = %d, want <= 1", pRetries)
+	}
+
+	// 2. Hung primary fails over quickly to fallback well within caller deadline.
+	var primaryHits, fallbackHits atomic.Int32
+	release := make(chan struct{})
+	hungPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer hungPrimary.Close()
+	defer close(release)
+
+	fastFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "fb-m",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fast-fallback"}}],
+			"usage": {"prompt_tokens": 20, "completion_tokens": 10}
+		}`))
+	}))
+	defer fastFallback.Close()
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:          "custom",
+		BaseURL:         hungPrimary.URL,
+		Model:           "primary-m",
+		FallbackBaseURL: fastFallback.URL,
+		FallbackModel:   "fb-m",
+		DailyBudgetUSD:  5.0,
+	}, st, WithTimeout(120*time.Millisecond), WithBaseBackoff(5*time.Millisecond))
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	resp, err := router.Complete(ctx, core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
+	}, "triage", false)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected failover from hung primary, got err=%v (elapsed=%v)", err, elapsed)
+	}
+	if resp.Content != "from-fast-fallback" {
+		t.Fatalf("content = %q, want from-fast-fallback", resp.Content)
+	}
+	if fallbackHits.Load() != 1 || primaryHits.Load() < 1 || primaryHits.Load() > 2 {
+		t.Fatalf("unexpected hit counts: primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
+	}
+	if elapsed >= 1200*time.Millisecond {
+		t.Fatalf("failover took too long (%v); expected quick failover well inside deadline", elapsed)
+	}
+}
