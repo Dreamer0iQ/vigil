@@ -12,6 +12,7 @@ config.yaml
 snapshots/
 evidence/
 
-# Test / OS artifacts
+# Test / OS / Node artifacts
+web/node_modules/
 coverage.out
 .DS_Store

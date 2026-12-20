@@ -694,8 +694,7 @@ func TestSSEStreamDeliversBusEvent(t *testing.T) {
 }
 
 func TestEmbeddedStaticAssetsZeroExternalURLs(t *testing.T) {
-	files := []string{"static/index.html", "static/app.css", "static/app.js"}
-	for _, name := range files {
+	for _, name := range []string{"static/index.html", "static/app.css"} {
 		data, err := fs.ReadFile(staticFS, name)
 		if err != nil {
 			t.Fatalf("missing embedded asset %s: %v", name, err)
@@ -703,6 +702,16 @@ func TestEmbeddedStaticAssetsZeroExternalURLs(t *testing.T) {
 		content := strings.ToLower(string(data))
 		if strings.Contains(content, "http://") || strings.Contains(content, "https://") {
 			t.Fatalf("embedded asset %s must not contain external http/https URLs", name)
+		}
+	}
+	jsData, err := fs.ReadFile(staticFS, "static/app.js")
+	if err != nil {
+		t.Fatalf("missing embedded asset static/app.js: %v", err)
+	}
+	jsLower := strings.ToLower(string(jsData))
+	for _, forbidden := range []string{"unpkg.com", "jsdelivr.net", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com", "cdn."} {
+		if strings.Contains(jsLower, forbidden) {
+			t.Fatalf("embedded static/app.js must not reference external CDN %q", forbidden)
 		}
 	}
 }
@@ -845,5 +854,107 @@ func TestSecureCookieBehindProxyAndPerNodeCloudSnapOff(t *testing.T) {
 	r.Body.Close()
 	if r.StatusCode != http.StatusOK || resolved.Status != core.IncidentStatusContained {
 		t.Fatalf("freeze resolve failed: %d %+v", r.StatusCode, resolved)
+	}
+}
+
+func TestGraphOverviewAndNodeDrillDown(t *testing.T) {
+	const tok = "graph-test-token"
+	env := newTestEnv(t, tok)
+	st := env.store
+	ts := env.ts
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	_ = st.UpsertNode(ctx, &core.NodeInfo{
+		ID:            "vps-edge-1",
+		Name:          "vps-edge-1",
+		Status:        core.NodeStatusOnline,
+		PubKeyFP:      "SHA256:abc123",
+		LastHeartbeat: now.Add(-10 * time.Second),
+		UptimeSec:     3600,
+		UpdatedAt:     now,
+	})
+	_ = st.SaveIncident(ctx, &core.Incident{
+		ID:                "inc-closed-1",
+		NodeID:            "vps-edge-1",
+		Source:            "fanotify",
+		Title:             "Blocked /root canary read on php8.3-fpm",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionFreeze,
+		Status:            core.IncidentStatusContained,
+		CreatedAt:         now.Add(-5 * time.Minute),
+		UpdatedAt:         now.Add(-2 * time.Minute),
+	})
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID:         "vuln-q-1",
+		NodeID:     "vps-edge-1",
+		CVE:        "CVE-2026-9999",
+		KEV:        true,
+		CVSS:       9.8,
+		Pkg:        "php8.3-fpm",
+		Service:    "php8.3-fpm.service",
+		Exposed:    true,
+		Status:     core.VulnStatusQuarantined,
+		DetectedAt: now.Add(-1 * time.Hour),
+		UpdatedAt:  now.Add(-30 * time.Minute),
+	})
+	undoExp := now.Add(23 * time.Hour)
+	_ = st.SaveAction(ctx, &core.ActionRecord{
+		ID:            "act-g-1",
+		IncidentID:    "inc-closed-1",
+		NodeID:        "vps-edge-1",
+		ActionType:    "freeze_process",
+		Target:        "php8.3-fpm.service",
+		Status:        core.ActionStatusApplied,
+		UndoExpiresAt: &undoExp,
+		CreatedAt:     now.Add(-2 * time.Minute),
+	})
+
+	// Hub topology overview.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/graph", tok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph status = %d", r.StatusCode)
+	}
+	var ov graphOverviewResponse
+	if err := json.NewDecoder(r.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode graph overview: %v", err)
+	}
+	r.Body.Close()
+	if ov.Totals.NodesTotal < 2 {
+		t.Fatalf("expected >= 2 nodes (local + vps-edge-1), got %d", ov.Totals.NodesTotal)
+	}
+	if ov.Totals.ClosedTotal < 3 {
+		t.Fatalf("expected >= 3 closed items on graph, got %d", ov.Totals.ClosedTotal)
+	}
+
+	// Node drill-down.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/graph/vps-edge-1", tok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph/vps-edge-1 status = %d", r.StatusCode)
+	}
+	var detail graphNodeDetailResponse
+	if err := json.NewDecoder(r.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode graph node detail: %v", err)
+	}
+	r.Body.Close()
+	if detail.Node.ID != "vps-edge-1" {
+		t.Fatalf("expected node vps-edge-1, got %q", detail.Node.ID)
+	}
+	if len(detail.Services) == 0 || detail.Services[0].LastMonitoredAt.IsZero() {
+		t.Fatalf("expected services with last_monitored_at, got %+v", detail.Services)
+	}
+	if len(detail.Mitigations) < 3 {
+		t.Fatalf("expected >= 3 mitigations, got %d", len(detail.Mitigations))
+	}
+	if len(detail.Edges) == 0 {
+		t.Fatalf("expected directed edges in node graph")
+	}
+
+	// Unknown node returns 404.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/graph/does-not-exist", tok, nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node, got %d", r.StatusCode)
 	}
 }

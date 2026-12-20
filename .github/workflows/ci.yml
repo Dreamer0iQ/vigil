@@ -5,17 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+  security-events: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  lint-and-test:
-    name: Lint, Vet & Test (Go 1.26 + PostgreSQL 16)
+  go-test:
+    name: Go Lint, Vet & Race Tests (PostgreSQL 16)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -56,17 +58,147 @@ jobs:
       - name: Check install script syntax
         run: sh -n scripts/install.sh
 
-      - name: Verify zero external URLs in embedded web UI
+      - name: Verify PostgreSQL-only policy (zero SQLite remnants)
         run: |
-          if grep -rnE 'https?://' internal/web/static/; then
-            echo "ERROR: External URL detected in internal/web/static/ (UI must remain 100% self-contained)"
+          if grep -rnE 'modernc\.org/sqlite|mattn/go-sqlite3|vigil\.db' go.mod cmd internal; then
+            echo "ERROR: SQLite reference detected (vigil must use PostgreSQL 16 exclusively)"
             exit 1
           fi
 
-      - name: Run test suite with race detector
+      - name: Run test suite with race detector and coverage
         env:
           VIGIL_TEST_POSTGRES_DSN: postgres://vigil:vigil_ci_password@127.0.0.1:5432/vigil?sslmode=disable
-        run: go test -race -count=1 ./...
+        run: |
+          go test -race -coverprofile=coverage.out -count=1 ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+  web-ui:
+    name: Web UI Build & Bundle Sync (Mantine + Phosphor)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Typecheck web UI
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Build embedded web UI
+        working-directory: web
+        run: npm run build
+
+      - name: Verify embedded static bundle matches web/src
+        run: git diff --exit-code internal/web/static/
+
+      - name: Verify zero external CDN/font URLs in embedded web UI
+        run: |
+          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/app.css; then
+            echo "ERROR: External URL detected in HTML/CSS (UI must remain 100% self-contained)"
+            exit 1
+          fi
+          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/app.js; then
+            echo "ERROR: External CDN/font URL detected in app.js"
+            exit 1
+          fi
+
+  security:
+    name: Security (Trivy FS + Image, govulncheck, gosec)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Trivy filesystem scan (SARIF report)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-fs.sarif
+          exit-code: "0"
+
+      - name: Upload Trivy FS SARIF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-fs-sarif
+          path: trivy-fs.sarif
+          if-no-files-found: ignore
+
+      - name: Upload Trivy FS SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-fs.sarif
+
+      - name: Trivy filesystem gate (CRITICAL/HIGH fixed)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Run gosec static security analysis
+        run: |
+          go run github.com/securego/gosec/v2/cmd/gosec@latest -no-fail -fmt sarif -out gosec.sarif ./...
+          go run github.com/securego/gosec/v2/cmd/gosec@latest -no-fail -quiet -severity medium -fmt text ./... || true
+
+      - name: Upload gosec SARIF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gosec-sarif
+          path: gosec.sarif
+          if-no-files-found: ignore
+
+      - name: Upload gosec SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: gosec.sarif
+
+      - name: Build container image (vigil:ci)
+        run: |
+          docker build \
+            --build-arg VERSION="${GITHUB_REF_NAME:-ci}" \
+            --build-arg COMMIT="${GITHUB_SHA::7}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t vigil:ci .
+
+      - name: Trivy container image gate (CRITICAL/HIGH fixed)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: image
+          image-ref: vigil:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
 
   build:
     name: Static Cross-Build (${{ matrix.goarch }})
@@ -91,6 +223,15 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
+          OUT="vigil-linux-${{ matrix.goarch }}"
           go build -trimpath \
             -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME:-ci} -X main.Commit=${GITHUB_SHA::7} -X main.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -o "vigil-linux-${{ matrix.goarch }}" ./cmd/vigil
+            -o "${OUT}" ./cmd/vigil
+          ls -lh "${OUT}"
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
+            if ldd "${OUT}" >/dev/null 2>&1; then
+              echo "ERROR: ${OUT} is dynamically linked"
+              exit 1
+            fi
+            echo "Verified: ${OUT} is statically linked"
+          fi

@@ -5,6 +5,7 @@
 
   <p>
     <a href="https://github.com/Dreamer0iQ/vigil/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Dreamer0iQ/vigil/ci.yml?style=flat-square&label=CI&color=111111&labelColor=000000" alt="CI" /></a>
+    <a href="https://github.com/Dreamer0iQ/vigil/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/Security-Trivy%20%7C%20govulncheck-111111?style=flat-square&labelColor=000000" alt="Security: Trivy | govulncheck" /></a>
     <a href="https://github.com/Dreamer0iQ/vigil/releases"><img src="https://img.shields.io/github/v/release/Dreamer0iQ/vigil?style=flat-square&label=Release&color=111111&labelColor=000000" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square&labelColor=000000" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Go-1.26-111111?style=flat-square&labelColor=000000" alt="Go 1.26" />
@@ -29,6 +30,10 @@ All routine monitoring executes deterministically at zero token cost; an optiona
 | :---: | :---: |
 | ![Overview dashboard](docs/screenshots/overview.png) | ![Incident drawer and agent steps](docs/screenshots/incidents.png) |
 
+| Defense Graph (Hub topology) | Defense Graph (Child node drill-down) |
+| :---: | :---: |
+| ![Defense Graph hub topology](docs/screenshots/graph-hub.png) | ![Defense Graph child node drill-down](docs/screenshots/graph-node.png) |
+
 | Vulnerabilities (OSV.dev + CISA KEV) | Nodes & Cloud Kill-Switch |
 | :---: | :---: |
 | ![Vulnerabilities table](docs/screenshots/vulns.png) | ![Witness nodes and security rules](docs/screenshots/nodes.png) |
@@ -44,7 +49,7 @@ All routine monitoring executes deterministically at zero token cost; an optiona
 - **OSV.dev + CISA KEV Vulnerabilities** — Audits `dpkg`/`apk` packages and Go ELF binaries via `debug/buildinfo` (no binary execution), correlating findings directly against exposed listening sockets.
 - **Anti-Lockout & SSH Key Whitelist** — `PolicyGuard` protects loopback, active SSH client IPs, Tailscale (`100.64.0.0/10`), WireGuard management links, critical PIDs/services, and owner SSH key fingerprints captured during setup.
 - **Witness Hub/Node & Cloud Kill-Switch** — Outbound-only WebSocket sensors sign append-only hash-chained events with Ed25519; hub triggers one-tap Hetzner, Proxmox, or Webhook lock/snapshot/power-off actions.
-- **Telegram Bot & Embedded Web UI** — Fail-closed Telegram bot with in-place incident cards, quiet hours (critical/tamper events always pierce), and a 100% self-contained Vercel/Geist monochrome dashboard served over HTTP + SSE.
+- **Telegram Bot, Defense Graph & Embedded Web UI** — Fail-closed Telegram bot with in-place incident cards and a 100% self-contained Mantine + Phosphor Icons dashboard (Vercel/Geist monochrome theme) featuring an interactive Hub → Child Node Defense Graph showing monitored services, `last_monitored_at` timestamps, closed mitigations, and open risks over HTTP + SSE.
 
 ## Scope & Trade-offs
 
@@ -200,7 +205,8 @@ Repository layout:
 - [internal/store/](internal/store/) — PostgreSQL 16 (`pgx/v5`) store, migrations, append-only `event_chain` trigger, and memory test store
 - [internal/telegram/](internal/telegram/) — Fail-closed Telegram bot client, alerts, inline buttons, and commands
 - [internal/tools/](internal/tools/) — 15 typed read-only tools and 8 guarded action tools (no shell tool)
-- [internal/web/](internal/web/) — REST API, SSE live stream, and embedded zero-external-URL Vercel/Geist dashboard
+- [internal/web/](internal/web/) — REST API, SSE live stream, Defense Graph endpoints, and embedded zero-external-URL dashboard bundle (`static/`)
+- [web/](web/) — React 19 + TypeScript + Mantine v8 + Phosphor Icons frontend source compiled into `internal/web/static/`
 - [scripts/](scripts/) — Cross-arch Linux release installer (`install.sh`)
 - [docs/](docs/) — Architecture, deployment, provider, and troubleshooting documentation
 

@@ -1,0 +1,156 @@
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function api<T = any>(
+  path: string,
+  opts: { method?: string; body?: unknown } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  const init: RequestInit = {
+    method: opts.method || "GET",
+    credentials: "same-origin",
+    headers,
+  };
+  if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(path, init);
+  let data: any = null;
+  const ct = resp.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+  }
+  if (!resp.ok) {
+    const msg = (data && (data.error || data.message)) || `HTTP ${resp.status}`;
+    throw new ApiError(msg, resp.status);
+  }
+  return data as T;
+}
+
+export function fmtBytes(bytes?: number): string {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  return `${(n / Math.pow(1024, i)).toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+export function fmtUSD(v?: number, decimals?: number): string {
+  const n = Number(v) || 0;
+  const d = decimals === undefined ? (n > 0 && n < 0.01 ? 4 : 2) : decimals;
+  return `$${n.toFixed(d)}`;
+}
+
+export function fmtNum(v?: number): string {
+  return (Number(v) || 0).toLocaleString();
+}
+
+export function fmtTimeShort(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d.getTime()) || d.getFullYear() < 2000) return "—";
+  return d.toISOString().slice(11, 19);
+}
+
+export function fmtAgo(iso?: string): string {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  if (isNaN(d.getTime()) || d.getFullYear() < 2000) return "never";
+  const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+export function fmtUptime(sec?: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s === 0) return "—";
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+export function fmtRemaining(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "—";
+  const diff = Math.floor((d.getTime() - Date.now()) / 1000);
+  if (diff <= 0) return "expired";
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ${diff % 60}s`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+  return `${Math.floor(diff / 86400)}d`;
+}
+
+export function sevColor(sev?: string): string {
+  switch ((sev || "").toLowerCase()) {
+    case "critical":
+    case "compromise":
+    case "tampered":
+    case "offline":
+    case "open":
+      return "red";
+    case "attack":
+      return "orange";
+    case "high":
+    case "warn":
+    case "warning":
+    case "pressure":
+    case "restarting":
+      return "yellow";
+    case "quarantined":
+      return "teal";
+    case "ok":
+    case "online":
+    case "resolved":
+    case "contained":
+    case "active":
+    case "confirmed":
+    case "fixed":
+      return "green";
+    case "applied":
+    case "info":
+      return "blue";
+    default:
+      return "gray";
+  }
+}
+
+export const SSE_EVENTS = [
+  "ready",
+  "agent_step",
+  "signal",
+  "signed_event",
+  "incident",
+  "incident_created",
+  "incident_updated",
+  "node_online",
+  "node_offline",
+  "heartbeat",
+  "mayday",
+  "metrics",
+  "audit",
+  "killswitch",
+  "vuln",
+  "vuln_scan",
+  "hunt",
+  "scan",
+  "deploy_phase",
+  "cloud_action",
+  "config_updated",
+  "message",
+];
