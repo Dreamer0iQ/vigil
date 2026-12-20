@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
     -o /out/vigil ./cmd/vigil
 
-FROM alpine:3.22
+FROM alpine:3.25
 
 RUN apk update && apk upgrade --no-cache \
     && apk add --no-cache ca-certificates wget \
