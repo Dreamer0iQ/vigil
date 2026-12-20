@@ -19,33 +19,43 @@ Layer 3  vigil-hub        Witness server · DeepSeek 1214 dual-pass AI triage ·
 Layer 4  Cloud Kill-Switch Out-of-band Firewall Lock · Snapshot · Power Off (Hetzner, Proxmox, Webhook)
 ```
 
-| Role | Binary Footprint | LLM Key | Inbound Ports | Purpose |
-| :--- | :--- | :--- | :--- | :--- |
-| `solo` | Single binary + SQLite | Optional | `127.0.0.1:9090` (UI) | All-in-one sentinel for one VPS |
-| `hub` | Single binary + SQLite | Optional | `:8443` (WS), `127.0.0.1:9090` | Central witness, AI brain, Telegram & Web UI |
-| `node` | Single binary (stateless ring buffer) | None | None (outbound dial) | Hardened sensor for production servers |
+| Role | Binary Footprint | Database | LLM Key | Inbound Ports | Purpose |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `solo` | Single binary (`CGO_ENABLED=0`) | PostgreSQL (`pgx/v5`) | Optional | `127.0.0.1:9090` (UI) | All-in-one sentinel for one VPS |
+| `hub` | Single binary (`CGO_ENABLED=0`) | PostgreSQL (`pgx/v5`) | Optional | `:8443` (WS), `127.0.0.1:9090` | Central witness, AI brain, Telegram & Web UI |
+| `node` | Single binary (stateless ring buffer) | **None** | None | None (outbound dial) | Hardened sensor for production servers |
 
 ---
 
 ## Quickstart
 
-### Solo (single server)
+### 1. Start PostgreSQL (`solo` / `hub` only)
+
+```sh
+docker compose up -d postgres
+```
+
+> `node` sensors are completely stateless and require **no** PostgreSQL database, no LLM keys, and no inbound ports.
+
+### 2. Solo (single server)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
   --role solo \
+  --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider openrouter \
   --api-key "$OPENROUTER_API_KEY" \
   --tg-token "$TELEGRAM_BOT_TOKEN" \
   --tg-chat-id 123456789
 ```
 
-### Hub (central witness + AI brain)
+### 3. Hub (central witness + AI brain)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
   --role hub \
   --hub-listen 0.0.0.0:8443 \
+  --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider deepseek \
   --api-key "$DEEPSEEK_API_KEY" \
   --tg-token "$TELEGRAM_BOT_TOKEN"
@@ -53,16 +63,27 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
 
 Create a one-time join token from Telegram (`/addnode`) or the Web UI (**Nodes → Add Node**), then enroll each node.
 
-### Node (zero-key outbound sensor)
+### 4. Node (zero-key outbound sensor)
+
+```sh
+vigil setup \
+  --join https://hub.example.com:8443 \
+  --token <one-time-token> \
+  --node-name prod-eu-1 \
+  --hub-fp <hub-ed25519-fp>
+```
+
+Or via installer pipe:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
   --join https://hub.example.com:8443 \
   --token <one-time-token> \
-  --node-name prod-eu-1
+  --node-name prod-eu-1 \
+  --hub-fp <hub-ed25519-fp>
 ```
 
-> Enable the generated hardened systemd unit (`MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`):
+> Enable the generated hardened systemd unit (`MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `PrivateTmp=true`):
 > ```sh
 > sudo systemctl daemon-reload && sudo systemctl enable --now vigil
 > ```
@@ -73,13 +94,15 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
 
 OpenAI-compatible providers with prompt caching, token accounting, and daily USD budget fallback to deterministic Tier-0 triage:
 
-| Preset | Default Base URL | Default Model |
-| :--- | :--- | :--- |
-| `openrouter` | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` |
-| `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` |
-| `custom` | `--base-url <url>` | `--model <id>` |
+| Preset | Default Base URL | Default Model | Pricing (in / out / cached per 1M) |
+| :--- | :--- | :--- | :--- |
+| `openrouter` | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` | `$0.15 / $0.60 / $0.003` |
+| `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` | `$0.15 / $0.60 / $0.003` |
+| `custom` | `--base-url <url>` | `--model <id>` | custom |
 
-Environment overrides: `VIGIL_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_JOIN_TOKEN`.
+Database flags: `--db-url` (or `--db-host`, `--db-port`, `--db-user`, `--db-pass`, `--db-name`, `--db-sslmode`).
+
+Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_JOIN_TOKEN`.
 
 ---
 

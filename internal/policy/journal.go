@@ -30,6 +30,7 @@ type Journal struct {
 	snapshotsDir   string
 	store          core.Store
 	deadmanMinutes int
+	configPath     string
 	useSystemdRun  bool
 	reverters      map[string]RevertFunc
 	timers         map[string]*time.Timer
@@ -53,6 +54,13 @@ func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 		timers:         make(map[string]*time.Timer),
 		nowFn:          time.Now,
 	}
+}
+
+// SetConfigPath sets the vigil config file path passed via --config to systemd-run dead-man undo timers.
+func (j *Journal) SetConfigPath(path string) {
+	j.mu.Lock()
+	j.configPath = strings.TrimSpace(path)
+	j.mu.Unlock()
 }
 
 // SetUseSystemdRun toggles attempting systemd-run for dead-man's switch timers (useful for tests).
@@ -147,18 +155,23 @@ func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 	j.mu.Lock()
 	useSysd := j.useSystemdRun
 	mins := j.deadmanMinutes
+	cfgPath := j.configPath
 	j.mu.Unlock()
 
 	if useSysd {
 		if _, err := exec.LookPath("systemd-run"); err == nil {
 			if exe, err := os.Executable(); err == nil {
 				unitName := "vigil-deadman-" + actionID
-				cmd := exec.Command(
-					"systemd-run",
-					"--unit="+unitName,
+				args := []string{
+					"--unit=" + unitName,
 					fmt.Sprintf("--on-active=%dm", mins),
-					exe, "undo", actionID,
-				)
+					exe,
+				}
+				if cfgPath != "" {
+					args = append(args, "--config", cfgPath)
+				}
+				args = append(args, "undo", actionID)
+				cmd := exec.Command("systemd-run", args...)
 				_ = cmd.Run() // best-effort; still keep in-process timer as reliable fallback
 			}
 		}
@@ -198,6 +211,9 @@ func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
 
 // ConfirmAction disarms the Dead-Man's Switch timer and marks the action confirmed.
 func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
+	if !isSafeActionID(id) {
+		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
+	}
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 	if j.store == nil {
@@ -216,6 +232,9 @@ func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 // UndoAction executes the registered rollback handler for action id (within UndoExpiresAt)
 // and updates its status to core.ActionStatusUndone.
 func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord, error) {
+	if !isSafeActionID(id) {
+		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
+	}
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 
@@ -327,6 +346,16 @@ func (j *Journal) cancelSystemdUnit(id string) {
 		unitName := "vigil-deadman-" + id + ".timer"
 		_ = exec.Command("systemctl", "stop", unitName).Run()
 	}
+}
+
+func isSafeActionID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	return filepath.Base(id) == id
 }
 
 func newActionID() string {

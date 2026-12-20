@@ -5,7 +5,7 @@ dist/
 bin/
 
 # Runtime state & secrets
-*.db*
+pgdata/
 config.yaml
 *.key
 .env

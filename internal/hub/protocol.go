@@ -93,10 +93,23 @@ type ErrorPayload struct {
 }
 
 func canonicalHelloBytes(p HelloPayload) []byte {
-	s := fmt.Sprintf("hello|%s|%s|%s|%s|%s|%s|%s|%d",
-		p.NodeID, p.NodeName, p.PubKey, p.Nonce, p.JoinToken, p.BinarySHA256, p.BootID, p.UptimeSec)
-	sum := sha256.Sum256([]byte(s))
-	return sum[:]
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("hello")
+	writeLP(p.NodeID)
+	writeLP(p.NodeName)
+	writeLP(p.PubKey)
+	writeLP(p.Nonce)
+	writeLP(p.JoinToken)
+	writeLP(p.BinarySHA256)
+	writeLP(p.BootID)
+	writeLP(fmt.Sprintf("%d", p.UptimeSec))
+	writeLP(p.CloudProvider)
+	writeLP(p.CloudInstanceID)
+	writeLP(fmt.Sprintf("%d", p.LastSeq))
+	return h.Sum(nil)
 }
 
 func canonicalHeartbeatBytes(p HeartbeatPayload) []byte {

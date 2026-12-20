@@ -120,7 +120,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				Path  string `json:"path"`
 				Lines int    `json:"lines"`
 			}
-			_ = json.Unmarshal(args, &p)
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", fmt.Errorf("invalid read_logs arguments: %w", err)
+			}
 			if p.Lines <= 0 {
 				p.Lines = 80
 			}
@@ -128,10 +130,14 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				p.Lines = 200
 			}
 			if p.Unit != "" {
+				unit := strings.TrimSpace(p.Unit)
+				if unit == "" || strings.HasPrefix(unit, "-") {
+					return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
+				}
 				if _, err := exec.LookPath("journalctl"); err != nil {
 					return "", fmt.Errorf("journalctl not available")
 				}
-				out, err := exec.CommandContext(ctx, "journalctl", "-u", p.Unit, "-n", strconv.Itoa(p.Lines), "--no-pager").CombinedOutput()
+				out, err := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(p.Lines), "--no-pager").CombinedOutput()
 				if err != nil {
 					return string(out), err
 				}
@@ -142,7 +148,14 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				if !strings.HasPrefix(clean, "/var/log/") {
 					return "", fmt.Errorf("read_logs only permits paths under /var/log/")
 				}
-				return readTailLines(clean, p.Lines)
+				resolved, err := filepath.EvalSymlinks(clean)
+				if err != nil {
+					return "", fmt.Errorf("read_logs cannot resolve %q: %w", clean, err)
+				}
+				if !strings.HasPrefix(resolved, "/var/log/") {
+					return "", fmt.Errorf("read_logs symlink escapes /var/log/")
+				}
+				return readTailLines(resolved, p.Lines)
 			}
 			return "", fmt.Errorf("specify unit or path")
 		},
@@ -217,7 +230,15 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				return "", fmt.Errorf("http_probe restricted to loopback targets")
 			}
 			if p.Path != "" {
-				client := &http.Client{Timeout: 2 * time.Second}
+				if !strings.HasPrefix(p.Path, "/") || strings.HasPrefix(p.Path, "//") {
+					return "", fmt.Errorf("http_probe path must start with a single '/'")
+				}
+				client := &http.Client{
+					Timeout: 2 * time.Second,
+					CheckRedirect: func(req *http.Request, via []*http.Request) error {
+						return http.ErrUseLastResponse
+					},
+				}
 				url := "http://" + net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) + p.Path
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 				if err != nil {
@@ -262,6 +283,10 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			}
 			if p.Host == "" {
 				p.Host = "127.0.0.1"
+			}
+			ip := net.ParseIP(p.Host)
+			if p.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+				return "", fmt.Errorf("check_proxy restricted to loopback targets")
 			}
 			open, ssrf, detail := collector.CheckOpenProxy(ctx, p.Host, p.Port)
 			return mustJSON(map[string]any{
@@ -372,20 +397,37 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				return "", err
 			}
 			clean := filepath.Clean(p.Path)
-			allowed := false
-			for _, pfx := range []string{"/etc/nginx/", "/etc/caddy/", "/etc/systemd/system/", "/etc/ssh/sshd_config"} {
-				if strings.HasPrefix(clean, pfx) {
-					allowed = true
-					break
+			isAllowedConfigPath := func(path string) bool {
+				lower := strings.ToLower(path)
+				for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519"} {
+					if strings.Contains(lower, denied) {
+						return false
+					}
 				}
+				if path == "/etc/ssh/sshd_config" || strings.HasPrefix(path, "/etc/ssh/sshd_config.d/") {
+					return true
+				}
+				for _, pfx := range []string{"/etc/nginx/", "/etc/caddy/", "/etc/systemd/system/"} {
+					if strings.HasPrefix(path, pfx) {
+						return true
+					}
+				}
+				return false
 			}
-			if !allowed || strings.Contains(clean, "shadow") || strings.Contains(clean, "_key") {
+			if !isAllowedConfigPath(clean) {
 				return "", fmt.Errorf("read_config_snippet denied for path %q", clean)
+			}
+			resolved, err := filepath.EvalSymlinks(clean)
+			if err != nil {
+				return "", fmt.Errorf("read_config_snippet cannot resolve %q: %w", clean, err)
+			}
+			if !isAllowedConfigPath(resolved) {
+				return "", fmt.Errorf("read_config_snippet denied for resolved path %q", resolved)
 			}
 			if p.MaxLines <= 0 || p.MaxLines > 120 {
 				p.MaxLines = 120
 			}
-			f, err := os.Open(clean)
+			f, err := os.Open(resolved)
 			if err != nil {
 				return "", err
 			}

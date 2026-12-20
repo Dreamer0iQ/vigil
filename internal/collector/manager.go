@@ -141,6 +141,22 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 	now := m.nowFn()
 	if !sig.ForceImmediate && sig.Fingerprint != "" {
 		m.mu.Lock()
+		if len(m.lastSeen) > 1024 {
+			for k, ts := range m.lastSeen {
+				if now.Sub(ts) >= m.dedupWindow {
+					delete(m.lastSeen, k)
+				}
+			}
+			// Hard bound in case a burst of unique fingerprints arrives inside dedupWindow.
+			if len(m.lastSeen) > 16384 {
+				for k := range m.lastSeen {
+					delete(m.lastSeen, k)
+					if len(m.lastSeen) <= 8192 {
+						break
+					}
+				}
+			}
+		}
 		if last, ok := m.lastSeen[sig.Fingerprint]; ok && now.Sub(last) < m.dedupWindow {
 			m.mu.Unlock()
 			return false

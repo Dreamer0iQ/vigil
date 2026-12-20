@@ -40,14 +40,23 @@ printf '● checking release binary (%s/%s)\n' "${OS}" "${ARCH}"
 if curl -fsSL "${RELEASE_BASE}/${TARBALL}" -o "${TMPDIR}/${TARBALL}" 2>/dev/null \
   && curl -fsSL "${RELEASE_BASE}/checksums.txt" -o "${TMPDIR}/checksums.txt" 2>/dev/null; then
   EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${TMPDIR}/checksums.txt")"
-  if [ -n "${EXPECTED}" ] && command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMPDIR}/${TARBALL}" | awk '{print $1}')"
-    if [ "${ACTUAL}" != "${EXPECTED}" ]; then
-      printf '✕ checksum mismatch for %s\n' "${TARBALL}" >&2
-      exit 1
-    fi
-    printf '✓ checksum verified\n'
+  if [ -z "${EXPECTED}" ]; then
+    printf '✕ checksum entry missing for %s in checksums.txt\n' "${TARBALL}" >&2
+    exit 1
   fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "${TMPDIR}/${TARBALL}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "${TMPDIR}/${TARBALL}" | awk '{print $1}')"
+  else
+    printf '✕ cannot verify SHA256 checksum: neither sha256sum nor shasum is available\n' >&2
+    exit 1
+  fi
+  if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+    printf '✕ checksum mismatch for %s (expected %s, got %s)\n' "${TARBALL}" "${EXPECTED}" "${ACTUAL}" >&2
+    exit 1
+  fi
+  printf '✓ checksum verified\n'
   tar -xzf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}"
   if [ -f "${TMPDIR}/vigil" ]; then
     DOWNLOADED=1
@@ -58,10 +67,12 @@ if curl -fsSL "${RELEASE_BASE}/${TARBALL}" -o "${TMPDIR}/${TARBALL}" 2>/dev/null
 fi
 
 if [ "${DOWNLOADED}" -eq 0 ]; then
-  printf '▲ no prebuilt release found — falling back to source build\n'
+  printf '▲ prebuilt release not accessible (missing release or private repository) — falling back to source build\n'
+  printf '  If %s is private, download the release tarball with an authenticated token (e.g. gh release download)\n' "${REPO}" >&2
+  printf '  or build from a local authenticated clone with: make build\n' >&2
   if ! command -v go >/dev/null 2>&1; then
     printf '✕ Go is not installed and no release tarball is available.\n' >&2
-    printf '  Install Go 1.26+ or build manually:\n' >&2
+    printf '  Install Go 1.26+ or authenticate to clone:\n' >&2
     printf '    git clone https://github.com/%s.git && cd vigil && make build\n' "${REPO}" >&2
     exit 1
   fi
@@ -69,7 +80,10 @@ if [ "${DOWNLOADED}" -eq 0 ]; then
     printf '✕ git is required for source fallback build\n' >&2
     exit 1
   fi
-  git clone --depth 1 "https://github.com/${REPO}.git" "${TMPDIR}/src"
+  if ! git clone --depth 1 "https://github.com/${REPO}.git" "${TMPDIR}/src"; then
+    printf '✕ failed to clone https://github.com/%s.git (for private repos, authenticate with gh auth login or SSH and run make build)\n' "${REPO}" >&2
+    exit 1
+  fi
   (
     cd "${TMPDIR}/src"
     COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
@@ -89,4 +103,7 @@ else
 fi
 printf '✓ installed %s\n' "${BIN_PATH}"
 
+if [ ! -t 0 ] && [ -r /dev/tty ]; then
+  exec "${BIN_PATH}" setup "$@" </dev/tty
+fi
 exec "${BIN_PATH}" setup "$@"

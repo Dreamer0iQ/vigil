@@ -15,6 +15,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -48,7 +49,9 @@ type Deps struct {
 	EventBus         core.EventBus
 	AgentEngine      core.AgentEngine
 	HubDispatcher    core.HubDispatcher
+	HubFingerprint   string
 	CloudController  core.CloudController
+	CloudForNodeFn   func(node core.NodeInfo) core.CloudController
 	LLMStatusFn      func(ctx context.Context) core.ProviderStatus
 	TestLLMFn        func(ctx context.Context) error
 	SurvivalFn       func(ctx context.Context) core.SurvivalMetrics
@@ -304,6 +307,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+		first := strings.TrimSpace(strings.Split(xfp, ",")[0])
+		if strings.EqualFold(first, "https") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
@@ -323,7 +339,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPS(r),
 		MaxAge:   7 * 24 * 60 * 60,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -336,7 +352,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPS(r),
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1255,6 +1271,29 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.collectNodes(r.Context()))
 }
 
+func (s *Server) hubPort(cfg config.Config) string {
+	listen := strings.TrimSpace(cfg.Hub.Listen)
+	if listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err == nil && port != "" {
+			return port
+		}
+		if strings.HasPrefix(listen, ":") && len(listen) > 1 {
+			return strings.TrimPrefix(listen, ":")
+		}
+	}
+	return "8443"
+}
+
+func (s *Server) hubFingerprint() string {
+	if fp := strings.TrimSpace(s.deps.HubFingerprint); fp != "" {
+		return fp
+	}
+	if fpProvider, ok := s.deps.HubDispatcher.(interface{ Fingerprint() string }); ok {
+		return strings.TrimSpace(fpProvider.Fingerprint())
+	}
+	return ""
+}
+
 func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	if s.deps.HubDispatcher == nil {
 		writeError(w, http.StatusNotImplemented, "hub mode not enabled")
@@ -1280,23 +1319,45 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
 	hubURL := strings.TrimSpace(cfg.Hub.URL)
 	if hubURL == "" {
-		scheme := "wss"
-		if r.TLS == nil {
-			scheme = "ws"
+		scheme := "ws"
+		if isHTTPS(r) {
+			scheme = "wss"
 		}
-		hubURL = fmt.Sprintf("%s://%s", scheme, r.Host)
+		host := r.Host
+		if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
+			host = h
+		}
+		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, s.hubPort(cfg)))
 	}
-	cmd := fmt.Sprintf("vigil join --hub %s --token %s --name %s", shellQuote(hubURL), shellQuote(tok), shellQuote(name))
-	writeJSON(w, http.StatusOK, map[string]any{
+	hubFP := s.hubFingerprint()
+	cmd := fmt.Sprintf("vigil setup --join %s --token %s --node-name %s",
+		shellQuote(hubURL), shellQuote(tok), shellQuote(name))
+	if hubFP != "" {
+		cmd += " --hub-fp " + shellQuote(hubFP)
+	}
+	resp := map[string]any{
 		"name":    name,
 		"token":   tok,
 		"hub_url": hubURL,
 		"command": cmd,
-	})
+	}
+	if hubFP != "" {
+		resp["hub_fp"] = hubFP
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) cloudControllerForNode(node core.NodeInfo) core.CloudController {
+	if s.deps.CloudForNodeFn != nil {
+		if ctrl := s.deps.CloudForNodeFn(node); ctrl != nil {
+			return ctrl
+		}
+	}
+	return s.deps.CloudController
 }
 
 func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
-	if s.deps.CloudController == nil {
+	if s.deps.CloudController == nil && s.deps.CloudForNodeFn == nil {
 		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
 		return
 	}
@@ -1327,17 +1388,28 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctrl := s.cloudControllerForNode(*target)
+	if ctrl == nil {
+		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
+		return
+	}
+
 	var snapshotID string
 	var err error
 	switch action {
 	case "firewall_lock":
-		err = s.deps.CloudController.FirewallLock(r.Context(), *target)
+		err = ctrl.FirewallLock(r.Context(), *target)
 	case "snapshot":
-		snapshotID, err = s.deps.CloudController.Snapshot(r.Context(), *target)
+		snapshotID, err = ctrl.Snapshot(r.Context(), *target)
 	case "power_off":
-		err = s.deps.CloudController.PowerOff(r.Context(), *target)
+		err = ctrl.PowerOff(r.Context(), *target)
 	case "suspend":
-		err = s.deps.CloudController.Suspend(r.Context(), *target)
+		err = ctrl.Suspend(r.Context(), *target)
+	case "snap_off":
+		snapshotID, err = ctrl.Snapshot(r.Context(), *target)
+		if err == nil {
+			err = ctrl.PowerOff(r.Context(), *target)
+		}
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported cloud action")
 		return
@@ -1348,7 +1420,7 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		status = core.ActionStatusFailed
 	}
 	if s.deps.Store != nil {
-		params, _ := json.Marshal(map[string]any{"provider": s.deps.CloudController.ProviderName(), "action": action})
+		params, _ := json.Marshal(map[string]any{"provider": ctrl.ProviderName(), "action": action})
 		snap, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
 		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
 			ID:           newID("act"),
@@ -1370,7 +1442,7 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"node_id":     target.ID,
 		"action":      action,
-		"provider":    s.deps.CloudController.ProviderName(),
+		"provider":    ctrl.ProviderName(),
 		"snapshot_id": snapshotID,
 	}
 	s.publish("cloud_action", target.ID, "", res)

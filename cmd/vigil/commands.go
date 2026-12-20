@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,18 +144,19 @@ func runStatus(cfgPath string) error {
 		_ = tw.Flush()
 	}
 
-	// Today's LLM spend (best-effort read from SQLite store).
-	dbPath := filepath.Join(cfg.DataDir, "vigil.db")
-	if _, statErr := os.Stat(dbPath); statErr == nil {
-		if sqlStore, oErr := store.Open(dbPath); oErr == nil {
-			defer func() { _ = sqlStore.Close() }()
+	// Today's LLM spend (best-effort read from PostgreSQL for solo/hub roles).
+	if cfg.Role != core.RoleNode {
+		stCtx, stCancel := context.WithTimeout(ctx, 3*time.Second)
+		if pgStore, oErr := store.Open(stCtx, cfg.Database.EffectiveDSN(), 2); oErr == nil {
 			today := time.Now().UTC().Format("2006-01-02")
-			if spend, sErr := sqlStore.GetDailySpend(ctx, today); sErr == nil && spend != nil {
+			if spend, sErr := pgStore.GetDailySpend(stCtx, today); sErr == nil && spend != nil {
 				st.section(os.Stdout, "LLM Spend (UTC Today)")
 				fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
 					spend.TotalUSD, cfg.Provider.DailyBudgetUSD, spend.Calls, spend.TokensIn, spend.TokensOut, spend.CachedTokens)
 			}
+			_ = pgStore.Close()
 		}
+		stCancel()
 	}
 
 	return nil
@@ -162,18 +169,23 @@ func runScan(cfgPath string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	st.header(os.Stdout, fmt.Sprintf("scan  node=%s", cfg.NodeName))
 	guard := policy.NewGuard(cfg)
 	watchLogs := defaultWatchLogs(cfg)
+	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
+	vulns := collector.NewVulnsCollector(cfg.NodeName, 6*time.Hour, filepath.Join(cfg.DataDir, "vulns-cache.json"))
+	vulns.SetPortsProvider(exposure.LatestPorts)
 
 	cols := []core.Collector{
 		collector.NewSurvivalCollector(cfg.NodeName, 10*time.Second, guard),
-		collector.NewExposureCollector(cfg.NodeName, 30*time.Second),
+		exposure,
 		collector.NewServicesCollector(cfg.NodeName, 30*time.Second),
 		collector.NewIntrusionCollector(cfg.NodeName, 60*time.Second, guard, cfg.Security.CanaryPaths, watchLogs),
+		collector.NewDDOSLogsCollector(cfg.NodeName, 15*time.Second, guard, watchLogs, defaultAccessLogs()),
+		vulns,
 	}
 
 	var all []core.Signal
@@ -187,7 +199,7 @@ func runScan(cfgPath string) error {
 	}
 
 	if len(all) == 0 {
-		st.ok(os.Stdout, "clean — zero findings across exposure, services, intrusion, and survival")
+		st.ok(os.Stdout, "clean — zero findings across exposure, services, intrusion, survival, ddos/logs, and vulns")
 		return nil
 	}
 
@@ -220,7 +232,7 @@ func runHunt(cfgPath string) error {
 		return runScan(cfgPath)
 	}
 
-	sub, err := buildSubsystems(cfg, true)
+	sub, err := buildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
@@ -297,6 +309,24 @@ func runVulns(cfgPath string) error {
 				f.CVE, f.CVSS, kev, scope, f.Pkg, f.Version, patch)
 		}
 		_ = tw.Flush()
+
+		if cfg.Role != core.RoleNode {
+			dbCtx, dbCancel := context.WithTimeout(ctx, 5*time.Second)
+			if pgStore, oErr := store.Open(dbCtx, cfg.Database.EffectiveDSN(), 2); oErr == nil {
+				saved := 0
+				for i := range findings {
+					f := findings[i]
+					if err := pgStore.UpsertVuln(dbCtx, &f); err == nil {
+						saved++
+					}
+				}
+				_ = pgStore.Close()
+				st.ok(os.Stdout, "persisted %d finding(s) to PostgreSQL", saved)
+			} else {
+				st.warn(os.Stdout, "PostgreSQL unavailable — findings not persisted (%s)", cfg.Database.RedactedDSN())
+			}
+			dbCancel()
+		}
 	}
 
 	// Highlight older binaries bound to public ports.
@@ -379,6 +409,23 @@ func runDoctor(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	if cfg.Role == core.RoleNode {
+		st.info(os.Stdout, "PostgreSQL not required for node role")
+	} else {
+		redacted := cfg.Database.RedactedDSN()
+		if pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2); pErr != nil {
+			st.fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
+			fmt.Fprintf(os.Stdout, "  %s start with: docker compose up -d postgres  (or pass --db-url)\n", glyphArrow)
+		} else {
+			if pingErr := pgStore.Ping(ctx); pingErr != nil {
+				st.fail(os.Stdout, "PostgreSQL ping (%s): %v", redacted, pingErr)
+			} else {
+				st.ok(os.Stdout, "PostgreSQL reachable (%s)", redacted)
+			}
+			_ = pgStore.Close()
+		}
+	}
+
 	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
 		router := llm.NewRouter(cfg.Provider, nil)
 		if lErr := router.TestConnection(ctx); lErr != nil {
@@ -415,7 +462,26 @@ func runDoctor(cfgPath string) error {
 	return nil
 }
 
-func runWork(_ string, args []string) error {
+func localDialAddr(listen string) string {
+	addr := strings.TrimSpace(listen)
+	if addr == "" {
+		return "127.0.0.1:9090"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return addr
+	}
+}
+
+func runWork(cfgPath string, args []string) error {
 	st := newStyler(os.Stdout)
 	dur := 30 * time.Minute
 	if len(args) > 0 {
@@ -423,18 +489,76 @@ func runWork(_ string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("invalid duration %q (example: 30m, 2h): %w", args[0], err)
 		}
+		if parsed <= 0 {
+			return fmt.Errorf("duration must be positive (got %s)", parsed)
+		}
 		dur = parsed
 	}
-	until := time.Now().UTC().Add(dur)
-	st.header(os.Stdout, fmt.Sprintf("work window  %s", dur))
-	st.info(os.Stdout, "recommended quiet window until %s UTC", until.Format("15:04:05"))
-	fmt.Fprintf(os.Stdout, "  %s Telegram: /work %s\n", glyphArrow, dur)
-	minutes := int(dur.Minutes())
+	minutes := int(math.Ceil(dur.Minutes()))
 	if minutes < 1 {
 		minutes = 1
 	}
-	fmt.Fprintf(os.Stdout, "  %s API:      POST /api/work  {\"minutes\":%d}\n", glyphArrow, minutes)
-	fmt.Fprintf(os.Stdout, "  %s Note:     critical, canary, and tamper alerts are never muted.\n", glyphArrow)
+
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("work window  %s", dur))
+	if cfg.Role == core.RoleNode {
+		st.info(os.Stdout, "node role has no local web API; trigger /work %s from Telegram on the hub", dur)
+		return nil
+	}
+
+	dialAddr := localDialAddr(cfg.Web.Listen)
+	endpoint := "http://" + dialAddr + "/api/work"
+	payload, _ := json.Marshal(map[string]any{"minutes": minutes})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		st.info(os.Stdout, "vigil daemon not reachable at %s — work window not activated", dialAddr)
+		fmt.Fprintf(os.Stdout, "  %s start daemon: vigil start -c %s\n", glyphArrow, cfgPath)
+		fmt.Fprintf(os.Stdout, "  %s or via Telegram: /work %s\n", glyphArrow, dur)
+		fmt.Fprintf(os.Stdout, "  %s note: critical, canary, and tamper alerts are never muted.\n", glyphArrow)
+		return nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return fmt.Errorf("POST %s returned %d: %s", endpoint, resp.StatusCode, msg)
+	}
+
+	var result struct {
+		Phase string `json:"phase"`
+		Until string `json:"until"`
+	}
+	_ = json.Unmarshal(body, &result)
+	untilText := time.Now().UTC().Add(time.Duration(minutes) * time.Minute).Format("15:04:05")
+	if t, tErr := time.Parse(time.RFC3339, result.Until); tErr == nil {
+		untilText = t.UTC().Format("15:04:05")
+	}
+	st.ok(os.Stdout, "work window active for %dm (until %s UTC)", minutes, untilText)
+	if result.Phase != "" {
+		st.info(os.Stdout, "phase: %s (critical, canary, and tamper alerts are never muted)", result.Phase)
+	}
 	return nil
 }
 
@@ -449,14 +573,14 @@ func runUndo(cfgPath string, args []string) error {
 		return err
 	}
 
-	sub, err := buildSubsystems(cfg, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sub, err := buildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
 	defer sub.close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	rec, err := sub.journal.UndoAction(ctx, actionID)
 	if err != nil {

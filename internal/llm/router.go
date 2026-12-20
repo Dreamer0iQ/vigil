@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -78,11 +79,9 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			BaseURL:  t2Base,
 			APIKey:   t2Key,
 			Model:    cfg.Tier2Model,
-			Pricing: Pricing{
-				InputCostPerM:       cfg.InputCostPerM,
-				OutputCostPerM:      cfg.OutputCostPerM,
-				CachedInputCostPerM: cfg.CachedInputCostPerM,
-			},
+			// Tier-2 models have distinct pricing not represented in ProviderConfig;
+			// leave Pricing unset rather than misbilling Tier-2 calls at Tier-1 rates.
+			Pricing:    Pricing{},
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
 	}
@@ -158,7 +157,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 
 	if r.store != nil {
 		now := time.Now().UTC()
-		_ = r.store.RecordLLMUsage(ctx, &core.LLMUsage{
+		if err := r.store.RecordLLMUsage(ctx, &core.LLMUsage{
 			ID:           newUsageID(),
 			Date:         now.Format("2006-01-02"),
 			Provider:     resp.Provider,
@@ -170,7 +169,9 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			CostUSD:      resp.CostUSD,
 			Task:         task,
 			CreatedAt:    now,
-		})
+		}); err != nil {
+			log.Printf("llm router: record usage failed (task=%s tier=%s): %v", task, tier, err)
+		}
 	}
 
 	return resp, nil

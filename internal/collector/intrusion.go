@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,8 +359,14 @@ func (c *IntrusionCollector) AuditIsolation() []AuditFinding {
 	for _, root := range []string{"/srv", "/var/www", "/opt"} {
 		count := 0
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || count > 2000 {
+			if count > 2000 {
 				return filepath.SkipDir
+			}
+			if err != nil {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			count++
 			if d.IsDir() {
@@ -488,7 +495,8 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 }
 
 func hasRecentRotatedSibling(path string, now time.Time) bool {
-	for _, suf := range []string{".1", ".1.gz", ".0", "-" + now.Format("20060102")} {
+	yesterday := now.AddDate(0, 0, -1).Format("20060102")
+	for _, suf := range []string{".1", ".1.gz", ".0", "-" + now.Format("20060102"), "-" + yesterday} {
 		if fi, err := os.Stat(path + suf); err == nil {
 			if now.Sub(fi.ModTime()) < 2*time.Hour {
 				return true
@@ -511,7 +519,7 @@ func defaultJournaldActive(ctx context.Context) bool {
 }
 
 // CheckCanaryEvent processes a canary or /etc/vigil tamper event, optionally executing
-// <100ms Pre-Root Auto-Freeze (SIGSTOP) if allowed by PolicyGuard.CanAutoFreeze.
+// <100ms Pre-Root Auto-Freeze (cgroup.freeze / SIGSTOP) if allowed by PolicyGuard.CanAutoFreeze.
 func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName string) core.Signal {
 	now := time.Now().UTC()
 	isMayday := strings.Contains(path, "/etc/vigil")
@@ -569,8 +577,102 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 	return sig
 }
 
-// StartCanaryWatcher watches configured canaryPaths and /etc/vigil using inotify
-// (with graceful fallback if unsupported or unprivileged). Returns nil on graceful exit.
+// Linux fanotify constants (from <linux/fanotify.h>).
+const (
+	fanModify        = 0x00000002
+	fanOpen          = 0x00000020
+	fanEventOnChild  = 0x08000000
+	fanCloexec       = 0x00000001
+	fanNonblock      = 0x00000002
+	fanClassNotif    = 0x00000000
+	fanMarkAdd       = 0x00000001
+	fanMarkDontFoll  = 0x00000004
+	fanNoFD          = -1
+	fanAtFDCWD       = -100
+	fanMetadataVer   = 3
+	fanEventMetaSize = 24
+)
+
+type fanotifyEventMetadata struct {
+	EventLen    uint32
+	Vers        uint8
+	Reserved    uint8
+	MetadataLen uint16
+	Mask        uint64
+	FD          int32
+	PID         int32
+}
+
+func fanotifySyscalls() (initNR, markNR uintptr, ok bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return 300, 301, true
+	case "arm64":
+		return 262, 263, true
+	case "386":
+		return 338, 339, true
+	case "arm":
+		return 367, 368, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func sysFanotifyInit(flags, eventFFlags uintptr) (int, error) {
+	initNR, _, ok := fanotifySyscalls()
+	if !ok {
+		return -1, syscall.ENOSYS
+	}
+	fd, _, errno := syscall.Syscall(initNR, flags, eventFFlags, 0)
+	if errno != 0 {
+		return -1, errno
+	}
+	return int(fd), nil
+}
+
+func sysFanotifyMark(fd int, flags uint, mask uint64, dirfd int, path string) error {
+	_, markNR, ok := fanotifySyscalls()
+	if !ok {
+		return syscall.ENOSYS
+	}
+	p, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" {
+		_, _, errno := syscall.Syscall6(
+			markNR,
+			uintptr(fd),
+			uintptr(flags),
+			uintptr(mask),
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			0,
+		)
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+	// 32-bit architectures split 64-bit mask across two registers (little-endian).
+	_, _, errno := syscall.Syscall6(
+		markNR,
+		uintptr(fd),
+		uintptr(flags),
+		uintptr(mask&0xffffffff),
+		uintptr(mask>>32),
+		uintptr(dirfd),
+		uintptr(unsafe.Pointer(p)),
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// StartCanaryWatcher watches configured canaryPaths and /etc/vigil using Linux fanotify
+// for real kernel PID attribution (ignoring self PID), gracefully falling back to inotify
+// when fanotify is unavailable or unprivileged. Returns nil on graceful exit.
 func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
 	paths := append([]string(nil), c.canaryPaths...)
 	paths = append(paths, "/etc/vigil")
@@ -593,6 +695,97 @@ func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
 		return nil
 	}
 
+	if c.runFanotifyWatcher(ctx, existing) {
+		return nil
+	}
+	return c.runInotifyWatcher(ctx, existing)
+}
+
+func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []string) bool {
+	eventFFlags := uintptr(syscall.O_RDONLY | syscall.O_CLOEXEC)
+	if runtime.GOARCH == "amd64" || runtime.GOARCH == "386" {
+		eventFFlags |= 0x8000 // O_LARGEFILE
+	}
+	fd, err := sysFanotifyInit(fanCloexec|fanNonblock|fanClassNotif, eventFFlags)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+
+	marked := 0
+	for _, p := range existing {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		mask := uint64(fanOpen | fanModify)
+		if fi.IsDir() {
+			mask |= fanEventOnChild
+		}
+		if err := sysFanotifyMark(fd, fanMarkAdd|fanMarkDontFoll, mask, fanAtFDCWD, p); err == nil {
+			marked++
+		}
+	}
+	if marked == 0 {
+		return false
+	}
+
+	selfPID := os.Getpid()
+	c.mu.Lock()
+	procRoot := c.procRoot
+	c.mu.Unlock()
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+
+	buf := make([]byte, 8192)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-ticker.C:
+			n, err := syscall.Read(fd, buf)
+			if err != nil || n < fanEventMetaSize {
+				continue
+			}
+			var offset int
+			for offset+fanEventMetaSize <= n {
+				meta := (*fanotifyEventMetadata)(unsafe.Pointer(&buf[offset]))
+				evLen := int(meta.EventLen)
+				if evLen < fanEventMetaSize || offset+evLen > n {
+					break
+				}
+				evFD := int(meta.FD)
+				evPID := int(meta.PID)
+				path := ""
+				if evFD >= 0 {
+					if resolved, rerr := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", evFD)); rerr == nil {
+						path = resolved
+					}
+					_ = syscall.Close(evFD)
+				}
+				// Ignore vigil's own accesses so /etc/vigil never triggers self-inflicted MAYDAY storms.
+				if meta.Vers == fanMetadataVer && evPID != selfPID && path != "" {
+					comm := "unknown"
+					if evPID > 0 {
+						if data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm")); rerr == nil {
+							if s := strings.TrimSpace(string(data)); s != "" {
+								comm = s
+							}
+						}
+					}
+					_ = c.CheckCanaryEvent(path, evPID, comm)
+				}
+				offset += evLen
+			}
+		}
+	}
+}
+
+func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []string) error {
 	fd, err := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
 	if err != nil {
 		// Graceful fallback when inotify is unavailable/restricted.
@@ -629,24 +822,76 @@ func (c *IntrusionCollector) StartCanaryWatcher(ctx context.Context) error {
 			var offset int
 			for offset+syscall.SizeofInotifyEvent <= n {
 				ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[offset]))
-				nameBytes := buf[offset+syscall.SizeofInotifyEvent : offset+syscall.SizeofInotifyEvent+int(ev.Len)]
+				nameLen := int(ev.Len)
+				end := offset + syscall.SizeofInotifyEvent + nameLen
+				if nameLen < 0 || end > n {
+					break
+				}
+				nameBytes := buf[offset+syscall.SizeofInotifyEvent : end]
 				name := strings.TrimRight(string(nameBytes), "\x00")
 				full := wdToPath[int(ev.Wd)]
 				if name != "" {
 					full = filepath.Join(full, name)
 				}
 				if full != "" {
+					// inotify cannot attribute PIDs; avoid false MAYDAY storms on /etc/vigil read-opens from self.
+					if strings.Contains(full, "/etc/vigil") && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&(syscall.IN_MODIFY|syscall.IN_ATTRIB|syscall.IN_DELETE_SELF|syscall.IN_MOVE_SELF) == 0 {
+						offset = end
+						continue
+					}
 					_ = c.CheckCanaryEvent(full, 0, "unknown")
 				}
-				offset += syscall.SizeofInotifyEvent + int(ev.Len)
+				offset = end
 				_ = binary.LittleEndian // keep import explicit for clarity
 			}
 		}
 	}
 }
 
+// defaultFreezePID attempts cgroup v2 freezer when the target sits in an isolated
+// single-process cgroup, falling back immediately to SIGSTOP.
 func defaultFreezePID(pid int) error {
+	if pid <= 1 {
+		return fmt.Errorf("refusing to freeze pid %d", pid)
+	}
+	if tryCgroupFreeze(pid) {
+		return nil
+	}
 	return syscall.Kill(pid, syscall.SIGSTOP)
+}
+
+func tryCgroupFreeze(pid int) bool {
+	cgData, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	var rel string
+	for _, line := range strings.Split(string(cgData), "\n") {
+		if strings.HasPrefix(line, "0::/") {
+			rel = strings.TrimSpace(strings.TrimPrefix(line, "0::"))
+			break
+		}
+	}
+	if rel == "" || rel == "/" || strings.Contains(rel, "..") {
+		return false
+	}
+	lower := strings.ToLower(rel)
+	if strings.Contains(lower, "init.scope") || strings.Contains(lower, "ssh") || strings.Contains(lower, "vigil") {
+		return false
+	}
+	cgDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(rel, "/"))
+	procsData, err := os.ReadFile(filepath.Join(cgDir, "cgroup.procs"))
+	if err != nil {
+		return false
+	}
+	procs := strings.Fields(string(procsData))
+	if len(procs) != 1 || procs[0] != strconv.Itoa(pid) {
+		return false
+	}
+	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.freeze"), []byte("1"), 0o600); err != nil {
+		return false
+	}
+	return true
 }
 
 var _ = regexp.MustCompile

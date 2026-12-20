@@ -29,6 +29,7 @@ type Callbacks struct {
 	OnScan           func(ctx context.Context) (string, error)
 	OnDeployWindow   func(ctx context.Context, mode string, dur time.Duration) error
 	OnUndo           func(ctx context.Context, actionID string) (string, error)
+	OnConfirm        func(ctx context.Context, actionID string) error
 	OnUnban          func(ctx context.Context, ip string) (string, error)
 	OnTrust          func(ctx context.Context, inc *core.Incident, days int) error
 	OnBanIP          func(ctx context.Context, ip string, reason string) error
@@ -42,19 +43,20 @@ type Callbacks struct {
 
 // Options configures a Bot instance.
 type Options struct {
-	Config      config.TelegramConfig
-	Client      *Client
-	Store       core.Store
-	Agent       core.AgentEngine
-	Hub         core.HubDispatcher
-	Bus         core.EventBus
-	Callbacks   Callbacks
-	HubURL      string
-	NodeID      string
-	DailyBudget float64
-	Logger      *log.Logger
-	Now         func() time.Time
-	PollTimeout int
+	Config         config.TelegramConfig
+	Client         *Client
+	Store          core.Store
+	Agent          core.AgentEngine
+	Hub            core.HubDispatcher
+	Bus            core.EventBus
+	Callbacks      Callbacks
+	HubURL         string
+	HubFingerprint string
+	NodeID         string
+	DailyBudget    float64
+	Logger         *log.Logger
+	Now            func() time.Time
+	PollTimeout    int
 }
 
 // Bot implements core.Notifier and an interactive Telegram long-polling bot.
@@ -67,6 +69,7 @@ type Bot struct {
 	bus         core.EventBus
 	callbacks   Callbacks
 	hubURL      string
+	hubFP       string
 	nodeID      string
 	dailyBudget float64
 	logger      *log.Logger
@@ -75,8 +78,9 @@ type Bot struct {
 
 	allowed map[int64]struct{}
 
-	mu     sync.Mutex
-	msgIDs map[string]map[int64]int64 // incidentID -> chatID -> messageID
+	mu       sync.Mutex
+	msgIDs   map[string]map[int64]int64 // incidentID -> chatID -> messageID
+	shortIDs map[string]string          // "#<hash>" -> full target ID
 }
 
 var _ core.Notifier = (*Bot)(nil)
@@ -118,6 +122,7 @@ func New(opts Options) *Bot {
 		bus:         opts.Bus,
 		callbacks:   opts.Callbacks,
 		hubURL:      strings.TrimRight(strings.TrimSpace(opts.HubURL), "/"),
+		hubFP:       strings.TrimSpace(opts.HubFingerprint),
 		nodeID:      nodeID,
 		dailyBudget: opts.DailyBudget,
 		logger:      logger,
@@ -125,6 +130,7 @@ func New(opts Options) *Bot {
 		pollTimeout: pollTimeout,
 		allowed:     allowed,
 		msgIDs:      make(map[string]map[int64]int64),
+		shortIDs:    make(map[string]string),
 	}
 }
 
@@ -183,7 +189,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 	}
 
 	text := FormatIncidentMessage(inc)
-	markup := BuildIncidentKeyboard(inc)
+	markup := buildIncidentKeyboardWith(inc, b.callbackData)
 
 	var firstErr error
 	var primaryMsgID int64
@@ -301,6 +307,70 @@ func (b *Bot) NotifyText(ctx context.Context, text string) error {
 	return firstErr
 }
 
+func (b *Bot) callbackData(verb, arg string) string {
+	prefix := "act:" + verb + ":"
+	if len(prefix)+len(arg) <= MaxCallbackDataBytes {
+		return prefix + arg
+	}
+	tok := shortCallbackToken(arg)
+	b.mu.Lock()
+	b.shortIDs[tok] = arg
+	b.mu.Unlock()
+	b.logger.Printf("telegram: registered short callback alias %s for verb=%q target_len=%d", tok, verb, len(arg))
+	return prefix + tok
+}
+
+func (b *Bot) resolveCallbackTarget(target string) (string, bool) {
+	if !strings.HasPrefix(target, "#") {
+		return target, true
+	}
+	b.mu.Lock()
+	full, ok := b.shortIDs[target]
+	b.mu.Unlock()
+	if !ok || full == "" {
+		return "", false
+	}
+	return full, true
+}
+
+// NotifyTamperAlert sends a high-priority tamper/MAYDAY alert with Cloud Lock and Snap+Off inline buttons.
+// It always pierces quiet hours.
+func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary string) error {
+	if len(b.allowed) == 0 {
+		return nil
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		nodeID = b.nodeID
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "TAMPER / MAYDAY ALERT"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "🚨 <b>%s</b>\n", EscapeHTML(TruncateRunes(title, 200)))
+	fmt.Fprintf(&sb, "Node: %s", FormatCode(nodeID))
+	if strings.TrimSpace(summary) != "" {
+		fmt.Fprintf(&sb, "\n\n%s", EscapeHTML(TruncateRunes(summary, 1200)))
+	}
+	markup := buildTamperCloudKeyboardWith(nodeID, b.callbackData)
+	var firstErr error
+	for _, chatID := range b.cfg.AllowedChatIDs {
+		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
+			ChatID:                chatID,
+			Text:                  sb.String(),
+			ParseMode:             ParseModeHTML,
+			DisableWebPagePreview: true,
+			ReplyMarkup:           markup,
+		}); err != nil {
+			b.logger.Printf("telegram: send tamper alert for %s to chat %d failed: %v", nodeID, chatID, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // NotifyDeadmanAction sends an interactive Dead-Man's Switch confirmation card.
 func (b *Bot) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) error {
 	if rec == nil || len(b.allowed) == 0 {
@@ -313,7 +383,7 @@ func (b *Bot) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) e
 	if rec.DeadmanExpiresAt != nil {
 		fmt.Fprintf(&sb, "\nАвто-откат: %s UTC", EscapeHTML(rec.DeadmanExpiresAt.UTC().Format("15:04:05")))
 	}
-	markup := BuildDeadmanKeyboard(rec.ID)
+	markup := buildDeadmanKeyboardWith(rec.ID, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -653,19 +723,43 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 		b.replyHTML(ctx, chatID, "Режим Hub не активен.")
 		return
 	}
+	if b.hubURL == "" {
+		b.replyHTML(ctx, chatID, "URL хаба не настроен (укажите <code>hub.url</code> в конфиге), чтобы сформировать рабочую команду подключения ноды.")
+		return
+	}
 	tok, err := b.hub.CreateJoinToken(name)
 	if err != nil {
 		b.replyHTML(ctx, chatID, "Ошибка создания токена: "+EscapeHTML(err.Error()))
 		return
 	}
-	hubAddr := b.hubURL
-	if hubAddr == "" {
-		hubAddr = "<hub-url>"
+	cmd := fmt.Sprintf("curl -fsSL %s | sh -s -- --join %s --token %s --node-name %s",
+		installScriptURL,
+		shellSafeArg(b.hubURL),
+		shellSafeArg(tok),
+		shellSafeArg(name),
+	)
+	if b.hubFP != "" {
+		cmd += " --hub-fp " + shellSafeArg(b.hubFP)
 	}
-	cmd := fmt.Sprintf("curl -fsSL %s | sh -s -- --join %s --token %s", installScriptURL, hubAddr, tok)
 	msg := fmt.Sprintf("🧩 <b>Подключение ноды %s</b>\nВыполните на сервере:\n%s",
 		FormatCode(name), FormatPre(cmd))
 	b.replyHTML(ctx, chatID, msg)
+}
+
+func shellSafeArg(s string) string {
+	safe := len(s) > 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == ':' || c == '/' || c == '@' || c == '+' || c == '=') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 func (b *Bot) cmdUndo(ctx context.Context, chatID int64, actionID string) {
@@ -773,7 +867,13 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 		b.answerCallback(ctx, cb.ID, "Неизвестное действие", false)
 		return
 	}
-	verb, target := parts[1], parts[2]
+	verb, rawTarget := parts[1], parts[2]
+	target, ok := b.resolveCallbackTarget(rawTarget)
+	if !ok {
+		b.logger.Printf("telegram: rejected unknown/expired short callback alias %q for verb=%q", rawTarget, verb)
+		b.answerCallback(ctx, cb.ID, "Кнопка устарела — откройте карточку заново", true)
+		return
+	}
 
 	switch verb {
 	case "resolve":
@@ -857,6 +957,16 @@ func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
 }
 
 func (b *Bot) cbKeep(ctx context.Context, cb *CallbackQuery, actionID string) {
+	if b.callbacks.OnConfirm != nil {
+		if err := b.callbacks.OnConfirm(ctx, actionID); err != nil {
+			b.answerCallback(ctx, cb.ID, "Ошибка подтверждения", true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Confirm error: "+EscapeHTML(err.Error()))
+			return
+		}
+		b.answerCallback(ctx, cb.ID, "Изменение подтверждено", false)
+		b.replyHTML(ctx, cb.Message.Chat.ID, "✅ Изменение "+FormatCode(actionID)+" подтверждено (Dead-Man's Switch снят).")
+		return
+	}
 	if b.store == nil {
 		b.answerCallback(ctx, cb.ID, "Хранилище недоступно", true)
 		return
@@ -898,6 +1008,11 @@ func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
 			b.answerCallback(ctx, cb.ID, "Ошибка trust", true)
 			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Trust error: "+EscapeHTML(err.Error()))
 			return
+		}
+		if inc.Status != core.IncidentStatusIgnored && inc.Status != core.IncidentStatusMuted && b.store != nil {
+			if reloaded, err := b.store.GetIncident(ctx, inc.ID); err == nil && reloaded != nil {
+				inc = reloaded
+			}
 		}
 	} else if b.store != nil {
 		exp := b.now().UTC().Add(time.Duration(defaultTrustDays) * 24 * time.Hour)
@@ -1084,6 +1199,10 @@ func (b *Bot) fetchSurvival(ctx context.Context) *core.SurvivalMetrics {
 // BuildIncidentKeyboard creates context-appropriate inline buttons for an incident.
 // Every callback_data value is guaranteed <= 64 bytes.
 func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
+	return buildIncidentKeyboardWith(inc, callbackData)
+}
+
+func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	if inc == nil {
 		return nil
 	}
@@ -1091,14 +1210,15 @@ func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
 
 	isClosed := inc.Status == core.IncidentStatusResolved ||
 		inc.Status == core.IncidentStatusContained ||
-		inc.Status == core.IncidentStatusIgnored
+		inc.Status == core.IncidentStatusIgnored ||
+		inc.Status == core.IncidentStatusMuted
 
 	if !isClosed {
 		var primary []InlineKeyboardButton
 		if inc.CanResolve || inc.RecommendedAction == core.ActionResolve {
 			primary = append(primary, InlineKeyboardButton{
 				Text:         "🛠 Resolve",
-				CallbackData: callbackData("resolve", inc.ID),
+				CallbackData: cbFn("resolve", inc.ID),
 			})
 		}
 		if inc.RecommendedAction == core.ActionContain ||
@@ -1106,19 +1226,19 @@ func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
 			inc.Verdict == core.VerdictCompromise {
 			primary = append(primary, InlineKeyboardButton{
 				Text:         "🔒 Contain",
-				CallbackData: callbackData("contain", inc.ID),
+				CallbackData: cbFn("contain", inc.ID),
 			})
 		}
 		if inc.RecommendedAction == core.ActionDisableService {
 			primary = append(primary, InlineKeyboardButton{
 				Text:         "⛔ Disable",
-				CallbackData: callbackData("disable", inc.ID),
+				CallbackData: cbFn("disable", inc.ID),
 			})
 		}
 		if inc.RecommendedAction == core.ActionFreeze {
 			primary = append(primary, InlineKeyboardButton{
 				Text:         "🧊 Freeze",
-				CallbackData: callbackData("freeze", inc.ID),
+				CallbackData: cbFn("freeze", inc.ID),
 			})
 		}
 		if len(primary) > 0 {
@@ -1133,19 +1253,19 @@ func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
 				nodeID = "local"
 			}
 			rows = append(rows, []InlineKeyboardButton{
-				{Text: "🔌 Cloud Lock", CallbackData: callbackData("cloudlock", nodeID)},
-				{Text: "❄️ Snap+Off", CallbackData: callbackData("cloudoff", nodeID)},
+				{Text: "🔌 Cloud Lock", CallbackData: cbFn("cloudlock", nodeID)},
+				{Text: "❄️ Snap+Off", CallbackData: cbFn("cloudoff", nodeID)},
 			})
 		}
 	}
 
 	secondary := []InlineKeyboardButton{
-		{Text: "🔍 Inspect", CallbackData: callbackData("inspect", inc.ID)},
+		{Text: "🔍 Inspect", CallbackData: cbFn("inspect", inc.ID)},
 	}
 	if !isClosed {
 		secondary = append(secondary,
-			InlineKeyboardButton{Text: "✅ Trust 30d", CallbackData: callbackData("trust", inc.ID)},
-			InlineKeyboardButton{Text: "🔇 Mute 24h", CallbackData: callbackData("mute", inc.ID)},
+			InlineKeyboardButton{Text: "✅ Trust 30d", CallbackData: cbFn("trust", inc.ID)},
+			InlineKeyboardButton{Text: "🔇 Mute 24h", CallbackData: cbFn("mute", inc.ID)},
 		)
 	}
 	rows = append(rows, secondary)
@@ -1155,11 +1275,34 @@ func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
 
 // BuildDeadmanKeyboard creates confirmation and undo buttons for a Dead-Man's Switch action.
 func BuildDeadmanKeyboard(actionID string) *InlineKeyboardMarkup {
+	return buildDeadmanKeyboardWith(actionID, callbackData)
+}
+
+func buildDeadmanKeyboardWith(actionID string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: "✅ Keep Change", CallbackData: callbackData("keep", actionID)},
-				{Text: "↩️ Undo 24h", CallbackData: callbackData("undo", actionID)},
+				{Text: "✅ Keep Change", CallbackData: cbFn("keep", actionID)},
+				{Text: "↩️ Undo 24h", CallbackData: cbFn("undo", actionID)},
+			},
+		},
+	}
+}
+
+// BuildTamperCloudKeyboard creates out-of-band cloud kill-switch buttons for tamper/MAYDAY alerts.
+func BuildTamperCloudKeyboard(nodeID string) *InlineKeyboardMarkup {
+	return buildTamperCloudKeyboardWith(nodeID, callbackData)
+}
+
+func buildTamperCloudKeyboardWith(nodeID string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+	if strings.TrimSpace(nodeID) == "" {
+		nodeID = "local"
+	}
+	return &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: "🔌 Cloud Lock", CallbackData: cbFn("cloudlock", nodeID)},
+				{Text: "❄️ Snap+Off", CallbackData: cbFn("cloudoff", nodeID)},
 			},
 		},
 	}

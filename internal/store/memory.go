@@ -1,0 +1,836 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"vigil/internal/core"
+)
+
+type eventKey struct {
+	nodeID string
+	seq    int64
+}
+
+type metricsEntry struct {
+	nodeID  string
+	ts      time.Time
+	payload []byte
+}
+
+// MemoryStore is a thread-safe in-memory implementation of core.Store matching PostgresStore
+// semantics for fast unit tests without requiring a running PostgreSQL instance.
+type MemoryStore struct {
+	mu sync.RWMutex
+
+	incidents  map[string]core.Incident
+	agentSteps map[string]core.AgentStep
+	actions    map[string]core.ActionRecord
+	trustRules map[string]core.TrustRule
+	baselines  map[string]core.Baseline
+	vulns      map[string]core.VulnFinding
+	nodes      map[string]core.NodeInfo
+	eventChain map[eventKey]core.SignedEvent
+	llmUsage   map[string]core.LLMUsage
+	evidence   map[string]core.EvidenceItem
+	metrics    []metricsEntry
+}
+
+var _ core.Store = (*MemoryStore)(nil)
+
+// NewMemoryStore initializes an empty thread-safe in-memory store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		incidents:  make(map[string]core.Incident),
+		agentSteps: make(map[string]core.AgentStep),
+		actions:    make(map[string]core.ActionRecord),
+		trustRules: make(map[string]core.TrustRule),
+		baselines:  make(map[string]core.Baseline),
+		vulns:      make(map[string]core.VulnFinding),
+		nodes:      make(map[string]core.NodeInfo),
+		eventChain: make(map[eventKey]core.SignedEvent),
+		llmUsage:   make(map[string]core.LLMUsage),
+		evidence:   make(map[string]core.EvidenceItem),
+	}
+}
+
+// Ping always succeeds for an in-memory store.
+func (m *MemoryStore) Ping(context.Context) error { return nil }
+
+// Close is a no-op for an in-memory store.
+func (m *MemoryStore) Close() error { return nil }
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+func cloneAction(rec core.ActionRecord) core.ActionRecord {
+	rec.DeadmanExpiresAt = cloneTimePtr(rec.DeadmanExpiresAt)
+	rec.UndoExpiresAt = cloneTimePtr(rec.UndoExpiresAt)
+	rec.CreatedAt = rec.CreatedAt.UTC()
+	return rec
+}
+
+func cloneTrustRule(r core.TrustRule) core.TrustRule {
+	r.ExpiresAt = cloneTimePtr(r.ExpiresAt)
+	r.CreatedAt = r.CreatedAt.UTC()
+	return r
+}
+
+// --- Incidents ---
+
+func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error {
+	now := time.Now().UTC()
+	if inc.CreatedAt.IsZero() {
+		inc.CreatedAt = now
+	}
+	if inc.UpdatedAt.IsZero() {
+		inc.UpdatedAt = now
+	}
+	if inc.Status == "" {
+		inc.Status = core.IncidentStatusOpen
+	}
+	if inc.RecommendedAction == "" {
+		inc.RecommendedAction = core.ActionNone
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stored := *inc
+	stored.CreatedAt = stored.CreatedAt.UTC()
+	stored.UpdatedAt = stored.UpdatedAt.UTC()
+	if existing, ok := m.incidents[inc.ID]; ok {
+		stored.CreatedAt = existing.CreatedAt
+	}
+	m.incidents[inc.ID] = stored
+	return nil
+}
+
+func (m *MemoryStore) GetIncident(_ context.Context, id string) (*core.Incident, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	inc, ok := m.incidents[id]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := inc
+	return &cp, nil
+}
+
+func (m *MemoryStore) GetIncidentByFingerprint(_ context.Context, nodeID, fingerprint string) (*core.Incident, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *core.Incident
+	for _, inc := range m.incidents {
+		if inc.NodeID != nodeID || inc.Fingerprint != fingerprint {
+			continue
+		}
+		if best == nil || inc.UpdatedAt.After(best.UpdatedAt) {
+			cp := inc
+			best = &cp
+		}
+	}
+	if best == nil {
+		return nil, core.ErrNotFound
+	}
+	return best, nil
+}
+
+func (m *MemoryStore) ListIncidents(_ context.Context, filter core.IncidentFilter) ([]core.Incident, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.Incident
+	for _, inc := range m.incidents {
+		if filter.NodeID != "" && inc.NodeID != filter.NodeID {
+			continue
+		}
+		if filter.Status != "" && inc.Status != filter.Status {
+			continue
+		}
+		if filter.Severity != "" && inc.Severity != filter.Severity {
+			continue
+		}
+		if filter.Source != "" && inc.Source != filter.Source {
+			continue
+		}
+		out = append(out, inc)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if filter.Limit > 0 {
+		if filter.Offset > 0 {
+			if filter.Offset >= len(out) {
+				return nil, nil
+			}
+			out = out[filter.Offset:]
+		}
+		if filter.Limit < len(out) {
+			out = out[:filter.Limit]
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateIncidentStatus(_ context.Context, id, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inc, ok := m.incidents[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	inc.Status = status
+	inc.UpdatedAt = time.Now().UTC()
+	m.incidents[id] = inc
+	return nil
+}
+
+func (m *MemoryStore) DeleteIncident(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.incidents[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.incidents, id)
+	return nil
+}
+
+// --- Agent steps ---
+
+func (m *MemoryStore) SaveAgentStep(_ context.Context, step *core.AgentStep) error {
+	if step.CreatedAt.IsZero() {
+		step.CreatedAt = time.Now().UTC()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.agentSteps[step.ID]; ok {
+		existing.ToolOutput = step.ToolOutput
+		existing.Reasoning = step.Reasoning
+		existing.TokensIn = step.TokensIn
+		existing.TokensOut = step.TokensOut
+		existing.CachedTokens = step.CachedTokens
+		existing.CostUSD = step.CostUSD
+		existing.DurationMS = step.DurationMS
+		m.agentSteps[step.ID] = existing
+		return nil
+	}
+	cp := *step
+	cp.CreatedAt = cp.CreatedAt.UTC()
+	m.agentSteps[step.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) ListAgentSteps(_ context.Context, incidentID string) ([]core.AgentStep, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.AgentStep
+	for _, st := range m.agentSteps {
+		if st.IncidentID == incidentID {
+			out = append(out, st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StepNum != out[j].StepNum {
+			return out[i].StepNum < out[j].StepNum
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+// --- Audit actions ---
+
+func (m *MemoryStore) SaveAction(_ context.Context, rec *core.ActionRecord) error {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	if rec.Status == "" {
+		rec.Status = core.ActionStatusApplied
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.actions[rec.ID]; ok {
+		existing.Status = rec.Status
+		existing.SnapshotJSON = rec.SnapshotJSON
+		existing.DeadmanExpiresAt = cloneTimePtr(rec.DeadmanExpiresAt)
+		existing.UndoExpiresAt = cloneTimePtr(rec.UndoExpiresAt)
+		m.actions[rec.ID] = existing
+		return nil
+	}
+	m.actions[rec.ID] = cloneAction(*rec)
+	return nil
+}
+
+func (m *MemoryStore) GetAction(_ context.Context, id string) (*core.ActionRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.actions[id]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := cloneAction(rec)
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListActions(_ context.Context, incidentID, nodeID string, limit int) ([]core.ActionRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.ActionRecord
+	for _, rec := range m.actions {
+		if incidentID != "" && rec.IncidentID != incidentID {
+			continue
+		}
+		if nodeID != "" && rec.NodeID != nodeID {
+			continue
+		}
+		out = append(out, cloneAction(rec))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && limit < len(out) {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListExpiredDeadmanActions(_ context.Context, now time.Time) ([]core.ActionRecord, error) {
+	cutoff := now.UTC()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.ActionRecord
+	for _, rec := range m.actions {
+		if rec.Status != core.ActionStatusApplied || rec.DeadmanExpiresAt == nil {
+			continue
+		}
+		if !rec.DeadmanExpiresAt.After(cutoff) {
+			out = append(out, cloneAction(rec))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].DeadmanExpiresAt.Before(*out[j].DeadmanExpiresAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateActionStatus(_ context.Context, id, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.actions[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	rec.Status = status
+	m.actions[id] = rec
+	return nil
+}
+
+// --- Trust rules ---
+
+func (m *MemoryStore) SaveTrustRule(_ context.Context, rule *core.TrustRule) error {
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = time.Now().UTC()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.trustRules[rule.ID]; ok {
+		existing.Scope = rule.Scope
+		existing.MatchExpr = rule.MatchExpr
+		existing.Note = rule.Note
+		existing.ExpiresAt = cloneTimePtr(rule.ExpiresAt)
+		m.trustRules[rule.ID] = existing
+		return nil
+	}
+	m.trustRules[rule.ID] = cloneTrustRule(*rule)
+	return nil
+}
+
+func (m *MemoryStore) GetTrustRule(_ context.Context, id string) (*core.TrustRule, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	r, ok := m.trustRules[id]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := cloneTrustRule(r)
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListTrustRules(_ context.Context, scope string) ([]core.TrustRule, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.TrustRule
+	for _, r := range m.trustRules {
+		if scope != "" && r.Scope != scope {
+			continue
+		}
+		out = append(out, cloneTrustRule(r))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteTrustRule(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.trustRules[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.trustRules, id)
+	return nil
+}
+
+func (m *MemoryStore) IsTrusted(_ context.Context, scope, value string) (bool, error) {
+	now := time.Now().UTC()
+	var valAddr netip.Addr
+	valIsIP := false
+	if addr, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil {
+		valAddr = addr
+		valIsIP = true
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, r := range m.trustRules {
+		if r.Scope != scope && r.Scope != "*" {
+			continue
+		}
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			continue
+		}
+		if matchTrustExpr(r.MatchExpr, value, valAddr, valIsIP) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// --- Baselines ---
+
+func (m *MemoryStore) SetBaseline(_ context.Context, key, valueJSON string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.baselines[key] = core.Baseline{
+		Key:       key,
+		ValueJSON: valueJSON,
+		UpdatedAt: time.Now().UTC(),
+	}
+	return nil
+}
+
+func (m *MemoryStore) GetBaseline(_ context.Context, key string) (*core.Baseline, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.baselines[key]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := b
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListBaselines(_ context.Context, prefix string) ([]core.Baseline, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.Baseline
+	for _, b := range m.baselines {
+		if prefix != "" && !strings.HasPrefix(b.Key, prefix) {
+			continue
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteBaseline(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.baselines[key]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.baselines, key)
+	return nil
+}
+
+// --- Vulnerabilities ---
+
+func (m *MemoryStore) UpsertVuln(_ context.Context, v *core.VulnFinding) error {
+	now := time.Now().UTC()
+	if v.DetectedAt.IsZero() {
+		v.DetectedAt = now
+	}
+	if v.UpdatedAt.IsZero() {
+		v.UpdatedAt = now
+	}
+	if v.Status == "" {
+		v.Status = core.VulnStatusOpen
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.vulns[v.ID]; ok {
+		existing.KEV = v.KEV
+		existing.CVSS = v.CVSS
+		existing.Version = v.Version
+		existing.Service = v.Service
+		existing.Exposed = v.Exposed
+		existing.PatchAvailable = v.PatchAvailable
+		existing.PatchVersion = v.PatchVersion
+		existing.Summary = v.Summary
+		existing.Status = v.Status
+		existing.UpdatedAt = v.UpdatedAt.UTC()
+		m.vulns[v.ID] = existing
+		return nil
+	}
+	cp := *v
+	cp.DetectedAt = cp.DetectedAt.UTC()
+	cp.UpdatedAt = cp.UpdatedAt.UTC()
+	m.vulns[v.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) GetVuln(_ context.Context, id string) (*core.VulnFinding, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.vulns[id]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := v
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListVulns(_ context.Context, nodeID, status string) ([]core.VulnFinding, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.VulnFinding
+	for _, v := range m.vulns {
+		if nodeID != "" && v.NodeID != nodeID {
+			continue
+		}
+		if status != "" && v.Status != status {
+			continue
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].KEV != out[j].KEV {
+			return out[i].KEV
+		}
+		if out[i].CVSS != out[j].CVSS {
+			return out[i].CVSS > out[j].CVSS
+		}
+		return out[i].DetectedAt.After(out[j].DetectedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateVulnStatus(_ context.Context, id, status string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.vulns[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	v.Status = status
+	v.UpdatedAt = time.Now().UTC()
+	m.vulns[id] = v
+	return nil
+}
+
+func (m *MemoryStore) DeleteVuln(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vulns[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.vulns, id)
+	return nil
+}
+
+// --- Nodes ---
+
+func (m *MemoryStore) UpsertNode(_ context.Context, node *core.NodeInfo) error {
+	now := time.Now().UTC()
+	if node.UpdatedAt.IsZero() {
+		node.UpdatedAt = now
+	}
+	if node.LastHeartbeat.IsZero() {
+		node.LastHeartbeat = now
+	}
+	if node.Status == "" {
+		node.Status = core.NodeStatusOnline
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *node
+	cp.LastHeartbeat = cp.LastHeartbeat.UTC()
+	cp.UpdatedAt = cp.UpdatedAt.UTC()
+	m.nodes[node.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) GetNode(_ context.Context, id string) (*core.NodeInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n, ok := m.nodes[id]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := n
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListNodes(_ context.Context) ([]core.NodeInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]core.NodeInfo, 0, len(m.nodes))
+	for _, n := range m.nodes {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.nodes[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.nodes, id)
+	return nil
+}
+
+// --- Event chain (append-only) ---
+
+func (m *MemoryStore) AppendSignedEvent(_ context.Context, ev *core.SignedEvent) error {
+	if ev.TS.IsZero() {
+		ev.TS = time.Now().UTC()
+	}
+	k := eventKey{nodeID: ev.NodeID, seq: ev.Seq}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.eventChain[k]; exists {
+		return fmt.Errorf("duplicate event_chain entry for node %q seq %d", ev.NodeID, ev.Seq)
+	}
+	cp := *ev
+	cp.TS = cp.TS.UTC()
+	m.eventChain[k] = cp
+	return nil
+}
+
+func (m *MemoryStore) ListSignedEvents(_ context.Context, nodeID string, afterSeq int64, limit int) ([]core.SignedEvent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.SignedEvent
+	for k, ev := range m.eventChain {
+		if k.nodeID != nodeID || k.seq <= afterSeq {
+			continue
+		}
+		out = append(out, ev)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Seq < out[j].Seq
+	})
+	if limit > 0 && limit < len(out) {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetLastSignedEvent(_ context.Context, nodeID string) (*core.SignedEvent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best *core.SignedEvent
+	for k, ev := range m.eventChain {
+		if k.nodeID != nodeID {
+			continue
+		}
+		if best == nil || ev.Seq > best.Seq {
+			cp := ev
+			best = &cp
+		}
+	}
+	if best == nil {
+		return nil, core.ErrNotFound
+	}
+	return best, nil
+}
+
+// --- LLM usage ---
+
+func (m *MemoryStore) RecordLLMUsage(_ context.Context, usage *core.LLMUsage) error {
+	now := time.Now().UTC()
+	if usage.CreatedAt.IsZero() {
+		usage.CreatedAt = now
+	}
+	if usage.Date == "" {
+		usage.Date = usage.CreatedAt.UTC().Format("2006-01-02")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.llmUsage[usage.ID]; exists {
+		return fmt.Errorf("duplicate llm_usage id %q", usage.ID)
+	}
+	cp := *usage
+	cp.CreatedAt = cp.CreatedAt.UTC()
+	m.llmUsage[usage.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) GetDailySpend(_ context.Context, date string) (*core.DailySpend, error) {
+	if date == "" {
+		date = time.Now().UTC().Format("2006-01-02")
+	}
+	ds := &core.DailySpend{Date: date}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, u := range m.llmUsage {
+		if u.Date != date {
+			continue
+		}
+		ds.TotalUSD += u.CostUSD
+		ds.TokensIn += u.TokensIn
+		ds.TokensOut += u.TokensOut
+		ds.CachedTokens += u.CachedTokens
+		ds.Calls++
+	}
+	return ds, nil
+}
+
+func (m *MemoryStore) ListLLMUsage(_ context.Context, date string, limit int) ([]core.LLMUsage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.LLMUsage
+	for _, u := range m.llmUsage {
+		if date != "" && u.Date != date {
+			continue
+		}
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && limit < len(out) {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// --- Evidence ---
+
+func (m *MemoryStore) SaveEvidence(_ context.Context, ev *core.EvidenceItem) error {
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.evidence[ev.ID]; ok {
+		existing.Kind = ev.Kind
+		existing.Path = ev.Path
+		existing.Summary = ev.Summary
+		m.evidence[ev.ID] = existing
+		return nil
+	}
+	cp := *ev
+	cp.CreatedAt = cp.CreatedAt.UTC()
+	m.evidence[ev.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) ListEvidence(_ context.Context, incidentID string) ([]core.EvidenceItem, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.EvidenceItem
+	for _, ev := range m.evidence {
+		if ev.IncidentID == incidentID {
+			out = append(out, ev)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteEvidence(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.evidence[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.evidence, id)
+	return nil
+}
+
+// --- Metrics history ---
+
+func (m *MemoryStore) SaveMetrics(_ context.Context, metrics *core.SurvivalMetrics) error {
+	if metrics.Timestamp.IsZero() {
+		metrics.Timestamp = time.Now().UTC()
+	}
+	payload, err := json.Marshal(metrics)
+	if err != nil {
+		return fmt.Errorf("marshal metrics: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.metrics = append(m.metrics, metricsEntry{
+		nodeID:  metrics.NodeID,
+		ts:      metrics.Timestamp.UTC(),
+		payload: payload,
+	})
+	return nil
+}
+
+func (m *MemoryStore) ListMetrics(_ context.Context, nodeID string, since time.Time, limit int) ([]core.SurvivalMetrics, error) {
+	sinceUTC := since.UTC()
+	m.mu.RLock()
+	var matched []metricsEntry
+	for _, e := range m.metrics {
+		if nodeID != "" && e.nodeID != nodeID {
+			continue
+		}
+		if !since.IsZero() && e.ts.Before(sinceUTC) {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].ts.After(matched[j].ts)
+	})
+	if limit > 0 && limit < len(matched) {
+		matched = matched[:limit]
+	}
+
+	out := make([]core.SurvivalMetrics, 0, len(matched))
+	for _, e := range matched {
+		var sm core.SurvivalMetrics
+		if err := json.Unmarshal(e.payload, &sm); err != nil {
+			return nil, fmt.Errorf("unmarshal metrics: %w", err)
+		}
+		out = append(out, sm)
+	}
+	return out, nil
+}

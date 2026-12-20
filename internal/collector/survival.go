@@ -65,6 +65,8 @@ type SurvivalCollector struct {
 	hasCPU    bool
 	prevSwap  [2]uint64
 	prevSwapT time.Time
+	prevOOM   uint64
+	hasOOM    bool
 	prevProcs map[int]procIOSample
 
 	ring    []samplePoint
@@ -158,9 +160,16 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		c.mu.Lock()
 		if c.hasCPU && cur.total > c.prevCPU.total {
 			dt := float64(cur.total - c.prevCPU.total)
-			dIdle := float64(cur.idle - c.prevCPU.idle)
-			dIO := float64(cur.iowait - c.prevCPU.iowait)
-			dSteal := float64(cur.steal - c.prevCPU.steal)
+			var dIdle, dIO, dSteal float64
+			if cur.idle >= c.prevCPU.idle {
+				dIdle = float64(cur.idle - c.prevCPU.idle)
+			}
+			if cur.iowait >= c.prevCPU.iowait {
+				dIO = float64(cur.iowait - c.prevCPU.iowait)
+			}
+			if cur.steal >= c.prevCPU.steal {
+				dSteal = float64(cur.steal - c.prevCPU.steal)
+			}
 			m.CPUPct = clampPct(((dt - dIdle - dIO) / dt) * 100)
 			m.IOWaitPct = clampPct((dIO / dt) * 100)
 			m.StealPct = clampPct((dSteal / dt) * 100)
@@ -184,11 +193,11 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 	}
 
-	// Swap in/out rates + OOM kills from /proc/vmstat
+	// Swap in/out rates + OOM kill DELTA from /proc/vmstat
 	if vm, err := parseVMStatFile(filepath.Join(procRoot, "vmstat")); err == nil {
 		pswpIn := vm["pswpin"]
 		pswpOut := vm["pswpout"]
-		m.OOMKillsRecent = int(vm["oom_kill"])
+		curOOM := vm["oom_kill"]
 
 		c.mu.Lock()
 		if !c.prevSwapT.IsZero() {
@@ -204,6 +213,11 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 		c.prevSwap = [2]uint64{pswpIn, pswpOut}
 		c.prevSwapT = now
+		if c.hasOOM && curOOM >= c.prevOOM {
+			m.OOMKillsRecent = int(curOOM - c.prevOOM)
+		}
+		c.prevOOM = curOOM
+		c.hasOOM = true
 		c.mu.Unlock()
 	}
 
@@ -299,15 +313,36 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 	if m.ConntrackMax > 0 {
 		conntrackPct = (float64(m.ConntrackCount) / float64(m.ConntrackMax)) * 100
 	}
+	filePct := 0.0
+	if m.FileMax > 0 {
+		filePct = (float64(m.FileNR) / float64(m.FileMax)) * 100
+	}
+	loadPerCPU := 0.0
+	if m.NProc > 0 {
+		loadPerCPU = m.Load1 / float64(m.NProc)
+	}
+	swapIO := m.SwapInPerSec + m.SwapOutPerSec
 
-	if m.PSI.Mem.SomeAvg10 >= 40 || m.PSI.IO.SomeAvg10 >= 60 || m.PSI.CPU.SomeAvg10 >= 80 ||
-		memAvailPct < 5 || m.DiskPct >= 95 || m.InodesPct >= 95 || conntrackPct >= 95 ||
-		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15) {
+	if m.OOMKillsRecent > 0 ||
+		m.PSI.Mem.SomeAvg10 >= 40 || m.PSI.Mem.FullAvg10 >= 20 ||
+		m.PSI.IO.SomeAvg10 >= 60 || m.PSI.IO.FullAvg10 >= 30 ||
+		m.PSI.CPU.SomeAvg10 >= 80 ||
+		memAvailPct < 5 || m.DiskPct >= 95 || m.InodesPct >= 95 ||
+		conntrackPct >= 95 || filePct >= 95 ||
+		loadPerCPU >= 4.0 || m.IOWaitPct >= 60 || swapIO >= 1000 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15) ||
+		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 1) {
 		return core.SurvivalCritical
 	}
-	if m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.IO.SomeAvg10 >= 25 || m.PSI.CPU.SomeAvg10 >= 40 ||
-		memAvailPct < 15 || m.DiskPct >= 85 || m.InodesPct >= 85 || conntrackPct >= 80 ||
-		m.StealPct >= 25 || (m.ETAOMMMin > 0 && m.ETAOMMMin < 60) {
+	if m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.Mem.FullAvg10 >= 5 ||
+		m.PSI.IO.SomeAvg10 >= 25 || m.PSI.IO.FullAvg10 >= 10 ||
+		m.PSI.CPU.SomeAvg10 >= 40 ||
+		memAvailPct < 15 || m.DiskPct >= 85 || m.InodesPct >= 85 ||
+		conntrackPct >= 80 || filePct >= 80 ||
+		loadPerCPU >= 2.0 || m.IOWaitPct >= 30 || swapIO >= 200 ||
+		m.StealPct >= 25 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 60) ||
+		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 3) {
 		return core.SurvivalPressure
 	}
 	return core.SurvivalOK
@@ -323,6 +358,9 @@ func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
 	}
 	title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%%)",
 		m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct)
+	if m.OOMKillsRecent > 0 {
+		title += fmt.Sprintf(" [OOM delta=%d]", m.OOMKillsRecent)
+	}
 	return []core.Signal{{
 		Source:         "survival",
 		NodeID:         m.NodeID,
@@ -335,15 +373,24 @@ func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
 			"cpu_pct":            m.CPUPct,
 			"iowait_pct":         m.IOWaitPct,
 			"steal_pct":          m.StealPct,
+			"load1":              m.Load1,
+			"nproc":              m.NProc,
+			"swap_in_per_sec":    m.SwapInPerSec,
+			"swap_out_per_sec":   m.SwapOutPerSec,
+			"oom_kills_recent":   m.OOMKillsRecent,
 			"mem_avail_bytes":    m.MemAvailBytes,
 			"mem_leak_mb_per_min": m.MemLeakMBPerMin,
 			"eta_oom_min":        m.ETAOMMMin,
 			"disk_pct":           m.DiskPct,
 			"disk_eta_full_days": m.DiskETAFullDays,
 			"inodes_pct":         m.InodesPct,
+			"file_nr":            m.FileNR,
+			"file_max":           m.FileMax,
 			"psi_cpu_10":         m.PSI.CPU.SomeAvg10,
 			"psi_mem_10":         m.PSI.Mem.SomeAvg10,
+			"psi_mem_full_10":    m.PSI.Mem.FullAvg10,
 			"psi_io_10":          m.PSI.IO.SomeAvg10,
+			"psi_io_full_10":     m.PSI.IO.FullAvg10,
 			"conntrack_count":    m.ConntrackCount,
 			"conntrack_max":      m.ConntrackMax,
 		},
@@ -352,7 +399,7 @@ func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
 }
 
 func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPerDay float64) {
-	if len(points) < 2 {
+	if len(points) < 4 {
 		return 0, 0
 	}
 	t0 := points[0].ts

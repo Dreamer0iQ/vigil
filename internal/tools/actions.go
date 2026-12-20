@@ -50,23 +50,34 @@ func registerActionTools(r *Registry, deps Deps) {
 			if !isOneOf(p.Op, "restart", "stop", "start", "disable", "enable") {
 				return "", fmt.Errorf("unsupported systemd op %q", p.Op)
 			}
+			unit := strings.TrimSpace(p.Unit)
+			if unit == "" || strings.HasPrefix(unit, "-") {
+				return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
+			}
 			prevState := "unknown"
-			if out, err := exec.CommandContext(ctx, "systemctl", "is-active", p.Unit).Output(); err == nil {
+			if out, err := exec.CommandContext(ctx, "systemctl", "is-active", unit).Output(); err == nil {
 				prevState = strings.TrimSpace(string(out))
+			}
+			prevEnabled := "unknown"
+			if out, err := exec.CommandContext(ctx, "systemctl", "is-enabled", unit).Output(); err == nil {
+				prevEnabled = strings.TrimSpace(string(out))
 			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "systemd_action", p.Unit,
-					map[string]any{"op": p.Op, "unit": p.Unit},
-					map[string]any{"unit": p.Unit, "prev_state": prevState, "op": p.Op},
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "systemd_action", unit,
+					map[string]any{"op": p.Op, "unit": unit},
+					map[string]any{"unit": unit, "prev_state": prevState, "prev_enabled": prevEnabled, "op": p.Op},
 					false,
 				)
 			}
-			out, err := exec.CommandContext(ctx, "systemctl", p.Op, p.Unit).CombinedOutput()
+			out, err := exec.CommandContext(ctx, "systemctl", p.Op, unit).CombinedOutput()
 			if err != nil {
-				return string(out), fmt.Errorf("systemctl %s %s failed: %w", p.Op, p.Unit, err)
+				if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
+				return string(out), fmt.Errorf("systemctl %s %s failed: %w", p.Op, unit, err)
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "unit": p.Unit, "output": strings.TrimSpace(string(out))}), nil
+			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "unit": unit, "output": strings.TrimSpace(string(out))}), nil
 		},
 	})
 
@@ -98,27 +109,34 @@ func registerActionTools(r *Registry, deps Deps) {
 			if !isOneOf(p.Op, "restart", "stop", "start", "pause") {
 				return "", fmt.Errorf("unsupported docker op %q", p.Op)
 			}
+			container := strings.TrimSpace(p.Container)
+			if container == "" || strings.HasPrefix(container, "-") {
+				return "", fmt.Errorf("invalid docker container %q", p.Container)
+			}
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
-				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "docker_action", p.Container,
-					map[string]any{"op": p.Op, "container": p.Container},
-					map[string]any{"container": p.Container, "op": p.Op},
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "docker_action", container,
+					map[string]any{"op": p.Op, "container": container},
+					map[string]any{"container": container, "op": p.Op},
 					false,
 				)
 			}
-			out, err := exec.CommandContext(ctx, "docker", p.Op, p.Container).CombinedOutput()
+			out, err := exec.CommandContext(ctx, "docker", p.Op, container).CombinedOutput()
 			if err != nil {
-				return string(out), fmt.Errorf("docker %s %s failed: %w", p.Op, p.Container, err)
+				if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
+				return string(out), fmt.Errorf("docker %s %s failed: %w", p.Op, container, err)
 			}
-			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "container": p.Container, "output": strings.TrimSpace(string(out))}), nil
+			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "container": container, "output": strings.TrimSpace(string(out))}), nil
 		},
 	})
 
-	// 3. firewall_action (arms Dead-Man's Switch!)
+	// 3. firewall_action (arms Dead-Man's Switch on blocking/closing ops)
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "firewall_action",
-			Description: "Block/unblock an IP or close a port via ufw/iptables. Automatically arms the Dead-Man's Switch rollback timer.",
+			Description: "Block/unblock an IP or close a port via ufw/iptables. Automatically arms the Dead-Man's Switch rollback timer on blocking ops.",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -150,27 +168,37 @@ func registerActionTools(r *Registry, deps Deps) {
 					return "", fmt.Errorf("invalid port %d", p.Port)
 				}
 				target = strconv.Itoa(p.Port)
-			} else if _, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
+			} else if addr, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
 				return "", fmt.Errorf("invalid IP %q", p.IP)
+			} else {
+				p.IP = addr.String()
+				target = p.IP
 			}
 
+			armDeadman := p.Op != "unblock_ip"
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
 				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "firewall_action", target,
 					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
 					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
-					true, // Dead-Man's Switch armed!
+					armDeadman,
 				)
 			}
 			out, err := applyFirewall(ctx, p.Op, p.IP, p.Port)
 			if err != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.ConfirmAction(ctx, rec.ID)
+				}
+				if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
 				return out, err
 			}
 			return mustJSON(map[string]any{
 				"action_id":     recordID(rec),
 				"op":            p.Op,
 				"target":        target,
-				"deadman_armed": true,
+				"deadman_armed": armDeadman && rec != nil,
 				"output":        out,
 			}), nil
 		},
@@ -311,9 +339,10 @@ func registerActionTools(r *Registry, deps Deps) {
 			if p.PID > 0 {
 				cmd, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(p.PID), "cmdline"))
 				exe, _ := os.Readlink(filepath.Join("/proc", strconv.Itoa(p.PID), "exe"))
+				cmdline, _ := r.redactor.Redact(strings.TrimSpace(strings.ReplaceAll(string(cmd), "\x00", " ")))
 				bundle["pid"] = p.PID
 				bundle["exe"] = exe
-				bundle["cmdline"] = strings.TrimSpace(strings.ReplaceAll(string(cmd), "\x00", " "))
+				bundle["cmdline"] = cmdline
 			}
 			if p.Path != "" {
 				f, err := os.Open(p.Path)
@@ -387,11 +416,19 @@ func registerActionTools(r *Registry, deps Deps) {
 			if err := json.Unmarshal(args, &p); err != nil {
 				return "", err
 			}
+			addr, err := netip.ParseAddr(strings.TrimSpace(p.IP))
+			if err != nil {
+				return "", fmt.Errorf("invalid IP %q", p.IP)
+			}
+			p.IP = addr.String()
 			if !collector.CrowdSecAvailable() {
 				return "", fmt.Errorf("cscli not installed")
 			}
 			if p.Duration == "" {
 				p.Duration = "4h"
+			}
+			if strings.HasPrefix(p.Duration, "-") {
+				return "", fmt.Errorf("invalid duration %q", p.Duration)
 			}
 			if p.Reason == "" {
 				p.Reason = "vigil containment"
@@ -452,7 +489,10 @@ func registerDefaultReverters(j *policy.Journal) {
 			if _, err := exec.LookPath("ufw"); err == nil {
 				return exec.CommandContext(ctx, "ufw", "allow", strconv.Itoa(snap.Port)).Run()
 			}
-			return nil
+			if _, err := exec.LookPath("iptables"); err == nil {
+				return exec.CommandContext(ctx, "iptables", "-D", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(snap.Port), "-j", "DROP").Run()
+			}
+			return fmt.Errorf("no supported firewall CLI (ufw/iptables) available to reopen port %d", snap.Port)
 		}
 		return nil
 	})
@@ -473,18 +513,58 @@ func registerDefaultReverters(j *policy.Journal) {
 
 	j.RegisterReverter("systemd_action", func(ctx context.Context, rec core.ActionRecord) error {
 		var snap struct {
-			Unit      string `json:"unit"`
-			PrevState string `json:"prev_state"`
+			Unit        string `json:"unit"`
+			PrevState   string `json:"prev_state"`
+			PrevEnabled string `json:"prev_enabled"`
+			Op          string `json:"op"`
+		}
+		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
+			return err
+		}
+		unit := strings.TrimSpace(snap.Unit)
+		if unit == "" || strings.HasPrefix(unit, "-") {
+			return fmt.Errorf("invalid systemd unit in snapshot: %q", snap.Unit)
+		}
+		switch snap.Op {
+		case "stop":
+			if snap.PrevState == "active" {
+				return exec.CommandContext(ctx, "systemctl", "start", unit).Run()
+			}
+		case "start":
+			if snap.PrevState != "active" && snap.PrevState != "unknown" {
+				return exec.CommandContext(ctx, "systemctl", "stop", unit).Run()
+			}
+		case "disable":
+			if snap.PrevEnabled == "" || snap.PrevEnabled == "unknown" || snap.PrevEnabled == "enabled" {
+				return exec.CommandContext(ctx, "systemctl", "enable", unit).Run()
+			}
+		case "enable":
+			if snap.PrevEnabled == "disabled" {
+				return exec.CommandContext(ctx, "systemctl", "disable", unit).Run()
+			}
+		}
+		return nil
+	})
+
+	j.RegisterReverter("docker_action", func(ctx context.Context, rec core.ActionRecord) error {
+		var snap struct {
+			Container string `json:"container"`
 			Op        string `json:"op"`
 		}
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
-		if snap.Op == "stop" && snap.PrevState == "active" {
-			return exec.CommandContext(ctx, "systemctl", "start", snap.Unit).Run()
+		container := strings.TrimSpace(snap.Container)
+		if container == "" || strings.HasPrefix(container, "-") {
+			return fmt.Errorf("invalid docker container in snapshot: %q", snap.Container)
 		}
-		if snap.Op == "disable" {
-			return exec.CommandContext(ctx, "systemctl", "enable", snap.Unit).Run()
+		switch snap.Op {
+		case "stop":
+			return exec.CommandContext(ctx, "docker", "start", container).Run()
+		case "start":
+			return exec.CommandContext(ctx, "docker", "stop", container).Run()
+		case "pause":
+			return exec.CommandContext(ctx, "docker", "unpause", container).Run()
 		}
 		return nil
 	})

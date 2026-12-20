@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: vigil-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vigil}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vigil}
+      POSTGRES_DB: ${POSTGRES_DB:-vigil}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - vigil_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigil} -d ${POSTGRES_DB:-vigil}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Optional profiled vigil service example:
+  #   docker compose --profile app up -d
+  # vigil:
+  #   image: ghcr.io/dreamer0iq/vigil:latest
+  #   container_name: vigil
+  #   profiles: ["app"]
+  #   restart: unless-stopped
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #   environment:
+  #     VIGIL_DATABASE_URL: postgres://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD:-vigil}@postgres:5432/${POSTGRES_DB:-vigil}?sslmode=disable
+  #     VIGIL_API_KEY: ${VIGIL_API_KEY:-}
+  #     VIGIL_TG_TOKEN: ${VIGIL_TG_TOKEN:-}
+  #     VIGIL_WEB_TOKEN: ${VIGIL_WEB_TOKEN:-}
+  #   ports:
+  #     - "127.0.0.1:9090:9090"
+
+volumes:
+  vigil_pgdata:

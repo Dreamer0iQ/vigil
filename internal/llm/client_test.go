@@ -275,10 +275,7 @@ func TestRetriesAndSecretRedaction(t *testing.T) {
 }
 
 func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	var tier1Calls, tier2Calls atomic.Int32
@@ -351,7 +348,7 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record usage: %v", err)
 	}
-	_, err = router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "c"}}}, "triage", false)
+	_, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "c"}}}, "triage", false)
 	if !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("err = %v, want ErrBudgetExceeded", err)
 	}
@@ -362,5 +359,54 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 	router.UpdateConfig(cfg)
 	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "d"}}}, "triage", false); err != nil {
 		t.Fatalf("after hot-reload Complete: %v", err)
+	}
+
+	// Verify Tier-2 client does not blindly copy Tier-1 pricing.
+	router.mu.RLock()
+	t2Pricing := router.tier2.Pricing()
+	router.mu.RUnlock()
+	if t2Pricing.InputCostPerM != 0 || t2Pricing.OutputCostPerM != 0 {
+		t.Errorf("expected Tier-2 pricing unset (0), got %+v", t2Pricing)
+	}
+}
+
+func TestCalculateCostZeroCachedRateAndTemperatureZero(t *testing.T) {
+	// CachedInputCostPerM == 0 must stay 0 (free cached tokens), not fall back to InputCostPerM.
+	cost := CalculateCost(1_000_000, 0, 500_000, Pricing{
+		InputCostPerM:       1.0,
+		OutputCostPerM:      2.0,
+		CachedInputCostPerM: 0.0,
+	})
+	if math.Abs(cost-0.5) > 1e-9 {
+		t.Fatalf("CalculateCost with 0 cached rate = %f, want 0.5", cost)
+	}
+	// Negative CachedInputCostPerM triggers fallback to InputCostPerM.
+	costFallback := CalculateCost(1_000_000, 0, 500_000, Pricing{
+		InputCostPerM:       1.0,
+		OutputCostPerM:      2.0,
+		CachedInputCostPerM: -1.0,
+	})
+	if math.Abs(costFallback-1.0) > 1e-9 {
+		t.Fatalf("CalculateCost with -1 cached rate = %f, want 1.0", costFallback)
+	}
+
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, Model: "m"})
+	if _, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages:    []core.ChatMessage{{Role: "user", Content: "hi"}},
+		Temperature: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	temp, ok := gotBody["temperature"].(float64)
+	if !ok || temp != 0 {
+		t.Fatalf("expected explicit temperature=0 in request JSON, got %#v", gotBody["temperature"])
 	}
 }

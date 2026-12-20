@@ -9,17 +9,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
 
 	"vigil/internal/core"
 	"vigil/internal/llm"
+	"vigil/internal/policy"
 )
 
 const (
@@ -98,9 +101,10 @@ type Engine struct {
 	routerMu sync.RWMutex
 	router   *llm.Router
 
-	tools core.ToolRegistry
-	store core.Store
-	bus   core.EventBus
+	tools    core.ToolRegistry
+	store    core.Store
+	bus      core.EventBus
+	redactor *policy.Redactor
 
 	maxTurns           int
 	toolConcurrency    int
@@ -122,6 +126,7 @@ func New(router *llm.Router, tools core.ToolRegistry, store core.Store, bus core
 		tools:              tools,
 		store:              store,
 		bus:                bus,
+		redactor:           policy.NewRedactor(),
 		maxTurns:           defaultMaxTurns,
 		toolConcurrency:    defaultToolConcurrency,
 		maxToolOutputBytes: defaultMaxToolOutputBytes,
@@ -282,7 +287,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	e.ensureIncidentDefaults(inc)
 	stepNum := 0
 
-	// Pass 1: tool-free prompt-injection sanitizer.
+	// Pass 1: tool-free prompt-injection sanitizer (secrets redacted first).
 	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
@@ -299,7 +304,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	userMsg := fmt.Sprintf("Incident ID: %s\nSource: %s\nInitial Severity: %s\nSanitized Evidence JSON:\n%s",
 		inc.ID, inc.Source, inc.Severity, string(sanitizedJSON))
 
-	respText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysTriage, hostPrefix, userMsg, false, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysTriage, hostPrefix, userMsg, false, nil, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicTriage(inc)
@@ -315,7 +320,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
 			inc.ID, inc.Source, string(sanitizedJSON), mustMarshalJSON(verdict))
-		escText, escErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysEscalate, hostPrefix, escPrompt, false, true, &stepNum)
+		escText, escErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
 		if escErr == nil {
 			verdict = parseVerdict(escText, verdict.Severity)
 		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
@@ -365,7 +370,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
-	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysThreatHunt, hostPrefix, userMsg, false, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysThreatHunt, hostPrefix, userMsg, false, nil, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
@@ -376,6 +381,26 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	}
 
 	verdict := parseVerdict(respText, core.SeverityInfo)
+
+	// Escalate to Tier 2 when threat hunt identifies compromise and Tier 2 is available.
+	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
+		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
+			nodeID, mustMarshalJSON(verdict))
+		escText, escErr := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
+		if escErr == nil {
+			verdict = parseVerdict(escText, verdict.Severity)
+		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
+			return inc, escErr
+		} else {
+			e.recordStep(ctx, nodeID, &core.AgentStep{
+				IncidentID: inc.ID,
+				StepNum:    nextStep(&stepNum),
+				Phase:      core.PhaseHunt,
+				Reasoning:  fmt.Sprintf("tier2 escalation failed (%v); retaining tier1 compromise verdict", escErr),
+			})
+		}
+	}
+
 	applyVerdictToIncident(inc, verdict)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
@@ -425,7 +450,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nSanitized Vulnerability Summary JSON:\n%s",
 		nodeID, len(vulns), string(sanitizedJSON))
 
-	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseVuln, sysVulnAssess, hostPrefix, userMsg, false, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseVuln, sysVulnAssess, hostPrefix, userMsg, false, nil, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicVulnFallback(inc, vulns)
@@ -444,8 +469,8 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	return inc, nil
 }
 
-// ExecuteResolve executes the user-approved action using action tools and then runs
-// a mandatory read-only verification pass confirming recovery or containment.
+// ExecuteResolve executes the user-approved action using action tools scoped to approvedAction
+// and then runs a mandatory read-only verification pass confirming recovery or containment.
 func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
 	if inc == nil {
 		return nil, errors.New("incident is nil")
@@ -465,6 +490,12 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	inc.UpdatedAt = time.Now().UTC()
 	e.saveAndPublishIncident(ctx, inc)
 
+	revertOpen := func() {
+		inc.Status = core.IncidentStatusOpen
+		inc.UpdatedAt = time.Now().UTC()
+		e.saveAndPublishIncident(ctx, inc)
+	}
+
 	stepNum := 0
 
 	// Sanitize evidence/plan before entering the action-capable loop.
@@ -477,15 +508,17 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
+		revertOpen()
 		return inc, err
 	}
 
+	allowedActionTools := allowedActionToolsFor(approvedAction)
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
 	sanitizedJSON, _ := json.Marshal(sanitized)
 	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action.",
 		inc.ID, approvedAction, inc.Verdict, string(sanitizedJSON))
 
-	resolveText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseResolve, sysResolve, hostPrefix, resolvePrompt, true, false, &stepNum)
+	resolveText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseResolve, sysResolve, hostPrefix, resolvePrompt, len(allowedActionTools) > 0, allowedActionTools, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			inc.Status = core.IncidentStatusOpen
@@ -493,9 +526,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
-		inc.Status = core.IncidentStatusOpen
-		inc.UpdatedAt = time.Now().UTC()
-		e.saveAndPublishIncident(ctx, inc)
+		revertOpen()
 		return inc, err
 	}
 
@@ -503,13 +534,18 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools that the issue is resolved or contained.",
 		inc.ID, approvedAction, truncateString(resolveText, 4096))
 
-	verifyText, verifyErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseVerify, sysVerify, hostPrefix, verifyPrompt, false, false, &stepNum)
+	verifyText, verifyErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseVerify, sysVerify, hostPrefix, verifyPrompt, false, nil, false, &stepNum)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			revertOpen()
+			return inc, verifyErr
+		}
+		if errors.Is(verifyErr, llm.ErrBudgetExceeded) {
 			inc.Status = core.IncidentStatusOpen
+			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; LLM post-verify skipped due to budget cap]")
 			inc.UpdatedAt = time.Now().UTC()
 			e.saveAndPublishIncident(ctx, inc)
-			return inc, verifyErr
+			return inc, nil
 		}
 		inc.Status = core.IncidentStatusOpen
 		inc.Summary = strings.TrimSpace(inc.Summary + "\n[verify failed: " + verifyErr.Error() + "]")
@@ -551,7 +587,7 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	incidentID := "chat:" + nodeID
-	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, prompt, false, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, prompt, false, nil, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			return "[tier-0 fallback] Daily LLM budget exceeded; AI chat is paused until reset (UTC midnight).", nil
@@ -563,13 +599,48 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 
 // --- Dual-pass sanitizer & agent loop ---
 
+var reUntrustedDelim = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
+
+func escapeUntrustedDelimiters(s string) string {
+	return reUntrustedDelim.ReplaceAllStringFunc(s, func(tag string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(tag, "<", "&lt;"), ">", "&gt;")
+	})
+}
+
+func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} {
+	var names []string
+	switch approved {
+	case core.ActionDisableService:
+		names = []string{"systemd_action", "docker_action"}
+	case core.ActionFreeze:
+		names = []string{"freeze_process"}
+	case core.ActionContain:
+		names = []string{"freeze_process", "firewall_action", "save_evidence", "crowdsec_ban"}
+	case core.ActionResolve:
+		names = []string{"systemd_action", "docker_action", "firewall_action", "undo_action"}
+	default:
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		set[n] = struct{}{}
+	}
+	return set
+}
+
 func (e *Engine) runSanitizePass(
 	ctx context.Context,
 	router *llm.Router,
 	incidentID, nodeID, rawEvidence string,
 	stepNum *int,
 ) (SanitizedEvidence, error) {
-	trimmed := truncateString(sanitizeControlChars(rawEvidence), maxSanitizeInputBytes)
+	redacted := rawEvidence
+	if e.redactor != nil {
+		redacted, _ = e.redactor.Redact(rawEvidence)
+	} else {
+		redacted, _ = policy.Redact(rawEvidence)
+	}
+	trimmed := escapeUntrustedDelimiters(truncateString(sanitizeControlChars(redacted), maxSanitizeInputBytes))
 	userContent := "<untrusted_evidence>\n" + trimmed + "\n</untrusted_evidence>"
 
 	start := time.Now()
@@ -593,7 +664,7 @@ func (e *Engine) runSanitizePass(
 		return SanitizedEvidence{}, err
 	}
 
-	parsed := parseSanitizedEvidence(resp.Content, trimmed)
+	parsed := parseSanitizedEvidence(resp.Content)
 	parsedJSON, _ := json.Marshal(parsed)
 	e.recordStep(ctx, nodeID, &core.AgentStep{
 		IncidentID:   incidentID,
@@ -614,15 +685,21 @@ func (e *Engine) runLoop(
 	ctx context.Context,
 	router *llm.Router,
 	incidentID, nodeID, phase, systemPrompt, hostPrefix, userPrompt string,
-	allowAction, escalate bool,
+	allowAction bool,
+	allowedActions map[string]struct{},
+	escalate bool,
 	stepNum *int,
 ) (string, error) {
 	var toolSpecs []core.ToolSpec
 	if e.tools != nil {
-		if allowAction {
-			toolSpecs = e.tools.ListAll()
-		} else {
-			toolSpecs = e.tools.List(core.ToolModeReadOnly)
+		toolSpecs = e.tools.List(core.ToolModeReadOnly)
+		if allowAction && len(allowedActions) > 0 {
+			for _, sp := range e.tools.List(core.ToolModeAction) {
+				if _, ok := allowedActions[sp.Name]; ok {
+					toolSpecs = append(toolSpecs, sp)
+				}
+			}
+			sort.Slice(toolSpecs, func(i, j int) bool { return toolSpecs[i].Name < toolSpecs[j].Name })
 		}
 	}
 
@@ -682,7 +759,7 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, resp.ToolCalls, allowAction)
+		results := e.executeToolsParallel(ctx, resp.ToolCalls, allowAction, allowedActions)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
 			out := truncateString(res.Content, e.maxToolOutputBytes)
@@ -710,7 +787,7 @@ func (e *Engine) runLoop(
 	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, phase)
 }
 
-func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall, allowAction bool) []core.ToolResult {
+func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall, allowAction bool, allowedActions map[string]struct{}) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
 		for i, c := range calls {
@@ -738,7 +815,21 @@ func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall
 				}
 				return nil
 			}
-			results[i] = e.tools.Execute(gctx, c, allowAction)
+			callAllow := allowAction
+			if callAllow && len(allowedActions) > 0 {
+				if t, ok := e.tools.Get(c.Name); ok && t.Spec().Mode == core.ToolModeAction {
+					if _, permitted := allowedActions[c.Name]; !permitted {
+						results[i] = core.ToolResult{
+							CallID:  c.ID,
+							Name:    c.Name,
+							Content: fmt.Sprintf("error: action tool %q is not permitted for the approved action scope", c.Name),
+							IsError: true,
+						}
+						return nil
+					}
+				}
+			}
+			results[i] = e.tools.Execute(gctx, c, callAllow)
 			return nil
 		})
 	}
@@ -831,15 +922,16 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 
 // --- Parsing & deterministic Tier-0 fallbacks ---
 
-func parseSanitizedEvidence(content, fallbackRaw string) SanitizedEvidence {
+func parseSanitizedEvidence(content string) SanitizedEvidence {
 	cleaned := stripJSONFences(content)
 	var se SanitizedEvidence
 	if err := json.Unmarshal([]byte(cleaned), &se); err == nil && (se.Summary != "" || se.SuspectedKind != "" || len(se.ObservedEntities) > 0) {
 		return se
 	}
 	return SanitizedEvidence{
-		Summary:       truncateString(fallbackRaw, 1024),
-		SuspectedKind: "unparsed_evidence",
+		Summary:          "pass-1 sanitizer returned malformed JSON; raw untrusted evidence withheld",
+		InjectionSignals: []string{"sanitizer_parse_failed"},
+		SuspectedKind:    "unparsed_evidence",
 	}
 }
 
@@ -1005,7 +1097,11 @@ func truncateString(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "...[truncated]"
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...[truncated]"
 }
 
 func riskFromSeverity(sev core.Severity) string {

@@ -12,11 +12,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
+	"vigil/internal/store"
 	"vigil/internal/telegram"
 )
 
@@ -29,6 +32,14 @@ func runSetup(cfgPath string, args []string) error {
 	joinToken := fs.String("token", "", "One-time node join token")
 	hubFP := fs.String("hub-fp", "", "Pinned Hub Ed25519 SHA256 fingerprint (optional; TOFU if empty)")
 	nodeName := fs.String("node-name", "", "Node display name/ID (defaults to hostname)")
+
+	dbURL := fs.String("db-url", "", "PostgreSQL connection URL/DSN (solo/hub only)")
+	dbHost := fs.String("db-host", "", "PostgreSQL host (default 127.0.0.1)")
+	dbPort := fs.Int("db-port", 0, "PostgreSQL port (default 5432)")
+	dbUser := fs.String("db-user", "", "PostgreSQL user (default vigil)")
+	dbPass := fs.String("db-pass", "", "PostgreSQL password")
+	dbName := fs.String("db-name", "", "PostgreSQL database name (default vigil)")
+	dbSSLMode := fs.String("db-sslmode", "", "PostgreSQL sslmode (default disable)")
 
 	provider := fs.String("provider", "", "LLM preset: openrouter, deepseek, or custom")
 	baseURL := fs.String("base-url", "", "LLM OpenAI-compatible base URL")
@@ -55,12 +66,11 @@ func runSetup(cfgPath string, args []string) error {
 		return err
 	}
 
-	autoFreezeSet := false
+	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "auto-freeze" {
-			autoFreezeSet = true
-		}
+		visited[f.Name] = true
 	})
+	autoFreezeSet := visited["auto-freeze"]
 
 	interactive := isStdinTTY()
 	var reader *bufio.Reader
@@ -156,7 +166,78 @@ func runSetup(cfgPath string, args []string) error {
 			st.ok(os.Stdout, "join token saved to %s (0600)", tPath)
 		}
 	} else {
-		// Brain roles: solo or hub.
+		// Brain roles: solo or hub — configure PostgreSQL (node role requires no DB).
+		if visited["db-url"] {
+			cfg.Database.DSN = strings.TrimSpace(*dbURL)
+		}
+		if visited["db-host"] {
+			cfg.Database.Host = strings.TrimSpace(*dbHost)
+		}
+		if visited["db-port"] && *dbPort > 0 {
+			cfg.Database.Port = *dbPort
+		}
+		if visited["db-user"] {
+			cfg.Database.User = strings.TrimSpace(*dbUser)
+		}
+		if visited["db-pass"] {
+			cfg.Database.Password = *dbPass
+		}
+		if visited["db-name"] {
+			cfg.Database.Name = strings.TrimSpace(*dbName)
+		}
+		if visited["db-sslmode"] {
+			cfg.Database.SSLMode = strings.TrimSpace(*dbSSLMode)
+		}
+
+		anyDBFlag := visited["db-url"] || visited["db-host"] || visited["db-port"] ||
+			visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
+		if interactive && !anyDBFlag {
+			dsnDefault := cfg.Database.DSN
+			dsnInput := promptDefault(reader, "PostgreSQL URL/DSN (enter to configure host/port/user fields)", dsnDefault)
+			if strings.TrimSpace(dsnInput) != "" {
+				cfg.Database.DSN = strings.TrimSpace(dsnInput)
+			} else {
+				cfg.Database.DSN = ""
+				cfg.Database.Host = promptDefault(reader, "PostgreSQL host", nonEmpty(cfg.Database.Host, "127.0.0.1"))
+				portStr := promptDefault(reader, "PostgreSQL port", strconv.Itoa(nonZeroPort(cfg.Database.Port, 5432)))
+				if p, pErr := strconv.Atoi(strings.TrimSpace(portStr)); pErr == nil && p > 0 {
+					cfg.Database.Port = p
+				}
+				cfg.Database.User = promptDefault(reader, "PostgreSQL user", nonEmpty(cfg.Database.User, "vigil"))
+				passDefault := ""
+				if cfg.Database.Password != "" {
+					passDefault = "*** (enter to keep)"
+				}
+				passInput := promptDefault(reader, "PostgreSQL password", passDefault)
+				if passInput != "" && passInput != "*** (enter to keep)" {
+					cfg.Database.Password = passInput
+				}
+				cfg.Database.Name = promptDefault(reader, "PostgreSQL database", nonEmpty(cfg.Database.Name, "vigil"))
+				cfg.Database.SSLMode = promptDefault(reader, "PostgreSQL sslmode", nonEmpty(cfg.Database.SSLMode, "disable"))
+			}
+		}
+
+		if interactive {
+			testAns := strings.ToLower(promptDefault(reader, "Test PostgreSQL connection now? (y/n)", "y"))
+			if testAns == "y" || testAns == "yes" {
+				pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				pgStore, pErr := store.Open(pCtx, cfg.Database.EffectiveDSN(), 2)
+				if pErr != nil {
+					st.warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
+					st.info(os.Stdout, "start it with: docker compose up -d postgres")
+				} else {
+					if pingErr := pgStore.Ping(pCtx); pingErr != nil {
+						st.warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
+					} else {
+						st.ok(os.Stdout, "PostgreSQL reachable (%s)", cfg.Database.RedactedDSN())
+					}
+					_ = pgStore.Close()
+				}
+				cancel()
+			}
+		}
+
+		// LLM provider setup.
 		if *provider != "" {
 			if err := cfg.ApplyPreset(*provider); err != nil {
 				return err
@@ -287,6 +368,7 @@ func runSetup(cfgPath string, args []string) error {
 }
 
 func renderSystemdUnit(binPath, cfgPath string) string {
+	rwPaths := mergeUnique([]string{"/var/lib/vigil", "/etc/vigil"}, []string{filepath.Dir(cfgPath)})
 	return fmt.Sprintf(`[Unit]
 Description=vigil autonomous Linux security and survival sentinel
 After=network-online.target
@@ -301,12 +383,14 @@ MemoryMax=128M
 CPUQuota=15%%
 OOMScoreAdjust=-500
 NoNewPrivileges=false
+ProtectSystem=full
+ReadWritePaths=%s
 PrivateTmp=true
 LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
-`, binPath, cfgPath)
+`, binPath, cfgPath, strings.Join(rwPaths, " "))
 }
 
 func detectAuthorizedKeysFiles() []string {
@@ -444,10 +528,17 @@ func mergeChatID(ids []int64, id int64) []int64 {
 
 func isStdinTTY() bool {
 	fi, err := os.Stdin.Stat()
-	if err != nil {
+	if err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
 		return false
 	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		os.Stdin.Fd(),
+		uintptr(syscall.TCGETS),
+		uintptr(unsafe.Pointer(&termios)),
+	)
+	return errno == 0
 }
 
 func promptDefault(r *bufio.Reader, label, def string) string {
@@ -465,6 +556,20 @@ func promptDefault(r *bufio.Reader, label, def string) string {
 		return def
 	}
 	return line
+}
+
+func nonEmpty(val, fallback string) string {
+	if strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val)
+	}
+	return fallback
+}
+
+func nonZeroPort(port, fallback int) int {
+	if port > 0 {
+		return port
+	}
+	return fallback
 }
 
 // Keep strconv/config references clean for future expansion.
