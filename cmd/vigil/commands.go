@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -588,5 +589,143 @@ func runUndo(cfgPath string, args []string) error {
 		return fmt.Errorf("undo %s: %w", actionID, err)
 	}
 	st.ok(os.Stdout, "reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	return nil
+}
+
+func runNodes(cfgPath string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "re-pin", "repin":
+		return runNodesRePin(cfgPath, args[1:])
+	default:
+		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", args[0])
+	}
+}
+
+func runNodesRePin(cfgPath string, args []string) error {
+	var nodeID, sha256Hex string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--sha256" && i+1 < len(args):
+			sha256Hex = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--sha256="):
+			sha256Hex = strings.TrimSpace(strings.TrimPrefix(a, "--sha256="))
+		case a == "--sha256":
+			return fmt.Errorf("--sha256 requires a value")
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", a)
+		case nodeID == "":
+			nodeID = strings.TrimSpace(a)
+		default:
+			return fmt.Errorf("unexpected argument %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", a)
+		}
+	}
+	if nodeID == "" {
+		return fmt.Errorf("usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+	}
+
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("nodes re-pin must be run on the hub (current role=%s)", cfg.Role)
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
+
+	dialAddr := localDialAddr(cfg.Web.Listen)
+	endpoint := "http://" + dialAddr + "/api/nodes/" + url.PathEscape(nodeID) + "/repin"
+	bodyMap := map[string]any{}
+	if sha256Hex != "" {
+		bodyMap["binary_sha256"] = sha256Hex
+	}
+	payload, _ := json.Marshal(bodyMap)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, reqErr := client.Do(req)
+	if reqErr == nil {
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if msg == "" {
+				msg = resp.Status
+			}
+			return fmt.Errorf("POST %s returned %d: %s", endpoint, resp.StatusCode, msg)
+		}
+		var result struct {
+			OK   bool          `json:"ok"`
+			Node core.NodeInfo `json:"node"`
+		}
+		_ = json.Unmarshal(body, &result)
+		if result.Node.BinarySHA256 != "" {
+			st.ok(os.Stdout, "node %s re-pinned to sha256=%s (status=%s)", nodeID, result.Node.BinarySHA256, result.Node.Status)
+		} else {
+			st.ok(os.Stdout, "node %s binary hash cleared; next authenticated handshake/heartbeat will pin it (status=%s)", nodeID, result.Node.Status)
+		}
+		return nil
+	}
+
+	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly.
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
+	pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2)
+	if pErr != nil {
+		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
+	}
+	defer func() { _ = pgStore.Close() }()
+
+	node, err := pgStore.GetNode(ctx, nodeID)
+	if err != nil {
+		return fmt.Errorf("load node %s: %w", nodeID, err)
+	}
+	node.BinarySHA256 = sha256Hex
+	if node.Status == core.NodeStatusTampered {
+		node.Status = core.NodeStatusOffline
+	}
+	node.UpdatedAt = time.Now().UTC()
+	if err := pgStore.UpsertNode(ctx, node); err != nil {
+		return fmt.Errorf("update node %s: %w", nodeID, err)
+	}
+
+	resolved := 0
+	fp := "binary_sha256:" + nodeID
+	if incs, lErr := pgStore.ListIncidents(ctx, core.IncidentFilter{
+		NodeID: nodeID,
+		Status: core.IncidentStatusOpen,
+	}); lErr == nil {
+		for _, inc := range incs {
+			if inc.Fingerprint == fp {
+				if uErr := pgStore.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr == nil {
+					resolved++
+				}
+			}
+		}
+	}
+
+	if node.BinarySHA256 != "" {
+		st.ok(os.Stdout, "node %s re-pinned in PostgreSQL to sha256=%s (status=%s, resolved %d incident(s))",
+			nodeID, node.BinarySHA256, node.Status, resolved)
+	} else {
+		st.ok(os.Stdout, "node %s binary hash cleared in PostgreSQL (status=%s, resolved %d incident(s))",
+			nodeID, node.Status, resolved)
+	}
 	return nil
 }

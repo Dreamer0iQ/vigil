@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -729,5 +730,696 @@ func TestCanonicalHelloBytesAndTOFUPinning(t *testing.T) {
 	}
 	if enrolledCount != 1 {
 		t.Fatalf("OnEnrolled count = %d, want 1", enrolledCount)
+	}
+}
+
+func dialAndHello(t *testing.T, ctx context.Context, wsURL, nodeID, token string, priv []byte, binSHA string) (*websocket.Conn, string) {
+	t.Helper()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+
+	var chEnv Envelope
+	if err := wsjson.Read(ctx, conn, &chEnv); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("read challenge: %v", err)
+	}
+	var ch ChallengePayload
+	if err := json.Unmarshal(chEnv.Payload, &ch); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("unmarshal challenge: %v", err)
+	}
+
+	clientNonce, _ := GenerateToken(16)
+	pub := make([]byte, 32)
+	copy(pub, priv[32:])
+	hello := HelloPayload{
+		JoinToken:    token,
+		NodeID:       nodeID,
+		NodeName:     nodeID,
+		PubKey:       EncodePublicKey(pub),
+		Nonce:        ch.Nonce,
+		ClientNonce:  clientNonce,
+		BinarySHA256: binSHA,
+	}
+	sig := SignBytes(priv, canonicalHelloBytes(hello))
+	helloEnv, err := marshalEnvelope(MsgHello, "", nodeID, hello, sig)
+	if err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("marshal hello: %v", err)
+	}
+	if err := wsjson.Write(ctx, conn, helloEnv); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("write hello: %v", err)
+	}
+
+	var ackEnv Envelope
+	if err := wsjson.Read(ctx, conn, &ackEnv); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("read hello_ack: %v", err)
+	}
+	if ackEnv.Type != MsgHelloAck {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("expected hello_ack, got %+v", ackEnv)
+	}
+	var ack HelloAckPayload
+	if err := json.Unmarshal(ackEnv.Payload, &ack); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("unmarshal hello_ack: %v", err)
+	}
+	hubPub, err := DecodePublicKey(ch.HubPubKey)
+	if err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("decode hub pubkey: %v", err)
+	}
+	if ack.ClientNonce != clientNonce {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("hello_ack client_nonce mismatch: got %q, want %q", ack.ClientNonce, clientNonce)
+	}
+	if err := VerifyBytes(hubPub, canonicalHelloAckBytes(ack), ackEnv.Signature); err != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("invalid hello_ack signature: %v", err)
+	}
+	return conn, ch.Nonce
+}
+
+func sendSignedHeartbeat(t *testing.T, ctx context.Context, conn *websocket.Conn, nodeID, sessionNonce string, priv []byte, binSHA string, uptime int64, ts time.Time) {
+	t.Helper()
+	hb := HeartbeatPayload{
+		NodeID:       nodeID,
+		SessionNonce: sessionNonce,
+		BinarySHA256: binSHA,
+		BootID:       "boot-1",
+		UptimeSec:    uptime,
+		TS:           ts,
+	}
+	sig := SignBytes(priv, canonicalHeartbeatBytes(hb))
+	env, err := marshalEnvelope(MsgHeartbeat, "", nodeID, hb, sig)
+	if err != nil {
+		t.Fatalf("marshal heartbeat: %v", err)
+	}
+	if err := wsjson.Write(ctx, conn, env); err != nil {
+		t.Fatalf("write heartbeat: %v", err)
+	}
+}
+
+func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	eb := bus.New()
+	subCh, unsub := eb.Subscribe(64)
+	defer unsub()
+
+	var busMu sync.Mutex
+	incidentCreatedBusEvents := 0
+	go func() {
+		for ev := range subCh {
+			if ev.Type == "incident_created" {
+				busMu.Lock()
+				incidentCreatedBusEvents++
+				busMu.Unlock()
+			}
+		}
+	}()
+
+	notif := &mockNotifier{}
+	var tamperMu sync.Mutex
+	tamperReasons := []string{}
+
+	srv, err := NewServer(ServerConfig{
+		Store:    st,
+		Bus:      eb,
+		Notifier: notif,
+		OnTamper: func(_ context.Context, _ core.NodeInfo, reason string) {
+			tamperMu.Lock()
+			tamperReasons = append(tamperReasons, reason)
+			tamperMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	binV1 := strings.Repeat("1", 64)
+	binV2 := strings.Repeat("2", 64)
+	binV3 := strings.Repeat("3", 64)
+	binV4 := strings.Repeat("4", 64)
+
+	// Enroll msk-node-1 with binV1.
+	tok, err := srv.CreateJoinToken("msk-node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFP := PubKeyFingerprint(pub)
+
+	conn, nonce1 := dialAndHello(t, ctx, wsURL, "msk-node-1", tok, priv, binV1)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	hbTS := time.Now().UTC().Add(-10 * time.Second)
+	nextTS := func() time.Time {
+		hbTS = hbTS.Add(10 * time.Millisecond)
+		return hbTS
+	}
+
+	// Send 5 repeated heartbeats with changed binary_sha256 (binV2).
+	for i := 1; i <= 5; i++ {
+		sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV2, int64(i*20), nextTS())
+	}
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "msk-node-1")
+		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 100
+	}, "5 mismatched heartbeats processed")
+
+	// Must have ONLY 1 BINARY_SHA256_CHANGED incident row, 1 notifier call, 1 bus event, and 1 OnTamper call.
+	incs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1"})
+	if err != nil {
+		t.Fatalf("ListIncidents: %v", err)
+	}
+	if len(incs) != 1 {
+		t.Fatalf("expected 1 deduplicated incident, got %d: %+v", len(incs), incs)
+	}
+	origIncID := incs[0].ID
+	origCreatedAt := incs[0].CreatedAt
+	if incs[0].Title != "BINARY_SHA256_CHANGED" || incs[0].Fingerprint != "binary_sha256:msk-node-1" || incs[0].Status != core.IncidentStatusOpen {
+		t.Fatalf("unexpected incident: %+v", incs[0])
+	}
+	if got := len(notif.getIncidents()); got != 1 {
+		t.Fatalf("notifier incident count = %d, want 1", got)
+	}
+	busMu.Lock()
+	gotBus := incidentCreatedBusEvents
+	busMu.Unlock()
+	if gotBus != 1 {
+		t.Fatalf("incident_created bus events = %d, want 1", gotBus)
+	}
+	tamperMu.Lock()
+	gotTamper := len(tamperReasons)
+	tamperMu.Unlock()
+	if gotTamper != 1 {
+		t.Fatalf("OnTamper calls for repeated same hash = %d, want 1", gotTamper)
+	}
+
+	// Sending a DIFFERENT changed hash (binV3) updates the same open incident in place
+	// (preserving ID & CreatedAt) and invokes OnTamper once more for the new distinct hash.
+	time.Sleep(10 * time.Millisecond)
+	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 120, nextTS())
+	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 140, nextTS())
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "msk-node-1")
+		return err == nil && n.UptimeSec == 140
+	}, "binV3 heartbeats processed")
+
+	incs, err = st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1"})
+	if err != nil {
+		t.Fatalf("ListIncidents after binV3: %v", err)
+	}
+	if len(incs) != 1 {
+		t.Fatalf("expected still 1 incident after binV3, got %d", len(incs))
+	}
+	if incs[0].ID != origIncID || !incs[0].CreatedAt.Equal(origCreatedAt) {
+		t.Fatalf("incident ID/CreatedAt changed: got (%s, %v), want (%s, %v)", incs[0].ID, incs[0].CreatedAt, origIncID, origCreatedAt)
+	}
+	if !strings.Contains(incs[0].Evidence, binV3) {
+		t.Fatalf("expected updated evidence to mention binV3, got %s", incs[0].Evidence)
+	}
+	tamperMu.Lock()
+	gotTamper = len(tamperReasons)
+	tamperMu.Unlock()
+	if gotTamper != 2 {
+		t.Fatalf("OnTamper calls after second distinct hash = %d, want 2", gotTamper)
+	}
+
+	// Non-64-hex binary_sha256 rejected by RePinNode.
+	if _, err := srv.RePinNode(ctx, "msk-node-1", "not-valid-hex"); err == nil {
+		t.Fatal("expected RePinNode to reject non-64-char hex hash")
+	}
+
+	// Re-pin with explicit hash binV3 while session is active:
+	// keeps Ed25519 pubkey, updates BinarySHA256, restores status to online, resolves open incident.
+	repinned, err := srv.RePinNode(ctx, "msk-node-1", binV3)
+	if err != nil {
+		t.Fatalf("RePinNode(explicit): %v", err)
+	}
+	if repinned.PubKeyFP != wantFP {
+		t.Fatalf("pubkey fingerprint changed on re-pin: got %s, want %s", repinned.PubKeyFP, wantFP)
+	}
+	if repinned.BinarySHA256 != binV3 {
+		t.Fatalf("BinarySHA256 = %q, want %q", repinned.BinarySHA256, binV3)
+	}
+	if repinned.Status != core.NodeStatusOnline {
+		t.Fatalf("status after active-session re-pin = %q, want %q", repinned.Status, core.NodeStatusOnline)
+	}
+	incAfter, err := st.GetIncident(ctx, origIncID)
+	if err != nil {
+		t.Fatalf("GetIncident: %v", err)
+	}
+	if incAfter.Status != core.IncidentStatusResolved {
+		t.Fatalf("incident status after re-pin = %q, want %q", incAfter.Status, core.IncidentStatusResolved)
+	}
+
+	// Subsequent heartbeats with binV3 proceed cleanly with no new tamper/incident.
+	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 160, nextTS())
+	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 180, nextTS())
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "msk-node-1")
+		return err == nil && n.UptimeSec == 180
+	}, "clean binV3 heartbeats processed")
+
+	nodeClean, err := st.GetNode(ctx, "msk-node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodeClean.Status != core.NodeStatusOnline {
+		t.Fatalf("expected online after clean heartbeats, got %q", nodeClean.Status)
+	}
+	tamperMu.Lock()
+	gotTamper = len(tamperReasons)
+	tamperMu.Unlock()
+	if gotTamper != 2 {
+		t.Fatalf("OnTamper unexpectedly called on clean heartbeats: got %d, want 2", gotTamper)
+	}
+
+	// Disconnect and reconnect with a new unplanned hash binV4 (handshake + heartbeats dedup).
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+	waitForCondition(t, 3*time.Second, func() bool {
+		srv.mu.RLock()
+		_, connected := srv.conns["msk-node-1"]
+		srv.mu.RUnlock()
+		return !connected
+	}, "session unregistered after close")
+
+	conn2, nonce2 := dialAndHello(t, ctx, wsURL, "msk-node-1", "", priv, binV4)
+	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV4, 200, nextTS())
+	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV4, 220, nextTS())
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "msk-node-1")
+		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 220
+	}, "handshake + heartbeat binV4 mismatch processed")
+
+	openIncs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1", Status: core.IncidentStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openIncs) != 1 {
+		t.Fatalf("expected 1 open incident for binV4, got %d", len(openIncs))
+	}
+	tamperMu.Lock()
+	gotTamper = len(tamperReasons)
+	tamperMu.Unlock()
+	if gotTamper != 3 {
+		t.Fatalf("expected OnTamper once across handshake+heartbeats for binV4: got %d, want 3", gotTamper)
+	}
+
+	// Disconnect and re-pin with empty SHA256 (auto-pin on next authenticated handshake/heartbeat).
+	_ = conn2.Close(websocket.StatusNormalClosure, "")
+	waitForCondition(t, 3*time.Second, func() bool {
+		srv.mu.RLock()
+		_, connected := srv.conns["msk-node-1"]
+		srv.mu.RUnlock()
+		return !connected
+	}, "second session unregistered")
+
+	cleared, err := srv.RePinNode(ctx, "msk-node-1", "")
+	if err != nil {
+		t.Fatalf("RePinNode(clear): %v", err)
+	}
+	if cleared.BinarySHA256 != "" {
+		t.Fatalf("expected cleared BinarySHA256, got %q", cleared.BinarySHA256)
+	}
+	if cleared.Status != core.NodeStatusOffline {
+		t.Fatalf("status after offline re-pin = %q, want %q", cleared.Status, core.NodeStatusOffline)
+	}
+	openIncs, err = st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1", Status: core.IncidentStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openIncs) != 0 {
+		t.Fatalf("expected 0 open incidents after offline re-pin, got %d", len(openIncs))
+	}
+
+	// Next authenticated handshake + heartbeat with binV4 pins binV4 cleanly.
+	conn3, nonce3 := dialAndHello(t, ctx, wsURL, "msk-node-1", "", priv, binV4)
+	defer conn3.Close(websocket.StatusNormalClosure, "")
+	sendSignedHeartbeat(t, ctx, conn3, "msk-node-1", nonce3, priv, binV4, 240, nextTS())
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "msk-node-1")
+		return err == nil && n.BinarySHA256 == binV4 && n.Status == core.NodeStatusOnline && n.UptimeSec == 240
+	}, "auto-pinned binV4 on reconnect")
+
+	openIncs, err = st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1", Status: core.IncidentStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openIncs) != 0 {
+		t.Fatalf("expected 0 open incidents after auto-pin, got %d", len(openIncs))
+	}
+	tamperMu.Lock()
+	gotTamper = len(tamperReasons)
+	tamperMu.Unlock()
+	if gotTamper != 3 {
+		t.Fatalf("OnTamper count should remain 3 after auto-pin, got %d", gotTamper)
+	}
+
+	// Unknown node returns core.ErrNotFound.
+	if _, err := srv.RePinNode(ctx, "does-not-exist", binV1); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("RePinNode(unknown) err = %v, want core.ErrNotFound", err)
+	}
+}
+
+func TestHubSecurityHardening(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. MITM unsigned HelloAck must be rejected and must NOT wipe joinToken or poison chain head.
+	hubPub, hubPriv, _ := GenerateKeyPair()
+	mitmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
+			Nonce:       "mitm-nonce",
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}, "")
+		_ = wsjson.Write(r.Context(), conn, chEnv)
+		var helloEnv Envelope
+		if err := wsjson.Read(r.Context(), conn, &helloEnv); err != nil {
+			return
+		}
+		var hello HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hello)
+		// Send UNSIGNED HelloAck with poisoned LastSeq=9999.
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hello.NodeID, HelloAckPayload{
+			Accepted:    true,
+			NodeID:      hello.NodeID,
+			ClientNonce: hello.ClientNonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+			LastSeq:     9999,
+			LastHash:    strings.Repeat("f", 64),
+		}, "")
+		_ = wsjson.Write(r.Context(), conn, ackEnv)
+	}))
+	defer mitmSrv.Close()
+
+	_, clientPriv, _ := GenerateKeyPair()
+	mitmClient, err := NewNodeClient(ClientConfig{
+		HubURL:      mitmSrv.URL,
+		NodeID:      "victim-mitm",
+		NodeName:    "victim-mitm",
+		JoinToken:   "secret-join-tok",
+		PrivateKey:  clientPriv,
+		PinnedHubFP: PubKeyFingerprint(hubPub),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mitmClient.runOnce(ctx); err == nil || !strings.Contains(err.Error(), "hello_ack signature") {
+		t.Fatalf("expected invalid hello_ack signature rejection, got: %v", err)
+	}
+	mitmClient.mu.Lock()
+	if mitmClient.joinToken != "secret-join-tok" || mitmClient.lastSeq != 0 {
+		mitmClient.mu.Unlock()
+		t.Fatalf("forged hello_ack mutated client state: token=%q lastSeq=%d", mitmClient.joinToken, mitmClient.lastSeq)
+	}
+	mitmClient.mu.Unlock()
+
+	// 2. Command anti-replay: cross-node, wrong session nonce, expired timestamp, and duplicate ID.
+	var execCalls int
+	var execMu sync.Mutex
+	tools := newFakeToolRegistry()
+	tools.Register(&fakeTool{
+		spec: core.ToolSpec{Name: "ping", Mode: core.ToolModeReadOnly},
+		fn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			execMu.Lock()
+			execCalls++
+			execMu.Unlock()
+			return "pong", nil
+		},
+	})
+
+	ackCh := make(chan core.CommandResponse, 8)
+	cmdHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		sessNonce := "real-session-nonce"
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
+			Nonce:       sessNonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}, "")
+		_ = wsjson.Write(r.Context(), conn, chEnv)
+		var helloEnv Envelope
+		if err := wsjson.Read(r.Context(), conn, &helloEnv); err != nil {
+			return
+		}
+		var hello HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hello)
+		ackPayload := HelloAckPayload{
+			Accepted:    true,
+			NodeID:      hello.NodeID,
+			ClientNonce: hello.ClientNonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hello.NodeID, ackPayload, SignBytes(hubPriv, canonicalHelloAckBytes(ackPayload)))
+		_ = wsjson.Write(r.Context(), conn, ackEnv)
+
+		sendCmd := func(req core.CommandRequest, nonce string, ts time.Time) {
+			sig := SignBytes(hubPriv, canonicalCommandBytes(req, nonce, ts))
+			env, _ := marshalEnvelope(MsgCommand, req.ID, req.NodeID, req, sig)
+			env.Nonce = nonce
+			env.TS = ts
+			_ = wsjson.Write(r.Context(), conn, env)
+		}
+
+		now := time.Now().UTC()
+		// a) Cross-node command (signed for other-node)
+		sendCmd(core.CommandRequest{ID: "cmd-cross", NodeID: "other-node", Action: "ping"}, sessNonce, now)
+		// b) Wrong session nonce
+		sendCmd(core.CommandRequest{ID: "cmd-nonce", NodeID: "cmd-node", Action: "ping"}, "old-session-nonce", now)
+		// c) Expired timestamp
+		sendCmd(core.CommandRequest{ID: "cmd-old", NodeID: "cmd-node", Action: "ping"}, sessNonce, now.Add(-5*time.Minute))
+		// d) Valid command, then replayed with identical ID
+		sendCmd(core.CommandRequest{ID: "cmd-ok", NodeID: "cmd-node", Action: "ping"}, sessNonce, now)
+		sendCmd(core.CommandRequest{ID: "cmd-ok", NodeID: "cmd-node", Action: "ping"}, sessNonce, now)
+
+		for i := 0; i < 5; i++ {
+			var respEnv Envelope
+			if err := wsjson.Read(r.Context(), conn, &respEnv); err != nil {
+				return
+			}
+			var resp core.CommandResponse
+			_ = json.Unmarshal(respEnv.Payload, &resp)
+			ackCh <- resp
+		}
+	}))
+	defer cmdHub.Close()
+
+	cmdClient, err := NewNodeClient(ClientConfig{
+		HubURL:            cmdHub.URL,
+		NodeID:            "cmd-node",
+		NodeName:          "cmd-node",
+		PrivateKey:        clientPriv,
+		PinnedHubFP:       PubKeyFingerprint(hubPub),
+		Tools:             tools,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, ccancel := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_ = cmdClient.runOnce(cctx)
+	}()
+
+	results := map[string]core.CommandResponse{}
+	okCount := 0
+	for i := 0; i < 5; i++ {
+		select {
+		case resp := <-ackCh:
+			if resp.OK {
+				okCount++
+			} else {
+				results[resp.ID] = resp
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for command ack %d", i)
+		}
+	}
+	ccancel()
+	<-doneCh
+
+	if okCount != 1 {
+		t.Fatalf("expected exactly 1 command to succeed, got %d", okCount)
+	}
+	execMu.Lock()
+	if execCalls != 1 {
+		execMu.Unlock()
+		t.Fatalf("expected tool executed once, got %d", execCalls)
+	}
+	execMu.Unlock()
+	for _, id := range []string{"cmd-cross", "cmd-nonce", "cmd-old", "cmd-ok"} {
+		if _, ok := results[id]; !ok {
+			t.Fatalf("expected rejection ack for %s, got %+v", id, results)
+		}
+	}
+
+	// 3. Hub server protections: spoof isolation, empty binary_sha256 tamper, heartbeat replay,
+	// RePinNode preserving tampered on non-binary tamper, DB refresh, token name binding, and no-redirect probe.
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		HeartbeatTimeout: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	// Token bound to "alpha" must reject "beta".
+	tokAlpha, _ := srv.CreateJoinToken("alpha")
+	_, betaPriv, _ := GenerateKeyPair()
+	if err := doSingleHello(ctx, wsURL, "beta", tokAlpha, betaPriv, strings.Repeat("a", 64)); err == nil {
+		t.Fatal("expected join token bound to alpha to reject beta")
+	}
+
+	// Enroll "alpha" cleanly.
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+	_, alphaPriv, _ := GenerateKeyPair()
+	connA, nonceA := dialAndHello(t, ctx, wsURL, "alpha", tokAlpha, alphaPriv, hashA)
+	defer connA.CloseNow()
+
+	// Unauthenticated spoof while "alpha" is active must NOT flip alpha to tampered.
+	_, attackerPriv, _ := GenerateKeyPair()
+	if err := doSingleHello(ctx, wsURL, "alpha", "", attackerPriv, hashA); err == nil {
+		t.Fatal("expected spoof attempt rejected")
+	}
+	alphaNode, err := st.GetNode(ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alphaNode.Status != core.NodeStatusOnline {
+		t.Fatalf("spoof attempt flipped active node status to %q, want online", alphaNode.Status)
+	}
+
+	// Replayed heartbeat (identical TS) must be rejected.
+	ts1 := time.Now().UTC()
+	sendSignedHeartbeat(t, ctx, connA, "alpha", nonceA, alphaPriv, hashA, 10, ts1)
+	waitForCondition(t, 2*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "alpha")
+		return err == nil && n.UptimeSec == 10
+	}, "first valid heartbeat")
+
+	sendSignedHeartbeat(t, ctx, connA, "alpha", nonceA, alphaPriv, hashA, 999, ts1)
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, connA, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected replayed heartbeat error envelope, got (%+v, %v)", errEnv, err)
+	}
+	alphaNode, _ = st.GetNode(ctx, "alpha")
+	if alphaNode.UptimeSec != 10 {
+		t.Fatalf("replayed heartbeat mutated uptime to %d", alphaNode.UptimeSec)
+	}
+
+	// Out-of-band DB re-pin (simulating CLI Postgres fallback) picked up before mismatch alert.
+	alphaNode.BinarySHA256 = hashB
+	_ = st.UpsertNode(ctx, alphaNode)
+	sendSignedHeartbeat(t, ctx, connA, "alpha", nonceA, alphaPriv, hashB, 20, ts1.Add(time.Second))
+	waitForCondition(t, 2*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "alpha")
+		return err == nil && n.UptimeSec == 20
+	}, "DB-refreshed hash heartbeat")
+	alphaNode, _ = st.GetNode(ctx, "alpha")
+	if alphaNode.Status != core.NodeStatusOnline {
+		t.Fatalf("expected online after DB-refreshed binary_sha256, got %q", alphaNode.Status)
+	}
+
+	// Omitting binary_sha256 (empty string) when pinned must trigger BINARY_SHA256_CHANGED.
+	sendSignedHeartbeat(t, ctx, connA, "alpha", nonceA, alphaPriv, "", 30, ts1.Add(2*time.Second))
+	waitForCondition(t, 2*time.Second, func() bool {
+		n, err := st.GetNode(ctx, "alpha")
+		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 30
+	}, "empty binary_sha256 flagged as tampered")
+
+	// Add an open log_tampering incident AND mark binary_sha256 incident resolving:
+	// RePinNode must resolve binary_sha256 but keep status tampered because log_tampering is still open.
+	binInc, err := st.GetIncidentByFingerprint(ctx, "alpha", "binary_sha256:alpha")
+	if err != nil {
+		t.Fatalf("expected binary_sha256 incident: %v", err)
+	}
+	_ = st.UpdateIncidentStatus(ctx, binInc.ID, core.IncidentStatusResolving)
+	_ = st.SaveIncident(ctx, &core.Incident{
+		ID:          "inc-log-tamper-1",
+		NodeID:      "alpha",
+		Source:      "hub",
+		Title:       "CRITICAL: LOG_TAMPERING",
+		Severity:    core.SeverityCritical,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: "log_tampering:alpha",
+	})
+
+	repinned, err := srv.RePinNode(ctx, "alpha", hashB)
+	if err != nil {
+		t.Fatalf("RePinNode: %v", err)
+	}
+	if repinned.Status != core.NodeStatusTampered {
+		t.Fatalf("RePinNode cleared tampered despite open log_tampering incident: status=%q", repinned.Status)
+	}
+	binIncAfter, _ := st.GetIncident(ctx, binInc.ID)
+	if binIncAfter.Status != core.IncidentStatusResolved {
+		t.Fatalf("RePinNode did not resolve resolving binary_sha256 incident: status=%q", binIncAfter.Status)
+	}
+
+	// Dead-Man's CheckHeartbeats must still monitor a tampered node with an active session.
+	time.Sleep(150 * time.Millisecond)
+	srv.CheckHeartbeats(ctx, time.Now().UTC())
+	alphaAfterTimeout, _ := st.GetNode(ctx, "alpha")
+	if alphaAfterTimeout.Status != core.NodeStatusOffline {
+		t.Fatalf("CheckHeartbeats skipped active tampered node: status=%q", alphaAfterTimeout.Status)
+	}
+
+	// ProbeNodeExternal must NOT follow HTTP redirects.
+	secretHit := false
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/secret" {
+			secretHit = true
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/secret", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	pr, err := srv.ProbeNodeExternal(ctx, redirSrv.URL+"/start")
+	if err != nil || pr.StatusCode != http.StatusFound || secretHit {
+		t.Fatalf("ProbeNodeExternal followed redirect: pr=%+v err=%v secretHit=%v", pr, err, secretHit)
 	}
 }

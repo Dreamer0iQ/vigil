@@ -113,14 +113,58 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 		t.Fatalf("ResolveConfigPath default returned empty path")
 	}
 
-	flagPath, rest := extractGlobalConfigFlag([]string{"status", "--config", "/tmp/c.yaml"})
-	if flagPath != "/tmp/c.yaml" || len(rest) != 1 || rest[0] != "status" {
-		t.Fatalf("extractGlobalConfigFlag trailing: got (%q, %v)", flagPath, rest)
+	flagPath, rest, err := extractGlobalConfigFlag([]string{"status", "--config", "/tmp/c.yaml"})
+	if err != nil || flagPath != "/tmp/c.yaml" || len(rest) != 1 || rest[0] != "status" {
+		t.Fatalf("extractGlobalConfigFlag trailing: got (%q, %v, %v)", flagPath, rest, err)
 	}
 
-	flagPath, rest = extractGlobalConfigFlag([]string{"-c=/tmp/d.yaml", "scan"})
-	if flagPath != "/tmp/d.yaml" || len(rest) != 1 || rest[0] != "scan" {
-		t.Fatalf("extractGlobalConfigFlag equals: got (%q, %v)", flagPath, rest)
+	flagPath, rest, err = extractGlobalConfigFlag([]string{"-c=/tmp/d.yaml", "scan"})
+	if err != nil || flagPath != "/tmp/d.yaml" || len(rest) != 1 || rest[0] != "scan" {
+		t.Fatalf("extractGlobalConfigFlag equals: got (%q, %v, %v)", flagPath, rest, err)
+	}
+
+	for _, bad := range [][]string{
+		{"status", "--config"},
+		{"status", "-c"},
+		{"--config", "--help"},
+		{"--config=", "status"},
+		{"-c=", "status"},
+	} {
+		if _, _, err := extractGlobalConfigFlag(bad); err == nil {
+			t.Fatalf("expected error for dangling config flag %v", bad)
+		}
+	}
+}
+
+func TestSetupDBComponentFlagsClearStaleDSN(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+
+	if err := runSetup(cfgPath, []string{
+		"--role", "solo",
+		"--db-url", "postgres://olduser:oldpass@oldhost:5432/olddb?sslmode=disable",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("initial setup with db-url failed: %v", err)
+	}
+
+	if err := runSetup(cfgPath, []string{
+		"--db-host", "10.0.0.5",
+		"--db-pass", "newpass",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("re-setup with db-host/db-pass failed: %v", err)
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Database.DSN != "" {
+		t.Fatalf("expected stale cfg.Database.DSN to be cleared, got %q", cfg.Database.DSN)
+	}
+	if cfg.Database.Host != "10.0.0.5" || cfg.Database.Password != "newpass" {
+		t.Fatalf("unexpected DB fields: host=%q pass=%q", cfg.Database.Host, cfg.Database.Password)
 	}
 }
 
@@ -282,5 +326,63 @@ func TestLocalDialAddrAndRunWorkAPI(t *testing.T) {
 	}
 	if gotMinutes != 45 {
 		t.Fatalf("expected minutes=45, got %d", gotMinutes)
+	}
+}
+
+func TestRunNodesRePinAPI(t *testing.T) {
+	var gotAuth, gotPath, gotSHA string
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		var body struct {
+			BinarySHA256 string `json:"binary_sha256"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotSHA = body.BinarySHA256
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"node": map[string]any{
+				"id":            "msk-node-1",
+				"status":        "online",
+				"binary_sha256": body.BinarySHA256,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	listen := strings.TrimPrefix(srv.URL, "http://")
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	if err := runSetup(cfgPath, []string{
+		"--role", "hub",
+		"--web-listen", listen,
+		"--web-token", "hub-tok-456",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+
+	if err := run([]string{"-c", cfgPath, "nodes", "re-pin", "msk-node-1", "--sha256", "abc123def"}); err != nil {
+		t.Fatalf("vigil nodes re-pin with --sha256 failed: %v", err)
+	}
+	if calls != 1 || gotAuth != "Bearer hub-tok-456" || gotPath != "/api/nodes/msk-node-1/repin" || gotSHA != "abc123def" {
+		t.Fatalf("unexpected first call: calls=%d auth=%q path=%q sha=%q", calls, gotAuth, gotPath, gotSHA)
+	}
+
+	if err := run([]string{"-c", cfgPath, "nodes", "re-pin", "msk-node-1"}); err != nil {
+		t.Fatalf("vigil nodes re-pin without --sha256 failed: %v", err)
+	}
+	if calls != 2 || gotSHA != "" {
+		t.Fatalf("unexpected second call: calls=%d sha=%q", calls, gotSHA)
 	}
 }

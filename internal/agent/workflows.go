@@ -10,6 +10,7 @@ import (
 
 	"vigil/internal/core"
 	"vigil/internal/llm"
+	"vigil/internal/policy"
 )
 
 // --- Core workflows ---
@@ -68,7 +69,16 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 			inc.ID, inc.Source, string(sanitizedJSON), mustMarshalJSON(verdict))
 		escText, escErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
 		if escErr == nil {
-			verdict = parseVerdict(escText, verdict.Severity)
+			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
+				verdict = escVerdict
+			} else {
+				e.recordStep(ctx, inc.NodeID, &core.AgentStep{
+					IncidentID: inc.ID,
+					StepNum:    nextStep(&stepNum),
+					Phase:      core.PhaseTriage,
+					Reasoning:  "tier2 escalation returned invalid verdict JSON; retaining tier1 compromise verdict",
+				})
+			}
 		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
 			return inc, escErr
 		} else {
@@ -134,7 +144,16 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 			nodeID, mustMarshalJSON(verdict))
 		escText, escErr := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
 		if escErr == nil {
-			verdict = parseVerdict(escText, verdict.Severity)
+			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
+				verdict = escVerdict
+			} else {
+				e.recordStep(ctx, nodeID, &core.AgentStep{
+					IncidentID: inc.ID,
+					StepNum:    nextStep(&stepNum),
+					Phase:      core.PhaseHunt,
+					Reasoning:  "tier2 escalation returned invalid verdict JSON; retaining tier1 compromise verdict",
+				})
+			}
 		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
 			return inc, escErr
 		} else {
@@ -239,7 +258,9 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	revertOpen := func() {
 		inc.Status = core.IncidentStatusOpen
 		inc.UpdatedAt = time.Now().UTC()
-		e.saveAndPublishIncident(ctx, inc)
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		e.saveAndPublishIncident(saveCtx, inc)
 	}
 
 	stepNum := 0
@@ -330,10 +351,17 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	}
 	defer cleanup()
 
+	redactedPrompt := prompt
+	if e.redactor != nil {
+		redactedPrompt, _ = e.redactor.Redact(prompt)
+	} else {
+		redactedPrompt, _ = policy.Redact(prompt)
+	}
+
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	incidentID := "chat:" + nodeID
-	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, prompt, false, nil, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, redactedPrompt, false, nil, false, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			return "[tier-0 fallback] Daily LLM budget exceeded; AI chat is paused until reset (UTC midnight).", nil

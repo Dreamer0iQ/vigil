@@ -116,7 +116,30 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
 		b.replyHTML(ctx, chatID, "✅ Threat hunt завершён: подозрительной активности не найдено.")
 		return
 	}
-	b.replyHTML(ctx, chatID, FormatIncidentMessage(inc))
+	text := FormatIncidentMessage(inc)
+	markup := buildIncidentKeyboardWith(inc, b.callbackData)
+	msg, err := b.client.SendMessage(ctx, SendMessageRequest{
+		ChatID:                chatID,
+		Text:                  text,
+		ParseMode:             ParseModeHTML,
+		DisableWebPagePreview: true,
+		ReplyMarkup:           markup,
+	})
+	if err != nil {
+		b.logger.Printf("telegram: send hunt incident %s to chat %d failed: %v", inc.ID, chatID, err)
+		return
+	}
+	if msg != nil && msg.MessageID != 0 {
+		b.recordMessageID(inc.ID, chatID, msg.MessageID)
+		if b.isPrimaryChat(chatID) && inc.TGMessageID != msg.MessageID {
+			inc.TGMessageID = msg.MessageID
+			if b.store != nil && inc.ID != "" {
+				if saveErr := b.store.SaveIncident(ctx, inc); saveErr != nil {
+					b.logger.Printf("telegram: persist hunt TGMessageID for %s failed: %v", inc.ID, saveErr)
+				}
+			}
+		}
+	}
 }
 
 func (b *Bot) cmdVulns(ctx context.Context, chatID int64) {
@@ -300,8 +323,8 @@ func (b *Bot) cmdStop(ctx context.Context, chatID int64) {
 		b.replyHTML(ctx, chatID, "AI-агент не подключен.")
 		return
 	}
-	b.agent.CancelAll()
 	b.agent.SetPaused(true)
+	b.agent.CancelAll()
 	b.replyHTML(ctx, chatID, "🛑 Все задачи агента остановлены, агент поставлен на паузу.")
 }
 

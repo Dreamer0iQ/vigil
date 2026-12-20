@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -259,10 +262,13 @@ type fakeAgent struct {
 	resolvedActs   []core.RecommendedAction
 	huntNode       string
 	huntResult     *core.Incident
+	huntHandler    func(ctx context.Context, nodeID string) (*core.Incident, error)
 	askPrompts     []string
 	askReply       string
 	canceled       bool
 	paused         bool
+	stopOrder      []string
+	onCancel       func()
 	resolveErr     error
 	resolveHandler func(inc *core.Incident, act core.RecommendedAction) (*core.Incident, error)
 }
@@ -271,11 +277,16 @@ func (a *fakeAgent) TriageIncident(_ context.Context, inc *core.Incident) (*core
 	return inc, nil
 }
 
-func (a *fakeAgent) RunThreatHunt(_ context.Context, nodeID string) (*core.Incident, error) {
+func (a *fakeAgent) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.huntNode = nodeID
-	return a.huntResult, nil
+	h := a.huntHandler
+	res := a.huntResult
+	a.mu.Unlock()
+	if h != nil {
+		return h(ctx, nodeID)
+	}
+	return res, nil
 }
 
 func (a *fakeAgent) AssessVulns(_ context.Context, _ string, _ []core.VulnFinding) (*core.Incident, error) {
@@ -284,14 +295,16 @@ func (a *fakeAgent) AssessVulns(_ context.Context, _ string, _ []core.VulnFindin
 
 func (a *fakeAgent) ExecuteResolve(_ context.Context, inc *core.Incident, act core.RecommendedAction) (*core.Incident, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.resolvedIDs = append(a.resolvedIDs, inc.ID)
 	a.resolvedActs = append(a.resolvedActs, act)
-	if a.resolveErr != nil {
-		return nil, a.resolveErr
+	rErr := a.resolveErr
+	h := a.resolveHandler
+	a.mu.Unlock()
+	if rErr != nil {
+		return nil, rErr
 	}
-	if a.resolveHandler != nil {
-		return a.resolveHandler(inc, act)
+	if h != nil {
+		return h(inc, act)
 	}
 	cp := *inc
 	cp.Status = core.IncidentStatusResolved
@@ -307,14 +320,22 @@ func (a *fakeAgent) AskChat(_ context.Context, _, prompt string) (string, error)
 
 func (a *fakeAgent) CancelAll() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.canceled = true
+	a.stopOrder = append(a.stopOrder, "cancel_all")
+	cb := a.onCancel
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (a *fakeAgent) SetPaused(p bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.paused = p
+	if p {
+		a.stopOrder = append(a.stopOrder, "set_paused")
+	}
 }
 
 func (a *fakeAgent) IsPaused() bool {
@@ -869,5 +890,429 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 	sends = srv.getCalls("sendMessage")
 	if len(sends) != 1 || strings.Contains(sends[0].Body["text"].(string), "<hub-url>") {
 		t.Fatalf("expected clear error when HubURL unset, got %+v", sends)
+	}
+}
+
+func TestBotRunStopPreemptsSlowCommandsAndSetsPausedBeforeCancel(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+	huntStarted := make(chan struct{})
+	huntCanceled := make(chan struct{})
+	var cancelOnce sync.Once
+
+	agent := &fakeAgent{
+		huntHandler: func(ctx context.Context, _ string) (*core.Incident, error) {
+			close(huntStarted)
+			select {
+			case <-huntCanceled:
+				return nil, context.Canceled
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		onCancel: func() {
+			cancelOnce.Do(func() { close(huntCanceled) })
+		},
+	}
+	bot := newTestBot(t, srv, newFakeStore(), agent, nil, Callbacks{}, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- bot.Run(ctx)
+	}()
+
+	// Enqueue slow /hunt first; it must run in worker pool without blocking getUpdates.
+	srv.enqueueUpdates(Update{
+		UpdateID: 1,
+		Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt"},
+	})
+	select {
+	case <-huntStarted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for /hunt to start in worker pool")
+	}
+
+	// While /hunt is blocked, /stop must be fetched and executed immediately.
+	srv.enqueueUpdates(Update{
+		UpdateID: 2,
+		Message:  &Message{MessageID: 2, Chat: Chat{ID: 1001}, Text: "/stop"},
+	})
+	select {
+	case <-huntCanceled:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("/stop was blocked by in-flight /hunt")
+	}
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bot.Run did not shut down cleanly after ctx cancel")
+	}
+
+	agent.mu.Lock()
+	order := append([]string(nil), agent.stopOrder...)
+	agent.mu.Unlock()
+	if len(order) < 2 || order[0] != "set_paused" || order[1] != "cancel_all" {
+		t.Fatalf("expected SetPaused(true) before CancelAll(), got order=%v", order)
+	}
+}
+
+func TestTruncateHTMLAndPlainTextFallbackAndListCaps(t *testing.T) {
+	// 1) TruncateHTML preserves entities and closes open tags within maxRunes.
+	longHTML := "<b>Alert</b>\n<pre>" + strings.Repeat("&lt;script&gt;", 500) + "</pre>"
+	trunc := TruncateHTML(longHTML, 120)
+	if utf8.RuneCountInString(trunc) > 120 {
+		t.Fatalf("TruncateHTML exceeded 120 runes: got %d", utf8.RuneCountInString(trunc))
+	}
+	if !strings.HasSuffix(trunc, "…</pre>") {
+		t.Fatalf("expected TruncateHTML to close <pre> tag after ellipsis, got: %q", trunc)
+	}
+	// Verify no truncated entity right before ellipsis.
+	beforeEllipsis := strings.TrimSuffix(trunc, "…</pre>")
+	if idx := strings.LastIndexByte(beforeEllipsis, '&'); idx >= 0 {
+		if !strings.Contains(beforeEllipsis[idx:], ";") {
+			t.Fatalf("TruncateHTML split an HTML entity: %q", beforeEllipsis[idx:])
+		}
+	}
+
+	// 2) SendMessage & EditMessageText fall back to plain text on 400 "can't parse entities".
+	var sendCalls, editCalls atomic.Int32
+	var fallbackSendMode, fallbackEditMode string
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		pm, _ := body["parse_mode"].(string)
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			if sendCalls.Add(1) == 1 && pm == ParseModeHTML {
+				writeJSON(w, map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: can't parse entities: Can't find end tag"})
+				return
+			}
+			fallbackSendMode = pm
+			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"message_id": 77, "chat": map[string]any{"id": 1001}}})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			if editCalls.Add(1) == 1 && pm == ParseModeHTML {
+				writeJSON(w, map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: can't parse entities: Unexpected end tag"})
+				return
+			}
+			fallbackEditMode = pm
+			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"message_id": 77, "chat": map[string]any{"id": 1001}}})
+			return
+		}
+	}))
+	defer fallbackSrv.Close()
+
+	c := NewClient("tok", WithBaseURL(fallbackSrv.URL))
+	if msg, err := c.SendMessage(context.Background(), SendMessageRequest{ChatID: 1001, Text: "<b>broken", ParseMode: ParseModeHTML}); err != nil || msg.MessageID != 77 {
+		t.Fatalf("SendMessage fallback failed: msg=%+v err=%v", msg, err)
+	}
+	if sendCalls.Load() != 2 || fallbackSendMode != "" {
+		t.Fatalf("expected plain-text SendMessage fallback, calls=%d mode=%q", sendCalls.Load(), fallbackSendMode)
+	}
+	if msg, err := c.EditMessageText(context.Background(), EditMessageTextRequest{ChatID: 1001, MessageID: 77, Text: "<b>broken", ParseMode: ParseModeHTML}); err != nil || msg.MessageID != 77 {
+		t.Fatalf("EditMessageText fallback failed: msg=%+v err=%v", msg, err)
+	}
+	if editCalls.Load() != 2 || fallbackEditMode != "" {
+		t.Fatalf("expected plain-text EditMessageText fallback, calls=%d mode=%q", editCalls.Load(), fallbackEditMode)
+	}
+
+	// 3) formatPortsSummary caps output to 25 items with overflow summary.
+	var ports []core.PortExposure
+	for i := 0; i < 40; i++ {
+		ports = append(ports, core.PortExposure{Proto: "tcp", Port: 8000 + i, Public: true, ProcessName: "svc", LocalAddr: "0.0.0.0"})
+	}
+	portsOut := formatPortsSummary(ports)
+	if !strings.Contains(portsOut, "… и ещё 15") {
+		t.Fatalf("expected formatPortsSummary to cap at 25 with overflow note, got: %s", portsOut)
+	}
+
+	// 4) cbInspect caps forensic evidence items to 10 with overflow summary.
+	tgSrv := newMockTGServer(t, "secret-token")
+	st := newFakeStore()
+	_ = st.SaveIncident(context.Background(), &core.Incident{ID: "inc-ev", NodeID: "n1", Title: "t", Status: core.IncidentStatusOpen})
+	for i := 0; i < 15; i++ {
+		st.evidence["inc-ev"] = append(st.evidence["inc-ev"], core.EvidenceItem{
+			Kind: "file", Path: fmt.Sprintf("/tmp/e%d", i), Summary: "artifact",
+		})
+	}
+	bot := newTestBot(t, tgSrv, st, nil, nil, Callbacks{}, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 1,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-insp",
+			Message: &Message{MessageID: 10, Chat: Chat{ID: 1001}},
+			Data:    "act:inspect:inc-ev",
+		},
+	})
+	sends := tgSrv.getCalls("sendMessage")
+	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "… и ещё 5") {
+		t.Fatalf("expected cbInspect to cap evidence at 10 with overflow note, got: %+v", sends)
+	}
+}
+
+func TestMultiChatTGMessageIDNoCrossChatCorruption(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+	st := newFakeStore()
+	bot := New(Options{
+		Config: config.TelegramConfig{
+			BotToken:       srv.tokenStr,
+			AllowedChatIDs: []int64{1001, 2002},
+		},
+		Client: NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
+		Store:  st,
+		Logger: log.New(io.Discard, "", 0),
+		Now:    func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
+	})
+
+	// Simulate restart: b.msgIDs is empty, but inc.TGMessageID (555) was persisted from chat 1001.
+	inc := &core.Incident{
+		ID:          "inc-multi",
+		NodeID:      "n1",
+		Title:       "Alert",
+		Severity:    core.SeverityHigh,
+		Status:      core.IncidentStatusOpen,
+		TGMessageID: 555,
+	}
+	_ = st.SaveIncident(context.Background(), inc)
+
+	if err := bot.NotifyIncident(context.Background(), inc); err != nil {
+		t.Fatalf("NotifyIncident: %v", err)
+	}
+
+	edits := srv.getCalls("editMessageText")
+	sends := srv.getCalls("sendMessage")
+	if len(edits) != 1 || int64(edits[0].Body["chat_id"].(float64)) != 1001 || int64(edits[0].Body["message_id"].(float64)) != 555 {
+		t.Fatalf("expected editMessageText ONLY on primary chat 1001 msg 555, got edits=%+v", edits)
+	}
+	if len(sends) != 1 || int64(sends[0].Body["chat_id"].(float64)) != 2002 {
+		t.Fatalf("expected sendMessage on secondary chat 2002 (no cross-chat msgID reuse), got sends=%+v", sends)
+	}
+	if inc.TGMessageID != 555 {
+		t.Fatalf("inc.TGMessageID corrupted to %d, want 555", inc.TGMessageID)
+	}
+}
+
+func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+	st := newFakeStore()
+	resolveEntered := make(chan struct{})
+	releaseResolve := make(chan struct{})
+	var resolveCount atomic.Int32
+
+	agent := &fakeAgent{
+		resolveHandler: func(inc *core.Incident, act core.RecommendedAction) (*core.Incident, error) {
+			resolveCount.Add(1)
+			close(resolveEntered)
+			<-releaseResolve
+			cp := *inc
+			cp.Status = core.IncidentStatusResolved
+			return &cp, nil
+		},
+	}
+
+	lockEntered := make(chan struct{})
+	releaseLock := make(chan struct{})
+	var lockCount atomic.Int32
+	cbs := Callbacks{
+		OnCloudLock: func(_ context.Context, _ string) (string, error) {
+			lockCount.Add(1)
+			close(lockEntered)
+			<-releaseLock
+			return "locked", nil
+		},
+	}
+
+	bot := newTestBot(t, srv, st, agent, nil, cbs, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	_ = st.SaveIncident(context.Background(), &core.Incident{
+		ID: "inc-open", NodeID: "n1", Title: "open", Status: core.IncidentStatusOpen,
+	})
+
+	// 1) cbResolve must answerCallbackQuery immediately BEFORE ExecuteResolve completes,
+	// and concurrent duplicate resolve/contain callbacks must be dropped.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bot.HandleUpdate(context.Background(), Update{
+			UpdateID: 1,
+			CallbackQuery: &CallbackQuery{
+				ID:      "cb-res-1",
+				Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
+				Data:    "act:resolve:inc-open",
+			},
+		})
+	}()
+
+	select {
+	case <-resolveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ExecuteResolve did not start")
+	}
+
+	// answerCallbackQuery must ALREADY have been sent before ExecuteResolve finishes!
+	if answers := srv.getCalls("answerCallbackQuery"); len(answers) != 1 {
+		close(releaseResolve)
+		t.Fatalf("expected immediate answerCallbackQuery before ExecuteResolve finishes, got %d", len(answers))
+	}
+
+	// Concurrent duplicate resolve and concurrent contain on same incident must be deduplicated.
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 2,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-res-dup",
+			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
+			Data:    "act:resolve:inc-open",
+		},
+	})
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 3,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-contain-dup",
+			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
+			Data:    "act:contain:inc-open",
+		},
+	})
+
+	close(releaseResolve)
+	wg.Wait()
+
+	if resolveCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 ExecuteResolve call under concurrent duplicate taps, got %d", resolveCount.Load())
+	}
+
+	// 2) Incidents already resolving/resolved/contained must be rejected by cbResolve.
+	for _, status := range []string{core.IncidentStatusResolving, core.IncidentStatusResolved, core.IncidentStatusContained} {
+		id := "inc-" + status
+		_ = st.SaveIncident(context.Background(), &core.Incident{ID: id, NodeID: "n1", Status: status})
+		bot.HandleUpdate(context.Background(), Update{
+			UpdateID: 10,
+			CallbackQuery: &CallbackQuery{
+				ID:      "cb-" + status,
+				Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
+				Data:    "act:resolve:" + id,
+			},
+		})
+	}
+	if resolveCount.Load() != 1 {
+		t.Fatalf("cbResolve ran on closed/resolving incident: total calls=%d, want 1", resolveCount.Load())
+	}
+
+	// 3) Concurrent duplicate cloudlock callbacks must be deduplicated.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bot.HandleUpdate(context.Background(), Update{
+			UpdateID: 20,
+			CallbackQuery: &CallbackQuery{
+				ID:      "cb-lock-1",
+				Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
+				Data:    "act:cloudlock:node-x",
+			},
+		})
+	}()
+	select {
+	case <-lockEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnCloudLock did not start")
+	}
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 21,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-lock-dup",
+			Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
+			Data:    "act:cloudlock:node-x",
+		},
+	})
+	close(releaseLock)
+	wg.Wait()
+	if lockCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 OnCloudLock call under concurrent duplicate taps, got %d", lockCount.Load())
+	}
+}
+
+func TestClientRateLimit429RetryAfter(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= 2 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			writeJSON(w, map[string]any{
+				"ok":          false,
+				"error_code":  429,
+				"description": "Too Many Requests: retry after 2",
+				"parameters":  map[string]any{"retry_after": 2},
+			})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"message_id": 99, "chat": map[string]any{"id": 1001}}})
+	}))
+	defer srv.Close()
+
+	var sleeps []time.Duration
+	c := NewClient("tok", WithBaseURL(srv.URL))
+	c.sleepFn = func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		return nil
+	}
+
+	msg, err := c.SendMessage(context.Background(), SendMessageRequest{ChatID: 1001, Text: "storm alert"})
+	if err != nil {
+		t.Fatalf("expected 429 retry to succeed, got %v", err)
+	}
+	if msg.MessageID != 99 || attempts.Load() != 3 {
+		t.Fatalf("got msg=%+v attempts=%d, want id=99 attempts=3", msg, attempts.Load())
+	}
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
+		t.Fatalf("expected two 2s retry_after sleeps, got %v", sleeps)
+	}
+
+	// Verify context cancellation aborts 429 retry wait immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	c2 := NewClient("tok", WithBaseURL(srv.URL))
+	attempts.Store(0)
+	c2.sleepFn = func(sctx context.Context, _ time.Duration) error {
+		cancel()
+		return sctx.Err()
+	}
+	if _, err := c2.SendMessage(ctx, SendMessageRequest{ChatID: 1001, Text: "cancel me"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled during 429 backoff, got %v", err)
+	}
+}
+
+func TestHuntCommandAttachesInlineKeyboard(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+	st := newFakeStore()
+	huntInc := &core.Incident{
+		ID:                "inc-hunt-crit",
+		NodeID:            "prod-1",
+		Title:             "Backdoor detected",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionContain,
+		Status:            core.IncidentStatusOpen,
+	}
+	_ = st.SaveIncident(context.Background(), huntInc)
+	agent := &fakeAgent{huntResult: huntInc}
+	bot := newTestBot(t, srv, st, agent, nil, Callbacks{}, time.Date(2026, 12, 20, 23, 30, 0, 0, time.UTC))
+
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 1,
+		Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt"},
+	})
+
+	sends := srv.getCalls("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 sendMessage for /hunt, got %d", len(sends))
+	}
+	rm, ok := sends[0].Body["reply_markup"].(map[string]any)
+	if !ok || rm["inline_keyboard"] == nil {
+		t.Fatalf("expected /hunt finding to include inline keyboard reply_markup, got %#v", sends[0].Body["reply_markup"])
+	}
+	persisted, _ := st.GetIncident(context.Background(), "inc-hunt-crit")
+	if persisted.TGMessageID == 0 {
+		t.Fatal("expected /hunt to persist TGMessageID for in-place follow-up edits")
 	}
 }

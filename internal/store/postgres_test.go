@@ -369,6 +369,42 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if err := s.UpdateVulnStatus(ctx, "v-1", core.VulnStatusQuarantined); err != nil {
 			t.Fatalf("UpdateVulnStatus: %v", err)
 		}
+		// Re-upserting with scanner status="open" must preserve quarantined status while refreshing metadata.
+		if err := s.UpsertVuln(ctx, &core.VulnFinding{
+			ID: "v-1", NodeID: "node-a", CVE: "CVE-2025-0001", KEV: true, CVSS: 9.9,
+			Pkg: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu", Service: "nginx",
+			Exposed: true, PatchAvailable: true, PatchVersion: "3.0.3", Summary: "refreshed",
+			Status: core.VulnStatusOpen,
+		}); err != nil {
+			t.Fatalf("UpsertVuln re-scan quarantined: %v", err)
+		}
+		if v, err := s.GetVuln(ctx, "v-1"); err != nil || v.Status != core.VulnStatusQuarantined || v.Summary != "refreshed" {
+			t.Fatalf("expected quarantined status preserved on re-scan, got %+v err=%v", v, err)
+		}
+		if err := s.UpdateVulnStatus(ctx, "v-2", core.VulnStatusAccepted); err != nil {
+			t.Fatalf("UpdateVulnStatus accepted: %v", err)
+		}
+		if err := s.UpsertVuln(ctx, &core.VulnFinding{
+			ID: "v-2", NodeID: "node-a", CVE: "CVE-2025-0002", KEV: false, CVSS: 7.5,
+			Pkg: "curl", Version: "8.0.0", Ecosystem: "Ubuntu", Service: "api",
+			Status: core.VulnStatusOpen,
+		}); err != nil {
+			t.Fatalf("UpsertVuln re-scan accepted: %v", err)
+		}
+		if v, err := s.GetVuln(ctx, "v-2"); err != nil || v.Status != core.VulnStatusAccepted {
+			t.Fatalf("expected accepted status preserved on re-scan, got %+v err=%v", v, err)
+		}
+		// Explicit non-open status (e.g. fixed) should still transition.
+		if err := s.UpsertVuln(ctx, &core.VulnFinding{
+			ID: "v-2", NodeID: "node-a", CVE: "CVE-2025-0002", KEV: false, CVSS: 7.5,
+			Pkg: "curl", Version: "8.0.0", Ecosystem: "Ubuntu", Service: "api",
+			Status: core.VulnStatusFixed,
+		}); err != nil {
+			t.Fatalf("UpsertVuln fixed: %v", err)
+		}
+		if v, err := s.GetVuln(ctx, "v-2"); err != nil || v.Status != core.VulnStatusFixed {
+			t.Fatalf("expected fixed status applied, got %+v err=%v", v, err)
+		}
 		if err := s.UpdateVulnStatus(ctx, "missing", core.VulnStatusFixed); !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("expected ErrNotFound for UpdateVulnStatus missing, got %v", err)
 		}
@@ -380,6 +416,105 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 		if err := s.DeleteVuln(ctx, "v-1"); !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("expected ErrNotFound deleting missing vuln, got %v", err)
+		}
+	})
+
+	t.Run("incident_fingerprint_ordering_and_signal_upsert", func(t *testing.T) {
+		t1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+		t2 := t1.Add(time.Minute)
+
+		// Closed incident has a newer UpdatedAt than the active open incident with the same fingerprint.
+		closedInc := &core.Incident{
+			ID: "inc-fp-closed", NodeID: "node-fp", Source: "exposure", Title: "Old closed",
+			Severity: core.SeverityWarn, Status: core.IncidentStatusResolved,
+			Fingerprint: "fp-active-wins", CreatedAt: t1, UpdatedAt: t2,
+		}
+		openInc := &core.Incident{
+			ID: "inc-fp-open", NodeID: "node-fp", Source: "exposure", Title: "Current open",
+			Severity: core.SeverityWarn, Status: core.IncidentStatusOpen,
+			Fingerprint: "fp-active-wins", CreatedAt: t1, UpdatedAt: t1,
+		}
+		if err := s.SaveIncident(ctx, closedInc); err != nil {
+			t.Fatalf("SaveIncident closed: %v", err)
+		}
+		if err := s.SaveIncident(ctx, openInc); err != nil {
+			t.Fatalf("SaveIncident open: %v", err)
+		}
+		got, err := s.GetIncidentByFingerprint(ctx, "node-fp", "fp-active-wins")
+		if err != nil || got.ID != "inc-fp-open" {
+			t.Fatalf("GetIncidentByFingerprint must prefer active status over newer closed row: got=%+v err=%v", got, err)
+		}
+
+		// Duplicate open incident with different ID and same (node_id, fingerprint) must fail.
+		dupOpen := &core.Incident{
+			ID: "inc-fp-dup", NodeID: "node-fp", Source: "exposure", Title: "Dup open",
+			Severity: core.SeverityWarn, Status: core.IncidentStatusOpen,
+			Fingerprint: "fp-active-wins", CreatedAt: t2, UpdatedAt: t2,
+		}
+		if err := s.SaveIncident(ctx, dupOpen); err == nil {
+			t.Fatal("expected SaveIncident to reject duplicate active (node_id, fingerprint)")
+		}
+
+		type signalUpserter interface {
+			UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error)
+		}
+		upserter, ok := s.(signalUpserter)
+		if !ok {
+			t.Fatalf("store %T must implement UpsertSignalIncident", s)
+		}
+
+		// Simulate concurrent triage + Telegram fields written onto inc-fp-open.
+		triaged := *openInc
+		triaged.Verdict = core.VerdictAttack
+		triaged.Summary = "Confirmed attack"
+		triaged.CanResolve = true
+		triaged.RecommendedAction = core.ActionContain
+		triaged.ProposedPlan = "Block IP"
+		triaged.RiskLevel = "high"
+		triaged.Status = core.IncidentStatusResolving
+		triaged.TGMessageID = 98765
+		if err := s.SaveIncident(ctx, &triaged); err != nil {
+			t.Fatalf("SaveIncident triaged: %v", err)
+		}
+
+		// Signal re-emission via UpsertSignalIncident updates evidence/updated_at/severity
+		// without clobbering concurrent triage or Telegram fields.
+		t3 := t2.Add(time.Minute)
+		updated, isNew, err := upserter.UpsertSignalIncident(ctx, &core.Incident{
+			ID: "inc-fp-fresh-candidate", NodeID: "node-fp", Source: "exposure", Title: "New signal",
+			Severity: core.SeverityCritical, Evidence: `{"count":42}`, Status: core.IncidentStatusOpen,
+			Fingerprint: "fp-active-wins", CreatedAt: t3, UpdatedAt: t3,
+		})
+		if err != nil {
+			t.Fatalf("UpsertSignalIncident update: %v", err)
+		}
+		if isNew || updated.ID != "inc-fp-open" {
+			t.Fatalf("expected existing incident update, got isNew=%v id=%s", isNew, updated.ID)
+		}
+		if updated.Evidence != `{"count":42}` || updated.Severity != core.SeverityCritical {
+			t.Fatalf("expected updated evidence & critical severity, got %+v", updated)
+		}
+		if updated.Verdict != core.VerdictAttack || updated.Summary != "Confirmed attack" ||
+			!updated.CanResolve || updated.RecommendedAction != core.ActionContain ||
+			updated.ProposedPlan != "Block IP" || updated.RiskLevel != "high" ||
+			updated.Status != core.IncidentStatusResolving || updated.TGMessageID != 98765 {
+			t.Fatalf("UpsertSignalIncident clobbered triage/telegram fields: %+v", updated)
+		}
+
+		// After closing inc-fp-open, a subsequent UpsertSignalIncident creates a new open incident.
+		if err := s.UpdateIncidentStatus(ctx, "inc-fp-open", core.IncidentStatusResolved); err != nil {
+			t.Fatalf("UpdateIncidentStatus resolved: %v", err)
+		}
+		created, isNew, err := upserter.UpsertSignalIncident(ctx, &core.Incident{
+			ID: "inc-fp-reopened", NodeID: "node-fp", Source: "exposure", Title: "Reopened signal",
+			Severity: core.SeverityHigh, Evidence: `{"count":1}`, Status: core.IncidentStatusOpen,
+			Fingerprint: "fp-active-wins", CreatedAt: t3.Add(time.Second), UpdatedAt: t3.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("UpsertSignalIncident after close: %v", err)
+		}
+		if !isNew || created.ID != "inc-fp-reopened" || created.Status != core.IncidentStatusOpen {
+			t.Fatalf("expected brand-new open incident after close, got isNew=%v inc=%+v", isNew, created)
 		}
 	})
 
@@ -485,4 +620,26 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			t.Fatalf("ListMetrics future since: %+v err=%v", empty, err)
 		}
 	})
+}
+
+func TestParsePoolConfigClampsMinConns(t *testing.T) {
+	cfg, err := parsePoolConfig("postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable&pool_min_conns=8", 2)
+	if err != nil {
+		t.Fatalf("parsePoolConfig: %v", err)
+	}
+	if cfg.MaxConns != 2 || cfg.MinConns != 2 {
+		t.Fatalf("expected MaxConns=2 MinConns=2 (clamped), got MaxConns=%d MinConns=%d", cfg.MaxConns, cfg.MinConns)
+	}
+
+	cfg2, err := parsePoolConfig("postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable&pool_min_conns=1", 4)
+	if err != nil {
+		t.Fatalf("parsePoolConfig 2: %v", err)
+	}
+	if cfg2.MaxConns != 4 || cfg2.MinConns != 1 {
+		t.Fatalf("expected MaxConns=4 MinConns=1, got MaxConns=%d MinConns=%d", cfg2.MaxConns, cfg2.MinConns)
+	}
+
+	if _, err := parsePoolConfig("   ", 2); err == nil {
+		t.Fatal("expected error for empty DSN")
+	}
 }

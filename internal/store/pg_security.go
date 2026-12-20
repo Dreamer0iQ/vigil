@@ -362,7 +362,11 @@ func (s *PostgresStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) err
 			patch_available = EXCLUDED.patch_available,
 			patch_version = EXCLUDED.patch_version,
 			summary = EXCLUDED.summary,
-			status = EXCLUDED.status,
+			status = CASE
+				WHEN vulns.status IN ('accepted', 'quarantined') AND EXCLUDED.status = 'open'
+				THEN vulns.status
+				ELSE EXCLUDED.status
+			END,
 			updated_at = EXCLUDED.updated_at
 	`,
 		v.ID, v.NodeID, v.CVE, v.KEV, v.CVSS, v.Pkg, v.Version,

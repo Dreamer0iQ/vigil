@@ -89,6 +89,10 @@ func cloneTrustRule(r core.TrustRule) core.TrustRule {
 
 // --- Incidents ---
 
+func isActiveIncidentStatus(status string) bool {
+	return status == core.IncidentStatusOpen || status == core.IncidentStatusResolving
+}
+
 func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error {
 	now := time.Now().UTC()
 	if inc.CreatedAt.IsZero() {
@@ -109,11 +113,81 @@ func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error 
 	stored := *inc
 	stored.CreatedAt = stored.CreatedAt.UTC()
 	stored.UpdatedAt = stored.UpdatedAt.UTC()
+	if stored.Fingerprint != "" && isActiveIncidentStatus(stored.Status) {
+		for id, other := range m.incidents {
+			if id == stored.ID {
+				continue
+			}
+			if other.NodeID == stored.NodeID && other.Fingerprint == stored.Fingerprint && isActiveIncidentStatus(other.Status) {
+				return fmt.Errorf("duplicate open incident fingerprint (%q, %q)", stored.NodeID, stored.Fingerprint)
+			}
+		}
+	}
 	if existing, ok := m.incidents[inc.ID]; ok {
 		stored.CreatedAt = existing.CreatedAt
 	}
 	m.incidents[inc.ID] = stored
 	return nil
+}
+
+// UpsertSignalIncident atomically inserts a new open incident or updates only
+// (evidence, updated_at, severity) on an existing open/resolving incident with
+// the same (node_id, fingerprint), matching PostgresStore semantics.
+func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident) (*core.Incident, bool, error) {
+	now := time.Now().UTC()
+	if inc.CreatedAt.IsZero() {
+		inc.CreatedAt = now
+	}
+	if inc.UpdatedAt.IsZero() {
+		inc.UpdatedAt = now
+	}
+	if inc.Status == "" {
+		inc.Status = core.IncidentStatusOpen
+	}
+	if inc.RecommendedAction == "" {
+		inc.RecommendedAction = core.ActionNone
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if inc.Fingerprint != "" {
+		var matchID string
+		var match core.Incident
+		found := false
+		for id, existing := range m.incidents {
+			if existing.NodeID != inc.NodeID || existing.Fingerprint != inc.Fingerprint {
+				continue
+			}
+			if !isActiveIncidentStatus(existing.Status) {
+				continue
+			}
+			if !found || existing.UpdatedAt.After(match.UpdatedAt) {
+				matchID = id
+				match = existing
+				found = true
+			}
+		}
+		if found {
+			match.Evidence = inc.Evidence
+			match.UpdatedAt = inc.UpdatedAt.UTC()
+			if inc.Severity == core.SeverityCritical {
+				match.Severity = core.SeverityCritical
+			}
+			m.incidents[matchID] = match
+			cp := match
+			return &cp, false, nil
+		}
+	}
+
+	stored := *inc
+	stored.CreatedAt = stored.CreatedAt.UTC()
+	stored.UpdatedAt = stored.UpdatedAt.UTC()
+	if existing, ok := m.incidents[inc.ID]; ok {
+		stored.CreatedAt = existing.CreatedAt
+	}
+	m.incidents[inc.ID] = stored
+	cp := stored
+	return &cp, true, nil
 }
 
 func (m *MemoryStore) GetIncident(_ context.Context, id string) (*core.Incident, error) {
@@ -135,7 +209,14 @@ func (m *MemoryStore) GetIncidentByFingerprint(_ context.Context, nodeID, finger
 		if inc.NodeID != nodeID || inc.Fingerprint != fingerprint {
 			continue
 		}
-		if best == nil || inc.UpdatedAt.After(best.UpdatedAt) {
+		if best == nil {
+			cp := inc
+			best = &cp
+			continue
+		}
+		incActive := isActiveIncidentStatus(inc.Status)
+		bestActive := isActiveIncidentStatus(best.Status)
+		if (incActive && !bestActive) || (incActive == bestActive && inc.UpdatedAt.After(best.UpdatedAt)) {
 			cp := inc
 			best = &cp
 		}
@@ -492,7 +573,9 @@ func (m *MemoryStore) UpsertVuln(_ context.Context, v *core.VulnFinding) error {
 		existing.PatchAvailable = v.PatchAvailable
 		existing.PatchVersion = v.PatchVersion
 		existing.Summary = v.Summary
-		existing.Status = v.Status
+		if !((existing.Status == core.VulnStatusAccepted || existing.Status == core.VulnStatusQuarantined) && v.Status == core.VulnStatusOpen) {
+			existing.Status = v.Status
+		}
 		existing.UpdatedAt = v.UpdatedAt.UTC()
 		m.vulns[v.ID] = existing
 		return nil

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,14 @@ const (
 	defaultMaxToolOutputBytes = 16384
 	maxSanitizeInputBytes     = 24576
 )
+
+// untrustedContentTools return raw attacker-controlled content (logs, HTTP bodies, arbitrary config)
+// and are excluded during action-capable phases to preserve dual-pass prompt-injection isolation.
+var untrustedContentTools = map[string]struct{}{
+	"read_logs":           {},
+	"http_probe":          {},
+	"read_config_snippet": {},
+}
 
 // ErrPaused is returned when a workflow is invoked while the agent kill switch is paused.
 var ErrPaused = errors.New("agent engine is paused")
@@ -209,17 +218,25 @@ func (e *Engine) runLoop(
 	escalate bool,
 	stepNum *int,
 ) (string, error) {
+	excludeUntrusted := allowAction || phase == core.PhaseResolve
 	var toolSpecs []core.ToolSpec
 	if e.tools != nil {
-		toolSpecs = e.tools.List(core.ToolModeReadOnly)
+		for _, sp := range e.tools.List(core.ToolModeReadOnly) {
+			if excludeUntrusted {
+				if _, blocked := untrustedContentTools[sp.Name]; blocked {
+					continue
+				}
+			}
+			toolSpecs = append(toolSpecs, sp)
+		}
 		if allowAction && len(allowedActions) > 0 {
 			for _, sp := range e.tools.List(core.ToolModeAction) {
 				if _, ok := allowedActions[sp.Name]; ok {
 					toolSpecs = append(toolSpecs, sp)
 				}
 			}
-			sort.Slice(toolSpecs, func(i, j int) bool { return toolSpecs[i].Name < toolSpecs[j].Name })
 		}
+		sort.Slice(toolSpecs, func(i, j int) bool { return toolSpecs[i].Name < toolSpecs[j].Name })
 	}
 
 	// Prompt-cache-friendly order: pinned system prompt -> stable host/trust prefix -> dynamic user prompt.
@@ -235,24 +252,30 @@ func (e *Engine) runLoop(
 		Content: userPrompt,
 	})
 
-	var lastContent string
 	for turn := 0; turn < e.maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
+		}
+
+		// Omit tools on the final turn so the model synthesizes a final answer
+		// instead of issuing tool calls whose outputs it will never observe.
+		turnTools := toolSpecs
+		isFinalTurn := turn == e.maxTurns-1
+		if isFinalTurn {
+			turnTools = nil
 		}
 
 		start := time.Now()
 		resp, err := router.Complete(ctx, core.LLMRequest{
 			System:   systemPrompt,
 			Messages: messages,
-			Tools:    toolSpecs,
+			Tools:    turnTools,
 		}, phase, escalate)
 		dur := time.Since(start).Milliseconds()
 		if err != nil {
 			return "", err
 		}
 
-		lastContent = resp.Content
 		e.recordStep(ctx, nodeID, &core.AgentStep{
 			IncidentID:   incidentID,
 			StepNum:      nextStep(stepNum),
@@ -269,6 +292,10 @@ func (e *Engine) runLoop(
 		if len(resp.ToolCalls) == 0 {
 			return resp.Content, nil
 		}
+		if isFinalTurn {
+			// Do not execute tools on the final turn or return mid-loop tool narration as a verdict.
+			break
+		}
 
 		// Preserve ReasoningContent verbatim on multi-turn tool-call exchanges.
 		messages = append(messages, core.ChatMessage{
@@ -278,7 +305,7 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, resp.ToolCalls, allowAction, allowedActions)
+		results := e.executeToolsParallel(ctx, resp.ToolCalls, allowAction, excludeUntrusted, allowedActions)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
 			out := truncateString(res.Content, e.maxToolOutputBytes)
@@ -300,13 +327,10 @@ func (e *Engine) runLoop(
 		}
 	}
 
-	if lastContent != "" {
-		return lastContent, nil
-	}
 	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, phase)
 }
 
-func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall, allowAction bool, allowedActions map[string]struct{}) []core.ToolResult {
+func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall, allowAction, excludeUntrusted bool, allowedActions map[string]struct{}) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
 		for i, c := range calls {
@@ -333,6 +357,17 @@ func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall
 					IsError: true,
 				}
 				return nil
+			}
+			if excludeUntrusted {
+				if _, blocked := untrustedContentTools[c.Name]; blocked {
+					results[i] = core.ToolResult{
+						CallID:  c.ID,
+						Name:    c.Name,
+						Content: fmt.Sprintf("error: tool %q is excluded during action-capable phase", c.Name),
+						IsError: true,
+					}
+					return nil
+				}
 			}
 			callAllow := allowAction
 			if callAllow && len(allowedActions) > 0 {
@@ -401,7 +436,9 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 		inc.UpdatedAt = time.Now().UTC()
 	}
 	if e.store != nil {
-		_ = e.store.SaveIncident(ctx, inc)
+		if err := e.store.SaveIncident(ctx, inc); err != nil {
+			log.Printf("agent: save incident %s failed: %v", inc.ID, err)
+		}
 	}
 	if e.bus != nil {
 		e.bus.Publish(core.BusEvent{

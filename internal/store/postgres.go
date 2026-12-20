@@ -24,9 +24,7 @@ type PostgresStore struct {
 
 var _ core.Store = (*PostgresStore)(nil)
 
-// Open connects to PostgreSQL using dsn, configures pool size, pings the database,
-// and runs idempotent schema migrations (including the append-only event_chain trigger).
-func Open(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, error) {
+func parsePoolConfig(dsn string, maxConns int32) (*pgxpool.Config, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, errors.New("postgres dsn is required")
 	}
@@ -38,6 +36,19 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, erro
 		maxConns = defaultMaxConns
 	}
 	cfg.MaxConns = maxConns
+	if cfg.MinConns > cfg.MaxConns {
+		cfg.MinConns = cfg.MaxConns
+	}
+	return cfg, nil
+}
+
+// Open connects to PostgreSQL using dsn, configures pool size, pings the database,
+// and runs idempotent schema migrations (including the append-only event_chain trigger).
+func Open(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, error) {
+	cfg, err := parsePoolConfig(dsn, maxConns)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

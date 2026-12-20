@@ -160,10 +160,7 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		var httpFindings []string
 		var redisUnauth, dockerUnauth bool
 		if activeScan && pe.Port > 0 && pe.Port != 22 {
-			targetHost := "127.0.0.1"
-			if conn.Proto == "tcp6" && !pe.Public {
-				targetHost = "::1"
-			}
+			targetHost := probeTargetHost(conn.LocalAddr, conn.Proto)
 			// Only probe non-high ephemeral or public/known ports quickly within context.
 			if pe.Public || isInterestingLocalPort(pe.Port) {
 				openProxy, ssrf, detail := CheckOpenProxy(ctx, targetHost, pe.Port)
@@ -346,7 +343,7 @@ var (
 	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:\*\s+)?(?:/|/root)\s*$`)
 )
 
-// AuditPostDeployDirs scans systemd unit files and nginx/caddy configs for risky directives.
+// AuditPostDeployDirs scans systemd unit files, *.service.d/*.conf drop-ins, and nginx/caddy configs for risky directives.
 func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 	var findings []AuditFinding
 	for _, dir := range systemdDirs {
@@ -355,7 +352,28 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".service") {
+			if e.IsDir() {
+				if strings.HasSuffix(e.Name(), ".service.d") {
+					dropDir := filepath.Join(dir, e.Name())
+					dropEntries, derr := os.ReadDir(dropDir)
+					if derr != nil {
+						continue
+					}
+					for _, de := range dropEntries {
+						if de.IsDir() || !strings.HasSuffix(de.Name(), ".conf") {
+							continue
+						}
+						path := filepath.Join(dropDir, de.Name())
+						data, rerr := os.ReadFile(path)
+						if rerr != nil || len(data) > 64*1024 {
+							continue
+						}
+						findings = append(findings, AuditSystemdUnit(path, string(data))...)
+					}
+				}
+				continue
+			}
+			if !strings.HasSuffix(e.Name(), ".service") {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
@@ -386,9 +404,51 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 	return findings
 }
 
-// AuditSystemdUnit flags User=root and WorkingDirectory=/ or /root.
+var vendorSystemdPrefixes = []string{
+	"/lib/systemd/system",
+	"/usr/lib/systemd/system",
+}
+
+func isVendorSystemdPath(p string) bool {
+	clean := filepath.Clean(p)
+	for _, prefix := range vendorSystemdPrefixes {
+		pref := filepath.Clean(prefix)
+		if clean == pref || strings.HasPrefix(clean, pref+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isStockSystemdUnit returns true ONLY for units living under /lib/systemd/system or
+// /usr/lib/systemd/system, symlinks resolving into those vendor directories, or exact vigil.service.
+func isStockSystemdUnit(path string) bool {
+	if isVendorSystemdPath(path) {
+		return true
+	}
+	if filepath.Base(path) == "vigil.service" {
+		return true
+	}
+	if target, err := os.Readlink(path); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		if isVendorSystemdPath(target) {
+			return true
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if isVendorSystemdPath(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+// AuditSystemdUnit flags User=root/0 (for non-stock units) and WorkingDirectory=/ or /root.
 func AuditSystemdUnit(path, content string) []AuditFinding {
 	var out []AuditFinding
+	isStock := isStockSystemdUnit(path)
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -401,11 +461,11 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 		}
 		key = strings.TrimSpace(key)
 		val = strings.TrimSpace(val)
-		if strings.EqualFold(key, "User") && strings.EqualFold(val, "root") {
+		if !isStock && strings.EqualFold(key, "User") && (strings.EqualFold(val, "root") || val == "0") {
 			out = append(out, AuditFinding{
 				Rule:     "systemd_user_root",
 				File:     path,
-				Detail:   "service runs as User=root in " + filepath.Base(path),
+				Detail:   "service runs as User=" + val + " in " + filepath.Base(path),
 				Severity: core.SeverityWarn,
 			})
 		}
@@ -571,11 +631,33 @@ func probeHTTPConnect(ctx context.Context, addr string) (openProxy bool, loopbac
 	if strings.HasPrefix(statusLine, "HTTP/1.") && (strings.Contains(statusLine, " 200 ") || strings.HasSuffix(statusLine, " 200")) {
 		return true, true, "HTTP CONNECT allowed loopback target (" + statusLine + ")"
 	}
-	// 502/503/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
+	// 502/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
+	// Verify baseline GET / does not also return 502/504 (normal reverse proxy with down upstream).
 	if strings.HasPrefix(statusLine, "HTTP/1.") && (strings.Contains(statusLine, " 502 ") || strings.Contains(statusLine, " 504 ")) {
+		if baseStatus := probeHTTPGetStatus(ctx, addr); strings.Contains(baseStatus, " 502 ") || strings.Contains(baseStatus, " 504 ") {
+			return false, false, ""
+		}
 		return true, true, "HTTP CONNECT attempted loopback dial (" + statusLine + ")"
 	}
 	return false, false, ""
+}
+
+func probeHTTPGetStatus(ctx context.Context, addr string) string {
+	d := net.Dialer{Timeout: 400 * time.Millisecond}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")); err != nil {
+		return ""
+	}
+	statusLine, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(statusLine)
 }
 
 // ProbeHTTPExposure executes bounded read-only HTTP checks for exposed secrets/debug endpoints and CORS reflection.
@@ -670,7 +752,12 @@ func probeRedisUnauth(ctx context.Context, host string, port int) bool {
 }
 
 func probeDockerUnauth(ctx context.Context, host string, port int) bool {
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 500 * time.Millisecond,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, strconv.Itoa(port))+"/version", nil)
 	if err != nil {
 		return false
@@ -685,17 +772,14 @@ func probeDockerUnauth(ctx context.Context, host string, port int) bool {
 }
 
 // DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED sockets,
-// excluding inbound client connections accepted on that PID's own listening ports.
+// excluding inbound client connections accepted on any host listening port (including multi-worker servers).
 func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
-	listenPortsByPID := make(map[int]map[int]struct{})
+	allListenPorts := make(map[int]struct{})
 	for _, c := range conns {
-		if c.PID <= 0 || c.State != tcpStateListen || c.LocalPort <= 0 {
+		if c.State != tcpStateListen || c.LocalPort <= 0 {
 			continue
 		}
-		if listenPortsByPID[c.PID] == nil {
-			listenPortsByPID[c.PID] = make(map[int]struct{})
-		}
-		listenPortsByPID[c.PID][c.LocalPort] = struct{}{}
+		allListenPorts[c.LocalPort] = struct{}{}
 	}
 
 	byPID := make(map[int]map[string]struct{})
@@ -706,11 +790,10 @@ func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
 		if !isPublicBind(c.RemoteAddr) {
 			continue
 		}
-		// Skip inbound visitor connections hitting a port this PID listens on.
-		if lports, ok := listenPortsByPID[c.PID]; ok {
-			if _, isInbound := lports[c.LocalPort]; isInbound {
-				continue
-			}
+		// Skip inbound visitor connections hitting a listening port on this host
+		// (handles multi-worker nginx/gunicorn where worker PIDs share a listening socket).
+		if _, isInbound := allListenPorts[c.LocalPort]; isInbound {
+			continue
 		}
 		if byPID[c.PID] == nil {
 			byPID[c.PID] = make(map[string]struct{})
@@ -864,6 +947,22 @@ func GetFirewallStatus(ctx context.Context) string {
 	return strings.Join(sections, "\n\n")
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func probeTargetHost(localAddr, proto string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(localAddr))
+	if err == nil {
+		addr = addr.Unmap()
+		if !addr.IsUnspecified() {
+			return addr.String()
+		}
+	}
+	if proto == "tcp6" {
+		return "::1"
+	}
+	return "127.0.0.1"
+}
+
 func isPublicBind(addrStr string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(addrStr))
 	if err != nil {
@@ -873,7 +972,7 @@ func isPublicBind(addrStr string) bool {
 	if addr.IsUnspecified() {
 		return true
 	}
-	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsPrivate() {
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
 		return false
 	}
 	return true

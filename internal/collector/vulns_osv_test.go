@@ -1,0 +1,800 @@
+package collector
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vigil/internal/core"
+)
+
+func TestParseCVSS3Vector(t *testing.T) {
+	cases := []struct {
+		name string
+		vec  string
+		want float64
+	}{
+		{
+			name: "critical network RCE unchanged scope",
+			vec:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			want: 9.8,
+		},
+		{
+			name: "medium changed scope low priv",
+			vec:  "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N",
+			want: 6.4,
+		},
+		{
+			name: "low local high complexity high priv",
+			vec:  "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N",
+			want: 1.8,
+		},
+		{
+			name: "max score capped at 10.0",
+			vec:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+			want: 10.0,
+		},
+		{
+			name: "ubuntu advisory DoS medium 5.9",
+			vec:  "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+			want: 5.9,
+		},
+		{
+			name: "cvss 3.0 xss 6.1",
+			vec:  "CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+			want: 6.1,
+		},
+		{
+			name: "with temporal metrics appended",
+			vec:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/E:P/RL:O/RC:C",
+			want: 9.8,
+		},
+		{
+			name: "zero impact returns 0.0",
+			vec:  "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N",
+			want: 0.0,
+		},
+		{
+			name: "unsupported cvss v2 vector",
+			vec:  "AV:N/AC:L/Au:N/C:P/I:P/A:P",
+			want: 0.0,
+		},
+		{
+			name: "missing metric returns 0.0",
+			vec:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H",
+			want: 0.0,
+		},
+		{
+			name: "invalid metric value returns 0.0",
+			vec:  "CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			want: 0.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseCVSS3Vector(tc.vec)
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("parseCVSS3Vector(%q) = %.1f, want %.1f", tc.vec, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseOSVCVSSAndUbuntuPriority(t *testing.T) {
+	t.Run("cvss3 vector preferred over ubuntu qualitative severity", func(t *testing.T) {
+		var v osvVuln
+		if err := json.Unmarshal([]byte(`{
+			"id": "UBUNTU-CVE-2025-6491",
+			"severity": [
+				{"type": "Ubuntu", "score": "low"},
+				{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+			],
+			"database_specific": {"ubuntu_priority": "medium"}
+		}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := parseOSVCVSS(v, false); got != 9.8 {
+			t.Fatalf("parseOSVCVSS = %.1f, want 9.8", got)
+		}
+	})
+
+	t.Run("numeric cvss still supported", func(t *testing.T) {
+		var v osvVuln
+		if err := json.Unmarshal([]byte(`{
+			"id": "CVE-2026-0001",
+			"severity": [{"type": "CVSS_V3", "score": "8.1"}]
+		}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := parseOSVCVSS(v, false); got != 8.1 {
+			t.Fatalf("parseOSVCVSS = %.1f, want 8.1", got)
+		}
+	})
+
+	priorities := []struct {
+		label string
+		want  float64
+	}{
+		{"critical", 9.0},
+		{"high", 7.5},
+		{"medium", 5.5},
+		{"moderate", 5.5},
+		{"low", 3.0},
+		{"negligible", 1.0},
+	}
+	for _, tc := range priorities {
+		t.Run("database_specific ubuntu_priority "+tc.label, func(t *testing.T) {
+			var v osvVuln
+			v.DatabaseSpecific.UbuntuPriority = tc.label
+			if got := parseOSVCVSS(v, false); got != tc.want {
+				t.Fatalf("parseOSVCVSS(db ubuntu_priority=%q) = %.1f, want %.1f", tc.label, got, tc.want)
+			}
+		})
+		t.Run("ecosystem_specific ubuntu_priority "+tc.label, func(t *testing.T) {
+			var v osvVuln
+			v.EcosystemSpecific.UbuntuPriority = tc.label
+			if got := parseOSVCVSS(v, false); got != tc.want {
+				t.Fatalf("parseOSVCVSS(eco ubuntu_priority=%q) = %.1f, want %.1f", tc.label, got, tc.want)
+			}
+		})
+		t.Run("affected ecosystem_specific ubuntu_priority "+tc.label, func(t *testing.T) {
+			var v osvVuln
+			var aff osvAffected
+			aff.EcosystemSpecific.UbuntuPriority = tc.label
+			v.Affected = []osvAffected{aff}
+			if got := parseOSVCVSS(v, false); got != tc.want {
+				t.Fatalf("parseOSVCVSS(affected ubuntu_priority=%q) = %.1f, want %.1f", tc.label, got, tc.want)
+			}
+		})
+		t.Run("severity Ubuntu type "+tc.label, func(t *testing.T) {
+			var v osvVuln
+			if err := json.Unmarshal([]byte(`{"severity":[{"type":"Ubuntu","score":"`+tc.label+`"}]}`), &v); err != nil {
+				t.Fatal(err)
+			}
+			if got := parseOSVCVSS(v, false); got != tc.want {
+				t.Fatalf("parseOSVCVSS(severity Ubuntu=%q) = %.1f, want %.1f", tc.label, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("affected ecosystem_specific severity fallback", func(t *testing.T) {
+		var v osvVuln
+		var aff osvAffected
+		aff.EcosystemSpecific.Severity = "HIGH"
+		v.Affected = []osvAffected{aff}
+		if got := parseOSVCVSS(v, false); got != 7.5 {
+			t.Fatalf("parseOSVCVSS(affected severity=HIGH) = %.1f, want 7.5", got)
+		}
+	})
+
+	t.Run("KEV floor when score is zero", func(t *testing.T) {
+		var v osvVuln
+		if got := parseOSVCVSS(v, true); got != 9.0 {
+			t.Fatalf("parseOSVCVSS(empty, isKEV=true) = %.1f, want 9.0", got)
+		}
+		if got := parseOSVCVSS(v, false); got != 0.0 {
+			t.Fatalf("parseOSVCVSS(empty, isKEV=false) = %.1f, want 0.0", got)
+		}
+	})
+}
+
+func TestDetectDPKGRelease(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name        string
+		content     string
+		wantEco     string
+		wantVerID   string
+		wantBaseEco string
+	}{
+		{
+			name:        "ubuntu 20.04 LTS",
+			content:     "PRETTY_NAME=\"Ubuntu 20.04.6 LTS\"\nID=ubuntu\nVERSION_ID=\"20.04\"\n",
+			wantEco:     "Ubuntu:20.04:LTS",
+			wantVerID:   "20.04",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu 20.04 minimal without pretty name",
+			content:     "ID=ubuntu\nVERSION_ID=\"20.04\"\n",
+			wantEco:     "Ubuntu:20.04:LTS",
+			wantVerID:   "20.04",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu 22.04 LTS",
+			content:     "PRETTY_NAME=\"Ubuntu 22.04.4 LTS\"\nID=ubuntu\nVERSION_ID=\"22.04\"\n",
+			wantEco:     "Ubuntu:22.04:LTS",
+			wantVerID:   "22.04",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu 24.04 LTS",
+			content:     "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\nVERSION_ID=\"24.04\"\n",
+			wantEco:     "Ubuntu:24.04:LTS",
+			wantVerID:   "24.04",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu 23.10 non-LTS",
+			content:     "PRETTY_NAME=\"Ubuntu 23.10\"\nID=ubuntu\nVERSION_ID=\"23.10\"\n",
+			wantEco:     "Ubuntu:23.10",
+			wantVerID:   "23.10",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu 25.04 non-LTS odd year",
+			content:     "PRETTY_NAME=\"Ubuntu 25.04\"\nID=ubuntu\nVERSION_ID=\"25.04\"\n",
+			wantEco:     "Ubuntu:25.04",
+			wantVerID:   "25.04",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "ubuntu missing VERSION_ID falls back",
+			content:     "ID=ubuntu\n",
+			wantEco:     "Ubuntu",
+			wantVerID:   "",
+			wantBaseEco: "Ubuntu",
+		},
+		{
+			name:        "debian 12",
+			content:     "PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nID=debian\nVERSION_ID=\"12\"\n",
+			wantEco:     "Debian:12",
+			wantVerID:   "12",
+			wantBaseEco: "Debian",
+		},
+		{
+			name:        "debian 11",
+			content:     "ID='debian'\nVERSION_ID='11'\n",
+			wantEco:     "Debian:11",
+			wantVerID:   "11",
+			wantBaseEco: "Debian",
+		},
+		{
+			name:        "debian missing VERSION_ID falls back",
+			content:     "ID=debian\n",
+			wantEco:     "Debian",
+			wantVerID:   "",
+			wantBaseEco: "Debian",
+		},
+		{
+			name:        "unknown distro",
+			content:     "ID=alpine\nVERSION_ID=\"3.20\"\n",
+			wantEco:     "",
+			wantVerID:   "",
+			wantBaseEco: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotEco, gotVer := detectDPKGRelease(p)
+			if gotEco != tc.wantEco || gotVer != tc.wantVerID {
+				t.Fatalf("detectDPKGRelease(%s) = (%q, %q), want (%q, %q)", tc.name, gotEco, gotVer, tc.wantEco, tc.wantVerID)
+			}
+			if gotVersioned := detectDPKGEcosystemVersioned(p); gotVersioned != tc.wantEco {
+				t.Fatalf("detectDPKGEcosystemVersioned(%s) = %q, want %q", tc.name, gotVersioned, tc.wantEco)
+			}
+			if gotBase := detectDPKGEcosystem(p); gotBase != tc.wantBaseEco {
+				t.Fatalf("detectDPKGEcosystem(%s) = %q, want %q", tc.name, gotBase, tc.wantBaseEco)
+			}
+		})
+	}
+
+	if eco, ver := detectDPKGRelease(filepath.Join(dir, "missing")); eco != "" || ver != "" {
+		t.Fatalf("detectDPKGRelease(missing) = (%q, %q), want empty", eco, ver)
+	}
+}
+
+func TestQueryOSVBatchReleaseScopedPatchVersion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/querybatch":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					// pkg 0: openssl on Ubuntu:20.04:LTS -> has matching 20.04:LTS fix amidst 16.04 ESM & 24.04
+					map[string]any{"vulns": []any{map[string]string{"id": "UBUNTU-CVE-2025-1001", "modified": "2025-12-01T00:00:00Z"}}},
+					// pkg 1: tzdata on Ubuntu:20.04:LTS -> ONLY has 16.04 ESM, 20.04 Pro ESM, and 24.04 fixes -> must NOT pick them!
+					map[string]any{"vulns": []any{map[string]string{"id": "UBUNTU-CVE-2025-1002", "modified": "2025-12-01T00:00:00Z"}}},
+					// pkg 2: php8.1-fpm on Ubuntu:22.04:LTS -> binary package listed under php8.1 source entry
+					map[string]any{"vulns": []any{map[string]string{"id": "UBUNTU-CVE-2025-6491", "modified": "2025-12-01T00:00:00Z"}}},
+					// pkg 3: curl on Ubuntu:20.04:LTS -> advisory uses "Ubuntu:20.04" without :LTS suffix
+					map[string]any{"vulns": []any{map[string]string{"id": "UBUNTU-CVE-2025-1003", "modified": "2025-12-01T00:00:00Z"}}},
+				},
+			})
+		case "/v1/vulns/UBUNTU-CVE-2025-1001":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "UBUNTU-CVE-2025-1001",
+				"upstream": []string{"CVE-2025-1001"},
+				"summary":  "OpenSSL multi-release advisory",
+				"severity": []any{
+					map[string]string{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+				},
+				"affected": []any{
+					map[string]any{
+						"package": map[string]string{"name": "openssl", "ecosystem": "Ubuntu:Pro:16.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "2.26.1-1ubuntu1~16.04.8+esm4"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "openssl", "ecosystem": "Ubuntu:24.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "3.0.13-0ubuntu3.4"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "openssl", "ecosystem": "Ubuntu:20.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "1.1.1f-1ubuntu2.23"}}}},
+					},
+				},
+			})
+		case "/v1/vulns/UBUNTU-CVE-2025-1002":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                "UBUNTU-CVE-2025-1002",
+				"summary":           "Only fixed in other releases or Pro ESM",
+				"database_specific": map[string]string{"ubuntu_priority": "medium"},
+				"affected": []any{
+					map[string]any{
+						"package": map[string]string{"name": "tzdata", "ecosystem": "Ubuntu:Pro:16.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "2.26.1-1ubuntu1~16.04.8+esm4"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "tzdata", "ecosystem": "Ubuntu:Pro:20.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "2024a-0ubuntu0.20.04.1+esm1"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "tzdata", "ecosystem": "Ubuntu:24.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "3.20251202.1ubuntu0.24.04.1"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "tzdata", "ecosystem": "Ubuntu:20.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"introduced": "0"}}}},
+					},
+				},
+			})
+		case "/v1/vulns/UBUNTU-CVE-2025-6491":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "UBUNTU-CVE-2025-6491",
+				"upstream": []string{"CVE-2025-6491"},
+				"severity": []any{
+					map[string]string{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"},
+					map[string]string{"type": "Ubuntu", "score": "medium"},
+				},
+				"affected": []any{
+					map[string]any{
+						"package": map[string]string{"name": "php8.3", "ecosystem": "Ubuntu:24.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "8.3.6-0ubuntu0.24.04.5"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "php8.1", "ecosystem": "Ubuntu:22.04:LTS"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "8.1.2-1ubuntu2.22"}}}},
+						"ecosystem_specific": map[string]any{
+							"binaries": []any{
+								map[string]string{"binary_name": "php8.1-fpm", "binary_version": "8.1.2-1ubuntu2.22"},
+							},
+						},
+					},
+				},
+			})
+		case "/v1/vulns/UBUNTU-CVE-2025-1003":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "UBUNTU-CVE-2025-1003",
+				"severity": []any{map[string]string{"type": "Ubuntu", "score": "high"}},
+				"affected": []any{
+					map[string]any{
+						"package": map[string]string{"name": "curl", "ecosystem": "Ubuntu:22.04"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "7.81.0-1ubuntu1.16"}}}},
+					},
+					map[string]any{
+						"package": map[string]string{"name": "curl", "ecosystem": "Ubuntu:20.04"},
+						"ranges":  []any{map[string]any{"events": []any{map[string]string{"fixed": "7.68.0-1ubuntu2.22"}}}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer osvSrv.Close()
+
+	vc := NewVulnsCollector("de-node", time.Hour, filepath.Join(t.TempDir(), "cache.json"))
+	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+
+	pkgs := []PackageRef{
+		{Name: "openssl", Version: "1.1.1f-1ubuntu2.20", Ecosystem: "Ubuntu:20.04:LTS", Exposed: true},
+		{Name: "tzdata", Version: "2023c-0ubuntu0.20.04.1", Ecosystem: "Ubuntu:20.04:LTS"},
+		{Name: "php8.1-fpm", Version: "8.1.2-1ubuntu2.20", Ecosystem: "Ubuntu:22.04:LTS", Exposed: true},
+		{Name: "curl", Version: "7.68.0-1ubuntu2.20", Ecosystem: "Ubuntu:20.04:LTS"},
+	}
+	kevSet := map[string]struct{}{"CVE-2025-1001": {}}
+
+	findings, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)
+	if err != nil {
+		t.Fatalf("QueryOSVBatch failed: %v", err)
+	}
+	if len(findings) != 4 {
+		t.Fatalf("expected 4 findings, got %d: %+v", len(findings), findings)
+	}
+
+	// 0: openssl on Ubuntu 20.04 -> exact 20.04 patch, CVSS 9.8, KEV via upstream
+	if !findings[0].PatchAvailable || findings[0].PatchVersion != "1.1.1f-1ubuntu2.23" {
+		t.Fatalf("openssl patch mismatch: avail=%v ver=%q", findings[0].PatchAvailable, findings[0].PatchVersion)
+	}
+	if findings[0].CVSS != 9.8 || !findings[0].KEV {
+		t.Fatalf("openssl CVSS/KEV mismatch: cvss=%.1f kev=%v", findings[0].CVSS, findings[0].KEV)
+	}
+
+	// 1: tzdata on Ubuntu 20.04 -> MUST NOT grab 16.04 ESM, 20.04 Pro ESM, or 24.04 patch!
+	if findings[1].PatchAvailable || findings[1].PatchVersion != "" {
+		t.Fatalf("tzdata leaked cross-release/ESM patch: avail=%v ver=%q", findings[1].PatchAvailable, findings[1].PatchVersion)
+	}
+	if findings[1].CVSS != 5.5 {
+		t.Fatalf("tzdata CVSS mismatch: got %.1f, want 5.5 (medium ubuntu_priority)", findings[1].CVSS)
+	}
+
+	// 2: php8.1-fpm on Ubuntu 22.04 -> matched via ecosystem_specific.binaries on 22.04, CVSS 5.9
+	if !findings[2].PatchAvailable || findings[2].PatchVersion != "8.1.2-1ubuntu2.22" {
+		t.Fatalf("php8.1-fpm patch mismatch: avail=%v ver=%q", findings[2].PatchAvailable, findings[2].PatchVersion)
+	}
+	if findings[2].CVSS != 5.9 {
+		t.Fatalf("php8.1-fpm CVSS mismatch: got %.1f, want 5.9", findings[2].CVSS)
+	}
+
+	// 3: curl on Ubuntu 20.04:LTS matching "Ubuntu:20.04" without :LTS, Ubuntu high -> 7.5
+	if !findings[3].PatchAvailable || findings[3].PatchVersion != "7.68.0-1ubuntu2.22" {
+		t.Fatalf("curl patch mismatch: avail=%v ver=%q", findings[3].PatchAvailable, findings[3].PatchVersion)
+	}
+	if findings[3].CVSS != 7.5 {
+		t.Fatalf("curl CVSS mismatch: got %.1f, want 7.5", findings[3].CVSS)
+	}
+}
+
+func TestParseDPKGQuerySourcePackagesInstalledOnlyAndShortNameCorrelation(t *testing.T) {
+	ports := []core.PortExposure{
+		{ProcessName: "sshd", Public: true},
+		{ProcessName: "redis-server", Public: true},
+		{ProcessName: "tomcat", Public: true},
+		{ProcessName: "haproxy", Public: true},
+		{ProcessName: "caddy", Public: true},
+	}
+
+	raw := strings.Join([]string{
+		"rc\topenssl-old\t1.1.1-1\topenssl-old\t1.1.1-1",
+		"ii\topenssh-client\t1:8.9p1-3ubuntu0.10\topenssh\t1:8.9p1-3ubuntu0.10",
+		"ii\topenssh-server\t1:8.9p1-3ubuntu0.10\topenssh\t1:8.9p1-3ubuntu0.10",
+		"ii\tlibssl3\t3.0.2-0ubuntu1.18\topenssl\t3.0.2-0ubuntu1.18",
+		"ii\ted\t1.18-1\ted\t",
+		"ii\tat\t3.2.5-1\tat\t",
+		"ii\tapr\t1.7.0-8\tapr\t",
+		"ii\tdd\t1.0-1\tdd\t",
+	}, "\n") + "\n"
+
+	var pkgs []PackageRef
+	seenIdx := make(map[string]int)
+	add := func(p PackageRef) {
+		key := p.Ecosystem + ":" + p.Name + "@" + p.Version
+		if idx, ok := seenIdx[key]; ok {
+			if p.Exposed && !pkgs[idx].Exposed {
+				pkgs[idx].Exposed = true
+				pkgs[idx].Service = p.Service
+			}
+			return
+		}
+		seenIdx[key] = len(pkgs)
+		pkgs = append(pkgs, p)
+	}
+
+	parseDPKGQueryOutput([]byte(raw), "Ubuntu:22.04:LTS", ports, add)
+
+	byName := make(map[string]PackageRef, len(pkgs))
+	for _, p := range pkgs {
+		byName[p.Name] = p
+	}
+	if _, ok := byName["openssl-old"]; ok {
+		t.Fatalf("removed-not-purged (rc) package should be excluded")
+	}
+	if _, ok := byName["libssl3"]; ok {
+		t.Fatalf("binary package libssl3 should be queried by source package openssl")
+	}
+	if p, ok := byName["openssl"]; !ok || p.Version != "3.0.2-0ubuntu1.18" {
+		t.Fatalf("expected source package openssl, got %+v", byName)
+	}
+	if p, ok := byName["openssh"]; !ok || !p.Exposed || p.Service != "sshd" {
+		t.Fatalf("expected merged Exposed=true for source package openssh, got %+v", p)
+	}
+	for _, shortPkg := range []string{"ed", "at", "apr", "dd"} {
+		if p := byName[shortPkg]; p.Exposed {
+			t.Errorf("short package %q falsely matched public service %q", shortPkg, p.Service)
+		}
+	}
+}
+
+func TestParseAPKInfoOutputAndAlpineEcosystem(t *testing.T) {
+	osRel := filepath.Join(t.TempDir(), "os-release")
+	if err := os.WriteFile(osRel, []byte("ID=alpine\nVERSION_ID=3.20.3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eco := detectAlpineEcosystem(osRel)
+	if eco != "Alpine:v3.20" {
+		t.Fatalf("detectAlpineEcosystem = %q, want Alpine:v3.20", eco)
+	}
+
+	raw := "openssl-3.1.4-r5\nmusl-utils-1.2.4_git20230717-r4\nnginx-1.24.0-r15\n"
+	var got []PackageRef
+	parseAPKInfoOutput([]byte(raw), eco, []core.PortExposure{{ProcessName: "nginx", Public: true}}, func(p PackageRef) {
+		got = append(got, p)
+	})
+	if len(got) != 3 {
+		t.Fatalf("expected 3 apk packages, got %+v", got)
+	}
+	if got[0].Name != "openssl" || got[0].Version != "3.1.4-r5" || got[0].Ecosystem != "Alpine:v3.20" {
+		t.Fatalf("unexpected apk[0]: %+v", got[0])
+	}
+	if got[1].Name != "musl-utils" || got[1].Version != "1.2.4_git20230717-r4" {
+		t.Fatalf("unexpected apk[1]: %+v", got[1])
+	}
+	if got[2].Name != "nginx" || !got[2].Exposed {
+		t.Fatalf("unexpected apk[2]: %+v", got[2])
+	}
+}
+
+func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var modifiedRev atomic.Int32
+	modifiedRev.Store(1)
+	var detailHits atomic.Int32
+	var exposedHits atomic.Int32
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rev := modifiedRev.Load()
+		modStr := fmt.Sprintf("2026-01-0%dT00:00:00Z", rev)
+		if r.URL.Path == "/v1/querybatch" {
+			var req struct {
+				Queries []osvQueryItem `json:"queries"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			results := make([]map[string]any, len(req.Queries))
+			for i, q := range req.Queries {
+				id := fmt.Sprintf("UBUNTU-CVE-2026-%04d", i+1)
+				if q.Package.Name == "exposed-pkg" {
+					id = "UBUNTU-CVE-2026-9999"
+				}
+				results[i] = map[string]any{
+					"vulns": []any{map[string]string{"id": id, "modified": modStr}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/vulns/") {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			detailHits.Add(1)
+			if id == "UBUNTU-CVE-2026-9999" {
+				exposedHits.Add(1)
+			}
+			fixed := ""
+			if rev >= 2 {
+				fixed = "2.0.0"
+			}
+			aff := []any{}
+			if fixed != "" {
+				aff = append(aff, map[string]any{
+					"ranges": []any{map[string]any{"events": []any{map[string]string{"fixed": fixed}}}},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       id,
+				"modified": modStr,
+				"summary":  "detail " + id,
+				"affected": aff,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer osvSrv.Close()
+
+	// 110 local packages BEFORE 1 exposed package at index 110.
+	pkgs := make([]PackageRef, 0, 111)
+	for i := 0; i < 110; i++ {
+		pkgs = append(pkgs, PackageRef{Name: fmt.Sprintf("aaa-%03d", i), Version: "1.0.0", Ecosystem: "Ubuntu:22.04:LTS"})
+	}
+	pkgs = append(pkgs, PackageRef{Name: "exposed-pkg", Version: "1.0.0", Ecosystem: "Ubuntu:22.04:LTS", Exposed: true})
+
+	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+
+	// Include an unenriched ID in kevSet to confirm UBUNTU- prefix stripping works even when unenriched.
+	kevSet := map[string]struct{}{
+		"CVE-2026-0105": {},
+		"CVE-2026-9999": {},
+	}
+
+	// Poll 1: exposed-pkg MUST be fetched despite being at index 110 (>100 cap).
+	f1, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exposedHits.Load() != 1 {
+		t.Fatalf("expected exposed package stub prioritized on poll 1, exposedHits=%d", exposedHits.Load())
+	}
+	if detailHits.Load() != maxVulnDetailFetch {
+		t.Fatalf("expected %d detail fetches on poll 1, got %d", maxVulnDetailFetch, detailHits.Load())
+	}
+	// Check unenriched UBUNTU-CVE-2026-0105 still matched KEV!
+	if !f1[104].KEV || f1[104].CVE != "CVE-2026-0105" {
+		t.Fatalf("expected unenriched UBUNTU-CVE-2026-0105 to normalize & match KEV, got %+v", f1[104])
+	}
+
+	// Poll 2 (same Modified): cached 100 entries must NOT consume budget; only remaining 11 uncached stubs fetched!
+	detailHits.Store(0)
+	if _, err := vc.QueryOSVBatch(ctx, pkgs, kevSet); err != nil {
+		t.Fatal(err)
+	}
+	if detailHits.Load() != 11 {
+		t.Fatalf("expected 11 remaining uncached stubs fetched on poll 2 (cache reused), got %d", detailHits.Load())
+	}
+
+	// Poll 3 (Modified bumped): cache invalidated, exposed-pkg refetched with new patch version "2.0.0"!
+	modifiedRev.Store(2)
+	f3, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exposedHits.Load() != 2 || !f3[110].PatchAvailable || f3[110].PatchVersion != "2.0.0" {
+		t.Fatalf("expected Modified change to invalidate cache and pick up patch 2.0.0, exposedHits=%d finding=%+v", exposedHits.Load(), f3[110])
+	}
+}
+
+func TestOSVDebianUrgencyWithdrawnSemverBranchesAndGoReplace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []any{
+				// pkg 0: Debian urgency=high + a withdrawn advisory that must be skipped
+				map[string]any{
+					"vulns": []any{
+						map[string]any{
+							"id":        "DEBIAN-CVE-2025-0000",
+							"withdrawn": "2025-10-01T00:00:00Z",
+							"summary":   "Rejected CVE",
+						},
+						map[string]any{
+							"id":       "DSA-5555-1",
+							"upstream": []string{"DEBIAN-CVE-2025-5555"},
+							"summary":  "Debian urgency advisory",
+							"affected": []any{
+								map[string]any{
+									"package":            map[string]string{"name": "libfoo", "ecosystem": "Debian:12"},
+									"ecosystem_specific": map[string]string{"urgency": "high"},
+								},
+								map[string]any{
+									"package":            map[string]string{"name": "libfoo", "ecosystem": "Debian:11"},
+									"ecosystem_specific": map[string]string{"urgency": "unimportant"},
+								},
+							},
+						},
+					},
+				},
+				// pkg 1: Go stdlib 1.22.3 with multi-branch SEMVER ranges (1.21.11 and 1.22.4)
+				map[string]any{
+					"vulns": []any{
+						map[string]any{
+							"id":      "GO-2025-1111",
+							"summary": "Go stdlib multi-branch",
+							"affected": []any{
+								map[string]any{
+									"package": map[string]string{"name": "stdlib", "ecosystem": "Go"},
+									"ranges": []any{
+										map[string]any{
+											"type": "SEMVER",
+											"events": []any{
+												map[string]string{"introduced": "0"},
+												map[string]string{"fixed": "1.21.11"},
+												map[string]string{"introduced": "1.22.0"},
+												map[string]string{"fixed": "1.22.4"},
+												map[string]string{"introduced": "1.23.0"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				// pkg 2: Go stdlib 1.23.1 on unfixed branch -> must NOT suggest 1.21.11 or 1.22.4
+				map[string]any{
+					"vulns": []any{
+						map[string]any{
+							"id":      "GO-2025-1111",
+							"summary": "Go stdlib multi-branch",
+							"affected": []any{
+								map[string]any{
+									"package": map[string]string{"name": "stdlib", "ecosystem": "Go"},
+									"ranges": []any{
+										map[string]any{
+											"type": "SEMVER",
+											"events": []any{
+												map[string]string{"introduced": "0"},
+												map[string]string{"fixed": "1.21.11"},
+												map[string]string{"introduced": "1.22.0"},
+												map[string]string{"fixed": "1.22.4"},
+												map[string]string{"introduced": "1.23.0"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer osvSrv.Close()
+
+	vc := NewVulnsCollector("deb-node", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+
+	pkgs := []PackageRef{
+		{Name: "libfoo", Version: "1.0-1", Ecosystem: "Debian:12"},
+		{Name: "stdlib", Version: "1.22.3", Ecosystem: "Go"},
+		{Name: "stdlib", Version: "1.23.1", Ecosystem: "Go"},
+	}
+	findings, err := vc.QueryOSVBatch(ctx, pkgs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 3 {
+		t.Fatalf("expected 3 findings (withdrawn skipped), got %d: %+v", len(findings), findings)
+	}
+	if findings[0].CVE != "CVE-2025-5555" || findings[0].CVSS != 7.5 {
+		t.Fatalf("expected normalized CVE-2025-5555 with Debian urgency high=7.5, got %+v", findings[0])
+	}
+	if !findings[1].PatchAvailable || findings[1].PatchVersion != "1.22.4" {
+		t.Fatalf("expected Go 1.22.3 patch version 1.22.4 (not 1.21.11), got avail=%v ver=%q", findings[1].PatchAvailable, findings[1].PatchVersion)
+	}
+	if findings[2].PatchAvailable || findings[2].PatchVersion != "" {
+		t.Fatalf("expected Go 1.23.1 unfixed branch to have no patch, got avail=%v ver=%q", findings[2].PatchAvailable, findings[2].PatchVersion)
+	}
+
+	// Verify parseQualitativeSeverity maps unimportant -> 1.0.
+	if got := parseQualitativeSeverity("unimportant"); got != 1.0 {
+		t.Fatalf("parseQualitativeSeverity(unimportant) = %.1f, want 1.0", got)
+	}
+
+	// Verify extractGoModuleRefs honors dep.Replace.
+	bi := &debug.BuildInfo{
+		GoVersion: "go1.22.3",
+		Deps: []*debug.Module{
+			{
+				Path:    "example.com/vuln",
+				Version: "v1.0.0",
+				Replace: &debug.Module{Path: "example.com/patched", Version: "v1.2.3"},
+			},
+		},
+	}
+	refs := extractGoModuleRefs(bi, 1.0)
+	if len(refs) != 2 || refs[1].Name != "example.com/patched" || refs[1].Version != "v1.2.3" {
+		t.Fatalf("expected dep.Replace honored in extractGoModuleRefs, got %+v", refs)
+	}
+}

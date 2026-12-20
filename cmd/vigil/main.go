@@ -29,7 +29,10 @@ func main() {
 }
 
 func run(args []string) error {
-	cfgFlag, rest := extractGlobalConfigFlag(args)
+	cfgFlag, rest, err := extractGlobalConfigFlag(args)
+	if err != nil {
+		return err
+	}
 	if len(rest) == 0 {
 		printUsage(os.Stdout)
 		return nil
@@ -68,6 +71,8 @@ func run(args []string) error {
 		return runWork(cfgPath, cmdArgs)
 	case "undo":
 		return runUndo(cfgPath, cmdArgs)
+	case "nodes":
+		return runNodes(cfgPath, cmdArgs)
 	case "version", "-v", "--version":
 		fmt.Printf("%s vigil %s (%s, %s)\n", glyphBrand, Version, Commit, BuildDate)
 		return nil
@@ -82,24 +87,35 @@ func run(args []string) error {
 
 // extractGlobalConfigFlag pulls --config / -c out regardless of whether it
 // precedes or follows the subcommand.
-func extractGlobalConfigFlag(args []string) (string, []string) {
+func extractGlobalConfigFlag(args []string) (string, []string, error) {
 	var cfgPath string
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case (a == "--config" || a == "-c") && i+1 < len(args):
+		case a == "--config" || a == "-c":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
+				return "", nil, fmt.Errorf("flag %s requires a config file path", a)
+			}
 			cfgPath = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--config="):
-			cfgPath = strings.TrimPrefix(a, "--config=")
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--config="))
+			if val == "" {
+				return "", nil, fmt.Errorf("flag --config requires a non-empty config file path")
+			}
+			cfgPath = val
 		case strings.HasPrefix(a, "-c="):
-			cfgPath = strings.TrimPrefix(a, "-c=")
+			val := strings.TrimSpace(strings.TrimPrefix(a, "-c="))
+			if val == "" {
+				return "", nil, fmt.Errorf("flag -c requires a non-empty config file path")
+			}
+			cfgPath = val
 		default:
 			out = append(out, a)
 		}
 	}
-	return cfgPath, out
+	return cfgPath, out, nil
 }
 
 func printUsage(w *os.File) {
@@ -120,6 +136,7 @@ func printUsage(w *os.File) {
 		{"doctor", "Verify host capabilities, config perms, and integrations"},
 		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
 		{"undo <id>", "Revert a journaled remediation action"},
+		{"nodes re-pin <id>", "Authorize planned binary upgrade for a hub node"},
 		{"version", "Print version, commit, and build date"},
 	}
 	for _, r := range rows {

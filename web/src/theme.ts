@@ -5,9 +5,9 @@ const vigilDark: MantineColorsTuple = [
   "#d4d4d8", // 1
   "#a1a1aa", // 2 - secondary text
   "#71717a", // 3 - subtle/muted
-  "#27272a", // 4 - hairline border
-  "#141416", // 5 - hover / subtle surface
-  "#0a0a0c", // 6 - card surface
+  "#232328", // 4 - hairline border
+  "#141417", // 5 - hover / subtle surface
+  "#09090b", // 6 - card surface
   "#000000", // 7 - canvas background
   "#000000", // 8
   "#000000", // 9
@@ -28,13 +28,13 @@ export const vigilTheme = createTheme({
     Paper: {
       defaultProps: {
         withBorder: true,
-        radius: "sm",
+        radius: "md",
       },
     },
     Badge: {
       defaultProps: {
         radius: "sm",
-        size: "sm",
+        size: "xs",
         variant: "light",
       },
     },
@@ -42,6 +42,11 @@ export const vigilTheme = createTheme({
       defaultProps: {
         radius: "sm",
         size: "xs",
+      },
+    },
+    ActionIcon: {
+      defaultProps: {
+        radius: "sm",
       },
     },
     TextInput: {
@@ -59,10 +64,17 @@ export const vigilTheme = createTheme({
     SegmentedControl: {
       defaultProps: { size: "xs", radius: "sm" },
     },
+    Menu: {
+      defaultProps: {
+        radius: "md",
+        shadow: "sm",
+        withinPortal: true,
+      },
+    },
     Table: {
       defaultProps: {
-        verticalSpacing: "xs",
-        horizontalSpacing: "sm",
+        verticalSpacing: "sm",
+        horizontalSpacing: "md",
         highlightOnHover: true,
       },
     },

@@ -49,17 +49,20 @@ type StatfsResult struct {
 	InodesFree  uint64
 }
 
+const defaultInitialCPUSampleDelay = 120 * time.Millisecond
+
 // SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
 // file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
 type SurvivalCollector struct {
-	mu       sync.RWMutex
-	nodeID   string
-	interval time.Duration
-	guard    core.PolicyGuard
-	procRoot string
-	diskPath string
-	statfsFn func(path string) (StatfsResult, error)
-	nowFn    func() time.Time
+	mu              sync.RWMutex
+	nodeID          string
+	interval        time.Duration
+	guard           core.PolicyGuard
+	procRoot        string
+	diskPath        string
+	statfsFn        func(path string) (StatfsResult, error)
+	nowFn           func() time.Time
+	initialCPUDelay time.Duration
 
 	prevCPU   cpuTotals
 	hasCPU    bool
@@ -82,15 +85,16 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 		interval = 10 * time.Second
 	}
 	return &SurvivalCollector{
-		nodeID:    nodeID,
-		interval:  interval,
-		guard:     guard,
-		procRoot:  "/proc",
-		diskPath:  "/",
-		statfsFn:  defaultStatfs,
-		nowFn:     time.Now,
-		prevProcs: make(map[int]procIOSample),
-		ringMax:   120,
+		nodeID:          nodeID,
+		interval:        interval,
+		guard:           guard,
+		procRoot:        "/proc",
+		diskPath:        "/",
+		statfsFn:        defaultStatfs,
+		nowFn:           time.Now,
+		initialCPUDelay: defaultInitialCPUSampleDelay,
+		prevProcs:       make(map[int]procIOSample),
+		ringMax:         120,
 	}
 }
 
@@ -98,6 +102,16 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 func (c *SurvivalCollector) SetProcRoot(root string) {
 	c.mu.Lock()
 	c.procRoot = root
+	if filepath.Clean(root) != "/proc" {
+		c.initialCPUDelay = 0
+	}
+	c.mu.Unlock()
+}
+
+// SetInitialCPUDelay configures the bounded wait for the first /proc/stat CPU delta sample.
+func (c *SurvivalCollector) SetInitialCPUDelay(d time.Duration) {
+	c.mu.Lock()
+	c.initialCPUDelay = d
 	c.mu.Unlock()
 }
 
@@ -128,9 +142,32 @@ func (c *SurvivalCollector) Latest() core.SurvivalMetrics {
 	return c.latest
 }
 
+func computeCPUPercentages(prev, cur cpuTotals) (cpuPct, ioWaitPct, stealPct float64, ok bool) {
+	if cur.total <= prev.total {
+		return 0, 0, 0, false
+	}
+	dt := float64(cur.total - prev.total)
+	var dIdle, dIO, dSteal float64
+	if cur.idle >= prev.idle {
+		dIdle = float64(cur.idle - prev.idle)
+	}
+	if cur.iowait >= prev.iowait {
+		dIO = float64(cur.iowait - prev.iowait)
+	}
+	if cur.steal >= prev.steal {
+		dSteal = float64(cur.steal - prev.steal)
+	}
+	return clampPct(((dt - dIdle - dIO) / dt) * 100),
+		clampPct((dIO / dt) * 100),
+		clampPct((dSteal / dt) * 100),
+		true
+}
+
 // Collect reads kernel metrics, updates trend estimators, and emits pressure/critical signals.
 func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) {
-	_ = ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	procRoot := c.procRoot
 	diskPath := c.diskPath
@@ -156,24 +193,37 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 
 	// CPU delta from /proc/stat
-	if cur, ok := parseProcStatCPU(filepath.Join(procRoot, "stat")); ok {
+	statPath := filepath.Join(procRoot, "stat")
+	if cur, ok := parseProcStatCPU(statPath); ok {
 		c.mu.Lock()
-		if c.hasCPU && cur.total > c.prevCPU.total {
-			dt := float64(cur.total - c.prevCPU.total)
-			var dIdle, dIO, dSteal float64
-			if cur.idle >= c.prevCPU.idle {
-				dIdle = float64(cur.idle - c.prevCPU.idle)
+		hasPrev := c.hasCPU
+		prev := c.prevCPU
+		delay := c.initialCPUDelay
+		c.mu.Unlock()
+
+		if !hasPrev && delay > 0 && ctx.Err() == nil {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				if second, ok2 := parseProcStatCPU(statPath); ok2 && second.total > cur.total {
+					prev = cur
+					hasPrev = true
+					cur = second
+				}
 			}
-			if cur.iowait >= c.prevCPU.iowait {
-				dIO = float64(cur.iowait - c.prevCPU.iowait)
-			}
-			if cur.steal >= c.prevCPU.steal {
-				dSteal = float64(cur.steal - c.prevCPU.steal)
-			}
-			m.CPUPct = clampPct(((dt - dIdle - dIO) / dt) * 100)
-			m.IOWaitPct = clampPct((dIO / dt) * 100)
-			m.StealPct = clampPct((dSteal / dt) * 100)
 		}
+
+		if hasPrev {
+			if cpuPct, ioPct, stealPct, okDelta := computeCPUPercentages(prev, cur); okDelta {
+				m.CPUPct = cpuPct
+				m.IOWaitPct = ioPct
+				m.StealPct = stealPct
+			}
+		}
+
+		c.mu.Lock()
 		c.prevCPU = cur
 		c.hasCPU = true
 		c.mu.Unlock()
@@ -226,7 +276,7 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		if st, err := statfsFn(diskPath); err == nil && st.TotalBytes > 0 {
 			m.DiskTotalBytes = st.TotalBytes
 			m.DiskFreeBytes = st.AvailBytes
-			if m.DiskFreeBytes == 0 {
+			if m.DiskFreeBytes == 0 && st.FreeBytes == st.TotalBytes {
 				m.DiskFreeBytes = st.FreeBytes
 			}
 			used := uint64(0)
@@ -330,8 +380,8 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 		memAvailPct < 5 || m.DiskPct >= 95 || m.InodesPct >= 95 ||
 		conntrackPct >= 95 || filePct >= 95 ||
 		loadPerCPU >= 4.0 || m.IOWaitPct >= 60 || swapIO >= 1000 ||
-		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15) ||
-		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 1) {
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15 && memAvailPct < 30) ||
+		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 1 && m.DiskPct >= 70) {
 		return core.SurvivalCritical
 	}
 	if m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.Mem.FullAvg10 >= 5 ||
@@ -341,8 +391,8 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 		conntrackPct >= 80 || filePct >= 80 ||
 		loadPerCPU >= 2.0 || m.IOWaitPct >= 30 || swapIO >= 200 ||
 		m.StealPct >= 25 ||
-		(m.ETAOMMMin > 0 && m.ETAOMMMin < 60) ||
-		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 3) {
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 60 && memAvailPct < 50) ||
+		(m.DiskETAFullDays > 0 && m.DiskETAFullDays < 3 && m.DiskPct >= 50) {
 		return core.SurvivalPressure
 	}
 	return core.SurvivalOK
@@ -402,6 +452,10 @@ func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPe
 	if len(points) < 4 {
 		return 0, 0
 	}
+	span := points[len(points)-1].ts.Sub(points[0].ts)
+	if span < 3*time.Minute {
+		return 0, 0
+	}
 	t0 := points[0].ts
 	n := float64(len(points))
 	var sumX, sumXX, sumM, sumXM, sumD, sumXD float64
@@ -419,8 +473,12 @@ func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPe
 		return 0, 0
 	}
 	memSlope := (n*sumXM - sumX*sumM) / denom
-	diskSlopeMin := (n*sumXD - sumX*sumD) / denom
-	return memSlope, diskSlopeMin * 1440
+	diskSlopeDay := 0.0
+	if span >= 15*time.Minute {
+		diskSlopeMin := (n*sumXD - sumX*sumD) / denom
+		diskSlopeDay = diskSlopeMin * 1440
+	}
+	return memSlope, diskSlopeDay
 }
 
 func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, nproc int, guard core.PolicyGuard) (topCPU, topMem, topIO []core.ProcessUsage) {
@@ -608,7 +666,8 @@ func parseProcStatCPU(path string) (cpuTotals, bool) {
 			vals[i-1], _ = strconv.ParseUint(fields[i], 10, 64)
 		}
 		var tot uint64
-		for _, v := range vals {
+		// Linux /proc/stat already accounts guest in user (vals[0]) and guest_nice in nice (vals[1]).
+		for _, v := range vals[:8] {
 			tot += v
 		}
 		return cpuTotals{

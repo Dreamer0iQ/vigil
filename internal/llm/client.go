@@ -157,11 +157,6 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 	if title == "" {
 		title = defaultTitle
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
-	}
-
 	c := &Client{
 		provider:    provider,
 		baseURL:     baseURL,
@@ -173,13 +168,18 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 		baseBackoff: baseBackoff,
 		httpReferer: referer,
 		xTitle:      title,
-		httpClient:  hc,
+		httpClient:  cfg.HTTPClient,
 		sessionID:   newSessionID(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.httpClient == nil {
+		// Leave http.Client.Timeout at 0 so WithTimeout(>60s) is never capped;
+		// Chat enforces c.timeout via context.WithTimeout on each attempt.
+		c.httpClient = &http.Client{}
 	}
 	return c
 }
@@ -209,11 +209,22 @@ func CalculateCost(tokensIn, tokensOut, cachedTokens int, p Pricing) float64 {
 		cached = tokensIn
 	}
 	uncached := tokensIn - cached
-	cachedRate := p.CachedInputCostPerM
-	if cachedRate < 0 && p.InputCostPerM > 0 {
-		cachedRate = p.InputCostPerM
+	inputRate := p.InputCostPerM
+	if inputRate < 0 {
+		inputRate = 0
 	}
-	total := (float64(uncached)*p.InputCostPerM + float64(cached)*cachedRate + float64(tokensOut)*p.OutputCostPerM) / 1_000_000.0
+	outputRate := p.OutputCostPerM
+	if outputRate < 0 {
+		outputRate = 0
+	}
+	cachedRate := p.CachedInputCostPerM
+	if cachedRate < 0 {
+		cachedRate = inputRate
+	}
+	total := (float64(uncached)*inputRate + float64(cached)*cachedRate + float64(tokensOut)*outputRate) / 1_000_000.0
+	if total < 0 {
+		total = 0
+	}
 	return total
 }
 
@@ -278,9 +289,10 @@ type chatCompletionResp struct {
 		} `json:"message"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens         int `json:"prompt_tokens"`
-		CompletionTokens     int `json:"completion_tokens"`
-		PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+		PromptTokens         int      `json:"prompt_tokens"`
+		CompletionTokens     int      `json:"completion_tokens"`
+		PromptCacheHitTokens int      `json:"prompt_cache_hit_tokens"`
+		Cost                 *float64 `json:"cost"`
 		PromptTokensDetails  *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
@@ -475,7 +487,7 @@ func (c *Client) buildWireRequest(model string, req core.LLMRequest) chatComplet
 		t := req.Temperature
 		wr.Temperature = &t
 	}
-	if req.DisableThinking {
+	if req.DisableThinking && c.supportsThinkingControl() {
 		wr.Thinking = &thinkingControl{Type: "disabled"}
 	}
 	if len(req.Tools) > 0 {
@@ -546,6 +558,11 @@ func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMRes
 		model = requestedModel
 	}
 
+	costUSD := CalculateCost(tokensIn, tokensOut, cached, c.pricing)
+	if parsed.Usage.Cost != nil && *parsed.Usage.Cost >= 0 {
+		costUSD = *parsed.Usage.Cost
+	}
+
 	return &core.LLMResponse{
 		Content:          content,
 		ReasoningContent: reasoning,
@@ -553,7 +570,7 @@ func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMRes
 		TokensIn:         tokensIn,
 		TokensOut:        tokensOut,
 		CachedTokens:     cached,
-		CostUSD:          CalculateCost(tokensIn, tokensOut, cached, c.pricing),
+		CostUSD:          costUSD,
 		Model:            model,
 		Provider:         c.provider,
 		FinishReason:     choice.FinishReason,
@@ -582,6 +599,14 @@ func (c *Client) isOpenRouter() bool {
 
 func (c *Client) isOpenCode() bool {
 	return c.provider == "opencode" || strings.Contains(strings.ToLower(c.baseURL), "opencode.ai")
+}
+
+func (c *Client) supportsThinkingControl() bool {
+	switch c.provider {
+	case "deepseek", "openrouter", "opencode":
+		return true
+	}
+	return c.isOpenRouter() || c.isOpenCode() || strings.Contains(strings.ToLower(c.baseURL), "deepseek.com")
 }
 
 func (c *Client) endpointURL() string {

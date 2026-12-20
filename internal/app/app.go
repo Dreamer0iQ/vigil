@@ -295,9 +295,10 @@ func (s *Subsystems) Close() {
 
 // App coordinates runtime state for solo and hub daemon modes.
 type App struct {
-	cfg     *config.Config
-	cfgPath string
-	cfgMu   sync.RWMutex
+	cfg         *config.Config
+	cfgPath     string
+	cfgMu       sync.RWMutex
+	cfgUpdateMu sync.Mutex
 
 	sub          *Subsystems
 	router       *llm.Router
@@ -305,9 +306,10 @@ type App struct {
 	routedEngine *hubRoutingEngine
 	cloudCtrl    core.CloudController
 
-	hubSrv  *hub.Server
-	hubHTTP *http.Server
-	hubFP   string
+	hubSrv        *hub.Server
+	hubHTTP       *http.Server
+	hubFP         string
+	signedEventCh chan core.SignedEvent
 
 	tgBot      *telegram.Bot
 	lazyNotif  *lazyNotifier
@@ -317,6 +319,15 @@ type App struct {
 	workUntil time.Time
 
 	triage *triagePool
+}
+
+func (a *App) localNodeName() string {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.cfg == nil {
+		return ""
+	}
+	return a.cfg.NodeName
 }
 
 // Run starts vigil in the configured role (solo, hub, or node) and blocks until
@@ -448,15 +459,13 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	}
 
 	var wg sync.WaitGroup
-	if len(cfg.Security.CanaryPaths) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				slog.Warn("canary watcher exited", "err", err)
-			}
-		}()
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("canary watcher exited", "err", err)
+		}
+	}()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -488,11 +497,20 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	}
 	defer sub.Close()
 
+	return runBrainWithSubsystems(ctx, cfg, cfgPath, enableHub, sub)
+}
+
+func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, sub *Subsystems) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
 	// Startup recovery sweep for any Dead-Man's Switch timers that expired while stopped.
-	if reverted, rErr := sub.Journal.RevertExpiredDeadman(ctx); rErr != nil {
-		slog.Warn("startup deadman sweep failed", "err", rErr)
-	} else if reverted > 0 {
-		slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on startup", "count", reverted)
+	if sub.Journal != nil {
+		if reverted, rErr := sub.Journal.RevertExpiredDeadman(runCtx); rErr != nil {
+			slog.Warn("startup deadman sweep failed", "err", rErr)
+		} else if reverted > 0 {
+			slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on startup", "count", reverted)
+		}
 	}
 
 	router := llm.NewRouter(cfg.Provider, sub.Store)
@@ -509,7 +527,7 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	}
 
 	if enableHub {
-		if err := a.initHub(ctx); err != nil {
+		if err := a.initHub(runCtx); err != nil {
 			return err
 		}
 		defer func() { _ = a.hubSrv.Close() }()
@@ -525,8 +543,8 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		bus:       sub.Bus,
 	}
 
-	a.tgBot = a.initTelegram(ctx)
-	a.triage.start(ctx, a.triageIncident)
+	a.tgBot = a.initTelegram(runCtx)
+	a.triage.start(runCtx, a.triageIncident)
 
 	sub.Manager.SetSignalHandler(func(sCtx context.Context, sig core.Signal) {
 		a.ingestSignal(sCtx, sig, true)
@@ -540,7 +558,7 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		}
 		sig.RawData["pid"] = pid
 		sig.RawData["froze"] = froze
-		sub.Manager.Accept(ctx, sig)
+		sub.Manager.Accept(runCtx, sig)
 	})
 
 	webSrv := web.New(a.buildWebDeps())
@@ -565,45 +583,47 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		slog.Info("llm provider unconfigured (deterministic Tier-0 mode)")
 	}
 
+	hubTLSCert := cfg.Hub.TLSCertPath
+	hubTLSKey := cfg.Hub.TLSKeyPath
+	digestHourUTC := cfg.Telegram.DigestHourUTC
+
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 
-	if len(cfg.Security.CanaryPaths) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				slog.Warn("canary watcher exited", "err", err)
-			}
-		}()
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := sub.Intrusion.StartCanaryWatcher(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("canary watcher exited", "err", err)
+		}
+	}()
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sub.Manager.Start(ctx)
+		sub.Manager.Start(runCtx)
 	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		persistMetricsLoop(ctx, sub.Survival, sub.Store)
+		persistMetricsLoop(runCtx, sub.Survival, sub.Store)
 	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		deadmanSweepLoop(ctx, sub.Journal)
+		deadmanSweepLoop(runCtx, sub.Journal)
 	}()
 
 	if a.hubSrv != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			signedEventLoop(ctx, sub.Bus, a.ingestSignal)
+			signedEventQueueLoop(runCtx, a.signedEventCh, a.ingestSignal)
 		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			externalProbeLoop(ctx, a.hubSrv, sub.Store, sub.Bus)
+			externalProbeLoop(runCtx, a.hubSrv, sub.Store, sub.Bus)
 		}()
 	}
 
@@ -611,14 +631,14 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := a.tgBot.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.tgBot.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("telegram bot exited", "err", err)
 			}
 		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dailyDigestLoop(ctx, a.tgBot, cfg.Telegram.DigestHourUTC)
+			dailyDigestLoop(runCtx, a.tgBot, digestHourUTC)
 		}()
 	}
 
@@ -627,8 +647,8 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		go func() {
 			defer wg.Done()
 			var serveErr error
-			if cfg.Hub.TLSCertPath != "" && cfg.Hub.TLSKeyPath != "" {
-				serveErr = a.hubHTTP.ListenAndServeTLS(cfg.Hub.TLSCertPath, cfg.Hub.TLSKeyPath)
+			if hubTLSCert != "" && hubTLSKey != "" {
+				serveErr = a.hubHTTP.ListenAndServeTLS(hubTLSCert, hubTLSKey)
 			} else {
 				serveErr = a.hubHTTP.ListenAndServe()
 			}
@@ -653,6 +673,7 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	case runErr = <-errCh:
 		slog.Error("server error", "err", runErr)
 	}
+	runCancel()
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -660,6 +681,9 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	_ = webHTTP.Shutdown(shutCtx)
 	if a.hubHTTP != nil {
 		_ = a.hubHTTP.Shutdown(shutCtx)
+	}
+	if a.hubSrv != nil {
+		_ = a.hubSrv.Close()
 	}
 	a.engine.CancelAll()
 	a.triage.wait()

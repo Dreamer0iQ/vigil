@@ -87,6 +87,7 @@ type graphMitigationItem struct {
 	Timestamp  time.Time `json:"timestamp"`
 	IncidentID string    `json:"incident_id,omitempty"`
 	CanUndo    bool      `json:"can_undo,omitempty"`
+	KEV        bool      `json:"kev,omitempty"`
 	ServiceID  string    `json:"service_id,omitempty"`
 }
 
@@ -100,6 +101,8 @@ type graphRiskItem struct {
 	RecommendedAction string    `json:"recommended_action,omitempty"`
 	Timestamp         time.Time `json:"timestamp"`
 	IncidentID        string    `json:"incident_id,omitempty"`
+	KEV               bool      `json:"kev,omitempty"`
+	PatchAvailable    bool      `json:"patch_available,omitempty"`
 	ServiceID         string    `json:"service_id,omitempty"`
 }
 
@@ -598,6 +601,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 				Status:     v.Status,
 				Summary:    v.CVE + " (" + v.Pkg + ")",
 				Timestamp:  ts,
+				KEV:        v.KEV,
 				ServiceID:  svcID,
 			})
 		case core.VulnStatusOpen, "":
@@ -615,24 +619,67 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 				Target:            v.Service,
 				RecommendedAction: "quarantine",
 				Timestamp:         ts,
+				KEV:               v.KEV,
+				PatchAvailable:    v.PatchAvailable,
 				ServiceID:         svcID,
 			})
 		}
 	}
 
-	// Sort services: exposed/unhealthy first, then name.
+	// Count attached outcomes per service before sorting/capping so active services are never dropped.
+	attachedCounts := make(map[string]int)
+	for _, m := range mitigations {
+		if m.ServiceID != "" {
+			attachedCounts[m.ServiceID]++
+		}
+	}
+	for _, rk := range openRisks {
+		if rk.ServiceID != "" {
+			attachedCounts[rk.ServiceID]++
+		}
+	}
+
+	// Sort services: attached risks/mitigations first, then exposed, then unhealthy/inactive, then name.
 	sort.Slice(services, func(i, j int) bool {
+		ai := attachedCounts[services[i].ID] > 0
+		aj := attachedCounts[services[j].ID] > 0
+		if ai != aj {
+			return ai
+		}
+		if attachedCounts[services[i].ID] != attachedCounts[services[j].ID] {
+			return attachedCounts[services[i].ID] > attachedCounts[services[j].ID]
+		}
 		if services[i].Exposed != services[j].Exposed {
 			return services[i].Exposed
 		}
-		if services[i].Healthy != services[j].Healthy {
-			return !services[i].Healthy
+		unhealthyI := !services[i].Active || !services[i].Healthy
+		unhealthyJ := !services[j].Active || !services[j].Healthy
+		if unhealthyI != unhealthyJ {
+			return unhealthyI
 		}
 		return services[i].Name < services[j].Name
 	})
-	// Cap huge service lists cleanly in SVG graph while keeping count accurate.
-	if len(services) > 12 {
-		services = services[:12]
+
+	// Keep all attention services (attached outcomes, exposed, or unhealthy) plus up to 20 quiet services.
+	const maxQuietServices = 20
+	kept := make([]graphServiceItem, 0, len(services))
+	quietKept := 0
+	for _, sv := range services {
+		isAttention := attachedCounts[sv.ID] > 0 || sv.Exposed || !sv.Active || !sv.Healthy
+		if isAttention {
+			kept = append(kept, sv)
+			continue
+		}
+		if quietKept < maxQuietServices {
+			kept = append(kept, sv)
+			quietKept++
+		}
+	}
+	services = kept
+
+	keptSvcIDs := make(map[string]bool, len(services))
+	for _, sv := range services {
+		keptSvcIDs[sv.ID] = true
 	}
 
 	sort.Slice(mitigations, func(i, j int) bool {
@@ -642,25 +689,33 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		return openRisks[i].Timestamp.After(openRisks[j].Timestamp)
 	})
 
-	// Build explicit directed edges.
+	// Build explicit directed edges, ensuring no edge references a dropped service ID.
 	edges := make([]graphEdge, 0, len(services)+len(mitigations)+len(openRisks))
 	nodeKey := "node:" + summary.ID
 	for _, sv := range services {
 		edges = append(edges, graphEdge{From: nodeKey, To: sv.ID, Kind: "monitor", Label: sv.State})
 	}
-	for _, m := range mitigations {
+	for i := range mitigations {
 		from := nodeKey
-		if m.ServiceID != "" {
-			from = m.ServiceID
+		if mitigations[i].ServiceID != "" {
+			if keptSvcIDs[mitigations[i].ServiceID] {
+				from = mitigations[i].ServiceID
+			} else {
+				mitigations[i].ServiceID = ""
+			}
 		}
-		edges = append(edges, graphEdge{From: from, To: m.ID, Kind: "closed", Label: m.Status})
+		edges = append(edges, graphEdge{From: from, To: mitigations[i].ID, Kind: "closed", Label: mitigations[i].Status})
 	}
-	for _, rk := range openRisks {
+	for i := range openRisks {
 		from := nodeKey
-		if rk.ServiceID != "" {
-			from = rk.ServiceID
+		if openRisks[i].ServiceID != "" {
+			if keptSvcIDs[openRisks[i].ServiceID] {
+				from = openRisks[i].ServiceID
+			} else {
+				openRisks[i].ServiceID = ""
+			}
 		}
-		edges = append(edges, graphEdge{From: from, To: rk.ID, Kind: "risk", Label: rk.Severity})
+		edges = append(edges, graphEdge{From: from, To: openRisks[i].ID, Kind: "risk", Label: openRisks[i].Severity})
 	}
 
 	writeJSON(w, http.StatusOK, graphNodeDetailResponse{

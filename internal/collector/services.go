@@ -27,6 +27,7 @@ type ServicesCollector struct {
 	nowFn            func() time.Time
 	listSystemdFn    func(ctx context.Context) ([]core.ServiceStatus, error)
 	listDockerFn     func(ctx context.Context) ([]core.ServiceStatus, error)
+	prevDockerStates map[string]string
 }
 
 var _ core.Collector = (*ServicesCollector)(nil)
@@ -43,6 +44,7 @@ func NewServicesCollector(nodeID string, interval time.Duration) *ServicesCollec
 		nowFn:            time.Now,
 		listSystemdFn:    defaultListSystemd,
 		listDockerFn:     defaultListDocker,
+		prevDockerStates: make(map[string]string),
 	}
 }
 
@@ -104,6 +106,21 @@ func (c *ServicesCollector) LatestServices() []core.ServiceStatus {
 	return out
 }
 
+func isNonZeroDockerExit(subState string) bool {
+	lower := strings.ToLower(subState)
+	idx := strings.Index(lower, "exited (")
+	if idx < 0 {
+		return false
+	}
+	rest := lower[idx+len("exited ("):]
+	end := strings.IndexByte(rest, ')')
+	if end <= 0 {
+		return false
+	}
+	code := strings.TrimSpace(rest[:end])
+	return code != "" && code != "0"
+}
+
 // Collect gathers systemd units and Docker containers and emits signals for failed/unhealthy
 // units unless suppressed by Deploy Quiet Mode.
 func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) {
@@ -126,6 +143,17 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 
 	c.mu.Lock()
+	prevStates := make(map[string]string, len(c.prevDockerStates))
+	for k, v := range c.prevDockerStates {
+		prevStates[k] = v
+	}
+	nextStates := make(map[string]string)
+	for _, s := range services {
+		if s.Kind == core.ServiceKindDocker {
+			nextStates[s.Name] = strings.ToLower(s.State)
+		}
+	}
+	c.prevDockerStates = nextStates
 	c.latest = services
 	c.mu.Unlock()
 
@@ -136,7 +164,19 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 
 	var signals []core.Signal
 	for _, s := range services {
-		if s.State == "failed" || (!s.Healthy && s.Active && s.Kind == core.ServiceKindDocker) {
+		stLower := strings.ToLower(s.State)
+		isDown := s.State == "failed"
+		if s.Kind == core.ServiceKindDocker {
+			if stLower == "restarting" || stLower == "dead" || (!s.Healthy && s.Active) {
+				isDown = true
+			} else if stLower == "exited" && isNonZeroDockerExit(s.SubState) {
+				prev := prevStates[s.Name]
+				if prev == "running" || prev == "restarting" {
+					isDown = true
+				}
+			}
+		}
+		if isDown {
 			signals = append(signals, core.Signal{
 				Source:      "services",
 				NodeID:      c.nodeID,
@@ -154,10 +194,13 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				TS: now,
 			})
 		}
-		if s.Kind == core.ServiceKindDocker && (s.Privileged || s.DockerSockMounted) {
+		hostRootMounted := strings.Contains(s.SubState, "[host_mount=")
+		if s.Kind == core.ServiceKindDocker && s.Active && (s.Privileged || s.DockerSockMounted || hostRootMounted) {
 			detail := "privileged container"
 			if s.DockerSockMounted {
 				detail = "docker.sock mounted inside container"
+			} else if hostRootMounted {
+				detail = "host root filesystem mounted inside container"
 			}
 			signals = append(signals, core.Signal{
 				Source:      "services",
@@ -169,6 +212,7 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 					"name":                s.Name,
 					"privileged":          s.Privileged,
 					"docker_sock_mounted": s.DockerSockMounted,
+					"host_root_mounted":   hostRootMounted,
 				},
 				TS: now,
 			})
@@ -298,12 +342,11 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 							res[idx].DockerSockMounted = true
 						}
 						if src == "/" || src == "/root" || strings.HasPrefix(src, "/root/") {
-							// Mark risky host root mount in SubState so existing signal/UI surfaces it.
+							// Mark risky host root mount in SubState so signal/UI surfaces it distinctly from docker.sock.
 							tag := fmt.Sprintf("host_mount=%s", src)
 							if !strings.Contains(res[idx].SubState, tag) {
 								res[idx].SubState = strings.TrimSpace(res[idx].SubState + " [" + tag + "]")
 							}
-							res[idx].DockerSockMounted = res[idx].DockerSockMounted || src == "/" || src == "/root" || strings.HasPrefix(src, "/root/")
 						}
 					}
 					if item.Created != "" {

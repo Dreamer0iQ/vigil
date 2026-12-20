@@ -170,8 +170,13 @@ func runSetup(cfgPath string, args []string) error {
 		}
 	} else {
 		// Brain roles: solo or hub — configure PostgreSQL (node role requires no DB).
+		anyDBFieldFlag := visited["db-host"] || visited["db-port"] ||
+			visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
 		if visited["db-url"] {
 			cfg.Database.DSN = strings.TrimSpace(*dbURL)
+		} else if anyDBFieldFlag {
+			// Explicit component flags override any previously persisted DSN.
+			cfg.Database.DSN = ""
 		}
 		if visited["db-host"] {
 			cfg.Database.Host = strings.TrimSpace(*dbHost)
@@ -192,8 +197,7 @@ func runSetup(cfgPath string, args []string) error {
 			cfg.Database.SSLMode = strings.TrimSpace(*dbSSLMode)
 		}
 
-		anyDBFlag := visited["db-url"] || visited["db-host"] || visited["db-port"] ||
-			visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
+		anyDBFlag := visited["db-url"] || anyDBFieldFlag
 		if interactive && !anyDBFlag {
 			dsnDefault := cfg.Database.DSN
 			dsnInput := promptDefault(reader, "PostgreSQL URL/DSN (enter to configure host/port/user fields)", dsnDefault)

@@ -198,3 +198,132 @@ func TestEnvOverridesAndPresetResolutionOnLoad(t *testing.T) {
 		t.Fatalf("VIGIL_DATABASE_URL should override DATABASE_URL, got %q", cfg2.Database.DSN)
 	}
 }
+
+func TestRedactedDSNQueryAndQuotedLibpq(t *testing.T) {
+	cases := []struct {
+		name      string
+		dsn       string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "uri_query_password",
+			dsn:       "postgres://vigil@127.0.0.1:5432/vigil?sslmode=require&password=topsecret",
+			want:      "postgres://vigil@127.0.0.1:5432/vigil?password=***&sslmode=require",
+			forbidden: []string{"topsecret"},
+		},
+		{
+			name:      "uri_userinfo_and_query_password",
+			dsn:       "postgres://vigil:pass1@db:5432/vigil?Password=pass2&sslmode=disable",
+			want:      "postgres://vigil:***@db:5432/vigil?Password=***&sslmode=disable",
+			forbidden: []string{"pass1", "pass2"},
+		},
+		{
+			name:      "libpq_single_quoted_with_spaces_and_escape",
+			dsn:       `host=127.0.0.1 port=5432 user=vigil password='a b \'secret\' c' dbname=vigil`,
+			want:      `host=127.0.0.1 port=5432 user=vigil password=*** dbname=vigil`,
+			forbidden: []string{"secret", "a b"},
+		},
+		{
+			name:      "libpq_double_quoted_and_spaces_around_eq",
+			dsn:       `host=db password = "s e c r e t" sslmode=require`,
+			want:      `host=db password=*** sslmode=require`,
+			forbidden: []string{"s e c r e t"},
+		},
+		{
+			name:      "libpq_unquoted",
+			dsn:       `host=127.0.0.1 password=plainpass dbname=vigil`,
+			want:      `host=127.0.0.1 password=*** dbname=vigil`,
+			forbidden: []string{"plainpass"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (DatabaseConfig{DSN: tc.dsn}).RedactedDSN()
+			if got != tc.want {
+				t.Fatalf("RedactedDSN() = %q, want %q", got, tc.want)
+			}
+			for _, f := range tc.forbidden {
+				if containsSubstr(got, f) {
+					t.Fatalf("RedactedDSN() leaked %q in %q", f, got)
+				}
+			}
+		})
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) > 0 && len(s) >= len(sub) && indexString(s, sub) >= 0
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestSaveOmitsEnvSourcedSecrets(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vigil.yaml")
+	if err := os.WriteFile(path, []byte("node_name: node-1\n"), 0o600); err != nil {
+		t.Fatalf("write seed yaml: %v", err)
+	}
+
+	t.Setenv("VIGIL_DATABASE_URL", "postgres://envuser:envdbpass@10.0.0.1:5432/vigil")
+	t.Setenv("VIGIL_API_KEY", "env-secret-api-key")
+	t.Setenv("VIGIL_TG_TOKEN", "env-secret-tg-token")
+	t.Setenv("VIGIL_WEB_TOKEN", "env-secret-web-token")
+	t.Setenv("VIGIL_CLOUD_TOKEN", "env-secret-cloud-token")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Mutate an unrelated field (e.g. TOFU hub pin) and persist.
+	cfg.Hub.PinnedHubFP = "SHA256:deadbeef"
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	raw := string(rawBytes)
+	for _, secret := range []string{
+		"envdbpass",
+		"env-secret-api-key",
+		"env-secret-tg-token",
+		"env-secret-web-token",
+		"env-secret-cloud-token",
+	} {
+		if containsSubstr(raw, secret) {
+			t.Fatalf("Save persisted env secret %q into config.yaml:\n%s", secret, raw)
+		}
+	}
+	if !containsSubstr(raw, "SHA256:deadbeef") {
+		t.Fatalf("expected non-secret update to be persisted:\n%s", raw)
+	}
+
+	// Explicit user override of APIKey (different from env value) SHOULD be persisted,
+	// while untouched env secrets stay omitted.
+	cfg.Provider.APIKey = "sk-explicit-ui-key"
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save explicit override: %v", err)
+	}
+	rawBytes, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile 2: %v", err)
+	}
+	raw = string(rawBytes)
+	if !containsSubstr(raw, "sk-explicit-ui-key") {
+		t.Fatalf("expected explicit APIKey override to be persisted:\n%s", raw)
+	}
+	if containsSubstr(raw, "env-secret-tg-token") || containsSubstr(raw, "envdbpass") {
+		t.Fatalf("untouched env secrets must stay omitted:\n%s", raw)
+	}
+}

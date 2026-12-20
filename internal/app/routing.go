@@ -162,7 +162,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 			Type:       "incident_updated",
 			NodeID:     inc.NodeID,
 			IncidentID: inc.ID,
-			Payload:    inc,
+			Payload:    *inc,
 			TS:         now,
 		})
 	}
@@ -170,7 +170,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 }
 
 func (a *App) isRemoteNode(nodeID string) bool {
-	return a.hubSrv != nil && nodeID != "" && nodeID != a.cfg.NodeName
+	return a.hubSrv != nil && nodeID != "" && nodeID != a.localNodeName()
 }
 
 func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args map[string]any) (string, error) {
@@ -228,7 +228,7 @@ func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo 
 		}
 	}
 	a.cfgMu.RLock()
-	c := a.cfg
+	c := *a.cfg
 	a.cfgMu.RUnlock()
 	return core.NodeInfo{
 		ID:              nodeID,

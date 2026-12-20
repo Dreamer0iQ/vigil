@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Badge, Button, Group, SegmentedControl, Stack, Text } from "@mantine/core";
+import { Button, Group, SegmentedControl, Stack, Text } from "@mantine/core";
 import { Pause, Play, Trash } from "@phosphor-icons/react";
 import { fmtTimeShort, fmtUSD } from "../api";
 
@@ -8,6 +8,13 @@ interface TraceViewProps {
   paused: boolean;
   onTogglePause: () => void;
   onClear: () => void;
+}
+
+function traceTypeColor(type?: string): string {
+  if (type === "mayday") return "var(--vigil-crit)";
+  if (type === "agent_step") return "var(--vigil-info)";
+  if (type === "incident_created") return "var(--vigil-warn)";
+  return "var(--vigil-muted)";
 }
 
 export function TraceView({ events, paused, onTogglePause, onClear }: TraceViewProps) {
@@ -38,13 +45,14 @@ export function TraceView({ events, paused, onTogglePause, onClear }: TraceViewP
         />
         <Group gap="xs">
           <Button
-            variant="default"
+            variant="subtle"
+            color="gray"
             leftSection={paused ? <Play size={14} /> : <Pause size={14} />}
             onClick={onTogglePause}
           >
             {paused ? "Resume" : "Pause"}
           </Button>
-          <Button variant="default" leftSection={<Trash size={14} />} onClick={onClear}>
+          <Button variant="subtle" color="gray" leftSection={<Trash size={14} />} onClick={onClear}>
             Clear
           </Button>
         </Group>
@@ -68,10 +76,8 @@ export function TraceView({ events, paused, onTogglePause, onClear }: TraceViewP
                 <span className="num" style={{ color: "var(--vigil-subtle)" }}>
                   {fmtTimeShort(ev.ts)}
                 </span>
-                <span>
-                  <Badge variant="outline" color={ev.type === "mayday" ? "red" : ev.type === "agent_step" ? "blue" : "gray"}>
-                    {ev.type}
-                  </Badge>
+                <span style={{ color: traceTypeColor(ev.type), fontWeight: ev.type === "mayday" ? 600 : 500 }}>
+                  {ev.type}
                 </span>
                 <span style={{ color: "var(--vigil-muted)" }}>{ev.node_id || "local"}</span>
                 <span style={{ color: "var(--vigil-text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

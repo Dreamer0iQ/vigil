@@ -512,12 +512,21 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 }
 
 func readTailLines(path string, n int) (string, error) {
-	data, err := os.ReadFile(path)
+	const maxTailBytes = 128 * 1024
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	if len(data) > 128*1024 {
-		data = data[len(data)-128*1024:]
+	defer f.Close()
+
+	if fi, sErr := f.Stat(); sErr == nil && fi.Mode().IsRegular() && fi.Size() > maxTailBytes {
+		if _, seekErr := f.Seek(fi.Size()-maxTailBytes, io.SeekStart); seekErr != nil {
+			return "", seekErr
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxTailBytes))
+	if err != nil {
+		return "", err
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 	if len(lines) > n {

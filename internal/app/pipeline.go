@@ -139,28 +139,69 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	a.notifierFn(tCtx, inc)
 }
 
+const defaultSignedEventBufSize = 1024
+
+type signalIncidentUpserter interface {
+	UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error)
+}
+
+func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
+	if st == nil {
+		return false
+	}
+	if sig.Fingerprint != "" {
+		if trusted, err := st.IsTrusted(ctx, "fingerprint", sig.Fingerprint); err == nil && trusted {
+			return true
+		}
+		if sig.Source != "" {
+			if trusted, err := st.IsTrusted(ctx, sig.Source, sig.Fingerprint); err == nil && trusted {
+				return true
+			}
+		}
+	}
+	if sig.RawData != nil {
+		for _, k := range []string{"ip", "remote_ip", "src_ip", "attacker_ip"} {
+			if rawIP, ok := sig.RawData[k].(string); ok {
+				if ip := strings.TrimSpace(rawIP); ip != "" {
+					if trusted, err := st.IsTrusted(ctx, "ip", ip); err == nil && trusted {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ingestSignal persists signals as incidents and dispatches eligible items to the bounded triage pool.
 func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDeploy bool) {
 	if checkLocalDeploy && ShouldSuppressInDeployPhase(a.sub.Services.Phase(), sig) {
 		return
 	}
-	if sig.Source == "vulns" && a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.cfg.NodeName) {
+	if !checkLocalDeploy && isSignalTrusted(sCtx, a.sub.Store, sig) {
+		return
+	}
+	if sig.Source == "vulns" && a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
 		for _, f := range a.sub.Vulns.LatestVulns() {
 			fc := f
-			_ = a.sub.Store.UpsertVuln(sCtx, &fc)
+			if err := a.sub.Store.UpsertVuln(sCtx, &fc); err != nil {
+				slog.Warn("upsert vuln failed", "vuln", fc.ID, "cve", fc.CVE, "err", err)
+			}
 		}
 	}
 	inc, isNew := upsertSignalIncident(sCtx, a.sub.Store, a.sub.Redactor, sig)
 	if inc == nil {
 		return
 	}
-	a.sub.Bus.Publish(core.BusEvent{
-		Type:       "incident_updated",
-		NodeID:     inc.NodeID,
-		IncidentID: inc.ID,
-		Payload:    inc,
-		TS:         time.Now().UTC(),
-	})
+	if a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         time.Now().UTC(),
+		})
+	}
 	if !isNew && !sig.ForceImmediate {
 		return
 	}
@@ -185,20 +226,6 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 		evidence, _ = red.Redact(evidence)
 	}
 
-	if sig.Fingerprint != "" {
-		if existing, err := st.GetIncidentByFingerprint(ctx, sig.NodeID, sig.Fingerprint); err == nil && existing != nil {
-			if existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving {
-				existing.Evidence = evidence
-				existing.UpdatedAt = now
-				if sig.Severity == core.SeverityCritical {
-					existing.Severity = core.SeverityCritical
-				}
-				_ = st.SaveIncident(ctx, existing)
-				return existing, false
-			}
-		}
-	}
-
 	inc := &core.Incident{
 		ID:          newIncidentID(),
 		NodeID:      sig.NodeID,
@@ -211,11 +238,133 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
+
+	if upserter, ok := st.(signalIncidentUpserter); ok {
+		saved, isNew, err := upserter.UpsertSignalIncident(ctx, inc)
+		if err != nil {
+			slog.Warn("upsert signal incident failed", "node", sig.NodeID, "fingerprint", sig.Fingerprint, "err", err)
+			return nil, false
+		}
+		return saved, isNew
+	}
+
+	if sig.Fingerprint != "" {
+		if existing, err := st.GetIncidentByFingerprint(ctx, sig.NodeID, sig.Fingerprint); err == nil && existing != nil {
+			if existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving {
+				existing.Evidence = evidence
+				existing.UpdatedAt = now
+				if sig.Severity == core.SeverityCritical {
+					existing.Severity = core.SeverityCritical
+				}
+				if err := st.SaveIncident(ctx, existing); err != nil {
+					slog.Warn("update existing incident failed", "incident", existing.ID, "err", err)
+					return nil, false
+				}
+				return existing, false
+			}
+		}
+	}
+
 	if err := st.SaveIncident(ctx, inc); err != nil {
 		slog.Warn("save incident failed", "err", err)
 		return nil, false
 	}
 	return inc, true
+}
+
+// signedEventBus wraps the shared UI EventBus for hub.Server so remote signal
+// signed_events are delivered on a dedicated non-lossy channel rather than
+// contending with noisy UI/SSE traffic on the lossy EventBus.
+type signedEventBus struct {
+	core.EventBus
+	ctx context.Context
+	ch  chan core.SignedEvent
+}
+
+func newSignedEventBus(ctx context.Context, inner core.EventBus, ch chan core.SignedEvent) *signedEventBus {
+	return &signedEventBus{
+		EventBus: inner,
+		ctx:      ctx,
+		ch:       ch,
+	}
+}
+
+func (b *signedEventBus) Publish(ev core.BusEvent) {
+	if ev.Type == "signed_event" && b.ch != nil {
+		if sev, ok := extractSignedEvent(ev.Payload); ok && isRemoteSignalEvent(sev) {
+			select {
+			case b.ch <- sev:
+			case <-b.ctx.Done():
+			}
+		}
+	}
+	if b.EventBus != nil {
+		b.EventBus.Publish(ev)
+	}
+}
+
+func extractSignedEvent(payload any) (core.SignedEvent, bool) {
+	switch p := payload.(type) {
+	case core.SignedEvent:
+		return p, true
+	case *core.SignedEvent:
+		if p == nil {
+			return core.SignedEvent{}, false
+		}
+		return *p, true
+	default:
+		return core.SignedEvent{}, false
+	}
+}
+
+func isRemoteSignalEvent(ev core.SignedEvent) bool {
+	if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
+		// hub.Server already emits a critical incident and triggers OnMayday.
+		return false
+	}
+	return strings.HasPrefix(ev.EventType, "signal:")
+}
+
+func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
+	if !isRemoteSignalEvent(ev) {
+		return
+	}
+	var sig core.Signal
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &sig); err != nil {
+		slog.Debug("unmarshal remote signed signal failed", "node", ev.NodeID, "seq", ev.Seq, "err", err)
+		return
+	}
+	sig.NodeID = ev.NodeID
+	if sig.Source == "" {
+		sig.Source = strings.TrimPrefix(ev.EventType, "signal:")
+	}
+	if sig.Severity == "" {
+		sig.Severity = core.SeverityWarn
+	}
+	if sig.TS.IsZero() {
+		sig.TS = ev.TS
+	}
+	if sig.Title == "" {
+		sig.Title = fmt.Sprintf("Remote event %s (seq=%d)", ev.EventType, ev.Seq)
+	}
+	ingest(ctx, sig, false)
+}
+
+func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			processSignedEvent(ctx, ev, ingest)
+		}
+	}
 }
 
 func signedEventLoop(ctx context.Context, eventBus core.EventBus, ingest func(context.Context, core.Signal, bool)) {
@@ -235,44 +384,11 @@ func signedEventLoop(ctx context.Context, eventBus core.EventBus, ingest func(co
 			if busEv.Type != "signed_event" {
 				continue
 			}
-			var ev core.SignedEvent
-			switch p := busEv.Payload.(type) {
-			case core.SignedEvent:
-				ev = p
-			case *core.SignedEvent:
-				if p == nil {
-					continue
-				}
-				ev = *p
-			default:
+			ev, ok := extractSignedEvent(busEv.Payload)
+			if !ok {
 				continue
 			}
-			if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
-				// hub.Server already emits a critical incident and triggers OnMayday.
-				continue
-			}
-			if !strings.HasPrefix(ev.EventType, "signal:") {
-				continue
-			}
-			var sig core.Signal
-			if err := json.Unmarshal([]byte(ev.PayloadJSON), &sig); err != nil {
-				slog.Debug("unmarshal remote signed signal failed", "node", ev.NodeID, "seq", ev.Seq, "err", err)
-				continue
-			}
-			sig.NodeID = ev.NodeID
-			if sig.Source == "" {
-				sig.Source = strings.TrimPrefix(ev.EventType, "signal:")
-			}
-			if sig.Severity == "" {
-				sig.Severity = core.SeverityWarn
-			}
-			if sig.TS.IsZero() {
-				sig.TS = ev.TS
-			}
-			if sig.Title == "" {
-				sig.Title = fmt.Sprintf("Remote event %s (seq=%d)", ev.EventType, ev.Seq)
-			}
-			ingest(ctx, sig, false)
+			processSignedEvent(ctx, ev, ingest)
 		}
 	}
 }

@@ -1,6 +1,6 @@
-import { Badge, Button, Code, Group, Paper, Table, Text } from "@mantine/core";
-import { ArrowCounterClockwise, Check } from "@phosphor-icons/react";
-import { fmtAgo, fmtRemaining, sevColor } from "../api";
+import { ActionIcon, Group, Menu, Paper, Table, Text } from "@mantine/core";
+import { ArrowCounterClockwise, Check, DotsThree } from "@phosphor-icons/react";
+import { fmtAgo, fmtRemaining } from "../api";
 
 interface AuditViewProps {
   actions: any[];
@@ -8,30 +8,46 @@ interface AuditViewProps {
   onUndo: (id: string) => void;
 }
 
+function actionDotColor(status?: string): string {
+  switch ((status || "").toLowerCase()) {
+    case "confirmed":
+      return "var(--vigil-ok)";
+    case "applied":
+      return "var(--vigil-info)";
+    case "reverted":
+    case "undone":
+      return "var(--vigil-subtle)";
+    case "failed":
+      return "var(--vigil-crit)";
+    default:
+      return "var(--vigil-subtle)";
+  }
+}
+
 export function AuditView({ actions, onConfirm, onUndo }: AuditViewProps) {
   return (
-    <Paper p={0}>
-      <Group justify="space-between" px="sm" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+    <Paper p={0} style={{ overflow: "hidden" }}>
+      <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
         <Text size="sm" fw={600}>Reversible Action Journal</Text>
-        <Badge variant="outline" color="gray">{actions.length}</Badge>
+        <Text size="xs" c="dimmed" className="mono num">{actions.length}</Text>
       </Group>
       <Table>
         <Table.Thead>
           <Table.Tr>
             <Table.Th>Action</Table.Th>
             <Table.Th>Target</Table.Th>
-            <Table.Th>Node</Table.Th>
-            <Table.Th>Status</Table.Th>
-            <Table.Th>Dead-Man&apos;s Switch</Table.Th>
-            <Table.Th>Time</Table.Th>
-            <Table.Th style={{ textAlign: "right" }}>Controls</Table.Th>
+            <Table.Th w={115}>Node</Table.Th>
+            <Table.Th w={105}>Status</Table.Th>
+            <Table.Th w={130}>Dead-man</Table.Th>
+            <Table.Th w={90}>Time</Table.Th>
+            <Table.Th w={48} style={{ textAlign: "right" }} />
           </Table.Tr>
         </Table.Thead>
         <Table.Tbody>
           {actions.length === 0 ? (
             <Table.Tr>
               <Table.Td colSpan={7}>
-                <Text size="xs" c="dimmed" ta="center" py="md">No remediation actions recorded.</Text>
+                <Text size="xs" c="dimmed" ta="center" py="lg">No remediation actions recorded.</Text>
               </Table.Td>
             </Table.Tr>
           ) : (
@@ -40,44 +56,55 @@ export function AuditView({ actions, onConfirm, onUndo }: AuditViewProps) {
               const undoable = a.status === "applied" || a.status === "confirmed";
               return (
                 <Table.Tr key={a.id}>
-                  <Table.Td><Code>{a.action_type}</Code></Table.Td>
-                  <Table.Td className="mono">{a.target || "—"}</Table.Td>
-                  <Table.Td className="mono" c="dimmed">{a.node_id || "local"}</Table.Td>
                   <Table.Td>
-                    <Badge variant="dot" color={sevColor(a.status)}>{a.status}</Badge>
+                    <Text size="xs" fw={500} className="mono">{a.action_type}</Text>
                   </Table.Td>
-                  <Table.Td className="mono num">
+                  <Table.Td>
+                    <Text size="xs" className="mono" c="dimmed">{a.target || "—"}</Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Text size="xs" className="mono" c="dimmed">{a.node_id || "local"}</Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Group gap={6} wrap="nowrap">
+                      <span className="vigil-inline-dot" style={{ background: actionDotColor(a.status) }} />
+                      <Text size="xs" c="dimmed">{a.status}</Text>
+                    </Group>
+                  </Table.Td>
+                  <Table.Td>
                     {applied && a.deadman_expires_at ? (
-                      <Badge variant="outline" color="yellow">{fmtRemaining(a.deadman_expires_at)}</Badge>
+                      <Text size="xs" className="mono num" style={{ color: "var(--vigil-warn)" }}>
+                        {fmtRemaining(a.deadman_expires_at)}
+                      </Text>
                     ) : (
                       <Text size="xs" c="dimmed">—</Text>
                     )}
                   </Table.Td>
-                  <Table.Td className="mono num" c="dimmed">{fmtAgo(a.created_at)}</Table.Td>
+                  <Table.Td>
+                    <Text size="xs" className="mono num" c="dimmed">{fmtAgo(a.created_at)}</Text>
+                  </Table.Td>
                   <Table.Td style={{ textAlign: "right" }}>
-                    <Group gap={6} justify="flex-end" wrap="nowrap">
-                      {applied && (
-                        <Button
-                          variant="filled"
-                          color="gray.0"
-                          c="dark.9"
-                          leftSection={<Check size={13} />}
-                          onClick={() => onConfirm(a.id)}
-                        >
-                          Keep Change
-                        </Button>
-                      )}
-                      {undoable && (
-                        <Button
-                          variant="outline"
-                          color="red"
-                          leftSection={<ArrowCounterClockwise size={13} />}
-                          onClick={() => onUndo(a.id)}
-                        >
-                          Undo 24h
-                        </Button>
-                      )}
-                    </Group>
+                    {(applied || undoable) && (
+                      <Menu position="bottom-end" width={165}>
+                        <Menu.Target>
+                          <ActionIcon variant="subtle" color="gray" size="sm" aria-label="Action controls">
+                            <DotsThree size={16} weight="bold" />
+                          </ActionIcon>
+                        </Menu.Target>
+                        <Menu.Dropdown>
+                          {applied && (
+                            <Menu.Item leftSection={<Check size={14} />} onClick={() => onConfirm(a.id)}>
+                              Keep change
+                            </Menu.Item>
+                          )}
+                          {undoable && (
+                            <Menu.Item color="red" leftSection={<ArrowCounterClockwise size={14} />} onClick={() => onUndo(a.id)}>
+                              Undo (24h)
+                            </Menu.Item>
+                          )}
+                        </Menu.Dropdown>
+                      </Menu>
+                    )}
                   </Table.Td>
                 </Table.Tr>
               );

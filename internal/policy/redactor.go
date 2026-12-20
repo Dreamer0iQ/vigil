@@ -57,11 +57,12 @@ var (
 	// Matches Authorization: Bearer <token> headers.
 	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)([^\s"';,}{]{8,})`)
 
-	// Matches common key/value secret assignments for sensitive keys (>= 8 chars).
-	reKVSecret = regexp.MustCompile(`(?i)\b(api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key)\b(\s*[:=]\s*["']?)([^\s"',;}{]{8,})(["']?)`)
+	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
+	// including prefixed env vars such as POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
+	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key))\b(\s*[:=]\s*["']?)([^\s"',;}{\]]{8,})(["']?)`)
 
-	// Matches standalone high-entropy base64/hex-like candidate tokens.
-	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{32,}\b`)
+	// Matches standalone high-entropy base64/hex-like candidate tokens (aligned with minEntropyLen=24).
+	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{24,}\b`)
 
 	// Matches values that look like pure hex or path-like hashes to reduce noise on known safe words.
 	rePlaceholder = regexp.MustCompile(`^\[REDACTED:[a-z0-9_]+:[0-9a-f]{8}\]$`)
@@ -195,29 +196,48 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 	})
 
 	// 3. Key-value secret assignments (key name explicitly indicates sensitivity).
-	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
-		sub := reKVSecret.FindStringSubmatch(match)
-		if len(sub) < 5 {
-			return match
+	if matches := reKVSecret.FindAllStringSubmatchIndex(out, -1); len(matches) > 0 {
+		var sb strings.Builder
+		last := 0
+		const redPrefix = "[REDACTED:"
+		for _, loc := range matches {
+			mStart, mEnd := loc[0], loc[1]
+			// Skip matches occurring inside an existing [REDACTED:<class>:<hash8>] placeholder.
+			if mStart >= len(redPrefix) && out[mStart-len(redPrefix):mStart] == redPrefix {
+				continue
+			}
+			kStart, kEnd := loc[2], loc[3]
+			sStart, sEnd := loc[4], loc[5]
+			vStart, vEnd := loc[6], loc[7]
+			qStart, qEnd := loc[8], loc[9]
+			val := out[vStart:vEnd]
+			if strings.HasPrefix(val, redPrefix) {
+				continue
+			}
+			ent := ShannonEntropy(val)
+			if ent < 2.0 && len(val) < 12 {
+				continue
+			}
+			repl, h := formatRedaction("kv_secret", val)
+			findings = append(findings, SecretFinding{
+				Class:   "kv_secret",
+				Hash8:   h,
+				Offset:  strings.Index(text, val),
+				Length:  len(val),
+				Entropy: round2(ent),
+			})
+			sb.WriteString(out[last:mStart])
+			sb.WriteString(out[kStart:kEnd])
+			sb.WriteString(out[sStart:sEnd])
+			sb.WriteString(repl)
+			sb.WriteString(out[qStart:qEnd])
+			last = mEnd
 		}
-		val := sub[3]
-		if strings.HasPrefix(val, "[REDACTED:") {
-			return match
+		if last > 0 {
+			sb.WriteString(out[last:])
+			out = sb.String()
 		}
-		ent := ShannonEntropy(val)
-		if ent < 2.0 && len(val) < 12 {
-			return match
-		}
-		repl, h := formatRedaction("kv_secret", val)
-		findings = append(findings, SecretFinding{
-			Class:   "kv_secret",
-			Hash8:   h,
-			Offset:  strings.Index(text, val),
-			Length:  len(val),
-			Entropy: round2(ent),
-		})
-		return sub[1] + sub[2] + repl + sub[4]
-	})
+	}
 
 	// 4. High-entropy standalone tokens (avoids normal URL paths and repeated chars).
 	out = reGenericCandidate.ReplaceAllStringFunc(out, func(match string) string {

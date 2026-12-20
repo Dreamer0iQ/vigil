@@ -3,12 +3,20 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"vigil/internal/bus"
+	"vigil/internal/collector"
+	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/llm"
+	"vigil/internal/store"
 )
 
 func TestShouldSuppressInDeployPhase(t *testing.T) {
@@ -331,4 +339,397 @@ func TestLazyNotifierNilSafe(t *testing.T) {
 	if err := n.notifyTamperAlert(ctx, "n1", "t", "s"); err != nil {
 		t.Fatalf("expected nil error on unset notifyTamperAlert, got %v", err)
 	}
+}
+
+func TestRunBrainFatalListenErrorDoesNotDeadlock(t *testing.T) {
+	// Occupy a local TCP port so webHTTP.ListenAndServe fails immediately.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "test-brain"
+	cfg.DataDir = dir
+	cfg.Web.Listen = ln.Addr().String()
+	cfg.Web.AuthToken = "test-token"
+	// Use long intervals so collectors do not hammer the host during the test.
+	cfg.Intervals = config.IntervalsConfig{
+		SurvivalSec:  3600,
+		ExposureSec:  3600,
+		ServicesSec:  3600,
+		IntrusionSec: 3600,
+		VulnsHours:   24,
+		DDOSec:       3600,
+	}
+
+	sub, err := BuildSubsystems(context.Background(), cfg, filepath.Join(dir, "config.yaml"), false)
+	if err != nil {
+		t.Fatalf("BuildSubsystems: %v", err)
+	}
+	sub.Store = store.NewMemoryStore()
+	defer sub.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		// Pass a non-canceled background context; runBrainWithSubsystems must
+		// cancel its own runCtx on fatal listen error instead of deadlocking.
+		done <- runBrainWithSubsystems(context.Background(), cfg, filepath.Join(dir, "config.yaml"), false, sub)
+	}()
+
+	select {
+	case runErr := <-done:
+		if runErr == nil || !strings.Contains(runErr.Error(), "web server:") {
+			t.Fatalf("expected web server listen error, got %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runBrainWithSubsystems deadlocked on fatal web server listen error")
+	}
+}
+
+type failingSaveStore struct {
+	core.Store
+	saveErr error
+}
+
+func (f *failingSaveStore) SaveIncident(context.Context, *core.Incident) error {
+	return f.saveErr
+}
+
+func TestIngestSignalPublishesValueCopyAndChecksSaveError(t *testing.T) {
+	mem := store.NewMemoryStore()
+	evBus := bus.New()
+	ch, unsub := evBus.Subscribe(16)
+	defer unsub()
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "local-node"
+
+	triageStarted := make(chan struct{})
+	triageDone := make(chan struct{})
+	pool := newTriagePool(1, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool.start(ctx, func(_ context.Context, inc *core.Incident) {
+		close(triageStarted)
+		// Mutate inc in-place (simulating TriageIncident / NotifyIncident) while
+		// bus consumer concurrently marshals the published event.
+		for i := 0; i < 50; i++ {
+			inc.Status = core.IncidentStatusResolving
+			inc.Summary = "mutated by triage worker"
+			inc.TGMessageID = int64(i + 1)
+		}
+		close(triageDone)
+	})
+
+	a := &App{
+		cfg: cfg,
+		sub: &Subsystems{
+			Store:    mem,
+			Bus:      evBus,
+			Services: collector.NewServicesCollector("local-node", time.Hour),
+		},
+		triage: pool,
+	}
+
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "exposure",
+		NodeID:      "local-node",
+		Fingerprint: "fp-copy-test",
+		Title:       "Open port 2375",
+		Severity:    core.SeverityHigh,
+	}, false)
+
+	<-triageStarted
+	select {
+	case ev := <-ch:
+		incVal, ok := ev.Payload.(core.Incident)
+		if !ok {
+			t.Fatalf("expected value core.Incident payload, got %T", ev.Payload)
+		}
+		if incVal.Title != "Open port 2375" {
+			t.Fatalf("unexpected payload title: %q", incVal.Title)
+		}
+		for i := 0; i < 50; i++ {
+			if _, err := json.Marshal(ev); err != nil {
+				t.Fatalf("json.Marshal(ev): %v", err)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for incident_updated event")
+	}
+	<-triageDone
+	cancel()
+	pool.wait()
+
+	// Verify failing SaveIncident prevents publishing incident_updated.
+	failSt := &failingSaveStore{Store: store.NewMemoryStore(), saveErr: errors.New("disk full")}
+	evBus2 := bus.New()
+	ch2, unsub2 := evBus2.Subscribe(4)
+	defer unsub2()
+	a2 := &App{
+		cfg: cfg,
+		sub: &Subsystems{
+			Store:    failSt,
+			Bus:      evBus2,
+			Services: collector.NewServicesCollector("local-node", time.Hour),
+		},
+		triage: newTriagePool(1, 2),
+	}
+	a2.ingestSignal(context.Background(), core.Signal{
+		Source:      "exposure",
+		NodeID:      "local-node",
+		Fingerprint: "fp-fail-save",
+		Title:       "Should fail",
+		Severity:    core.SeverityHigh,
+	}, false)
+	select {
+	case ev := <-ch2:
+		t.Fatalf("must not publish event when SaveIncident fails, got %+v", ev)
+	default:
+	}
+}
+
+func TestConfigUpdateSerializationAndSaveBeforeRouter(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-node"
+	cfg.Provider.Preset = "openrouter"
+	cfg.Provider.Model = "initial-model"
+	cfg.Cloud.Provider = "hetzner"
+	cfg.Cloud.InstanceID = "inst-1"
+
+	st := store.NewMemoryStore()
+	router := llm.NewRouter(cfg.Provider, st)
+	a := &App{
+		cfg:     cfg,
+		cfgPath: cfgPath,
+		router:  router,
+		sub:     &Subsystems{Store: st},
+	}
+
+	// Failure path: point cfgPath at an existing directory so Save fails;
+	// router must NOT be mutated before Save succeeds.
+	a.cfgPath = dir
+	a.cfgMu.Lock()
+	prev := *a.cfg
+	a.cfg.Provider.Model = "should-not-apply"
+	badCopy := *a.cfg
+	a.cfgMu.Unlock()
+
+	if err := a.handleConfigUpdate(&badCopy); err == nil {
+		t.Fatal("expected handleConfigUpdate to fail when Save target is a directory")
+	}
+	if status := router.Status(context.Background()); status.Model != "initial-model" {
+		t.Fatalf("router was mutated despite Save failure: got model %q, want %q", status.Model, "initial-model")
+	}
+	a.cfgMu.Lock()
+	*a.cfg = prev
+	a.cfgMu.Unlock()
+
+	// Concurrent reads (resolveNodeInfo, localNodeName) and serialized writes
+	// via handleConfigUpdate must remain race-free and consistent.
+	a.cfgPath = cfgPath
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			model := "model-" + string(rune('a'+idx))
+			a.cfgMu.Lock()
+			a.cfg.Provider.Model = model
+			cp := *a.cfg
+			a.cfgMu.Unlock()
+			if err := a.handleConfigUpdate(&cp); err != nil {
+				t.Errorf("handleConfigUpdate(%s): %v", model, err)
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				n := a.resolveNodeInfo(context.Background(), "hub-node")
+				if n.Name != "hub-node" || n.CloudProvider != "hetzner" {
+					t.Errorf("unexpected resolveNodeInfo: %+v", n)
+				}
+				if got := a.localNodeName(); got != "hub-node" {
+					t.Errorf("unexpected localNodeName: %q", got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Final router model and saved YAML model must match *a.cfg.
+	a.cfgMu.RLock()
+	finalModel := a.cfg.Provider.Model
+	a.cfgMu.RUnlock()
+	if status := router.Status(context.Background()); status.Model != finalModel {
+		t.Fatalf("router model %q != cfg model %q", status.Model, finalModel)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.Provider.Model != finalModel {
+		t.Fatalf("disk model %q != cfg model %q", loaded.Provider.Model, finalModel)
+	}
+}
+
+func TestRemoteSignalHonorsTrustRules(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemoryStore()
+	evBus := bus.New()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-1"
+
+	if err := mem.SaveTrustRule(ctx, &core.TrustRule{
+		ID:        "tr-fp",
+		Scope:     "fingerprint",
+		MatchExpr: "fp-trusted-remote",
+	}); err != nil {
+		t.Fatalf("SaveTrustRule fp: %v", err)
+	}
+	if err := mem.SaveTrustRule(ctx, &core.TrustRule{
+		ID:        "tr-src",
+		Scope:     "exposure",
+		MatchExpr: "open_proxy:edge-1:*",
+	}); err != nil {
+		t.Fatalf("SaveTrustRule src: %v", err)
+	}
+	if err := mem.SaveTrustRule(ctx, &core.TrustRule{
+		ID:        "tr-ip",
+		Scope:     "ip",
+		MatchExpr: "203.0.113.0/24",
+	}); err != nil {
+		t.Fatalf("SaveTrustRule ip: %v", err)
+	}
+
+	a := &App{
+		cfg: cfg,
+		sub: &Subsystems{
+			Store:    mem,
+			Bus:      evBus,
+			Services: collector.NewServicesCollector("hub-1", time.Hour),
+		},
+		triage: newTriagePool(1, 8),
+	}
+
+	// All three trusted remote signals must be suppressed.
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "intrusion",
+		NodeID:      "edge-1",
+		Fingerprint: "fp-trusted-remote",
+		Title:       "Suppressed by fingerprint",
+		Severity:    core.SeverityHigh,
+	}, false)
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "exposure",
+		NodeID:      "edge-1",
+		Fingerprint: "open_proxy:edge-1:8080",
+		Title:       "Suppressed by source scope",
+		Severity:    core.SeverityHigh,
+	}, false)
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "ddos_logs",
+		NodeID:      "edge-1",
+		Fingerprint: "ssh_brute:edge-1:203.0.113.42",
+		Title:       "Suppressed by IP CIDR",
+		Severity:    core.SeverityHigh,
+		RawData:     map[string]any{"src_ip": "203.0.113.42"},
+	}, false)
+
+	incs, err := mem.ListIncidents(ctx, core.IncidentFilter{})
+	if err != nil {
+		t.Fatalf("ListIncidents: %v", err)
+	}
+	if len(incs) != 0 {
+		t.Fatalf("expected 0 incidents for trusted remote signals, got %+v", incs)
+	}
+
+	// Untrusted remote signal must still create an incident.
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "ddos_logs",
+		NodeID:      "edge-1",
+		Fingerprint: "ssh_brute:edge-1:198.51.100.99",
+		Title:       "Untrusted attack",
+		Severity:    core.SeverityHigh,
+		RawData:     map[string]any{"ip": "198.51.100.99"},
+	}, false)
+
+	incs, err = mem.ListIncidents(ctx, core.IncidentFilter{})
+	if err != nil || len(incs) != 1 || incs[0].Title != "Untrusted attack" {
+		t.Fatalf("expected 1 untrusted remote incident, got %+v err=%v", incs, err)
+	}
+}
+
+func TestSignedEventBusDoesNotDropUnderUIBusBackpressure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	uiBus := bus.New()
+	// Slow UI subscriber that never drains its 1-slot buffer.
+	_, unsub := uiBus.Subscribe(1)
+	defer unsub()
+
+	signedCh := make(chan core.SignedEvent, 64)
+	wrappedBus := newSignedEventBus(ctx, uiBus, signedCh)
+
+	const totalAlerts = 50
+	gotCh := make(chan core.Signal, totalAlerts)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		signedEventQueueLoop(ctx, signedCh, func(_ context.Context, sig core.Signal, checkLocalDeploy bool) {
+			if checkLocalDeploy {
+				t.Error("remote signed events must not check local deploy window")
+			}
+			// Simulate slow synchronous DB work.
+			time.Sleep(time.Millisecond)
+			gotCh <- sig
+		})
+	}()
+
+	// Flood the UI bus with noisy agent_step events and interleave remote signal alerts.
+	now := time.Now().UTC()
+	for i := 0; i < totalAlerts; i++ {
+		for j := 0; j < 10; j++ {
+			uiBus.Publish(core.BusEvent{Type: "agent_step", Payload: j, TS: now})
+		}
+		rawSig, _ := json.Marshal(core.Signal{
+			Title:       "Remote alert",
+			Fingerprint: "fp-burst",
+		})
+		wrappedBus.Publish(core.BusEvent{
+			Type:   "signed_event",
+			NodeID: "edge-1",
+			Payload: core.SignedEvent{
+				NodeID:      "edge-1",
+				Seq:         int64(i + 1),
+				EventType:   "signal:exposure",
+				PayloadJSON: string(rawSig),
+				TS:          now,
+			},
+			TS: now,
+		})
+	}
+
+	if uiBus.Dropped() == 0 {
+		t.Fatal("expected UI bus to experience drops under flood")
+	}
+
+	for i := 0; i < totalAlerts; i++ {
+		select {
+		case <-gotCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("dropped remote signed alerts: received %d/%d", i, totalAlerts)
+		}
+	}
+
+	cancel()
+	<-done
 }

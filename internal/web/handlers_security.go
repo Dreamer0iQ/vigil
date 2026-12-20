@@ -405,6 +405,64 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+type nodeRePinner interface {
+	RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) (core.NodeInfo, error)
+}
+
+func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
+	if s.deps.HubDispatcher == nil {
+		writeError(w, http.StatusNotImplemented, "hub mode not enabled")
+		return
+	}
+	repinner, ok := s.deps.HubDispatcher.(nodeRePinner)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "hub re-pin not supported")
+		return
+	}
+
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	if nodeID == "" {
+		writeError(w, http.StatusBadRequest, "node id is required")
+		return
+	}
+
+	var req struct {
+		BinarySHA256 string `json:"binary_sha256"`
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	node, err := repinner.RePinNode(r.Context(), nodeID, strings.TrimSpace(req.BinarySHA256))
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if s.deps.Store != nil {
+		params, _ := json.Marshal(map[string]any{"binary_sha256": node.BinarySHA256})
+		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+			ID:         newID("act"),
+			NodeID:     node.ID,
+			ActionType: "node_repin",
+			Target:     node.Name,
+			ParamsJSON: string(params),
+			Status:     core.ActionStatusApplied,
+			CreatedAt:  time.Now().UTC(),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"node": node,
+	})
+}
+
 func (s *Server) handleListTrust(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeJSON(w, http.StatusOK, []core.TrustRule{})
@@ -431,6 +489,7 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 		MatchExpr string     `json:"match_expr"`
 		Note      string     `json:"note"`
 		TTLDays   int        `json:"ttl_days"`
+		Days      int        `json:"days"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -444,13 +503,18 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ttlDays := req.TTLDays
+	if ttlDays <= 0 && req.Days > 0 {
+		ttlDays = req.Days
+	}
+
 	now := time.Now().UTC()
 	var exp *time.Time
 	if req.ExpiresAt != nil {
 		t := req.ExpiresAt.UTC()
 		exp = &t
-	} else if req.TTLDays > 0 {
-		t := now.Add(time.Duration(req.TTLDays) * 24 * time.Hour)
+	} else if ttlDays > 0 {
+		t := now.Add(time.Duration(ttlDays) * 24 * time.Hour)
 		exp = &t
 	}
 	rule := &core.TrustRule{

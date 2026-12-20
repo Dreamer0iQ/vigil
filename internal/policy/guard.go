@@ -37,8 +37,12 @@ var (
 	}
 	ulaV6 = netip.MustParsePrefix("fc00::/7")
 
-	// Accepted publickey ubuntu from 203.0.113.10 port 54321 ssh2: ED25519 SHA256:abcd...
-	reSSHAcceptedKey = regexp.MustCompile(`Accepted\s+publickey\s+for\s+(\S+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?:\s+\S+\s+(SHA256:[A-Za-z0-9+/=]+)`)
+	// Anchored immediately after syslog header + sshd[pid]: / sshd-session[pid]: and end-anchored
+	// so attacker-controlled usernames cannot inject a fake "Accepted publickey" line.
+	reSSHAcceptedKey = regexp.MustCompile(`^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Accepted\s+publickey\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?:\s+[^\s:]+\s+(SHA256:[A-Za-z0-9+/=]+)\s*$`)
+
+	// Strict systemd unit identifier (rejects shell/systemd globs *, ?, [, ], whitespace).
+	reValidSystemdUnit = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+$`)
 
 	// Destructive / raw shell signatures strictly forbidden inside action targets/params.
 	dangerousPatterns = []*regexp.Regexp{
@@ -55,29 +59,41 @@ var (
 	}
 
 	protectedProcNames = map[string]struct{}{
-		"systemd":      {},
-		"init":         {},
-		"sshd":         {},
-		"vigil":        {},
-		"tailscaled":   {},
-		"journald":     {},
-		"systemd-jour": {},
-		"dbus-daemon":  {},
+		"systemd":          {},
+		"init":             {},
+		"sshd":             {},
+		"sshd-session":     {},
+		"vigil":            {},
+		"tailscaled":       {},
+		"journald":         {},
+		"systemd-jour":     {},
+		"systemd-journald": {},
+		"systemd-networkd": {},
+		"systemd-resolved": {},
+		"dbus-daemon":      {},
 	}
 
 	protectedServices = map[string]struct{}{
-		"ssh":                {},
-		"sshd":               {},
-		"ssh.service":        {},
-		"sshd.service":       {},
-		"systemd":            {},
-		"systemd-journald":   {},
-		"vigil":              {},
-		"vigil.service":      {},
-		"tailscaled":         {},
-		"tailscaled.service": {},
-		"networking":         {},
-		"networkmanager":     {},
+		"ssh":                     {},
+		"sshd":                    {},
+		"ssh.service":             {},
+		"sshd.service":            {},
+		"ssh.socket":              {},
+		"sshd.socket":             {},
+		"systemd":                 {},
+		"systemd-journald":        {},
+		"systemd-journald.socket": {},
+		"systemd-networkd":        {},
+		"systemd-networkd.socket": {},
+		"systemd-resolved":        {},
+		"dbus":                    {},
+		"dbus.socket":             {},
+		"vigil":                   {},
+		"vigil.service":           {},
+		"tailscaled":              {},
+		"tailscaled.service":      {},
+		"networking":              {},
+		"networkmanager":          {},
 	}
 )
 
@@ -374,8 +390,13 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 		if op == "" {
 			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
 		}
-		if op == "block_ip" && g.IsOwnerIP(tgt) {
-			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		if op == "block_ip" {
+			if g.IsOwnerIP(tgt) {
+				return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+			}
+			if ipVal := strings.TrimSpace(stringParam(params, "ip")); ipVal != "" && g.IsOwnerIP(ipVal) {
+				return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, ipVal)
+			}
 		}
 		if op == "close_port" {
 			port := parsePortTarget(tgt, params)
@@ -389,11 +410,26 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 		if op == "" {
 			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
 		}
-		if (op == "stop" || op == "disable" || op == "mask") && isProtectedService(tgt) {
-			return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, tgt)
+		if tgt != "" && !IsValidSystemdUnit(tgt) {
+			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, tgt)
+		}
+		unitParam := strings.TrimSpace(stringParam(params, "unit"))
+		if unitParam != "" && !IsValidSystemdUnit(unitParam) {
+			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, unitParam)
+		}
+		if op == "stop" || op == "disable" || op == "mask" {
+			if isProtectedService(tgt) {
+				return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, tgt)
+			}
+			if unitParam != "" && isProtectedService(unitParam) {
+				return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, unitParam)
+			}
 		}
 
 	case "stop_service", "disable_service":
+		if tgt != "" && !IsValidSystemdUnit(tgt) {
+			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, tgt)
+		}
 		if isProtectedService(tgt) {
 			return fmt.Errorf("%w: refusing to stop/disable critical service %q", ErrAntiLockout, tgt)
 		}
@@ -419,23 +455,47 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 	return nil
 }
 
-// IsProtectedProcess returns true for PID 1, self, systemd, sshd, vigil, tailscaled,
-// and interactive owner SSH session processes.
+// IsProtectedProcess returns true for PID <= 1, self, systemd, sshd, vigil, tailscaled,
+// and interactive owner SSH session processes. When pid > 0, it always resolves the actual
+// process comm and exe from /proc/<pid> so callers cannot bypass protection by omitting
+// or spoofing name.
 func (g *Guard) IsProtectedProcess(pid int, name string, isInteractive bool) bool {
-	if pid == 1 || (g.selfPID > 0 && pid == g.selfPID) {
+	if pid <= 1 || (g.selfPID > 0 && pid == g.selfPID) {
 		return true
 	}
-	base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
-	if _, ok := protectedProcNames[base]; ok {
-		return true
-	}
-	if strings.HasPrefix(base, "sshd:") || strings.HasPrefix(base, "systemd-") {
+	if isProtectedProcName(name) {
 		return true
 	}
 	if isInteractive {
 		return true
 	}
-	if pid > 0 && g.IsInteractiveOwnerProcess(pid) {
+	if pid > 0 {
+		g.mu.RLock()
+		procRoot := g.procRoot
+		g.mu.RUnlock()
+		if actualName, _, err := readProcNameAndPPID(procRoot, pid); err == nil && isProtectedProcName(actualName) {
+			return true
+		}
+		if exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err == nil && isProtectedProcName(exe) {
+			return true
+		}
+		if g.IsInteractiveOwnerProcess(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedProcName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(trimmed), " (deleted)"))
+	if _, ok := protectedProcNames[base]; ok {
+		return true
+	}
+	if strings.HasPrefix(base, "sshd:") || strings.HasPrefix(base, "sshd-") || strings.HasPrefix(base, "systemd-") {
 		return true
 	}
 	return false
@@ -638,12 +698,22 @@ func scanDangerous(s string) error {
 	return nil
 }
 
+// IsValidSystemdUnit validates that unit is a literal systemd unit identifier
+// without leading dashes, path traversal, or shell/systemd globs (*, ?, [, ]).
+func IsValidSystemdUnit(unit string) bool {
+	u := strings.TrimSpace(unit)
+	if u == "" || strings.HasPrefix(u, "-") || u == "." || u == ".." || strings.Contains(u, "..") {
+		return false
+	}
+	return reValidSystemdUnit.MatchString(u)
+}
+
 func isProtectedService(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if _, ok := protectedServices[n]; ok {
 		return true
 	}
-	trimmed := strings.TrimSuffix(n, ".service")
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(n, ".service"), ".socket")
 	_, ok := protectedServices[trimmed]
 	return ok
 }

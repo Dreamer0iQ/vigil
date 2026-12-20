@@ -3,9 +3,11 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"vigil/internal/config"
@@ -207,5 +209,72 @@ func TestRegistryParameterConfusionAndSecurityHardening(t *testing.T) {
 	}
 	if _, err := j.UndoAction(ctx, rec.ID); err != nil {
 		t.Fatalf("expected docker_action reverter registered, got err: %v", err)
+	}
+}
+
+func TestSecurityHardeningTools(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	j := policy.NewJournal(tmp, st, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig()), Journal: j})
+
+	// 1. Systemd glob bypass blocked by both guard and tool.
+	for _, unit := range []string{"ssh*", "vigil?", "tailscale[d]"} {
+		res := reg.Execute(ctx, core.ToolCall{
+			ID:        "glob",
+			Name:      "systemd_action",
+			Arguments: fmt.Sprintf(`{"op":"stop","unit":%q}`, unit),
+		}, true)
+		if !res.IsError {
+			t.Fatalf("expected systemd_action glob %q rejected, got ok: %+v", unit, res)
+		}
+	}
+
+	// 2. save_evidence denies sensitive paths, symlink to sensitive .key, and FIFO (without hanging).
+	keyFile := filepath.Join(tmp, "secret.key")
+	if err := os.WriteFile(keyFile, []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symToKey := filepath.Join(tmp, "harmless.txt")
+	if err := os.Symlink(keyFile, symToKey); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(tmp, "hang.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badPath := range []string{"/etc/shadow", "/etc/vigil/node.key", keyFile, symToKey, fifoPath} {
+		res := reg.Execute(ctx, core.ToolCall{
+			ID:        "ev-bad",
+			Name:      "save_evidence",
+			Arguments: fmt.Sprintf(`{"incident_id":"inc-x","path":%q}`, badPath),
+		}, true)
+		if !res.IsError {
+			t.Fatalf("expected save_evidence(%q) denied, got ok: %+v", badPath, res)
+		}
+	}
+
+	// 3. readTailLines seeks to tail of large file (>128KB) and returns exact trailing lines.
+	bigLog := filepath.Join(tmp, "big.log")
+	var sb strings.Builder
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&sb, "line-%05d %s\n", i, strings.Repeat("x", 32))
+	}
+	if err := os.WriteFile(bigLog, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := readTailLines(bigLog, 3)
+	if err != nil {
+		t.Fatalf("readTailLines: %v", err)
+	}
+	gotLines := strings.Split(tail, "\n")
+	if len(gotLines) != 3 || !strings.HasPrefix(gotLines[0], "line-05997") || !strings.HasPrefix(gotLines[2], "line-05999") {
+		t.Fatalf("unexpected readTailLines output: %q", tail)
 	}
 }

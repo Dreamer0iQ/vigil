@@ -178,6 +178,7 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		MatchExpr string `json:"match_expr"`
 		Note      string `json:"note"`
 		TTLDays   int    `json:"ttl_days"`
+		Days      int    `json:"days"`
 	}
 	_ = decodeOptionalJSON(r, &req)
 
@@ -193,6 +194,9 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		matchExpr = inc.ID
 	}
 	ttlDays := req.TTLDays
+	if ttlDays <= 0 && req.Days > 0 {
+		ttlDays = req.Days
+	}
 	if ttlDays <= 0 {
 		ttlDays = cfg.Security.TrustTTLDays
 	}
