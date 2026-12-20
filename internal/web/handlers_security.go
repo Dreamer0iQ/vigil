@@ -1,0 +1,775 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+)
+
+func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeJSON(w, http.StatusOK, []core.VulnFinding{})
+		return
+	}
+	q := r.URL.Query()
+	vulns, err := s.deps.Store.ListVulns(r.Context(), q.Get("node_id"), q.Get("status"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sortVulns(vulns)
+	if vulns == nil {
+		vulns = []core.VulnFinding{}
+	}
+	writeJSON(w, http.StatusOK, vulns)
+}
+
+func sortVulns(vulns []core.VulnFinding) {
+	sort.Slice(vulns, func(i, j int) bool {
+		if vulns[i].KEV != vulns[j].KEV {
+			return vulns[i].KEV
+		}
+		if vulns[i].Exposed != vulns[j].Exposed {
+			return vulns[i].Exposed
+		}
+		if vulns[i].CVSS != vulns[j].CVSS {
+			return vulns[i].CVSS > vulns[j].CVSS
+		}
+		return vulns[i].UpdatedAt.After(vulns[j].UpdatedAt)
+	})
+}
+
+func (s *Server) handleVulnScan(w http.ResponseWriter, r *http.Request) {
+	if s.deps.VulnScanFn == nil {
+		writeError(w, http.StatusNotImplemented, "vulnerability scanner not configured")
+		return
+	}
+	findings, err := s.deps.VulnScanFn(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.deps.Store != nil {
+		for i := range findings {
+			if findings[i].Status == "" {
+				findings[i].Status = core.VulnStatusOpen
+			}
+			_ = s.deps.Store.UpsertVuln(r.Context(), &findings[i])
+		}
+	}
+	sortVulns(findings)
+	if findings == nil {
+		findings = []core.VulnFinding{}
+	}
+	s.publish("vuln_scan", "", "", map[string]any{"count": len(findings)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"count": len(findings),
+		"vulns": findings,
+	})
+}
+
+func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	id := r.PathValue("id")
+	v, err := s.deps.Store.GetVuln(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "vulnerability not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.deps.DisableServiceFn != nil && v.Service != "" {
+		if err := s.deps.DisableServiceFn(r.Context(), v.NodeID, v.Service); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusQuarantined); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	v.Status = core.VulnStatusQuarantined
+	v.UpdatedAt = time.Now().UTC()
+	s.publish("vuln", v.NodeID, "", v)
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	id := r.PathValue("id")
+	v, err := s.deps.Store.GetVuln(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "vulnerability not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.deps.RestoreServiceFn != nil && v.Service != "" {
+		if err := s.deps.RestoreServiceFn(r.Context(), v.NodeID, v.Service); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusOpen); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	v.Status = core.VulnStatusOpen
+	v.UpdatedAt = time.Now().UTC()
+	s.publish("vuln", v.NodeID, "", v)
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	id := r.PathValue("id")
+	v, err := s.deps.Store.GetVuln(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "vulnerability not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Days int    `json:"days"`
+		Note string `json:"note"`
+	}
+	_ = decodeOptionalJSON(r, &req)
+	days := req.Days
+	if days <= 0 {
+		days = 7
+	}
+	if days > 365 {
+		days = 365
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		note = fmt.Sprintf("accepted risk %dd for %s", days, v.CVE)
+	}
+	now := time.Now().UTC()
+	exp := now.Add(time.Duration(days) * 24 * time.Hour)
+	rule := &core.TrustRule{
+		ID:        newID("tr"),
+		Scope:     "cve",
+		MatchExpr: v.CVE,
+		Note:      note,
+		ExpiresAt: &exp,
+		CreatedAt: now,
+	}
+	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	v.Status = core.VulnStatusAccepted
+	v.UpdatedAt = now
+	s.publish("vuln", v.NodeID, "", v)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"vuln":       v,
+		"trust_rule": rule,
+	})
+}
+
+func (s *Server) collectNodes(ctx context.Context) []core.NodeInfo {
+	byID := make(map[string]core.NodeInfo)
+	if s.deps.Store != nil {
+		if stored, err := s.deps.Store.ListNodes(ctx); err == nil {
+			for _, n := range stored {
+				byID[n.ID] = n
+			}
+		}
+	}
+	if s.deps.HubDispatcher != nil {
+		for _, n := range s.deps.HubDispatcher.ListNodes() {
+			byID[n.ID] = n
+		}
+	}
+	out := make([]core.NodeInfo, 0, len(byID))
+	for _, n := range byID {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name || (out[i].Name == out[j].Name && out[i].ID < out[j].ID)
+	})
+	return out
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.collectNodes(r.Context()))
+}
+
+func (s *Server) hubPort(cfg config.Config) string {
+	listen := strings.TrimSpace(cfg.Hub.Listen)
+	if listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err == nil && port != "" {
+			return port
+		}
+		if strings.HasPrefix(listen, ":") && len(listen) > 1 {
+			return strings.TrimPrefix(listen, ":")
+		}
+	}
+	return "8443"
+}
+
+func (s *Server) hubFingerprint() string {
+	if fp := strings.TrimSpace(s.deps.HubFingerprint); fp != "" {
+		return fp
+	}
+	if fpProvider, ok := s.deps.HubDispatcher.(interface{ Fingerprint() string }); ok {
+		return strings.TrimSpace(fpProvider.Fingerprint())
+	}
+	return ""
+}
+
+func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
+	if s.deps.HubDispatcher == nil {
+		writeError(w, http.StatusNotImplemented, "hub mode not enabled")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "node name is required")
+		return
+	}
+	tok, err := s.deps.HubDispatcher.CreateJoinToken(name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cfg := s.snapshotConfig()
+	hubURL := strings.TrimSpace(cfg.Hub.URL)
+	if hubURL == "" {
+		scheme := "ws"
+		if isHTTPS(r) {
+			scheme = "wss"
+		}
+		host := r.Host
+		if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
+			host = h
+		}
+		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, s.hubPort(cfg)))
+	}
+	hubFP := s.hubFingerprint()
+	cmd := fmt.Sprintf("vigil setup --join %s --token %s --node-name %s",
+		shellQuote(hubURL), shellQuote(tok), shellQuote(name))
+	if hubFP != "" {
+		cmd += " --hub-fp " + shellQuote(hubFP)
+	}
+	resp := map[string]any{
+		"name":    name,
+		"token":   tok,
+		"hub_url": hubURL,
+		"command": cmd,
+	}
+	if hubFP != "" {
+		resp["hub_fp"] = hubFP
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) cloudControllerForNode(node core.NodeInfo) core.CloudController {
+	if s.deps.CloudForNodeFn != nil {
+		if ctrl := s.deps.CloudForNodeFn(node); ctrl != nil {
+			return ctrl
+		}
+	}
+	return s.deps.CloudController
+}
+
+func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
+	if s.deps.CloudController == nil && s.deps.CloudForNodeFn == nil {
+		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
+		return
+	}
+	nodeID := r.PathValue("id")
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		writeError(w, http.StatusBadRequest, "action is required")
+		return
+	}
+
+	var target *core.NodeInfo
+	for _, n := range s.collectNodes(r.Context()) {
+		if n.ID == nodeID {
+			copyNode := n
+			target = &copyNode
+			break
+		}
+	}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "node not found")
+		return
+	}
+
+	ctrl := s.cloudControllerForNode(*target)
+	if ctrl == nil {
+		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
+		return
+	}
+
+	var snapshotID string
+	var err error
+	switch action {
+	case "firewall_lock":
+		err = ctrl.FirewallLock(r.Context(), *target)
+	case "snapshot":
+		snapshotID, err = ctrl.Snapshot(r.Context(), *target)
+	case "power_off":
+		err = ctrl.PowerOff(r.Context(), *target)
+	case "suspend":
+		err = ctrl.Suspend(r.Context(), *target)
+	case "snap_off":
+		snapshotID, err = ctrl.Snapshot(r.Context(), *target)
+		if err == nil {
+			err = ctrl.PowerOff(r.Context(), *target)
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported cloud action")
+		return
+	}
+
+	status := core.ActionStatusApplied
+	if err != nil {
+		status = core.ActionStatusFailed
+	}
+	if s.deps.Store != nil {
+		params, _ := json.Marshal(map[string]any{"provider": ctrl.ProviderName(), "action": action})
+		snap, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
+		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+			ID:           newID("act"),
+			NodeID:       target.ID,
+			ActionType:   "cloud_" + action,
+			Target:       target.Name,
+			ParamsJSON:   string(params),
+			SnapshotJSON: string(snap),
+			Status:       status,
+			CreatedAt:    time.Now().UTC(),
+		})
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	res := map[string]any{
+		"ok":          true,
+		"node_id":     target.ID,
+		"action":      action,
+		"provider":    ctrl.ProviderName(),
+		"snapshot_id": snapshotID,
+	}
+	s.publish("cloud_action", target.ID, "", res)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListTrust(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeJSON(w, http.StatusOK, []core.TrustRule{})
+		return
+	}
+	rules, err := s.deps.Store.ListTrustRules(r.Context(), r.URL.Query().Get("scope"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rules == nil {
+		rules = []core.TrustRule{}
+	}
+	writeJSON(w, http.StatusOK, rules)
+}
+
+func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	var req struct {
+		Scope     string     `json:"scope"`
+		MatchExpr string     `json:"match_expr"`
+		Note      string     `json:"note"`
+		TTLDays   int        `json:"ttl_days"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	scope := strings.TrimSpace(req.Scope)
+	matchExpr := strings.TrimSpace(req.MatchExpr)
+	if scope == "" || matchExpr == "" {
+		writeError(w, http.StatusBadRequest, "scope and match_expr are required")
+		return
+	}
+
+	now := time.Now().UTC()
+	var exp *time.Time
+	if req.ExpiresAt != nil {
+		t := req.ExpiresAt.UTC()
+		exp = &t
+	} else if req.TTLDays > 0 {
+		t := now.Add(time.Duration(req.TTLDays) * 24 * time.Hour)
+		exp = &t
+	}
+	rule := &core.TrustRule{
+		ID:        newID("tr"),
+		Scope:     scope,
+		MatchExpr: matchExpr,
+		Note:      strings.TrimSpace(req.Note),
+		ExpiresAt: exp,
+		CreatedAt: now,
+	}
+	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (s *Server) handleDeleteTrust(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.deps.Store.DeleteTrustRule(r.Context(), id); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "trust rule not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) buildProviderPayload(ctx context.Context) map[string]any {
+	cfg := s.snapshotConfig()
+	var status core.ProviderStatus
+	if s.deps.LLMStatusFn != nil {
+		status = s.deps.LLMStatusFn(ctx)
+	}
+	if status.Preset == "" {
+		status.Preset = cfg.Provider.Preset
+	}
+	if status.BaseURL == "" {
+		status.BaseURL = cfg.Provider.BaseURL
+	}
+	if status.Model == "" {
+		status.Model = cfg.Provider.Model
+	}
+	if status.Tier2Model == "" {
+		status.Tier2Model = cfg.Provider.Tier2Model
+	}
+	if status.DailyBudgetUSD == 0 {
+		status.DailyBudgetUSD = cfg.Provider.DailyBudgetUSD
+	}
+	hasKey := cfg.Provider.APIKey != "" || status.HasAPIKey
+	status.HasAPIKey = hasKey
+
+	var todayCalls, tokensIn, tokensOut, cachedTokens int
+	if s.deps.Store != nil {
+		if spend, err := s.deps.Store.GetDailySpend(ctx, time.Now().UTC().Format("2006-01-02")); err == nil && spend != nil {
+			status.TodaySpendUSD = spend.TotalUSD
+			todayCalls = spend.Calls
+			tokensIn = spend.TokensIn
+			tokensOut = spend.TokensOut
+			cachedTokens = spend.CachedTokens
+			if spend.TokensIn > 0 {
+				status.CacheHitPct = float64(spend.CachedTokens) / float64(spend.TokensIn) * 100
+			}
+		}
+	}
+
+	apiKeyMask := ""
+	if hasKey {
+		apiKeyMask = maskedSecretDisplay
+	}
+	tier2Mask := ""
+	hasTier2Key := cfg.Provider.Tier2APIKey != ""
+	if hasTier2Key {
+		tier2Mask = maskedSecretDisplay
+	}
+
+	presets := make(map[string]map[string]any, len(config.Presets))
+	for k, v := range config.Presets {
+		presets[k] = map[string]any{
+			"base_url":                v.BaseURL,
+			"model":                   v.Model,
+			"input_cost_per_m":        v.InputCostPerM,
+			"output_cost_per_m":       v.OutputCostPerM,
+			"cached_input_cost_per_m": v.CachedInputCostPerM,
+		}
+	}
+
+	return map[string]any{
+		"preset":                  status.Preset,
+		"base_url":                status.BaseURL,
+		"model":                   status.Model,
+		"tier2_enabled":           cfg.Provider.Tier2Enabled,
+		"tier2_base_url":          cfg.Provider.Tier2BaseURL,
+		"tier2_model":             status.Tier2Model,
+		"daily_budget_usd":        status.DailyBudgetUSD,
+		"today_spend_usd":         status.TodaySpendUSD,
+		"cache_hit_pct":           status.CacheHitPct,
+		"calls_today":             todayCalls,
+		"tokens_in_today":         tokensIn,
+		"tokens_out_today":        tokensOut,
+		"cached_tokens_today":     cachedTokens,
+		"input_cost_per_m":        cfg.Provider.InputCostPerM,
+		"output_cost_per_m":       cfg.Provider.OutputCostPerM,
+		"cached_input_cost_per_m": cfg.Provider.CachedInputCostPerM,
+		"has_api_key":             status.HasAPIKey,
+		"api_key_masked":          apiKeyMask,
+		"has_tier2_api_key":       hasTier2Key,
+		"tier2_api_key_masked":    tier2Mask,
+		"ok":                      status.OK,
+		"message":                 status.Message,
+		"presets":                 presets,
+	}
+}
+
+func (s *Server) handleGetProviders(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildProviderPayload(r.Context()))
+}
+
+func isMaskedOrEmpty(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Contains(trimmed, "•") || strings.HasPrefix(trimmed, "***") || trimmed == "[REDACTED]" {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Preset              *string  `json:"preset"`
+		BaseURL             *string  `json:"base_url"`
+		Model               *string  `json:"model"`
+		APIKey              *string  `json:"api_key"`
+		Tier2Enabled        *bool    `json:"tier2_enabled"`
+		Tier2BaseURL        *string  `json:"tier2_base_url"`
+		Tier2Model          *string  `json:"tier2_model"`
+		Tier2APIKey         *string  `json:"tier2_api_key"`
+		DailyBudgetUSD      *float64 `json:"daily_budget_usd"`
+		InputCostPerM       *float64 `json:"input_cost_per_m"`
+		OutputCostPerM      *float64 `json:"output_cost_per_m"`
+		CachedInputCostPerM *float64 `json:"cached_input_cost_per_m"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	s.cfgMu.Lock()
+	prev := *s.deps.Config
+	next := prev
+
+	if req.Preset != nil && strings.TrimSpace(*req.Preset) != "" {
+		if err := next.ApplyPreset(*req.Preset); err != nil {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.BaseURL != nil {
+		next.Provider.BaseURL = strings.TrimSpace(*req.BaseURL)
+	}
+	if req.Model != nil {
+		next.Provider.Model = strings.TrimSpace(*req.Model)
+	}
+	// Preserve existing key when field is omitted, empty, or masked.
+	if req.APIKey != nil && !isMaskedOrEmpty(*req.APIKey) {
+		next.Provider.APIKey = strings.TrimSpace(*req.APIKey)
+	}
+	if req.Tier2Enabled != nil {
+		next.Provider.Tier2Enabled = *req.Tier2Enabled
+	}
+	if req.Tier2BaseURL != nil {
+		next.Provider.Tier2BaseURL = strings.TrimSpace(*req.Tier2BaseURL)
+	}
+	if req.Tier2Model != nil {
+		next.Provider.Tier2Model = strings.TrimSpace(*req.Tier2Model)
+	}
+	if req.Tier2APIKey != nil && !isMaskedOrEmpty(*req.Tier2APIKey) {
+		next.Provider.Tier2APIKey = strings.TrimSpace(*req.Tier2APIKey)
+	}
+	if req.DailyBudgetUSD != nil && *req.DailyBudgetUSD >= 0 {
+		next.Provider.DailyBudgetUSD = *req.DailyBudgetUSD
+	}
+	if req.InputCostPerM != nil && *req.InputCostPerM >= 0 {
+		next.Provider.InputCostPerM = *req.InputCostPerM
+	}
+	if req.OutputCostPerM != nil && *req.OutputCostPerM >= 0 {
+		next.Provider.OutputCostPerM = *req.OutputCostPerM
+	}
+	if req.CachedInputCostPerM != nil && *req.CachedInputCostPerM >= 0 {
+		next.Provider.CachedInputCostPerM = *req.CachedInputCostPerM
+	}
+
+	*s.deps.Config = next
+	cfgCopy := next
+	s.cfgMu.Unlock()
+
+	if s.deps.OnConfigUpdate != nil {
+		if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+			s.cfgMu.Lock()
+			*s.deps.Config = prev
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	s.publish("config_updated", cfgCopy.NodeName, "", map[string]any{
+		"preset": cfgCopy.Provider.Preset,
+		"model":  cfgCopy.Provider.Model,
+	})
+	writeJSON(w, http.StatusOK, s.buildProviderPayload(r.Context()))
+}
+
+func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
+	if s.deps.TestLLMFn == nil {
+		writeError(w, http.StatusNotImplemented, "provider test not configured")
+		return
+	}
+	start := time.Now()
+	err := s.deps.TestLLMFn(r.Context())
+	latencyMS := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"latency_ms": latencyMS,
+			"error":      err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"latency_ms": latencyMS,
+		"message":    "connection verified",
+	})
+}
+
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeJSON(w, http.StatusOK, []core.ActionRecord{})
+		return
+	}
+	q := r.URL.Query()
+	limit := parseIntQuery(q.Get("limit"), 100, 1, 500)
+	actions, err := s.deps.Store.ListActions(r.Context(), q.Get("incident_id"), q.Get("node_id"), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if actions == nil {
+		actions = []core.ActionRecord{}
+	}
+	writeJSON(w, http.StatusOK, actions)
+}
+
+func (s *Server) handleUndoAudit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.deps.UndoFn != nil {
+		if err := s.deps.UndoFn(r.Context(), id); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if s.deps.Store != nil {
+		if err := s.deps.Store.UpdateActionStatus(r.Context(), id, core.ActionStatusUndone); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		writeError(w, http.StatusNotImplemented, "undo handler not configured")
+		return
+	}
+	s.publish("audit", "", "", map[string]any{"action_id": id, "status": core.ActionStatusUndone})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": core.ActionStatusUndone})
+}
+
+func (s *Server) handleConfirmAudit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.deps.ConfirmFn != nil {
+		if err := s.deps.ConfirmFn(r.Context(), id); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if s.deps.Store != nil {
+		if err := s.deps.Store.UpdateActionStatus(r.Context(), id, core.ActionStatusConfirmed); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		writeError(w, http.StatusNotImplemented, "confirm handler not configured")
+		return
+	}
+	s.publish("audit", "", "", map[string]any{"action_id": id, "status": core.ActionStatusConfirmed})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": core.ActionStatusConfirmed})
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

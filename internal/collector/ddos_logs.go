@@ -34,17 +34,17 @@ type SSHLogProcessor interface {
 // DDOSLogsCollector detects SYN_RECV surges, SSH brute-force attacks, owner SSH logins,
 // and web access-log enumeration/traversal/exfiltration spikes.
 type DDOSLogsCollector struct {
-	mu                sync.Mutex
-	nodeID            string
-	interval          time.Duration
-	guard             core.PolicyGuard
-	procRoot          string
-	authLogPaths      []string
-	accessLogPaths    []string
-	synRecvThreshold  int
-	sshFailThreshold  int
-	onOwnerNewIP      func(ev OwnerLoginEvent)
-	fileOffsets       map[string]int64
+	mu               sync.Mutex
+	nodeID           string
+	interval         time.Duration
+	guard            core.PolicyGuard
+	procRoot         string
+	authLogPaths     []string
+	accessLogPaths   []string
+	synRecvThreshold int
+	sshFailThreshold int
+	onOwnerNewIP     func(ev OwnerLoginEvent)
+	fileOffsets      map[string]int64
 }
 
 var _ core.Collector = (*DDOSLogsCollector)(nil)

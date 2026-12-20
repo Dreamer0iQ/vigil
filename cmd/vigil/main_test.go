@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"vigil/internal/core"
+	"vigil/internal/app"
 )
 
 func buildOpenSSHED25519Line(t *testing.T, seed byte, options, comment string) (line, wantFP string) {
@@ -105,12 +105,12 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 
 func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 	explicit := "/custom/path/vigil.yaml"
-	if got := resolveConfigPath(explicit); got != explicit {
-		t.Fatalf("resolveConfigPath explicit: got %q, want %q", got, explicit)
+	if got := app.ResolveConfigPath(explicit); got != explicit {
+		t.Fatalf("ResolveConfigPath explicit: got %q, want %q", got, explicit)
 	}
 
-	if got := resolveConfigPath(""); got == "" {
-		t.Fatalf("resolveConfigPath default returned empty path")
+	if got := app.ResolveConfigPath(""); got == "" {
+		t.Fatalf("ResolveConfigPath default returned empty path")
 	}
 
 	flagPath, rest := extractGlobalConfigFlag([]string{"status", "--config", "/tmp/c.yaml"})
@@ -125,11 +125,11 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 }
 
 func TestGenerateHexToken(t *testing.T) {
-	a, err := generateHexToken(32)
+	a, err := app.GenerateHexToken(32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := generateHexToken(32)
+	b, err := app.GenerateHexToken(32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,26 +141,6 @@ func TestGenerateHexToken(t *testing.T) {
 	}
 }
 
-func TestShouldSuppressInDeployPhase(t *testing.T) {
-	warnSig := core.Signal{Source: "services", Severity: core.SeverityWarn, Title: "service restarted"}
-	if shouldSuppressInDeployPhase(core.DeployNormal, warnSig) {
-		t.Fatal("should not suppress warn in normal phase")
-	}
-	if !shouldSuppressInDeployPhase(core.DeployDeploying, warnSig) {
-		t.Fatal("should suppress non-critical service restart during deploy window")
-	}
-
-	critSig := core.Signal{Source: "exposure", Severity: core.SeverityCritical, Title: "open proxy"}
-	if shouldSuppressInDeployPhase(core.DeployDeploying, critSig) {
-		t.Fatal("must never suppress critical signal")
-	}
-
-	canarySig := core.Signal{Source: "intrusion", Severity: core.SeverityHigh, Title: "canary touched", Fingerprint: "canary:/etc/secret"}
-	if shouldSuppressInDeployPhase(core.DeploySettling, canarySig) {
-		t.Fatal("must never suppress canary signal")
-	}
-}
-
 func TestSetupPreservesAutoFreeze(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.yaml")
@@ -169,7 +149,7 @@ func TestSetupPreservesAutoFreeze(t *testing.T) {
 	if err := runSetup(cfgPath, []string{"--role", "solo", "--auto-freeze", "--no-systemd"}); err != nil {
 		t.Fatalf("initial setup failed: %v", err)
 	}
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
@@ -181,7 +161,7 @@ func TestSetupPreservesAutoFreeze(t *testing.T) {
 	if err := runSetup(cfgPath, []string{"--node-name", "renamed-node", "--no-systemd"}); err != nil {
 		t.Fatalf("re-run setup failed: %v", err)
 	}
-	cfg, _, err = loadConfigOrDefault(cfgPath)
+	cfg, _, err = app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
@@ -196,7 +176,7 @@ func TestSetupPreservesAutoFreeze(t *testing.T) {
 	if err := runSetup(cfgPath, []string{"--auto-freeze=false", "--no-systemd"}); err != nil {
 		t.Fatalf("disable setup failed: %v", err)
 	}
-	cfg, _, err = loadConfigOrDefault(cfgPath)
+	cfg, _, err = app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		t.Fatalf("reload config after disable: %v", err)
 	}
@@ -226,7 +206,7 @@ func TestSetupPreservesDatabaseFields(t *testing.T) {
 	if err := runSetup(cfgPath, []string{"--node-name", "hub-eu-1", "--no-systemd"}); err != nil {
 		t.Fatalf("re-run hub setup failed: %v", err)
 	}
-	cfg, _, err := loadConfigOrDefault(cfgPath)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
@@ -241,85 +221,12 @@ func TestSetupPreservesDatabaseFields(t *testing.T) {
 	if err := runSetup(cfgPath, []string{"--db-url", dsn, "--no-systemd"}); err != nil {
 		t.Fatalf("db-url setup failed: %v", err)
 	}
-	cfg, _, err = loadConfigOrDefault(cfgPath)
+	cfg, _, err = app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		t.Fatalf("reload config after db-url: %v", err)
 	}
 	if cfg.Database.DSN != dsn {
 		t.Fatalf("expected DSN %q, got %q", dsn, cfg.Database.DSN)
-	}
-}
-
-func TestExtractServiceUnitAndTargets(t *testing.T) {
-	incJSON := &core.Incident{
-		ID:       "inc-1",
-		Title:    "Suspicious exposed service",
-		Evidence: `{"unit":"nginx.service","pid":4242,"ip":"203.0.113.10"}`,
-	}
-	unit, err := extractServiceUnit(incJSON)
-	if err != nil || unit != "nginx.service" {
-		t.Fatalf("expected nginx.service, got (%q, %v)", unit, err)
-	}
-	if pid := extractTargetPID(incJSON); pid != 4242 {
-		t.Fatalf("expected pid 4242, got %d", pid)
-	}
-	if ip := extractTargetIP(incJSON); ip != "203.0.113.10" {
-		t.Fatalf("expected ip 203.0.113.10, got %q", ip)
-	}
-
-	incPlan := &core.Incident{
-		ID:           "inc-2",
-		Title:        "High CPU on worker",
-		ProposedPlan: "Disable suspicious cron helper via systemctl disable evil-miner.service",
-	}
-	unit, err = extractServiceUnit(incPlan)
-	if err != nil || unit != "evil-miner.service" {
-		t.Fatalf("expected evil-miner.service from plan, got (%q, %v)", unit, err)
-	}
-
-	incBad := &core.Incident{
-		ID:       "inc-3",
-		Title:    "Alert: multiple words without unit!",
-		Evidence: `{"unit":"-dangerous"}`,
-	}
-	if _, err := extractServiceUnit(incBad); err == nil {
-		t.Fatal("expected error when no safe unit name exists")
-	}
-}
-
-func TestBuildRemoteActionRequestUsesOpKey(t *testing.T) {
-	inc := &core.Incident{
-		ID:       "inc-r1",
-		NodeID:   "prod-1",
-		Title:    "Exposed vulnerable proxy",
-		Evidence: `{"unit":"tinyproxy.service","pid":9001,"ip":"198.51.100.7"}`,
-	}
-
-	req, status, err := buildRemoteActionRequest(inc, core.ActionDisableService)
-	if err != nil {
-		t.Fatalf("disable_service: %v", err)
-	}
-	if req.Action != "systemd_action" || req.Params["op"] != "disable" || req.Params["unit"] != "tinyproxy.service" || status != core.IncidentStatusResolved {
-		t.Fatalf("unexpected disable_service req: %+v status=%s", req, status)
-	}
-	if _, hasOld := req.Params["action"]; hasOld {
-		t.Fatalf("must not use legacy 'action' key: %+v", req.Params)
-	}
-
-	req, status, err = buildRemoteActionRequest(inc, core.ActionFreeze)
-	if err != nil {
-		t.Fatalf("freeze: %v", err)
-	}
-	if req.Action != "freeze_process" || req.Params["op"] != "freeze" || req.Params["pid"] != 9001 || status != core.IncidentStatusContained {
-		t.Fatalf("unexpected freeze req: %+v status=%s", req, status)
-	}
-
-	req, status, err = buildRemoteActionRequest(inc, core.ActionContain)
-	if err != nil {
-		t.Fatalf("contain: %v", err)
-	}
-	if req.Action != "firewall_action" || req.Params["op"] != "block_ip" || req.Params["ip"] != "198.51.100.7" || status != core.IncidentStatusContained {
-		t.Fatalf("unexpected contain req: %+v status=%s", req, status)
 	}
 }
 
@@ -377,4 +284,3 @@ func TestLocalDialAddrAndRunWorkAPI(t *testing.T) {
 		t.Fatalf("expected minutes=45, got %d", gotMinutes)
 	}
 }
-

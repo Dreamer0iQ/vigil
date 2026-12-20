@@ -652,4 +652,3 @@ func TestCollectorHardeningOSVStubFanOutSOCKSSSRFCaddyAndOOMDelta(t *testing.T) 
 		t.Fatalf("expected OOM delta=2 Critical, got delta=%d status=%s", sc.Latest().OOMKillsRecent, sc.Latest().Status)
 	}
 }
-
