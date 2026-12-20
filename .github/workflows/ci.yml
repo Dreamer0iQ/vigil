@@ -73,7 +73,7 @@ jobs:
           go tool cover -func=coverage.out | tail -n 1
 
   web-ui:
-    name: Web UI Build & Bundle Sync (Mantine + Phosphor)
+    name: Web UI Build & Bundle Sync (Mantine + Phosphor + React Flow)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -125,17 +125,18 @@ jobs:
           go-version: "1.26"
           cache: true
 
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+
       - name: Trivy filesystem scan (SARIF report)
-        uses: aquasecurity/trivy-action@0.30.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,misconfig,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: sarif
-          output: trivy-fs.sarif
-          exit-code: "0"
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --format sarif \
+            --output trivy-fs.sarif \
+            .
 
       - name: Upload Trivy FS SARIF artifact
         uses: actions/upload-artifact@v4
@@ -151,15 +152,14 @@ jobs:
           sarif_file: trivy-fs.sarif
 
       - name: Trivy filesystem gate (CRITICAL/HIGH fixed)
-        uses: aquasecurity/trivy-action@0.30.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,misconfig,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: table
-          exit-code: "1"
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --format table \
+            --exit-code 1 \
+            .
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -191,14 +191,13 @@ jobs:
             -t vigil:ci .
 
       - name: Trivy container image gate (CRITICAL/HIGH fixed)
-        uses: aquasecurity/trivy-action@0.30.0
-        with:
-          scan-type: image
-          image-ref: vigil:ci
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: table
-          exit-code: "1"
+        run: |
+          trivy image \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --format table \
+            --exit-code 1 \
+            vigil:ci
 
   build:
     name: Static Cross-Build (${{ matrix.goarch }})

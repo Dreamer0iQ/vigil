@@ -449,7 +449,7 @@ export function App() {
             />
           </Tabs.Panel>
 
-          <Tabs.Panel value="graph">
+          <Tabs.Panel value="graph" keepMounted={false}>
             <GraphView
               overview={graphOverview}
               nodeDetail={graphDetail}
