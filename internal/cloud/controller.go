@@ -1,0 +1,497 @@
+// Package cloud implements out-of-band Cloud Kill-Switch controllers
+// for Hetzner Cloud, Proxmox VE, and generic HTTP webhooks.
+package cloud
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+)
+
+const (
+	defaultHetznerEndpoint = "https://api.hetzner.cloud/v1"
+	defaultHTTPTimeout     = 15 * time.Second
+	maxResponseBodyBytes   = 1 << 20 // 1 MiB
+)
+
+// ErrNotConfigured is returned by the noop controller when no cloud provider is configured.
+var ErrNotConfigured = errors.New("cloud controller not configured")
+
+// New returns a core.CloudController for the configured provider.
+// Supported providers: "hetzner", "proxmox", "webhook", and ""/"none" (noop).
+func New(cfg config.CloudConfig) core.CloudController {
+	return NewWithClient(cfg, nil)
+}
+
+// NewWithClient constructs a CloudController using the supplied HTTP client
+// (or a default client with a safe timeout when client is nil).
+func NewWithClient(cfg config.CloudConfig, client *http.Client) core.CloudController {
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	switch provider {
+	case "hetzner":
+		ep := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+		if ep == "" {
+			ep = defaultHetznerEndpoint
+		}
+		return &hetznerController{
+			cfg:      cfg,
+			endpoint: ep,
+			client:   client,
+		}
+	case "proxmox":
+		return &proxmoxController{
+			cfg:      cfg,
+			endpoint: strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/"),
+			client:   client,
+		}
+	case "webhook":
+		url := strings.TrimSpace(cfg.WebhookURL)
+		if url == "" {
+			url = strings.TrimSpace(cfg.Endpoint)
+		}
+		return &webhookController{
+			cfg:    cfg,
+			url:    url,
+			client: client,
+		}
+	case "", "none", "noop":
+		return &noopController{provider: "none"}
+	default:
+		return &noopController{
+			provider: provider,
+			err:      fmt.Errorf("%w: unsupported provider %q", ErrNotConfigured, cfg.Provider),
+		}
+	}
+}
+
+type noopController struct {
+	provider string
+	err      error
+}
+
+func (n *noopController) failure() error {
+	if n.err != nil {
+		return n.err
+	}
+	return ErrNotConfigured
+}
+
+func (n *noopController) FirewallLock(context.Context, core.NodeInfo) error { return n.failure() }
+func (n *noopController) Snapshot(context.Context, core.NodeInfo) (string, error) {
+	return "", n.failure()
+}
+func (n *noopController) PowerOff(context.Context, core.NodeInfo) error { return n.failure() }
+func (n *noopController) Suspend(context.Context, core.NodeInfo) error  { return n.failure() }
+func (n *noopController) ProviderName() string                          { return n.provider }
+
+// --- Hetzner Cloud controller ---
+
+type hetznerController struct {
+	cfg      config.CloudConfig
+	endpoint string
+	client   *http.Client
+}
+
+func (h *hetznerController) ProviderName() string { return "hetzner" }
+
+func (h *hetznerController) instanceID(node core.NodeInfo) (string, error) {
+	id := strings.TrimSpace(node.CloudInstanceID)
+	if id == "" {
+		id = strings.TrimSpace(h.cfg.InstanceID)
+	}
+	if id == "" {
+		return "", fmt.Errorf("hetzner: missing instance ID for node %q", node.Name)
+	}
+	return id, nil
+}
+
+func (h *hetznerController) doJSON(ctx context.Context, method, path string, body any) ([]byte, error) {
+	if strings.TrimSpace(h.cfg.APIToken) == "" {
+		return nil, fmt.Errorf("hetzner: %w (missing api_token)", ErrNotConfigured)
+	}
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("hetzner: marshal request: %w", err)
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, h.endpoint+path, reader)
+	if err != nil {
+		return nil, fmt.Errorf("hetzner: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+h.cfg.APIToken)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("hetzner %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("hetzner %s %s: read response: %w", method, path, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hetzner %s %s: HTTP %d: %s", method, path, resp.StatusCode, sanitizeBody(respBody, h.cfg.APIToken))
+	}
+	return respBody, nil
+}
+
+func (h *hetznerController) FirewallLock(ctx context.Context, node core.NodeInfo) error {
+	id, err := h.instanceID(node)
+	if err != nil {
+		return err
+	}
+	if fwID := strings.TrimSpace(h.cfg.FirewallID); fwID != "" {
+		// Setting an empty rules list drops all inbound/outbound traffic on Hetzner Cloud firewalls.
+		_, err = h.doJSON(ctx, http.MethodPost, "/firewalls/"+fwID+"/actions/set_rules", map[string]any{
+			"rules": []any{},
+		})
+		return err
+	}
+	serverID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return fmt.Errorf("hetzner: invalid numeric server ID %q: %w", id, err)
+	}
+	_, err = h.doJSON(ctx, http.MethodPost, "/firewalls", map[string]any{
+		"name":  fmt.Sprintf("vigil-lock-%s-%d", safeLabel(node.ID, id), time.Now().UTC().Unix()),
+		"rules": []any{},
+		"apply_to": []map[string]any{
+			{
+				"type": "server",
+				"server": map[string]any{
+					"id": serverID,
+				},
+			},
+		},
+	})
+	return err
+}
+
+func (h *hetznerController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {
+	id, err := h.instanceID(node)
+	if err != nil {
+		return "", err
+	}
+	desc := fmt.Sprintf("vigil-snapshot-%s-%s", safeLabel(node.Name, id), time.Now().UTC().Format("20060102T150405Z"))
+	body, err := h.doJSON(ctx, http.MethodPost, "/servers/"+id+"/actions/create_image", map[string]any{
+		"description": desc,
+		"type":        "snapshot",
+	})
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Image struct {
+			ID int64 `json:"id"`
+		} `json:"image"`
+		Action struct {
+			ID int64 `json:"id"`
+		} `json:"action"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("hetzner: decode snapshot response: %w", err)
+	}
+	if parsed.Image.ID != 0 {
+		return strconv.FormatInt(parsed.Image.ID, 10), nil
+	}
+	if parsed.Action.ID != 0 {
+		return fmt.Sprintf("action-%d", parsed.Action.ID), nil
+	}
+	return desc, nil
+}
+
+func (h *hetznerController) PowerOff(ctx context.Context, node core.NodeInfo) error {
+	id, err := h.instanceID(node)
+	if err != nil {
+		return err
+	}
+	_, err = h.doJSON(ctx, http.MethodPost, "/servers/"+id+"/actions/poweroff", nil)
+	return err
+}
+
+func (h *hetznerController) Suspend(ctx context.Context, node core.NodeInfo) error {
+	id, err := h.instanceID(node)
+	if err != nil {
+		return err
+	}
+	_, err = h.doJSON(ctx, http.MethodPost, "/servers/"+id+"/actions/shutdown", nil)
+	return err
+}
+
+// --- Proxmox VE controller ---
+
+type proxmoxController struct {
+	cfg      config.CloudConfig
+	endpoint string
+	client   *http.Client
+}
+
+func (p *proxmoxController) ProviderName() string { return "proxmox" }
+
+// parseTarget accepts "<node>/<kind>/<vmid>" (kind = qemu|lxc) or "<node>/<vmid>" (defaults to qemu).
+func (p *proxmoxController) parseTarget(node core.NodeInfo) (pveNode, kind, vmid string, err error) {
+	raw := strings.TrimSpace(node.CloudInstanceID)
+	if raw == "" {
+		raw = strings.TrimSpace(p.cfg.InstanceID)
+	}
+	raw = strings.Trim(raw, "/")
+	parts := strings.Split(raw, "/")
+	switch len(parts) {
+	case 2:
+		pveNode, kind, vmid = parts[0], "qemu", parts[1]
+	case 3:
+		pveNode, kind, vmid = parts[0], parts[1], parts[2]
+	default:
+		return "", "", "", fmt.Errorf("proxmox: invalid instance ID %q (expected node/vmid or node/qemu|lxc/vmid)", raw)
+	}
+	if pveNode == "" || vmid == "" || (kind != "qemu" && kind != "lxc") {
+		return "", "", "", fmt.Errorf("proxmox: invalid instance ID %q", raw)
+	}
+	return pveNode, kind, vmid, nil
+}
+
+func (p *proxmoxController) doJSON(ctx context.Context, method, path string, body any) ([]byte, error) {
+	if p.endpoint == "" {
+		return nil, fmt.Errorf("proxmox: %w (missing endpoint)", ErrNotConfigured)
+	}
+	if strings.TrimSpace(p.cfg.APIToken) == "" {
+		return nil, fmt.Errorf("proxmox: %w (missing api_token)", ErrNotConfigured)
+	}
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("proxmox: marshal request: %w", err)
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.endpoint+path, reader)
+	if err != nil {
+		return nil, fmt.Errorf("proxmox: build request: %w", err)
+	}
+	req.Header.Set("Authorization", "PVEAPIToken="+p.cfg.APIToken)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("proxmox %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("proxmox %s %s: read response: %w", method, path, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("proxmox %s %s: HTTP %d: %s", method, path, resp.StatusCode, sanitizeBody(respBody, p.cfg.APIToken))
+	}
+	return respBody, nil
+}
+
+func (p *proxmoxController) FirewallLock(ctx context.Context, node core.NodeInfo) error {
+	pveNode, kind, vmid, err := p.parseTarget(node)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api2/json/nodes/%s/%s/%s/firewall/options", pveNode, kind, vmid)
+	_, err = p.doJSON(ctx, http.MethodPut, path, map[string]any{
+		"enable":     1,
+		"policy_in":  "DROP",
+		"policy_out": "DROP",
+	})
+	return err
+}
+
+func (p *proxmoxController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {
+	pveNode, kind, vmid, err := p.parseTarget(node)
+	if err != nil {
+		return "", err
+	}
+	snapName := fmt.Sprintf("vigil-%d", time.Now().UTC().Unix())
+	path := fmt.Sprintf("/api2/json/nodes/%s/%s/%s/snapshot", pveNode, kind, vmid)
+	body, err := p.doJSON(ctx, http.MethodPost, path, map[string]any{
+		"snapname":    snapName,
+		"description": fmt.Sprintf("vigil kill-switch snapshot for %s", node.Name),
+	})
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil && parsed.Data != "" {
+		return snapName + " (" + parsed.Data + ")", nil
+	}
+	return snapName, nil
+}
+
+func (p *proxmoxController) PowerOff(ctx context.Context, node core.NodeInfo) error {
+	pveNode, kind, vmid, err := p.parseTarget(node)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api2/json/nodes/%s/%s/%s/status/stop", pveNode, kind, vmid)
+	_, err = p.doJSON(ctx, http.MethodPost, path, nil)
+	return err
+}
+
+func (p *proxmoxController) Suspend(ctx context.Context, node core.NodeInfo) error {
+	pveNode, kind, vmid, err := p.parseTarget(node)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api2/json/nodes/%s/%s/%s/status/suspend", pveNode, kind, vmid)
+	_, err = p.doJSON(ctx, http.MethodPost, path, nil)
+	return err
+}
+
+// --- Universal Webhook controller ---
+
+type webhookController struct {
+	cfg    config.CloudConfig
+	url    string
+	client *http.Client
+}
+
+type webhookPayload struct {
+	Action    string        `json:"action"`
+	Node      core.NodeInfo `json:"node"`
+	Timestamp time.Time     `json:"timestamp"`
+}
+
+func (w *webhookController) ProviderName() string { return "webhook" }
+
+func (w *webhookController) post(ctx context.Context, action string, node core.NodeInfo) ([]byte, error) {
+	if w.url == "" {
+		return nil, fmt.Errorf("webhook: %w (missing webhook_url)", ErrNotConfigured)
+	}
+	payload := webhookPayload{
+		Action:    action,
+		Node:      node,
+		Timestamp: time.Now().UTC(),
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("webhook: marshal payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(b))
+	if err != nil {
+		return nil, fmt.Errorf("webhook: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hasAuth := false
+	for k, v := range w.cfg.WebhookHeaders {
+		req.Header.Set(k, v)
+		if strings.EqualFold(k, "Authorization") {
+			hasAuth = true
+		}
+	}
+	if !hasAuth && strings.TrimSpace(w.cfg.APIToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+w.cfg.APIToken)
+	}
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("webhook %s: %w", action, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("webhook %s: read response: %w", action, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("webhook %s: HTTP %d: %s", action, resp.StatusCode, sanitizeBody(respBody, w.cfg.APIToken))
+	}
+	return respBody, nil
+}
+
+func (w *webhookController) FirewallLock(ctx context.Context, node core.NodeInfo) error {
+	_, err := w.post(ctx, "firewall_lock", node)
+	return err
+}
+
+func (w *webhookController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {
+	body, err := w.post(ctx, "snapshot", node)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		SnapshotID string `json:"snapshot_id"`
+		ID         string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		if parsed.SnapshotID != "" {
+			return parsed.SnapshotID, nil
+		}
+		if parsed.ID != "" {
+			return parsed.ID, nil
+		}
+	}
+	return fmt.Sprintf("webhook-%d", time.Now().UTC().Unix()), nil
+}
+
+func (w *webhookController) PowerOff(ctx context.Context, node core.NodeInfo) error {
+	_, err := w.post(ctx, "power_off", node)
+	return err
+}
+
+func (w *webhookController) Suspend(ctx context.Context, node core.NodeInfo) error {
+	_, err := w.post(ctx, "suspend", node)
+	return err
+}
+
+func safeLabel(primary, fallback string) string {
+	s := strings.TrimSpace(primary)
+	if s == "" {
+		s = strings.TrimSpace(fallback)
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "node"
+	}
+	if len(out) > 32 {
+		return out[:32]
+	}
+	return out
+}
+
+func sanitizeBody(body []byte, secret string) string {
+	s := strings.TrimSpace(string(body))
+	if secret != "" {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+	}
+	if len(s) > 256 {
+		return s[:256] + "..."
+	}
+	return s
+}

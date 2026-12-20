@@ -1,0 +1,129 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"vigil/internal/core"
+)
+
+func TestDefaultConfigAndPresets(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Role != core.RoleSolo {
+		t.Fatalf("expected role solo, got %q", cfg.Role)
+	}
+	if cfg.DataDir != "/var/lib/vigil" {
+		t.Fatalf("unexpected data_dir: %q", cfg.DataDir)
+	}
+	if cfg.Web.Listen != "127.0.0.1:9090" || cfg.Web.Theme != "dark" {
+		t.Fatalf("unexpected web defaults: %+v", cfg.Web)
+	}
+	if cfg.Hub.Listen != "0.0.0.0:8443" || cfg.Hub.HeartbeatTimeoutSec != 60 {
+		t.Fatalf("unexpected hub defaults: %+v", cfg.Hub)
+	}
+	if cfg.Security.AutoFreezeEnabled {
+		t.Fatal("auto_freeze_enabled must default to false")
+	}
+	if cfg.Security.DeadmanMinutes != 5 || cfg.Security.TrustTTLDays != 30 {
+		t.Fatalf("unexpected security defaults: %+v", cfg.Security)
+	}
+	if cfg.Intervals.SurvivalSec != 10 || cfg.Intervals.ExposureSec != 30 ||
+		cfg.Intervals.ServicesSec != 30 || cfg.Intervals.IntrusionSec != 60 ||
+		cfg.Intervals.VulnsHours != 6 || cfg.Intervals.DDOSec != 15 {
+		t.Fatalf("unexpected interval defaults: %+v", cfg.Intervals)
+	}
+	if cfg.Provider.BaseURL != "https://openrouter.ai/api/v1" || cfg.Provider.Model != "deepseek/deepseek-v4.1-flash-1214" {
+		t.Fatalf("unexpected openrouter preset: %+v", cfg.Provider)
+	}
+
+	if err := cfg.ApplyPreset("deepseek"); err != nil {
+		t.Fatalf("ApplyPreset deepseek failed: %v", err)
+	}
+	if cfg.Provider.BaseURL != "https://api.deepseek.com/v1" || cfg.Provider.Model != "deepseek-flash" {
+		t.Fatalf("unexpected deepseek preset: %+v", cfg.Provider)
+	}
+
+	cfg.Provider.BaseURL = "https://custom.local/v1"
+	cfg.Provider.Model = "my-model"
+	if err := cfg.ApplyPreset("custom"); err != nil {
+		t.Fatalf("ApplyPreset custom failed: %v", err)
+	}
+	if cfg.Provider.BaseURL != "https://custom.local/v1" || cfg.Provider.Model != "my-model" {
+		t.Fatalf("custom preset should preserve URL/model: %+v", cfg.Provider)
+	}
+
+	if err := cfg.ApplyPreset("nonexistent"); err == nil {
+		t.Fatal("expected error for unknown preset")
+	}
+}
+
+func TestSaveLoadAtomicAndPermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sub", "vigil.yaml")
+
+	cfg := DefaultConfig()
+	cfg.Role = core.RoleHub
+	cfg.NodeName = "hub-01"
+	cfg.Provider.APIKey = "sk-test-123"
+	cfg.Telegram.BotToken = "tg-test-456"
+	cfg.Telegram.AllowedChatIDs = []int64{1001, 1002}
+	cfg.Security.CanaryPaths = []string{"/etc/vigil-canary"}
+	cfg.Security.AllowPorts = []int{22, 443}
+	cfg.Cloud.WebhookHeaders = map[string]string{"X-Auth": "secret"}
+
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 perms, got %o", perm)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Role != core.RoleHub || loaded.NodeName != "hub-01" {
+		t.Fatalf("roundtrip mismatch: %+v", loaded)
+	}
+	if loaded.Provider.APIKey != "sk-test-123" || loaded.Telegram.BotToken != "tg-test-456" {
+		t.Fatalf("secret roundtrip mismatch")
+	}
+	if len(loaded.Telegram.AllowedChatIDs) != 2 || loaded.Cloud.WebhookHeaders["X-Auth"] != "secret" {
+		t.Fatalf("nested field roundtrip mismatch: %+v", loaded)
+	}
+}
+
+func TestEnvOverridesAndPresetResolutionOnLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vigil.yaml")
+	raw := []byte("provider:\n  preset: deepseek\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("write raw yaml: %v", err)
+	}
+
+	t.Setenv("VIGIL_API_KEY", "env-api-key")
+	t.Setenv("VIGIL_TG_TOKEN", "env-tg-token")
+	t.Setenv("VIGIL_WEB_TOKEN", "env-web-token")
+	t.Setenv("VIGIL_CLOUD_TOKEN", "env-cloud-token")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Provider.BaseURL != "https://api.deepseek.com/v1" || cfg.Provider.Model != "deepseek-flash" {
+		t.Fatalf("expected deepseek preset defaults on load, got %+v", cfg.Provider)
+	}
+	if cfg.Provider.APIKey != "env-api-key" ||
+		cfg.Telegram.BotToken != "env-tg-token" ||
+		cfg.Web.AuthToken != "env-web-token" ||
+		cfg.Cloud.APIToken != "env-cloud-token" {
+		t.Fatalf("env overrides not applied: api=%q tg=%q web=%q cloud=%q",
+			cfg.Provider.APIKey, cfg.Telegram.BotToken, cfg.Web.AuthToken, cfg.Cloud.APIToken)
+	}
+}

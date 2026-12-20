@@ -1,0 +1,474 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+	"vigil/internal/hub"
+	"vigil/internal/telegram"
+)
+
+func runSetup(cfgPath string, args []string) error {
+	st := newStyler(os.Stdout)
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+
+	roleFlag := fs.String("role", "", "Operating role: solo, hub, or node")
+	joinURL := fs.String("join", "", "Hub URL to join (implies --role node)")
+	joinToken := fs.String("token", "", "One-time node join token")
+	hubFP := fs.String("hub-fp", "", "Pinned Hub Ed25519 SHA256 fingerprint (optional; TOFU if empty)")
+	nodeName := fs.String("node-name", "", "Node display name/ID (defaults to hostname)")
+
+	provider := fs.String("provider", "", "LLM preset: openrouter, deepseek, or custom")
+	baseURL := fs.String("base-url", "", "LLM OpenAI-compatible base URL")
+	model := fs.String("model", "", "LLM model identifier")
+	apiKey := fs.String("api-key", "", "LLM API key")
+
+	tgToken := fs.String("tg-token", "", "Telegram bot token")
+	tgChatID := fs.Int64("tg-chat-id", 0, "Authorized Telegram chat ID")
+
+	webListen := fs.String("web-listen", "", "Web dashboard listen address (default 127.0.0.1:9090)")
+	webToken := fs.String("web-token", "", "Web dashboard auth token (auto-generated if omitted)")
+	hubListen := fs.String("hub-listen", "", "Hub WebSocket listen address (default 0.0.0.0:8443)")
+
+	cloudProvider := fs.String("cloud-provider", "", "Cloud kill-switch provider: hetzner, proxmox, webhook, or none")
+	cloudToken := fs.String("cloud-token", "", "Cloud API token")
+	cloudEndpoint := fs.String("cloud-endpoint", "", "Cloud API endpoint URL")
+	cloudInstanceID := fs.String("cloud-instance-id", "", "Cloud instance/VM ID")
+	cloudWebhookURL := fs.String("cloud-webhook-url", "", "Cloud webhook URL")
+
+	autoFreeze := fs.Bool("auto-freeze", false, "Allow SIGSTOP auto-freeze of non-interactive canary triggers")
+	noSystemd := fs.Bool("no-systemd", false, "Skip writing /etc/systemd/system/vigil.service")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	autoFreezeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "auto-freeze" {
+			autoFreezeSet = true
+		}
+	})
+
+	interactive := isStdinTTY()
+	var reader *bufio.Reader
+	if interactive {
+		reader = bufio.NewReader(os.Stdin)
+	}
+
+	cfg, exists, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		cfg.DataDir = defaultDataDirForConfig(cfgPath)
+	}
+
+	st.header(os.Stdout, "setup")
+
+	// Determine role.
+	role := strings.ToLower(strings.TrimSpace(*roleFlag))
+	if *joinURL != "" {
+		role = string(core.RoleNode)
+	}
+	if role == "" && interactive {
+		role = promptDefault(reader, "Role (solo / hub / node)", string(cfg.Role))
+	}
+	if role == "" {
+		role = string(cfg.Role)
+	}
+	switch core.Role(role) {
+	case core.RoleSolo, core.RoleHub, core.RoleNode:
+		cfg.Role = core.Role(role)
+	default:
+		return fmt.Errorf("invalid role %q (expected solo, hub, or node)", role)
+	}
+
+	if *nodeName != "" {
+		cfg.NodeName = strings.TrimSpace(*nodeName)
+	} else if cfg.NodeName == "" {
+		hn, _ := os.Hostname()
+		if hn == "" {
+			hn = "local"
+		}
+		cfg.NodeName = hn
+	}
+
+	if autoFreezeSet {
+		cfg.Security.AutoFreezeEnabled = *autoFreeze
+	}
+
+	// Auto-detect owner SSH public key fingerprints.
+	sshFiles := detectAuthorizedKeysFiles()
+	fps := parseSSHAuthorizedKeysFiles(sshFiles)
+	if len(fps) > 0 {
+		cfg.Security.OwnerSSHFingerprints = mergeUnique(cfg.Security.OwnerSSHFingerprints, fps)
+		st.ok(os.Stdout, "captured %d owner SSH key fingerprint(s)", len(fps))
+	}
+
+	if cfg.Role == core.RoleNode {
+		if strings.TrimSpace(*joinURL) != "" {
+			cfg.Hub.URL = strings.TrimSpace(*joinURL)
+		} else if interactive && cfg.Hub.URL == "" {
+			cfg.Hub.URL = promptDefault(reader, "Hub URL (e.g. https://hub.example.com:8443)", "")
+		}
+		if strings.TrimSpace(*hubFP) != "" {
+			cfg.Hub.PinnedHubFP = strings.TrimSpace(*hubFP)
+		}
+		if cfg.Hub.URL == "" {
+			return errors.New("node role requires --join <hub_url>")
+		}
+
+		// Pre-generate node Ed25519 keypair.
+		kPath := nodeKeyPath(cfg)
+		cfg.Hub.KeyPath = kPath
+		pub, _, err := hub.LoadOrCreateKeyPair(kPath)
+		if err != nil {
+			return fmt.Errorf("create node keypair: %w", err)
+		}
+		st.ok(os.Stdout, "node keypair ready %s", hub.PubKeyFingerprint(pub))
+
+		// Persist join token atomically with 0600 permissions if supplied.
+		tok := strings.TrimSpace(*joinToken)
+		if tok == "" && interactive {
+			tok = promptDefault(reader, "One-time join token (optional if already enrolled)", "")
+		}
+		if tok != "" {
+			tPath := joinTokenPath(cfg)
+			if err := os.MkdirAll(filepath.Dir(tPath), 0o700); err != nil {
+				return fmt.Errorf("create keys dir: %w", err)
+			}
+			if err := os.WriteFile(tPath, []byte(tok+"\n"), 0o600); err != nil {
+				return fmt.Errorf("save join token: %w", err)
+			}
+			st.ok(os.Stdout, "join token saved to %s (0600)", tPath)
+		}
+	} else {
+		// Brain roles: solo or hub.
+		if *provider != "" {
+			if err := cfg.ApplyPreset(*provider); err != nil {
+				return err
+			}
+		} else if interactive && !exists {
+			choice := promptDefault(reader, "LLM provider preset (openrouter / deepseek / custom)", cfg.Provider.Preset)
+			if err := cfg.ApplyPreset(choice); err != nil {
+				return err
+			}
+		}
+		if *baseURL != "" {
+			cfg.Provider.BaseURL = strings.TrimSpace(*baseURL)
+		}
+		if *model != "" {
+			cfg.Provider.Model = strings.TrimSpace(*model)
+		}
+		if *apiKey != "" {
+			cfg.Provider.APIKey = strings.TrimSpace(*apiKey)
+		} else if interactive && cfg.Provider.APIKey == "" {
+			k := promptDefault(reader, fmt.Sprintf("LLM API key for %s (enter to skip)", cfg.Provider.Preset), "")
+			if k != "" {
+				cfg.Provider.APIKey = k
+			}
+		}
+
+		// Telegram setup.
+		if *tgToken != "" {
+			cfg.Telegram.BotToken = strings.TrimSpace(*tgToken)
+		} else if interactive && cfg.Telegram.BotToken == "" {
+			t := promptDefault(reader, "Telegram bot token (enter to skip)", "")
+			if t != "" {
+				cfg.Telegram.BotToken = t
+			}
+		}
+
+		if *tgChatID != 0 {
+			cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, *tgChatID)
+		} else if cfg.Telegram.BotToken != "" && len(cfg.Telegram.AllowedChatIDs) == 0 {
+			if interactive {
+				st.info(os.Stdout, "waiting up to 90s for a message to your Telegram bot to capture chat ID...")
+				wCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				id, name, wErr := telegram.WaitForChatID(wCtx, cfg.Telegram.BotToken)
+				cancel()
+				if wErr != nil {
+					st.warn(os.Stdout, "could not auto-detect Telegram chat ID: %v (set telegram.allowed_chat_ids later)", wErr)
+				} else {
+					cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, id)
+					st.ok(os.Stdout, "authorized Telegram chat %d (%s)", id, name)
+				}
+			} else {
+				st.warn(os.Stdout, "tg-token set without --tg-chat-id; run interactively or pass --tg-chat-id")
+			}
+		}
+
+		// Web listen & auth token.
+		if *webListen != "" {
+			cfg.Web.Listen = strings.TrimSpace(*webListen)
+		}
+		if *webToken != "" {
+			cfg.Web.AuthToken = strings.TrimSpace(*webToken)
+		} else if strings.TrimSpace(cfg.Web.AuthToken) == "" {
+			tok, err := generateHexToken(32)
+			if err != nil {
+				return fmt.Errorf("generate web token: %w", err)
+			}
+			cfg.Web.AuthToken = tok
+			st.ok(os.Stdout, "generated 32-byte web auth token (stored in %s)", cfgPath)
+		}
+
+		// Hub-specific listener & Ed25519 keypair.
+		if cfg.Role == core.RoleHub {
+			if *hubListen != "" {
+				cfg.Hub.Listen = strings.TrimSpace(*hubListen)
+			}
+			hKeyPath := hubKeyPath(cfg)
+			cfg.Hub.KeyPath = hKeyPath
+			pub, _, err := hub.LoadOrCreateKeyPair(hKeyPath)
+			if err != nil {
+				return fmt.Errorf("create hub keypair: %w", err)
+			}
+			st.ok(os.Stdout, "hub keypair ready %s", hub.PubKeyFingerprint(pub))
+		}
+	}
+
+	// Cloud kill-switch config (optional for any role).
+	if *cloudProvider != "" {
+		cfg.Cloud.Provider = strings.ToLower(strings.TrimSpace(*cloudProvider))
+	}
+	if *cloudToken != "" {
+		cfg.Cloud.APIToken = strings.TrimSpace(*cloudToken)
+	}
+	if *cloudEndpoint != "" {
+		cfg.Cloud.Endpoint = strings.TrimSpace(*cloudEndpoint)
+	}
+	if *cloudInstanceID != "" {
+		cfg.Cloud.InstanceID = strings.TrimSpace(*cloudInstanceID)
+	}
+	if *cloudWebhookURL != "" {
+		cfg.Cloud.WebhookURL = strings.TrimSpace(*cloudWebhookURL)
+	}
+
+	if err := cfg.Save(cfgPath); err != nil {
+		return err
+	}
+	st.ok(os.Stdout, "saved config %s (0600)", cfgPath)
+
+	// Install hardened systemd unit when running as root.
+	if isRoot() && !*noSystemd {
+		binPath, err := os.Executable()
+		if err != nil || binPath == "" {
+			binPath = "/usr/local/bin/vigil"
+		}
+		unit := renderSystemdUnit(binPath, cfgPath)
+		if err := os.WriteFile(systemdUnitPath, []byte(unit), 0o644); err != nil {
+			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
+		} else {
+			st.ok(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
+			st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable --now vigil")
+		}
+	} else if !*noSystemd && !isRoot() {
+		st.info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
+	}
+
+	if cfg.Role == core.RoleHub {
+		st.info(os.Stdout, "add nodes via Telegram /addnode or Web UI (Nodes → Add Node)")
+	}
+	return nil
+}
+
+func renderSystemdUnit(binPath, cfgPath string) string {
+	return fmt.Sprintf(`[Unit]
+Description=vigil autonomous Linux security and survival sentinel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s start --config %s
+Restart=always
+RestartSec=5
+MemoryMax=128M
+CPUQuota=15%%
+OOMScoreAdjust=-500
+NoNewPrivileges=false
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+`, binPath, cfgPath)
+}
+
+func detectAuthorizedKeysFiles() []string {
+	var paths []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
+			seen[clean] = struct{}{}
+			paths = append(paths, clean)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".ssh", "authorized_keys"))
+	}
+	add("/root/.ssh/authorized_keys")
+	return paths
+}
+
+func parseSSHAuthorizedKeysFiles(paths []string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			fp, ok := parseSSHPublicKeyFingerprint(line)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[fp]; dup {
+				continue
+			}
+			seen[fp] = struct{}{}
+			out = append(out, fp)
+		}
+	}
+	return out
+}
+
+// parseSSHPublicKeyFingerprint parses an OpenSSH authorized_keys line and
+// returns its SHA256 fingerprint in OpenSSH format ("SHA256:<base64>").
+func parseSSHPublicKeyFingerprint(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", false
+	}
+	fields := splitRespectingQuotes(line)
+	for i := 0; i < len(fields)-1; i++ {
+		tok := fields[i]
+		if !isSSHKeyType(tok) {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(fields[i+1])
+		if err != nil || len(raw) < 8 {
+			return "", false
+		}
+		sum := sha256.Sum256(raw)
+		return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]), true
+	}
+	return "", false
+}
+
+func isSSHKeyType(s string) bool {
+	switch s {
+	case "ssh-ed25519", "ssh-rsa", "ssh-dss",
+		"ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+		"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitRespectingQuotes(s string) []string {
+	var fields []string
+	var cur strings.Builder
+	inQuote := false
+	escaped := false
+	for _, r := range s {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+		case r == '\\' && inQuote:
+			cur.WriteRune(r)
+			escaped = true
+		case r == '"':
+			inQuote = !inQuote
+		case (r == ' ' || r == '\t') && !inQuote:
+			if cur.Len() > 0 {
+				fields = append(fields, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		fields = append(fields, cur.String())
+	}
+	return fields
+}
+
+func mergeUnique(base, extra []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, s := range append(append([]string(nil), base...), extra...) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func mergeChatID(ids []int64, id int64) []int64 {
+	for _, existing := range ids {
+		if existing == id {
+			return ids
+		}
+	}
+	return append(ids, id)
+}
+
+func isStdinTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func promptDefault(r *bufio.Reader, label, def string) string {
+	if def != "" {
+		fmt.Printf("  %s [%s]: ", label, def)
+	} else {
+		fmt.Printf("  %s: ", label)
+	}
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return def
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return def
+	}
+	return line
+}
+
+// Keep strconv/config references clean for future expansion.
+var (
+	_ = strconv.FormatInt
+	_ = config.DefaultConfig
+)

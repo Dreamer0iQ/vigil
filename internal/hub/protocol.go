@@ -1,0 +1,132 @@
+package hub
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"vigil/internal/core"
+)
+
+// Wire protocol message types carried in Envelope.Type.
+const (
+	// MsgChallenge is sent by the hub immediately after WebSocket upgrade
+	// with a single-use random nonce and the hub's public key identity.
+	MsgChallenge = "challenge"
+	// MsgHello is sent by the node to authenticate (challenge signature + optional join token).
+	MsgHello = "hello"
+	// MsgHelloAck confirms enrollment/authentication and reports the hub's chain head.
+	MsgHelloAck = "hello_ack"
+	// MsgHeartbeat is sent periodically by the node with boot/uptime/binary integrity metadata.
+	MsgHeartbeat = "heartbeat"
+	// MsgEvent carries a single hash-chained, Ed25519-signed node event.
+	MsgEvent = "event"
+	// MsgMayday carries a highest-priority signed tamper/security alert (e.g. fanotify /etc/vigil).
+	MsgMayday = "mayday"
+	// MsgCommand carries a hub-signed remote CommandRequest to execute via the node's ToolRegistry.
+	MsgCommand = "command"
+	// MsgCommandAck returns a correlated CommandResponse from node to hub.
+	MsgCommandAck = "command_ack"
+	// MsgError reports protocol, authentication, or integrity validation failures.
+	MsgError = "error"
+)
+
+// Envelope is the top-level JSON frame exchanged over the hub/node WebSocket.
+type Envelope struct {
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	NodeID    string          `json:"node_id,omitempty"`
+	TS        time.Time       `json:"ts"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+}
+
+// ChallengePayload is sent by the hub in MsgChallenge frames.
+type ChallengePayload struct {
+	Nonce       string `json:"nonce"`
+	HubPubKey   string `json:"hub_pubkey"`
+	HubPubKeyFP string `json:"hub_pubkey_fp"`
+}
+
+// HelloPayload is sent by a node in MsgHello frames to prove key possession
+// (and enroll via a single-use JoinToken on first connect).
+type HelloPayload struct {
+	JoinToken       string `json:"join_token,omitempty"`
+	NodeID          string `json:"node_id"`
+	NodeName        string `json:"node_name"`
+	PubKey          string `json:"pubkey"`
+	Nonce           string `json:"nonce"`
+	BinarySHA256    string `json:"binary_sha256,omitempty"`
+	BootID          string `json:"boot_id,omitempty"`
+	UptimeSec       int64  `json:"uptime_sec,omitempty"`
+	CloudProvider   string `json:"cloud_provider,omitempty"`
+	CloudInstanceID string `json:"cloud_instance_id,omitempty"`
+	LastSeq         int64  `json:"last_seq,omitempty"`
+}
+
+// HelloAckPayload is sent by the hub in MsgHelloAck frames.
+type HelloAckPayload struct {
+	Accepted    bool   `json:"accepted"`
+	NodeID      string `json:"node_id"`
+	HubPubKey   string `json:"hub_pubkey"`
+	HubPubKeyFP string `json:"hub_pubkey_fp"`
+	LastSeq     int64  `json:"last_seq"`
+	LastHash    string `json:"last_hash"`
+	Message     string `json:"message,omitempty"`
+}
+
+// HeartbeatPayload is sent by a node in MsgHeartbeat frames.
+type HeartbeatPayload struct {
+	NodeID       string    `json:"node_id"`
+	BootID       string    `json:"boot_id"`
+	UptimeSec    int64     `json:"uptime_sec"`
+	BinarySHA256 string    `json:"binary_sha256"`
+	LastSeq      int64     `json:"last_seq"`
+	TS           time.Time `json:"ts"`
+}
+
+// ErrorPayload is carried in MsgError frames.
+type ErrorPayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func canonicalHelloBytes(p HelloPayload) []byte {
+	s := fmt.Sprintf("hello|%s|%s|%s|%s|%s|%s|%s|%d",
+		p.NodeID, p.NodeName, p.PubKey, p.Nonce, p.JoinToken, p.BinarySHA256, p.BootID, p.UptimeSec)
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
+}
+
+func canonicalHeartbeatBytes(p HeartbeatPayload) []byte {
+	s := fmt.Sprintf("heartbeat|%s|%s|%d|%s|%d|%s",
+		p.NodeID, p.BootID, p.UptimeSec, p.BinarySHA256, p.LastSeq, p.TS.UTC().Format(time.RFC3339Nano))
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
+}
+
+func canonicalCommandBytes(req core.CommandRequest) []byte {
+	raw, _ := json.Marshal(req)
+	sum := sha256.Sum256(append([]byte("command|"), raw...))
+	return sum[:]
+}
+
+func marshalEnvelope(msgType, id, nodeID string, payload any, sig string) (Envelope, error) {
+	var raw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return Envelope{}, fmt.Errorf("marshal %s payload: %w", msgType, err)
+		}
+		raw = b
+	}
+	return Envelope{
+		Type:      msgType,
+		ID:        id,
+		NodeID:    nodeID,
+		TS:        time.Now().UTC(),
+		Payload:   raw,
+		Signature: sig,
+	}, nil
+}

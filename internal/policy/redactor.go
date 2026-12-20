@@ -1,0 +1,266 @@
+// Package policy implements secret redaction, anti-lockout guardrails,
+// owner SSH fingerprint whitelisting, and reversible action journaling.
+package policy
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"math"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// SecretFinding describes a single redacted secret without exposing its raw value.
+type SecretFinding struct {
+	Class   string  `json:"class"`
+	Hash8   string  `json:"hash8"`
+	Offset  int     `json:"offset"`
+	Length  int     `json:"length"`
+	Entropy float64 `json:"entropy,omitempty"`
+}
+
+type secretPattern struct {
+	class string
+	re    *regexp.Regexp
+}
+
+// Redactor detects and replaces sensitive tokens with [REDACTED:<class>:<hash8>].
+type Redactor struct {
+	patterns         []secretPattern
+	entropyThreshold float64
+	minEntropyLen    int
+}
+
+var (
+	// Matches PEM private key blocks across multiple lines.
+	rePEMBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+
+	// Matches DSN URLs with user:password@host.
+	reDSN = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@([^\s"'` + "`" + `<>]+)`)
+
+	// Matches OpenAI / Anthropic / DeepSeek style keys.
+	reOpenAI = regexp.MustCompile(`\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}\b`)
+
+	// Matches GitHub classic & fine-grained PATs and OAuth tokens.
+	reGitHub = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b`)
+
+	// Matches AWS access key IDs.
+	reAWS = regexp.MustCompile(`\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b`)
+
+	// Matches Telegram bot tokens (<bot_id>:<secret>).
+	reTelegram = regexp.MustCompile(`\b\d{7,12}:[A-Za-z0-9_-]{32,40}\b`)
+
+	// Matches JWTs (header.payload.signature).
+	reJWT = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+
+	// Matches common key/value secret assignments for entropy screening.
+	reKVSecret = regexp.MustCompile(`(?i)\b(api[_-]?key|secret|token|password|passwd|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key)\b(\s*[:=]\s*["']?)([^\s"',;}{]{16,})(["']?)`)
+
+	// Matches standalone high-entropy base64/hex-like candidate tokens.
+	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{32,}\b`)
+
+	// Matches values that look like pure hex or path-like hashes to reduce noise on known safe words.
+	rePlaceholder = regexp.MustCompile(`^\[REDACTED:[a-z0-9_]+:[0-9a-f]{8}\]$`)
+)
+
+var defaultRedactor = NewRedactor()
+
+// NewRedactor creates a Redactor with default regex rules and Shannon entropy detection.
+func NewRedactor() *Redactor {
+	return &Redactor{
+		patterns: []secretPattern{
+			{class: "pem_key", re: rePEMBlock},
+			{class: "openai_key", re: reOpenAI},
+			{class: "github_token", re: reGitHub},
+			{class: "aws_key", re: reAWS},
+			{class: "telegram_token", re: reTelegram},
+			{class: "jwt", re: reJWT},
+		},
+		entropyThreshold: 4.1,
+		minEntropyLen:    24,
+	}
+}
+
+// Redact replaces secrets in text using the default Redactor.
+func Redact(text string) (string, []SecretFinding) {
+	return defaultRedactor.Redact(text)
+}
+
+// SecretHash8 returns the first 8 lowercase hex chars of SHA-256(secret).
+func SecretHash8(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+// ShannonEntropy computes the Shannon entropy in bits per character.
+func ShannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var counts [256]int
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	var ent float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		ent -= p * math.Log2(p)
+	}
+	return ent
+}
+
+func formatRedaction(class, raw string) (string, string) {
+	h := SecretHash8(raw)
+	return "[REDACTED:" + class + ":" + h + "]", h
+}
+
+// Redact scans text with regex detectors and Shannon entropy heuristics,
+// replacing matches with [REDACTED:<class>:<hash8>].
+func (r *Redactor) Redact(text string) (string, []SecretFinding) {
+	if text == "" {
+		return text, nil
+	}
+	var findings []SecretFinding
+	out := text
+
+	// 1. Structured regex patterns (ordered from multi-line/most specific).
+	for _, p := range r.patterns {
+		out = p.re.ReplaceAllStringFunc(out, func(match string) string {
+			if rePlaceholder.MatchString(match) {
+				return match
+			}
+			repl, h := formatRedaction(p.class, match)
+			findings = append(findings, SecretFinding{
+				Class:   p.class,
+				Hash8:   h,
+				Offset:  strings.Index(text, match),
+				Length:  len(match),
+				Entropy: round2(ShannonEntropy(match)),
+			})
+			return repl
+		})
+	}
+
+	// 2. DSN URLs: mask only password portion so host/db remain debuggable.
+	out = reDSN.ReplaceAllStringFunc(out, func(match string) string {
+		if strings.Contains(match, "[REDACTED:") {
+			return match
+		}
+		sub := reDSN.FindStringSubmatch(match)
+		if len(sub) < 5 {
+			return match
+		}
+		pass := sub[3]
+		if decoded, err := url.PathUnescape(pass); err == nil && decoded != "" {
+			pass = decoded
+		}
+		repl, h := formatRedaction("dsn_password", sub[3])
+		findings = append(findings, SecretFinding{
+			Class:   "dsn_password",
+			Hash8:   h,
+			Offset:  strings.Index(text, sub[3]),
+			Length:  len(pass),
+			Entropy: round2(ShannonEntropy(pass)),
+		})
+		return sub[1] + sub[2] + ":" + repl + "@" + sub[4]
+	})
+
+	// 3. Key-value secret assignments (lower threshold since key name indicates sensitivity).
+	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
+		sub := reKVSecret.FindStringSubmatch(match)
+		if len(sub) < 5 {
+			return match
+		}
+		val := sub[3]
+		if strings.HasPrefix(val, "[REDACTED:") {
+			return match
+		}
+		ent := ShannonEntropy(val)
+		if ent < 3.0 && len(val) < 20 {
+			return match
+		}
+		repl, h := formatRedaction("kv_secret", val)
+		findings = append(findings, SecretFinding{
+			Class:   "kv_secret",
+			Hash8:   h,
+			Offset:  strings.Index(text, val),
+			Length:  len(val),
+			Entropy: round2(ent),
+		})
+		return sub[1] + sub[2] + repl + sub[4]
+	})
+
+	// 4. High-entropy standalone tokens (avoids normal URL paths and repeated chars).
+	out = reGenericCandidate.ReplaceAllStringFunc(out, func(match string) string {
+		if strings.HasPrefix(match, "[REDACTED:") {
+			return match
+		}
+		if len(match) < r.minEntropyLen {
+			return match
+		}
+		// Skip obvious filesystem paths or all-lowercase words/slugs.
+		if strings.HasPrefix(match, "/") || strings.Count(match, "/") >= 2 {
+			return match
+		}
+		if !hasMixedClasses(match) {
+			return match
+		}
+		ent := ShannonEntropy(match)
+		if ent < r.entropyThreshold {
+			return match
+		}
+		// Skip common 64-char lowercase hex SHA-256 checksums only if they look like pure hex;
+		// wait — pure hex has max entropy 4.0, so threshold 4.1 already leaves SHA-256 digests intact.
+		repl, h := formatRedaction("high_entropy", match)
+		findings = append(findings, SecretFinding{
+			Class:   "high_entropy",
+			Hash8:   h,
+			Offset:  strings.Index(text, match),
+			Length:  len(match),
+			Entropy: round2(ent),
+		})
+		return repl
+	})
+
+	return out, findings
+}
+
+func hasMixedClasses(s string) bool {
+	var lower, upper, digit, sym bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= '0' && c <= '9':
+			digit = true
+		default:
+			sym = true
+		}
+	}
+	classes := 0
+	if lower {
+		classes++
+	}
+	if upper {
+		classes++
+	}
+	if digit {
+		classes++
+	}
+	if sym {
+		classes++
+	}
+	return classes >= 3
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}

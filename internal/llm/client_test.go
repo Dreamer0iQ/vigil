@@ -1,0 +1,366 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+	"vigil/internal/store"
+)
+
+func TestOpenRouterHeadersAndCachedTokens(t *testing.T) {
+	var gotAuth, gotReferer, gotTitle string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotReferer = r.Header.Get("HTTP-Referer")
+		gotTitle = r.Header.Get("X-Title")
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "chatcmpl-1",
+			"model": "deepseek/deepseek-v4.1-flash-1214",
+			"choices": [{
+				"index": 0,
+				"finish_reason": "stop",
+				"message": {
+					"role": "assistant",
+					"content": "ok",
+					"reasoning_content": "checked"
+				}
+			}],
+			"usage": {
+				"prompt_tokens": 1000,
+				"completion_tokens": 200,
+				"prompt_tokens_details": { "cached_tokens": 800 }
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{
+		Provider: "openrouter",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test-secret",
+		Model:    "deepseek/deepseek-v4.1-flash-1214",
+		Pricing: Pricing{
+			InputCostPerM:       0.10,
+			OutputCostPerM:      0.28,
+			CachedInputCostPerM: 0.02,
+		},
+		HTTPReferer: "https://vigil.example",
+		XTitle:      "vigil-test",
+	})
+
+	resp, err := c.Chat(context.Background(), core.LLMRequest{
+		System:          "sys",
+		Messages:        []core.ChatMessage{{Role: "user", Content: "hi"}},
+		DisableThinking: true,
+		MaxTokens:       64,
+		Temperature:     0.2,
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if gotAuth != "Bearer sk-test-secret" {
+		t.Errorf("Authorization = %q, want Bearer sk-test-secret", gotAuth)
+	}
+	if gotReferer != "https://vigil.example" {
+		t.Errorf("HTTP-Referer = %q, want https://vigil.example", gotReferer)
+	}
+	if gotTitle != "vigil-test" {
+		t.Errorf("X-Title = %q, want vigil-test", gotTitle)
+	}
+	if th, ok := gotBody["thinking"].(map[string]any); !ok || th["type"] != "disabled" {
+		t.Errorf("expected thinking.type=disabled, got %#v", gotBody["thinking"])
+	}
+	if _, hasTools := gotBody["tools"]; hasTools {
+		t.Errorf("expected tools omitted when empty, got %#v", gotBody["tools"])
+	}
+	if resp.CachedTokens != 800 {
+		t.Errorf("CachedTokens = %d, want 800", resp.CachedTokens)
+	}
+	if resp.ReasoningContent != "checked" {
+		t.Errorf("ReasoningContent = %q, want checked", resp.ReasoningContent)
+	}
+	// uncached 200 * 0.10 + cached 800 * 0.02 + output 200 * 0.28 = (20 + 16 + 56) / 1e6
+	wantCost := 92.0 / 1_000_000.0
+	if math.Abs(resp.CostUSD-wantCost) > 1e-12 {
+		t.Errorf("CostUSD = %.12f, want %.12f", resp.CostUSD, wantCost)
+	}
+}
+
+func TestDeepSeekCacheHitTokensFallbackAndReasoningPreservation(t *testing.T) {
+	var turn int
+	var secondReqMsgs []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode req: %v", err)
+		}
+		turn++
+		w.Header().Set("Content-Type", "application/json")
+		if turn == 1 {
+			_, _ = w.Write([]byte(`{
+				"model": "deepseek-flash",
+				"choices": [{
+					"index": 0,
+					"finish_reason": "tool_calls",
+					"message": {
+						"role": "assistant",
+						"content": "",
+						"reasoning_content": "step-1-thought",
+						"tool_calls": [{
+							"id": "call_1",
+							"type": "function",
+							"function": { "name": "ps", "arguments": "{}" }
+						}]
+					}
+				}],
+				"usage": {
+					"prompt_tokens": 500,
+					"completion_tokens": 50,
+					"prompt_cache_hit_tokens": 400
+				}
+			}`))
+			return
+		}
+		if raw, ok := req["messages"].([]any); ok {
+			for _, m := range raw {
+				secondReqMsgs = append(secondReqMsgs, m.(map[string]any))
+			}
+		}
+		_, _ = w.Write([]byte(`{
+			"model": "deepseek-flash",
+			"choices": [{
+				"index": 0,
+				"finish_reason": "stop",
+				"message": { "role": "assistant", "content": "done" }
+			}],
+			"usage": {
+				"prompt_tokens": 600,
+				"completion_tokens": 10,
+				"prompt_cache_hit_tokens": 500
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "ds-secret",
+		Model:    "deepseek-flash",
+		Pricing:  Pricing{InputCostPerM: 0.14, OutputCostPerM: 0.28, CachedInputCostPerM: 0.014},
+	})
+
+	tools := []core.ToolSpec{{
+		Name:           "ps",
+		Description:    "list processes",
+		Mode:           core.ToolModeReadOnly,
+		ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+	}}
+
+	r1, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "check host"}},
+		Tools:    tools,
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if r1.CachedTokens != 400 {
+		t.Fatalf("CachedTokens = %d, want 400", r1.CachedTokens)
+	}
+	if r1.ReasoningContent != "step-1-thought" {
+		t.Fatalf("ReasoningContent = %q, want step-1-thought", r1.ReasoningContent)
+	}
+
+	_, err = c.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{
+			{Role: "user", Content: "check host"},
+			{Role: "assistant", Content: r1.Content, ReasoningContent: r1.ReasoningContent, ToolCalls: r1.ToolCalls},
+			{Role: "tool", ToolCallID: "call_1", Name: "ps", Content: "pid 1 systemd"},
+		},
+		Tools: tools,
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if len(secondReqMsgs) != 3 {
+		t.Fatalf("expected 3 messages in turn 2, got %d", len(secondReqMsgs))
+	}
+	if rc, _ := secondReqMsgs[1]["reasoning_content"].(string); rc != "step-1-thought" {
+		t.Errorf("turn 2 assistant reasoning_content = %q, want step-1-thought", rc)
+	}
+}
+
+func TestRetriesAndSecretRedaction(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n < 3 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "m",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+			"usage": {"prompt_tokens":10,"completion_tokens":5}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{
+		Provider:    "custom",
+		BaseURL:     srv.URL,
+		APIKey:      "sk-super-secret",
+		Model:       "m",
+		MaxRetries:  2,
+		BaseBackoff: 5 * time.Millisecond,
+	})
+	resp, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("expected success after retry, got %v", err)
+	}
+	if resp.Content != "ok" || attempts.Load() != 3 {
+		t.Fatalf("got content=%q attempts=%d, want ok/3", resp.Content, attempts.Load())
+	}
+
+	// Verify API key is redacted from 400 error body and not retried.
+	var badAttempts atomic.Int32
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badAttempts.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key sk-super-secret"}}`))
+	}))
+	defer badSrv.Close()
+
+	c2 := NewClient(ClientConfig{
+		Provider:    "custom",
+		BaseURL:     badSrv.URL,
+		APIKey:      "sk-super-secret",
+		Model:       "m",
+		MaxRetries:  2,
+		BaseBackoff: 5 * time.Millisecond,
+	})
+	_, err = c2.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected error on HTTP 400")
+	}
+	if strings.Contains(err.Error(), "sk-super-secret") {
+		t.Errorf("error leaked raw API key: %v", err)
+	}
+	if badAttempts.Load() != 1 {
+		t.Errorf("expected 1 attempt on 400, got %d", badAttempts.Load())
+	}
+}
+
+func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var tier1Calls, tier2Calls atomic.Int32
+	t1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tier1Calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "cheap-flash",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"t1"}}],
+			"usage": {"prompt_tokens":1000,"completion_tokens":100,"prompt_cache_hit_tokens":750}
+		}`))
+	}))
+	defer t1Srv.Close()
+
+	t2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tier2Calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "deep-tier2",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"t2"}}],
+			"usage": {"prompt_tokens":500,"completion_tokens":100}
+		}`))
+	}))
+	defer t2Srv.Close()
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:              "custom",
+		BaseURL:             t1Srv.URL,
+		APIKey:              "key-1",
+		Model:               "cheap-flash",
+		Tier2Enabled:        true,
+		Tier2BaseURL:        t2Srv.URL,
+		Tier2APIKey:         "key-2",
+		Tier2Model:          "deep-tier2",
+		DailyBudgetUSD:      1.0,
+		InputCostPerM:       10.0,
+		OutputCostPerM:      10.0,
+		CachedInputCostPerM: 2.0,
+	}, st, WithBaseBackoff(5*time.Millisecond))
+
+	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "a"}}}, "triage", false); err != nil {
+		t.Fatalf("tier1 Complete: %v", err)
+	}
+	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "b"}}}, "triage", true); err != nil {
+		t.Fatalf("tier2 Complete: %v", err)
+	}
+	if tier1Calls.Load() != 1 || tier2Calls.Load() != 1 {
+		t.Fatalf("calls t1=%d t2=%d, want 1/1", tier1Calls.Load(), tier2Calls.Load())
+	}
+
+	status := router.Status(context.Background())
+	if !status.OK || !status.HasAPIKey || status.Tier2Model != "deep-tier2" {
+		t.Errorf("unexpected status: %+v", status)
+	}
+	// 750 cached out of 1500 total tokens in = 50%
+	if math.Abs(status.CacheHitPct-50.0) > 0.01 {
+		t.Errorf("CacheHitPct = %.2f, want 50.0", status.CacheHitPct)
+	}
+
+	// Exhaust daily budget and verify ErrBudgetExceeded.
+	now := time.Now().UTC()
+	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
+		ID:        "llm_spent",
+		Date:      now.Format("2006-01-02"),
+		Provider:  "custom",
+		Model:     "cheap-flash",
+		Tier:      "tier1",
+		CostUSD:   2.0,
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("record usage: %v", err)
+	}
+	_, err = router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "c"}}}, "triage", false)
+	if !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("err = %v, want ErrBudgetExceeded", err)
+	}
+
+	// Hot-reload to higher budget and verify call works again.
+	cfg := router.Config()
+	cfg.DailyBudgetUSD = 10.0
+	router.UpdateConfig(cfg)
+	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "d"}}}, "triage", false); err != nil {
+		t.Fatalf("after hot-reload Complete: %v", err)
+	}
+}

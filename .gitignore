@@ -1,0 +1,17 @@
+# Binaries & build output
+/vigil
+/vigil-*
+dist/
+bin/
+
+# Runtime state & secrets
+*.db*
+config.yaml
+*.key
+.env
+snapshots/
+evidence/
+
+# Test / OS artifacts
+coverage.out
+.DS_Store

@@ -1,0 +1,734 @@
+// Package collector implements 0-token Linux host, exposure, service,
+// intrusion, vulnerability, and DDoS/log collectors for vigil.
+package collector
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"vigil/internal/core"
+)
+
+type samplePoint struct {
+	ts        time.Time
+	memUsedMB float64
+	diskUsedB float64
+}
+
+type cpuTotals struct {
+	total  uint64
+	idle   uint64
+	iowait uint64
+	steal  uint64
+}
+
+type procIOSample struct {
+	readBytes  uint64
+	writeBytes uint64
+	cpuTicks   uint64
+	ts         time.Time
+}
+
+// StatfsResult abstracts filesystem block and inode counts.
+type StatfsResult struct {
+	TotalBytes  uint64
+	FreeBytes   uint64
+	AvailBytes  uint64
+	InodesTotal uint64
+	InodesFree  uint64
+}
+
+// SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
+// file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
+type SurvivalCollector struct {
+	mu       sync.RWMutex
+	nodeID   string
+	interval time.Duration
+	guard    core.PolicyGuard
+	procRoot string
+	diskPath string
+	statfsFn func(path string) (StatfsResult, error)
+	nowFn    func() time.Time
+
+	prevCPU   cpuTotals
+	hasCPU    bool
+	prevSwap  [2]uint64
+	prevSwapT time.Time
+	prevProcs map[int]procIOSample
+
+	ring    []samplePoint
+	ringMax int
+	latest  core.SurvivalMetrics
+}
+
+var _ core.Collector = (*SurvivalCollector)(nil)
+
+// NewSurvivalCollector creates a SurvivalCollector polling every interval (default 10s).
+func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.PolicyGuard) *SurvivalCollector {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	return &SurvivalCollector{
+		nodeID:    nodeID,
+		interval:  interval,
+		guard:     guard,
+		procRoot:  "/proc",
+		diskPath:  "/",
+		statfsFn:  defaultStatfs,
+		nowFn:     time.Now,
+		prevProcs: make(map[int]procIOSample),
+		ringMax:   120,
+	}
+}
+
+// SetProcRoot overrides /proc (for tests).
+func (c *SurvivalCollector) SetProcRoot(root string) {
+	c.mu.Lock()
+	c.procRoot = root
+	c.mu.Unlock()
+}
+
+// SetStatfsFunc overrides statfs syscall (for tests).
+func (c *SurvivalCollector) SetStatfsFunc(fn func(path string) (StatfsResult, error)) {
+	c.mu.Lock()
+	c.statfsFn = fn
+	c.mu.Unlock()
+}
+
+// SetNowFunc overrides time source (for tests).
+func (c *SurvivalCollector) SetNowFunc(fn func() time.Time) {
+	c.mu.Lock()
+	c.nowFn = fn
+	c.mu.Unlock()
+}
+
+// Name returns the collector identifier.
+func (c *SurvivalCollector) Name() string { return "survival" }
+
+// Interval returns the polling interval.
+func (c *SurvivalCollector) Interval() time.Duration { return c.interval }
+
+// Latest returns the most recently collected SurvivalMetrics snapshot.
+func (c *SurvivalCollector) Latest() core.SurvivalMetrics {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.latest
+}
+
+// Collect reads kernel metrics, updates trend estimators, and emits pressure/critical signals.
+func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) {
+	_ = ctx
+	c.mu.Lock()
+	procRoot := c.procRoot
+	diskPath := c.diskPath
+	statfsFn := c.statfsFn
+	now := c.nowFn().UTC()
+	guard := c.guard
+	c.mu.Unlock()
+
+	m := core.SurvivalMetrics{
+		NodeID:    c.nodeID,
+		Timestamp: now,
+		NProc:     runtime.NumCPU(),
+	}
+
+	// PSI
+	m.PSI.CPU = parsePSIFile(filepath.Join(procRoot, "pressure", "cpu"))
+	m.PSI.Mem = parsePSIFile(filepath.Join(procRoot, "pressure", "memory"))
+	m.PSI.IO = parsePSIFile(filepath.Join(procRoot, "pressure", "io"))
+
+	// Loadavg
+	if l1, l5, l15, err := parseLoadAvgFile(filepath.Join(procRoot, "loadavg")); err == nil {
+		m.Load1, m.Load5, m.Load15 = l1, l5, l15
+	}
+
+	// CPU delta from /proc/stat
+	if cur, ok := parseProcStatCPU(filepath.Join(procRoot, "stat")); ok {
+		c.mu.Lock()
+		if c.hasCPU && cur.total > c.prevCPU.total {
+			dt := float64(cur.total - c.prevCPU.total)
+			dIdle := float64(cur.idle - c.prevCPU.idle)
+			dIO := float64(cur.iowait - c.prevCPU.iowait)
+			dSteal := float64(cur.steal - c.prevCPU.steal)
+			m.CPUPct = clampPct(((dt - dIdle - dIO) / dt) * 100)
+			m.IOWaitPct = clampPct((dIO / dt) * 100)
+			m.StealPct = clampPct((dSteal / dt) * 100)
+		}
+		c.prevCPU = cur
+		c.hasCPU = true
+		c.mu.Unlock()
+	}
+
+	// Meminfo
+	if mem, err := parseMeminfoFile(filepath.Join(procRoot, "meminfo")); err == nil {
+		m.MemTotalBytes = mem["MemTotal"]
+		m.MemAvailBytes = mem["MemAvailable"]
+		if m.MemAvailBytes == 0 && mem["MemFree"] > 0 {
+			m.MemAvailBytes = mem["MemFree"] + mem["Buffers"] + mem["Cached"]
+		}
+		m.SwapTotalBytes = mem["SwapTotal"]
+		swapFree := mem["SwapFree"]
+		if m.SwapTotalBytes > swapFree {
+			m.SwapUsedBytes = m.SwapTotalBytes - swapFree
+		}
+	}
+
+	// Swap in/out rates + OOM kills from /proc/vmstat
+	if vm, err := parseVMStatFile(filepath.Join(procRoot, "vmstat")); err == nil {
+		pswpIn := vm["pswpin"]
+		pswpOut := vm["pswpout"]
+		m.OOMKillsRecent = int(vm["oom_kill"])
+
+		c.mu.Lock()
+		if !c.prevSwapT.IsZero() {
+			dtSec := now.Sub(c.prevSwapT).Seconds()
+			if dtSec > 0 {
+				if pswpIn >= c.prevSwap[0] {
+					m.SwapInPerSec = round2(float64(pswpIn-c.prevSwap[0]) / dtSec)
+				}
+				if pswpOut >= c.prevSwap[1] {
+					m.SwapOutPerSec = round2(float64(pswpOut-c.prevSwap[1]) / dtSec)
+				}
+			}
+		}
+		c.prevSwap = [2]uint64{pswpIn, pswpOut}
+		c.prevSwapT = now
+		c.mu.Unlock()
+	}
+
+	// Disk & inodes
+	if statfsFn != nil {
+		if st, err := statfsFn(diskPath); err == nil && st.TotalBytes > 0 {
+			m.DiskTotalBytes = st.TotalBytes
+			m.DiskFreeBytes = st.AvailBytes
+			if m.DiskFreeBytes == 0 {
+				m.DiskFreeBytes = st.FreeBytes
+			}
+			used := uint64(0)
+			if st.TotalBytes > m.DiskFreeBytes {
+				used = st.TotalBytes - m.DiskFreeBytes
+			}
+			m.DiskPct = round2((float64(used) / float64(st.TotalBytes)) * 100)
+			m.InodesTotal = st.InodesTotal
+			if st.InodesTotal > st.InodesFree {
+				m.InodesUsed = st.InodesTotal - st.InodesFree
+			}
+			if st.InodesTotal > 0 {
+				m.InodesPct = round2((float64(m.InodesUsed) / float64(st.InodesTotal)) * 100)
+			}
+		}
+	}
+
+	// file-nr
+	if data, err := os.ReadFile(filepath.Join(procRoot, "sys/fs/file-nr")); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 3 {
+			m.FileNR, _ = strconv.ParseInt(fields[0], 10, 64)
+			m.FileMax, _ = strconv.ParseInt(fields[2], 10, 64)
+		}
+	}
+
+	// conntrack
+	if data, err := os.ReadFile(filepath.Join(procRoot, "sys/net/netfilter/nf_conntrack_count")); err == nil {
+		m.ConntrackCount, _ = strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	}
+	if data, err := os.ReadFile(filepath.Join(procRoot, "sys/net/netfilter/nf_conntrack_max")); err == nil {
+		m.ConntrackMax, _ = strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	}
+
+	// Trend estimation from ring buffer (linear regression)
+	memUsedMB := 0.0
+	if m.MemTotalBytes > m.MemAvailBytes {
+		memUsedMB = float64(m.MemTotalBytes-m.MemAvailBytes) / (1024 * 1024)
+	}
+	diskUsedB := float64(0)
+	if m.DiskTotalBytes > m.DiskFreeBytes {
+		diskUsedB = float64(m.DiskTotalBytes - m.DiskFreeBytes)
+	}
+
+	c.mu.Lock()
+	c.ring = append(c.ring, samplePoint{ts: now, memUsedMB: memUsedMB, diskUsedB: diskUsedB})
+	if len(c.ring) > c.ringMax {
+		c.ring = c.ring[len(c.ring)-c.ringMax:]
+	}
+	ringCopy := make([]samplePoint, len(c.ring))
+	copy(ringCopy, c.ring)
+	c.mu.Unlock()
+
+	memSlopeMBMin, diskSlopeBDay := computeLinearTrends(ringCopy)
+	if memSlopeMBMin > 0.01 {
+		m.MemLeakMBPerMin = round2(memSlopeMBMin)
+		availMB := float64(m.MemAvailBytes) / (1024 * 1024)
+		m.ETAOMMMin = round2(availMB / memSlopeMBMin)
+	}
+	if diskSlopeBDay > 1024*1024 {
+		m.DiskETAFullDays = round2(float64(m.DiskFreeBytes) / diskSlopeBDay)
+	}
+
+	// Top-5 Offenders from /proc/<pid>
+	m.TopCPU, m.TopMem, m.TopIO = c.collectTopProcesses(procRoot, now, m.NProc, guard)
+
+	// Overall survival status
+	m.Status = ComputeSurvivalStatus(m)
+
+	c.mu.Lock()
+	c.latest = m
+	c.mu.Unlock()
+
+	return buildSurvivalSignals(m), nil
+}
+
+// ComputeSurvivalStatus classifies host saturation into ok, pressure, or critical.
+func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
+	memAvailPct := 100.0
+	if m.MemTotalBytes > 0 {
+		memAvailPct = (float64(m.MemAvailBytes) / float64(m.MemTotalBytes)) * 100
+	}
+	conntrackPct := 0.0
+	if m.ConntrackMax > 0 {
+		conntrackPct = (float64(m.ConntrackCount) / float64(m.ConntrackMax)) * 100
+	}
+
+	if m.PSI.Mem.SomeAvg10 >= 40 || m.PSI.IO.SomeAvg10 >= 60 || m.PSI.CPU.SomeAvg10 >= 80 ||
+		memAvailPct < 5 || m.DiskPct >= 95 || m.InodesPct >= 95 || conntrackPct >= 95 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15) {
+		return core.SurvivalCritical
+	}
+	if m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.IO.SomeAvg10 >= 25 || m.PSI.CPU.SomeAvg10 >= 40 ||
+		memAvailPct < 15 || m.DiskPct >= 85 || m.InodesPct >= 85 || conntrackPct >= 80 ||
+		m.StealPct >= 25 || (m.ETAOMMMin > 0 && m.ETAOMMMin < 60) {
+		return core.SurvivalPressure
+	}
+	return core.SurvivalOK
+}
+
+func buildSurvivalSignals(m core.SurvivalMetrics) []core.Signal {
+	if m.Status == core.SurvivalOK {
+		return nil
+	}
+	sev := core.SeverityWarn
+	if m.Status == core.SurvivalCritical {
+		sev = core.SeverityCritical
+	}
+	title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%%)",
+		m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct)
+	return []core.Signal{{
+		Source:         "survival",
+		NodeID:         m.NodeID,
+		Fingerprint:    fmt.Sprintf("survival:%s:%s", m.NodeID, m.Status),
+		Title:          title,
+		Severity:       sev,
+		ForceImmediate: m.Status == core.SurvivalCritical,
+		RawData: map[string]any{
+			"status":             m.Status,
+			"cpu_pct":            m.CPUPct,
+			"iowait_pct":         m.IOWaitPct,
+			"steal_pct":          m.StealPct,
+			"mem_avail_bytes":    m.MemAvailBytes,
+			"mem_leak_mb_per_min": m.MemLeakMBPerMin,
+			"eta_oom_min":        m.ETAOMMMin,
+			"disk_pct":           m.DiskPct,
+			"disk_eta_full_days": m.DiskETAFullDays,
+			"inodes_pct":         m.InodesPct,
+			"psi_cpu_10":         m.PSI.CPU.SomeAvg10,
+			"psi_mem_10":         m.PSI.Mem.SomeAvg10,
+			"psi_io_10":          m.PSI.IO.SomeAvg10,
+			"conntrack_count":    m.ConntrackCount,
+			"conntrack_max":      m.ConntrackMax,
+		},
+		TS: m.Timestamp,
+	}}
+}
+
+func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPerDay float64) {
+	if len(points) < 2 {
+		return 0, 0
+	}
+	t0 := points[0].ts
+	n := float64(len(points))
+	var sumX, sumXX, sumM, sumXM, sumD, sumXD float64
+	for _, p := range points {
+		x := p.ts.Sub(t0).Minutes()
+		sumX += x
+		sumXX += x * x
+		sumM += p.memUsedMB
+		sumXM += x * p.memUsedMB
+		sumD += p.diskUsedB
+		sumXD += x * p.diskUsedB
+	}
+	denom := n*sumXX - sumX*sumX
+	if denom <= 1e-9 {
+		return 0, 0
+	}
+	memSlope := (n*sumXM - sumX*sumM) / denom
+	diskSlopeMin := (n*sumXD - sumX*sumD) / denom
+	return memSlope, diskSlopeMin * 1440
+}
+
+func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, nproc int, guard core.PolicyGuard) (topCPU, topMem, topIO []core.ProcessUsage) {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil, nil, nil
+	}
+	if nproc <= 0 {
+		nproc = 1
+	}
+
+	c.mu.Lock()
+	prevMap := c.prevProcs
+	nextMap := make(map[int]procIOSample, len(prevMap))
+	c.mu.Unlock()
+
+	var all []core.ProcessUsage
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		pDir := filepath.Join(procRoot, e.Name())
+		name, rss, uid := parseProcStatusBasic(filepath.Join(pDir, "status"))
+		if name == "" {
+			continue
+		}
+		cmdline := readCmdline(filepath.Join(pDir, "cmdline"))
+		ticks := parseProcCPUTicks(filepath.Join(pDir, "stat"))
+		rb, wb := parseProcIO(filepath.Join(pDir, "io"))
+
+		var cpuPct float64
+		var readBps, writeBps uint64
+		if prev, ok := prevMap[pid]; ok {
+			dt := now.Sub(prev.ts).Seconds()
+			if dt > 0 {
+				if ticks >= prev.cpuTicks {
+					// Linux USER_HZ is typically 100 ticks/sec.
+					cpuPct = round2(((float64(ticks-prev.cpuTicks) / 100.0) / dt) * 100.0)
+				}
+				if rb >= prev.readBytes {
+					readBps = uint64(float64(rb-prev.readBytes) / dt)
+				}
+				if wb >= prev.writeBytes {
+					writeBps = uint64(float64(wb-prev.writeBytes) / dt)
+				}
+			}
+		}
+		nextMap[pid] = procIOSample{readBytes: rb, writeBytes: wb, cpuTicks: ticks, ts: now}
+
+		isProtected := false
+		isInteractive := false
+		if guard != nil {
+			isProtected = guard.IsProtectedProcess(pid, name, false)
+			isInteractive = isProtected && pid > 1 && name != "systemd" && name != "sshd" && name != "vigil"
+		}
+		all = append(all, core.ProcessUsage{
+			PID:           pid,
+			Name:          name,
+			Cmdline:       cmdline,
+			User:          uid,
+			CPUPct:        cpuPct,
+			RSSBytes:      rss,
+			ReadBps:       readBps,
+			WriteBps:      writeBps,
+			IsInteractive: isInteractive,
+			IsProtected:   isProtected,
+		})
+	}
+
+	c.mu.Lock()
+	c.prevProcs = nextMap
+	c.mu.Unlock()
+
+	if len(all) == 0 {
+		return nil, nil, nil
+	}
+
+	cpCPU := append([]core.ProcessUsage(nil), all...)
+	sort.Slice(cpCPU, func(i, j int) bool { return cpCPU[i].CPUPct > cpCPU[j].CPUPct })
+	topCPU = takeTop(cpCPU, 5)
+
+	cpMem := append([]core.ProcessUsage(nil), all...)
+	sort.Slice(cpMem, func(i, j int) bool { return cpMem[i].RSSBytes > cpMem[j].RSSBytes })
+	topMem = takeTop(cpMem, 5)
+
+	cpIO := append([]core.ProcessUsage(nil), all...)
+	sort.Slice(cpIO, func(i, j int) bool {
+		return (cpIO[i].ReadBps + cpIO[i].WriteBps) > (cpIO[j].ReadBps + cpIO[j].WriteBps)
+	})
+	topIO = takeTop(cpIO, 5)
+
+	return topCPU, topMem, topIO
+}
+
+func takeTop(in []core.ProcessUsage, n int) []core.ProcessUsage {
+	if len(in) <= n {
+		return in
+	}
+	return in[:n]
+}
+
+// ParsePSI parses /proc/pressure/* content into core.PSIStats.
+func ParsePSI(content string) core.PSIStats {
+	var out core.PSIStats
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		kind := fields[0]
+		for _, f := range fields[1:] {
+			k, v, ok := strings.Cut(f, "=")
+			if !ok {
+				continue
+			}
+			val, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				continue
+			}
+			switch kind {
+			case "some":
+				if k == "avg10" {
+					out.SomeAvg10 = val
+				} else if k == "avg60" {
+					out.SomeAvg60 = val
+				}
+			case "full":
+				if k == "avg10" {
+					out.FullAvg10 = val
+				} else if k == "avg60" {
+					out.FullAvg60 = val
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parsePSIFile(path string) core.PSIStats {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return core.PSIStats{}
+	}
+	return ParsePSI(string(data))
+}
+
+func parseLoadAvgFile(path string) (float64, float64, float64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 3 {
+		return 0, 0, 0, fmt.Errorf("short loadavg")
+	}
+	l1, _ := strconv.ParseFloat(fields[0], 64)
+	l5, _ := strconv.ParseFloat(fields[1], 64)
+	l15, _ := strconv.ParseFloat(fields[2], 64)
+	return l1, l5, l15, nil
+}
+
+func parseProcStatCPU(path string) (cpuTotals, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cpuTotals{}, false
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "cpu ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return cpuTotals{}, false
+		}
+		var vals [10]uint64
+		for i := 1; i < len(fields) && i <= 10; i++ {
+			vals[i-1], _ = strconv.ParseUint(fields[i], 10, 64)
+		}
+		var tot uint64
+		for _, v := range vals {
+			tot += v
+		}
+		return cpuTotals{
+			total:  tot,
+			idle:   vals[3],
+			iowait: vals[4],
+			steal:  vals[7],
+		}, true
+	}
+	return cpuTotals{}, false
+}
+
+func parseMeminfoFile(path string) (map[string]uint64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseMeminfo(string(data)), nil
+}
+
+// ParseMeminfo parses /proc/meminfo into bytes keyed by field name.
+func ParseMeminfo(content string) map[string]uint64 {
+	res := make(map[string]uint64)
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := scanner.Text()
+		k, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		val, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "kB") {
+			val *= 1024
+		}
+		res[strings.TrimSpace(k)] = val
+	}
+	return res
+}
+
+func parseVMStatFile(path string) (map[string]uint64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]uint64)
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 {
+			v, err := strconv.ParseUint(fields[1], 10, 64)
+			if err == nil {
+				res[fields[0]] = v
+			}
+		}
+	}
+	return res, nil
+}
+
+func parseProcStatusBasic(path string) (name string, rssBytes uint64, uid string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", 0, ""
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "Name:"):
+			name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+		case strings.HasPrefix(line, "VmRSS:"):
+			f := strings.Fields(strings.TrimPrefix(line, "VmRSS:"))
+			if len(f) >= 1 {
+				kb, _ := strconv.ParseUint(f[0], 10, 64)
+				rssBytes = kb * 1024
+			}
+		case strings.HasPrefix(line, "Uid:"):
+			f := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+			if len(f) >= 1 {
+				uid = f[0]
+			}
+		}
+	}
+	return name, rssBytes, uid
+}
+
+func parseProcCPUTicks(path string) uint64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	s := string(data)
+	idx := strings.LastIndex(s, ")")
+	if idx < 0 || idx+2 >= len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[idx+2:])
+	// fields[0]=state, fields[11]=utime, fields[12]=stime
+	if len(fields) < 13 {
+		return 0
+	}
+	utime, _ := strconv.ParseUint(fields[11], 10, 64)
+	stime, _ := strconv.ParseUint(fields[12], 10, 64)
+	return utime + stime
+}
+
+func parseProcIO(path string) (readBytes, writeBytes uint64) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "read_bytes:") {
+			readBytes, _ = strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "read_bytes:")), 10, 64)
+		} else if strings.HasPrefix(line, "write_bytes:") {
+			writeBytes, _ = strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "write_bytes:")), 10, 64)
+		}
+	}
+	return readBytes, writeBytes
+}
+
+func readCmdline(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	s := strings.ReplaceAll(string(data), "\x00", " ")
+	s = strings.TrimSpace(s)
+	if len(s) > 256 {
+		return s[:256]
+	}
+	return s
+}
+
+func defaultStatfs(path string) (StatfsResult, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return StatfsResult{}, err
+	}
+	bsize := uint64(st.Bsize)
+	return StatfsResult{
+		TotalBytes:  st.Blocks * bsize,
+		FreeBytes:   st.Bfree * bsize,
+		AvailBytes:  st.Bavail * bsize,
+		InodesTotal: st.Files,
+		InodesFree:  st.Ffree,
+	}, nil
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return round2(v)
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
