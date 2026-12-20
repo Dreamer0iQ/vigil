@@ -288,7 +288,16 @@ func TestHubWebhookDeduplicatesTamperAndMaydayEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNodeClient: %v", err)
 	}
-	go func() { _ = client.Run(nodeCtx) }()
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		_ = client.Run(nodeCtx)
+	}()
+	defer func() {
+		nodeCancel()
+		<-clientDone
+		_ = client.Close()
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

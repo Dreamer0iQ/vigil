@@ -143,9 +143,10 @@ func TestTransientStoreErrorResyncsWithoutFalseLogTamper(t *testing.T) {
 		t.Fatalf("EnqueueEvent 2 unexpected error: %v", err)
 	}
 
-	// Emit seq 3 immediately (either buffered during reconnect or sent right after resync).
-	if _, err := client.EnqueueEvent(ctx, "audit", map[string]any{"n": 3}); err != nil && !errors.Is(err, ErrNotConnected) {
-		t.Fatalf("EnqueueEvent 3 unexpected error: %v", err)
+	// Emit seq 3 immediately (may observe transient write error if the WS is mid-close from
+	// store_error, while still buffering seq 3 in the ring for replay after reconnect).
+	if ev3, err := client.EnqueueEvent(ctx, "audit", map[string]any{"n": 3}); ev3.Seq != 3 {
+		t.Fatalf("EnqueueEvent 3 failed to queue seq 3 (got seq=%d, err=%v)", ev3.Seq, err)
 	}
 
 	// Wait for clean reconnect + replay of seq 2 and seq 3 with ZERO LOG_TAMPERING!

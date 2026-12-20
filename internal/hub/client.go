@@ -306,8 +306,10 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		legacyChainStatePath = filepath.Join(keysDir, "chain_state.json")
 		parentDir := filepath.Dir(keysDir)
 		// Store chain_state.json in <DataDir>/chain_state.json (parent of keys/) so periodic
-		// EventAck flushes stay outside the inotify-watched keys/ directory.
-		if parentDir != "" && parentDir != keysDir {
+		// EventAck flushes stay outside the inotify-watched keys/ directory. Only ascend when
+		// KeyPath lives inside a "keys" directory so flat KeyPath layouts never write outside
+		// their configured directory.
+		if filepath.Base(keysDir) == "keys" && parentDir != "" && parentDir != keysDir {
 			chainStatePath = filepath.Join(parentDir, "chain_state.json")
 		} else {
 			chainStatePath = legacyChainStatePath
