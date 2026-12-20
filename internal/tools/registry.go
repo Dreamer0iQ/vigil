@@ -1,0 +1,232 @@
+// Package tools implements the typed Go ToolRegistry wrapping every tool call
+// with secret redaction, PolicyGuard anti-lockout enforcement, and reversible action journaling.
+// There is intentionally NO arbitrary shell execution tool.
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"vigil/internal/collector"
+	"vigil/internal/core"
+	"vigil/internal/policy"
+)
+
+// Deps bundles subsystem dependencies injected into the default tool set.
+type Deps struct {
+	NodeID    string
+	DataDir   string
+	Store     core.Store
+	Guard     core.PolicyGuard
+	Journal   *policy.Journal
+	Redactor  *policy.Redactor
+	Survival  *collector.SurvivalCollector
+	Exposure  *collector.ExposureCollector
+	Services  *collector.ServicesCollector
+	Intrusion *collector.IntrusionCollector
+	Vulns     *collector.VulnsCollector
+}
+
+// Registry implements core.ToolRegistry.
+type Registry struct {
+	mu       sync.RWMutex
+	tools    map[string]core.Tool
+	guard    core.PolicyGuard
+	redactor *policy.Redactor
+	journal  *policy.Journal
+	store    core.Store
+	nodeID   string
+	dataDir  string
+}
+
+var _ core.ToolRegistry = (*Registry)(nil)
+
+// NewRegistry creates a Registry populated with all built-in typed read-only and action tools.
+func NewRegistry(deps Deps) *Registry {
+	red := deps.Redactor
+	if red == nil {
+		red = policy.NewRedactor()
+	}
+	r := &Registry{
+		tools:    make(map[string]core.Tool),
+		guard:    deps.Guard,
+		redactor: red,
+		journal:  deps.Journal,
+		store:    deps.Store,
+		nodeID:   deps.NodeID,
+		dataDir:  deps.DataDir,
+	}
+	if r.dataDir != "" {
+		_ = os.MkdirAll(filepath.Join(r.dataDir, "evidence"), 0o700)
+	}
+	registerReadOnlyTools(r, deps)
+	registerActionTools(r, deps)
+	if r.journal != nil {
+		registerDefaultReverters(r.journal)
+	}
+	return r
+}
+
+// NewEmptyRegistry creates a Registry with no pre-registered tools (useful for unit tests).
+func NewEmptyRegistry(guard core.PolicyGuard, redactor *policy.Redactor) *Registry {
+	if redactor == nil {
+		redactor = policy.NewRedactor()
+	}
+	return &Registry{
+		tools:    make(map[string]core.Tool),
+		guard:    guard,
+		redactor: redactor,
+	}
+}
+
+// Register adds or replaces a tool in the registry.
+func (r *Registry) Register(t core.Tool) {
+	if t == nil {
+		return
+	}
+	spec := t.Spec()
+	r.mu.Lock()
+	r.tools[spec.Name] = t
+	r.mu.Unlock()
+}
+
+// Get looks up a tool by name.
+func (r *Registry) Get(name string) (core.Tool, bool) {
+	r.mu.RLock()
+	t, ok := r.tools[name]
+	r.mu.RUnlock()
+	return t, ok
+}
+
+// List returns tool specs filtered by ToolMode.
+func (r *Registry) List(mode core.ToolMode) []core.ToolSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var specs []core.ToolSpec
+	for _, t := range r.tools {
+		s := t.Spec()
+		if s.Mode == mode {
+			specs = append(specs, s)
+		}
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
+	return specs
+}
+
+// ListAll returns all registered tool specs sorted by name.
+func (r *Registry) ListAll() []core.ToolSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	specs := make([]core.ToolSpec, 0, len(r.tools))
+	for _, t := range r.tools {
+		specs = append(specs, t.Spec())
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
+	return specs
+}
+
+// Execute invokes a registered tool enforcing allowAction, PolicyGuard checks, and secret redaction.
+func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+	start := time.Now()
+	t, ok := r.Get(call.Name)
+	if !ok {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: unknown tool %q", call.Name),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	spec := t.Spec()
+	if spec.Mode == core.ToolModeAction && !allowAction {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: action tool %q denied in read-only mode", call.Name),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	rawArgs := json.RawMessage(call.Arguments)
+	if len(rawArgs) == 0 {
+		rawArgs = json.RawMessage("{}")
+	}
+
+	// Check PolicyGuard before invoking any action tool.
+	if r.guard != nil && spec.Mode == core.ToolModeAction {
+		var params map[string]any
+		_ = json.Unmarshal(rawArgs, &params)
+		target := ""
+		for _, k := range []string{"target", "ip", "unit", "service", "container", "pid", "port", "path"} {
+			if v, ok := params[k]; ok && v != nil {
+				target = fmt.Sprintf("%v", v)
+				break
+			}
+		}
+		if err := r.guard.CheckAction(call.Name, target, params); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: policy denied: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+	}
+
+	output, err := t.Execute(ctx, rawArgs)
+	redacted, _ := r.redactor.Redact(output)
+	if len(redacted) > 16384 {
+		redacted = redacted[:16384] + "\n...[truncated]"
+	}
+	if err != nil {
+		errMsg, _ := r.redactor.Redact(err.Error())
+		if redacted != "" {
+			redacted = redacted + "\nerror: " + errMsg
+		} else {
+			redacted = "error: " + errMsg
+		}
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    redacted,
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	return core.ToolResult{
+		CallID:     call.ID,
+		Name:       call.Name,
+		Content:    redacted,
+		IsError:    false,
+		DurationMS: time.Since(start).Milliseconds(),
+	}
+}
+
+type funcTool struct {
+	spec core.ToolSpec
+	fn   func(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+func (f *funcTool) Spec() core.ToolSpec { return f.spec }
+func (f *funcTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	return f.fn(ctx, args)
+}
+
+func mustJSON(v any) string {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("{\"error\":%q}", err.Error())
+	}
+	return string(b)
+}

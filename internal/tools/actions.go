@@ -1,0 +1,547 @@
+package tools
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"vigil/internal/collector"
+	"vigil/internal/core"
+	"vigil/internal/policy"
+)
+
+func registerActionTools(r *Registry, deps Deps) {
+	// 1. systemd_action
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "systemd_action",
+			Description: "Control a systemd unit (restart/stop/start/disable/enable). Protected services (sshd, systemd, vigil, tailscaled) cannot be stopped/disabled.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"op":{"type":"string","enum":["restart","stop","start","disable","enable"]},
+					"unit":{"type":"string"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["op","unit"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Op         string `json:"op"`
+				Unit       string `json:"unit"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if !isOneOf(p.Op, "restart", "stop", "start", "disable", "enable") {
+				return "", fmt.Errorf("unsupported systemd op %q", p.Op)
+			}
+			prevState := "unknown"
+			if out, err := exec.CommandContext(ctx, "systemctl", "is-active", p.Unit).Output(); err == nil {
+				prevState = strings.TrimSpace(string(out))
+			}
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "systemd_action", p.Unit,
+					map[string]any{"op": p.Op, "unit": p.Unit},
+					map[string]any{"unit": p.Unit, "prev_state": prevState, "op": p.Op},
+					false,
+				)
+			}
+			out, err := exec.CommandContext(ctx, "systemctl", p.Op, p.Unit).CombinedOutput()
+			if err != nil {
+				return string(out), fmt.Errorf("systemctl %s %s failed: %w", p.Op, p.Unit, err)
+			}
+			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "unit": p.Unit, "output": strings.TrimSpace(string(out))}), nil
+		},
+	})
+
+	// 2. docker_action
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "docker_action",
+			Description: "Control a Docker container (restart/stop/start/pause).",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"op":{"type":"string","enum":["restart","stop","start","pause"]},
+					"container":{"type":"string"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["op","container"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Op         string `json:"op"`
+				Container  string `json:"container"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if !isOneOf(p.Op, "restart", "stop", "start", "pause") {
+				return "", fmt.Errorf("unsupported docker op %q", p.Op)
+			}
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "docker_action", p.Container,
+					map[string]any{"op": p.Op, "container": p.Container},
+					map[string]any{"container": p.Container, "op": p.Op},
+					false,
+				)
+			}
+			out, err := exec.CommandContext(ctx, "docker", p.Op, p.Container).CombinedOutput()
+			if err != nil {
+				return string(out), fmt.Errorf("docker %s %s failed: %w", p.Op, p.Container, err)
+			}
+			return mustJSON(map[string]any{"action_id": recordID(rec), "op": p.Op, "container": p.Container, "output": strings.TrimSpace(string(out))}), nil
+		},
+	})
+
+	// 3. firewall_action (arms Dead-Man's Switch!)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "firewall_action",
+			Description: "Block/unblock an IP or close a port via ufw/iptables. Automatically arms the Dead-Man's Switch rollback timer.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"op":{"type":"string","enum":["block_ip","unblock_ip","close_port"]},
+					"ip":{"type":"string"},
+					"port":{"type":"integer"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["op"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Op         string `json:"op"`
+				IP         string `json:"ip"`
+				Port       int    `json:"port"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if !isOneOf(p.Op, "block_ip", "unblock_ip", "close_port") {
+				return "", fmt.Errorf("unsupported firewall op %q", p.Op)
+			}
+			target := p.IP
+			if p.Op == "close_port" {
+				if p.Port <= 0 || p.Port > 65535 {
+					return "", fmt.Errorf("invalid port %d", p.Port)
+				}
+				target = strconv.Itoa(p.Port)
+			} else if _, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
+				return "", fmt.Errorf("invalid IP %q", p.IP)
+			}
+
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "firewall_action", target,
+					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
+					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
+					true, // Dead-Man's Switch armed!
+				)
+			}
+			out, err := applyFirewall(ctx, p.Op, p.IP, p.Port)
+			if err != nil {
+				return out, err
+			}
+			return mustJSON(map[string]any{
+				"action_id":     recordID(rec),
+				"op":            p.Op,
+				"target":        target,
+				"deadman_armed": true,
+				"output":        out,
+			}), nil
+		},
+	})
+
+	// 4. freeze_process (SIGSTOP / SIGCONT)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "freeze_process",
+			Description: "Pause (SIGSTOP) or resume (SIGCONT) a process. Strictly refuses protected processes and owner interactive SSH sessions.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"pid":{"type":"integer"},
+					"op":{"type":"string","enum":["freeze","resume"]},
+					"name":{"type":"string"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["pid"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				PID        int    `json:"pid"`
+				Op         string `json:"op"`
+				Name       string `json:"name"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil || p.PID <= 1 {
+				return "", fmt.Errorf("valid pid > 1 required")
+			}
+			if p.Op == "" {
+				p.Op = "freeze"
+			}
+			if !isOneOf(p.Op, "freeze", "resume") {
+				return "", fmt.Errorf("op must be freeze or resume")
+			}
+			if p.Op == "freeze" && deps.Guard != nil && !deps.Guard.CanAutoFreeze(p.PID, p.Name, false) {
+				return "", fmt.Errorf("policy: refusing to freeze protected/interactive process pid=%d (%s)", p.PID, p.Name)
+			}
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "freeze_process", strconv.Itoa(p.PID),
+					map[string]any{"pid": p.PID, "op": p.Op},
+					map[string]any{"pid": p.PID, "op": p.Op},
+					false,
+				)
+			}
+			sig := syscall.SIGSTOP
+			if p.Op == "resume" {
+				sig = syscall.SIGCONT
+			}
+			if err := syscall.Kill(p.PID, sig); err != nil {
+				return "", err
+			}
+			return mustJSON(map[string]any{"action_id": recordID(rec), "pid": p.PID, "op": p.Op}), nil
+		},
+	})
+
+	// 5. kill_process
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "kill_process",
+			Description: "Send SIGTERM or SIGKILL to a non-protected process.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"pid":{"type":"integer"},
+					"force":{"type":"boolean"},
+					"name":{"type":"string"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["pid"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				PID        int    `json:"pid"`
+				Force      bool   `json:"force"`
+				Name       string `json:"name"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil || p.PID <= 1 {
+				return "", fmt.Errorf("valid pid > 1 required")
+			}
+			if deps.Guard != nil && deps.Guard.IsProtectedProcess(p.PID, p.Name, false) {
+				return "", fmt.Errorf("policy: refusing to kill protected process pid=%d (%s)", p.PID, p.Name)
+			}
+			sig := syscall.SIGTERM
+			if p.Force {
+				sig = syscall.SIGKILL
+			}
+			if err := syscall.Kill(p.PID, sig); err != nil {
+				return "", err
+			}
+			return mustJSON(map[string]any{"pid": p.PID, "signal": sig.String()}), nil
+		},
+	})
+
+	// 6. save_evidence (Forensic Vault)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "save_evidence",
+			Description: "Preserve forensic snapshot (cmdline, open sockets, bounded file sample) into <dataDir>/evidence/.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"incident_id":{"type":"string"},
+					"pid":{"type":"integer"},
+					"path":{"type":"string"}
+				}
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				IncidentID string `json:"incident_id"`
+				PID        int    `json:"pid"`
+				Path       string `json:"path"`
+			}
+			_ = json.Unmarshal(args, &p)
+			if deps.DataDir == "" {
+				return "", fmt.Errorf("data_dir not configured for forensic vault")
+			}
+			evDir := filepath.Join(deps.DataDir, "evidence")
+			if err := os.MkdirAll(evDir, 0o700); err != nil {
+				return "", err
+			}
+			evID := newEvidenceID()
+			bundle := map[string]any{
+				"id":          evID,
+				"incident_id": p.IncidentID,
+				"node_id":     deps.NodeID,
+				"captured_at": time.Now().UTC().Format(time.RFC3339),
+			}
+			if p.PID > 0 {
+				cmd, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(p.PID), "cmdline"))
+				exe, _ := os.Readlink(filepath.Join("/proc", strconv.Itoa(p.PID), "exe"))
+				bundle["pid"] = p.PID
+				bundle["exe"] = exe
+				bundle["cmdline"] = strings.TrimSpace(strings.ReplaceAll(string(cmd), "\x00", " "))
+			}
+			if p.Path != "" {
+				f, err := os.Open(p.Path)
+				if err == nil {
+					data, _ := io.ReadAll(io.LimitReader(f, 32*1024))
+					_ = f.Close()
+					red, _ := r.redactor.Redact(string(data))
+					bundle["file_path"] = p.Path
+					bundle["file_sample"] = red
+				}
+			}
+			// Include matching sockets snapshot.
+			inodes := collector.BuildInodePIDMap("/proc")
+			var socks []collector.TCPConn
+			for _, f := range []struct{ path, proto string }{{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"}} {
+				rows, _ := collector.ParseProcNetTCP(f.path, f.proto)
+				for _, row := range rows {
+					row.PID = inodes[row.Inode]
+					if p.PID == 0 || row.PID == p.PID {
+						socks = append(socks, row)
+					}
+					if len(socks) >= 100 {
+						break
+					}
+				}
+			}
+			bundle["sockets"] = socks
+
+			outPath := filepath.Join(evDir, evID+".json")
+			data, _ := json.MarshalIndent(bundle, "", "  ")
+			if err := os.WriteFile(outPath, data, 0o600); err != nil {
+				return "", err
+			}
+			if deps.Store != nil {
+				_ = deps.Store.SaveEvidence(ctx, &core.EvidenceItem{
+					ID:         evID,
+					IncidentID: p.IncidentID,
+					NodeID:     deps.NodeID,
+					Kind:       "forensic_bundle",
+					Path:       outPath,
+					Summary:    fmt.Sprintf("captured pid=%d path=%s sockets=%d", p.PID, p.Path, len(socks)),
+					CreatedAt:  time.Now().UTC(),
+				})
+			}
+			return mustJSON(map[string]any{"evidence_id": evID, "path": outPath, "sockets": len(socks)}), nil
+		},
+	})
+
+	// 7. crowdsec_ban
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "crowdsec_ban",
+			Description: "Add a CrowdSec IP ban decision if cscli is installed (respects owner IP anti-lockout).",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"ip":{"type":"string"},
+					"duration":{"type":"string","description":"e.g. 4h"},
+					"reason":{"type":"string"}
+				},
+				"required":["ip"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				IP       string `json:"ip"`
+				Duration string `json:"duration"`
+				Reason   string `json:"reason"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if !collector.CrowdSecAvailable() {
+				return "", fmt.Errorf("cscli not installed")
+			}
+			if p.Duration == "" {
+				p.Duration = "4h"
+			}
+			if p.Reason == "" {
+				p.Reason = "vigil containment"
+			}
+			out, err := exec.CommandContext(ctx, "cscli", "decisions", "add", "--ip", p.IP, "--duration", p.Duration, "--reason", p.Reason).CombinedOutput()
+			if err != nil {
+				return string(out), fmt.Errorf("cscli ban failed: %w", err)
+			}
+			return strings.TrimSpace(string(out)), nil
+		},
+	})
+
+	// 8. undo_action
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "undo_action",
+			Description:    "Rollback a previously applied reversible action by action_id using the Action Journal snapshot.",
+			Mode:           core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"action_id":{"type":"string"}},"required":["action_id"]}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				ActionID string `json:"action_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil || p.ActionID == "" {
+				return "", fmt.Errorf("action_id required")
+			}
+			if deps.Journal == nil {
+				return "", fmt.Errorf("action journal unavailable")
+			}
+			rec, err := deps.Journal.UndoAction(ctx, p.ActionID)
+			if err != nil {
+				return "", err
+			}
+			return mustJSON(rec), nil
+		},
+	})
+}
+
+func registerDefaultReverters(j *policy.Journal) {
+	j.RegisterReverter("firewall_action", func(ctx context.Context, rec core.ActionRecord) error {
+		var snap struct {
+			Op   string `json:"op"`
+			IP   string `json:"ip"`
+			Port int    `json:"port"`
+		}
+		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
+			return err
+		}
+		switch snap.Op {
+		case "block_ip":
+			_, err := applyFirewall(ctx, "unblock_ip", snap.IP, 0)
+			return err
+		case "unblock_ip":
+			_, err := applyFirewall(ctx, "block_ip", snap.IP, 0)
+			return err
+		case "close_port":
+			if _, err := exec.LookPath("ufw"); err == nil {
+				return exec.CommandContext(ctx, "ufw", "allow", strconv.Itoa(snap.Port)).Run()
+			}
+			return nil
+		}
+		return nil
+	})
+
+	j.RegisterReverter("freeze_process", func(ctx context.Context, rec core.ActionRecord) error {
+		var snap struct {
+			PID int    `json:"pid"`
+			Op  string `json:"op"`
+		}
+		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
+			return err
+		}
+		if snap.Op == "freeze" && snap.PID > 1 {
+			return syscall.Kill(snap.PID, syscall.SIGCONT)
+		}
+		return nil
+	})
+
+	j.RegisterReverter("systemd_action", func(ctx context.Context, rec core.ActionRecord) error {
+		var snap struct {
+			Unit      string `json:"unit"`
+			PrevState string `json:"prev_state"`
+			Op        string `json:"op"`
+		}
+		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
+			return err
+		}
+		if snap.Op == "stop" && snap.PrevState == "active" {
+			return exec.CommandContext(ctx, "systemctl", "start", snap.Unit).Run()
+		}
+		if snap.Op == "disable" {
+			return exec.CommandContext(ctx, "systemctl", "enable", snap.Unit).Run()
+		}
+		return nil
+	})
+}
+
+func applyFirewall(ctx context.Context, op, ip string, port int) (string, error) {
+	if _, err := exec.LookPath("ufw"); err == nil {
+		var cmd *exec.Cmd
+		switch op {
+		case "block_ip":
+			cmd = exec.CommandContext(ctx, "ufw", "deny", "from", ip)
+		case "unblock_ip":
+			cmd = exec.CommandContext(ctx, "ufw", "delete", "deny", "from", ip)
+		case "close_port":
+			cmd = exec.CommandContext(ctx, "ufw", "deny", strconv.Itoa(port))
+		}
+		if cmd != nil {
+			out, err := cmd.CombinedOutput()
+			return strings.TrimSpace(string(out)), err
+		}
+	}
+	if _, err := exec.LookPath("iptables"); err == nil {
+		var cmd *exec.Cmd
+		switch op {
+		case "block_ip":
+			cmd = exec.CommandContext(ctx, "iptables", "-I", "INPUT", "-s", ip, "-j", "DROP")
+		case "unblock_ip":
+			cmd = exec.CommandContext(ctx, "iptables", "-D", "INPUT", "-s", ip, "-j", "DROP")
+		case "close_port":
+			cmd = exec.CommandContext(ctx, "iptables", "-I", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP")
+		}
+		if cmd != nil {
+			out, err := cmd.CombinedOutput()
+			return strings.TrimSpace(string(out)), err
+		}
+	}
+	return "", fmt.Errorf("no supported firewall CLI (ufw/iptables) available")
+}
+
+func isOneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
+func recordID(rec *core.ActionRecord) string {
+	if rec == nil {
+		return ""
+	}
+	return rec.ID
+}
+
+func newEvidenceID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "ev-" + hex.EncodeToString(b[:])
+}

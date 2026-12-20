@@ -1,0 +1,485 @@
+package tools
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"vigil/internal/collector"
+	"vigil/internal/core"
+)
+
+func registerReadOnlyTools(r *Registry, deps Deps) {
+	// 1. get_survival
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "get_survival",
+			Description:    "Return latest host survival metrics (PSI, CPU/iowait/steal, memory/leak trend, disk/inodes, conntrack, top-5 offenders).",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Survival == nil {
+				return "", fmt.Errorf("survival collector unavailable")
+			}
+			m := deps.Survival.Latest()
+			if m.Timestamp.IsZero() {
+				_, _ = deps.Survival.Collect(ctx)
+				m = deps.Survival.Latest()
+			}
+			return mustJSON(m), nil
+		},
+	})
+
+	// 2. list_ports
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "list_ports",
+			Description:    "List listening TCP/TCP6 ports with owning PID, process name, exposure, proxy fan-out, and warnings.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Exposure == nil {
+				return "", fmt.Errorf("exposure collector unavailable")
+			}
+			ports := deps.Exposure.LatestPorts()
+			if len(ports) == 0 {
+				_, _ = deps.Exposure.Collect(ctx)
+				ports = deps.Exposure.LatestPorts()
+			}
+			return mustJSON(ports), nil
+		},
+	})
+
+	// 3. firewall_status
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "firewall_status",
+			Description:    "Read current ufw, nftables, or iptables firewall rules (read-only).",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			return collector.GetFirewallStatus(ctx), nil
+		},
+	})
+
+	// 4. list_services
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "list_services",
+			Description:    "List monitored systemd units, Docker containers, and current Deploy Quiet Mode phase.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Services == nil {
+				return "", fmt.Errorf("services collector unavailable")
+			}
+			svcs := deps.Services.LatestServices()
+			if len(svcs) == 0 {
+				_, _ = deps.Services.Collect(ctx)
+				svcs = deps.Services.LatestServices()
+			}
+			return mustJSON(map[string]any{
+				"deploy_phase": deps.Services.Phase(),
+				"services":     svcs,
+			}), nil
+		},
+	})
+
+	// 5. read_logs
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "read_logs",
+			Description: "Read bounded tail lines from a systemd unit (journalctl) or a log file path (redacted).",
+			Mode:        core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"unit":{"type":"string","description":"systemd unit name"},
+					"path":{"type":"string","description":"log file path under /var/log"},
+					"lines":{"type":"integer","description":"max lines (default 80, max 200)"}
+				}
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Unit  string `json:"unit"`
+				Path  string `json:"path"`
+				Lines int    `json:"lines"`
+			}
+			_ = json.Unmarshal(args, &p)
+			if p.Lines <= 0 {
+				p.Lines = 80
+			}
+			if p.Lines > 200 {
+				p.Lines = 200
+			}
+			if p.Unit != "" {
+				if _, err := exec.LookPath("journalctl"); err != nil {
+					return "", fmt.Errorf("journalctl not available")
+				}
+				out, err := exec.CommandContext(ctx, "journalctl", "-u", p.Unit, "-n", strconv.Itoa(p.Lines), "--no-pager").CombinedOutput()
+				if err != nil {
+					return string(out), err
+				}
+				return string(out), nil
+			}
+			if p.Path != "" {
+				clean := filepath.Clean(p.Path)
+				if !strings.HasPrefix(clean, "/var/log/") {
+					return "", fmt.Errorf("read_logs only permits paths under /var/log/")
+				}
+				return readTailLines(clean, p.Lines)
+			}
+			return "", fmt.Errorf("specify unit or path")
+		},
+	})
+
+	// 6. net_connections
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "net_connections",
+			Description:    "List active TCP/TCP6 connections parsed from /proc/net/tcp* with PID mapping.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"state":{"type":"string","description":"optional hex TCP state e.g. 01=ESTABLISHED, 03=SYN_RECV, 0A=LISTEN"}}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				State string `json:"state"`
+			}
+			_ = json.Unmarshal(args, &p)
+			inodes := collector.BuildInodePIDMap("/proc")
+			var conns []collector.TCPConn
+			for _, f := range []struct{ path, proto string }{{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"}} {
+				rows, err := collector.ParseProcNetTCP(f.path, f.proto)
+				if err != nil {
+					continue
+				}
+				for i := range rows {
+					if p.State != "" && !strings.EqualFold(rows[i].State, p.State) {
+						continue
+					}
+					rows[i].PID = inodes[rows[i].Inode]
+					conns = append(conns, rows[i])
+					if len(conns) >= 200 {
+						break
+					}
+				}
+			}
+			return mustJSON(conns), nil
+		},
+	})
+
+	// 7. http_probe
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "http_probe",
+			Description: "Run bounded read-only HTTP GET probe against loopback/local port for /.env, /.git/config, /metrics, /debug/pprof, CORS reflection.",
+			Mode:        core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"host":{"type":"string","description":"loopback host (default 127.0.0.1)"},
+					"port":{"type":"integer","description":"TCP port to probe"},
+					"path":{"type":"string","description":"optional single path to GET"}
+				},
+				"required":["port"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Host string `json:"host"`
+				Port int    `json:"port"`
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if p.Host == "" {
+				p.Host = "127.0.0.1"
+			}
+			// Restrict active probes strictly to loopback.
+			ip := net.ParseIP(p.Host)
+			if p.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+				return "", fmt.Errorf("http_probe restricted to loopback targets")
+			}
+			if p.Path != "" {
+				client := &http.Client{Timeout: 2 * time.Second}
+				url := "http://" + net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) + p.Path
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+				if err != nil {
+					return "", err
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					return "", err
+				}
+				defer resp.Body.Close()
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+				return mustJSON(map[string]any{
+					"status":  resp.StatusCode,
+					"headers": resp.Header,
+					"body":    string(body),
+				}), nil
+			}
+			findings := collector.ProbeHTTPExposure(ctx, p.Host, p.Port)
+			return mustJSON(map[string]any{"host": p.Host, "port": p.Port, "findings": findings}), nil
+		},
+	})
+
+	// 8. check_proxy
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "check_proxy",
+			Description: "Probe a local port for open SOCKS5/SOCKS4/HTTP CONNECT proxying and loopback-SSRF.",
+			Mode:        core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{"host":{"type":"string"},"port":{"type":"integer"}},
+				"required":["port"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Host string `json:"host"`
+				Port int    `json:"port"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			if p.Host == "" {
+				p.Host = "127.0.0.1"
+			}
+			open, ssrf, detail := collector.CheckOpenProxy(ctx, p.Host, p.Port)
+			return mustJSON(map[string]any{
+				"host":          p.Host,
+				"port":          p.Port,
+				"open_proxy":    open,
+				"loopback_ssrf": ssrf,
+				"detail":        detail,
+			}), nil
+		},
+	})
+
+	// 9. audit_isolation
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "audit_isolation",
+			Description:    "Run cross-user isolation audit (docker/lxd/sudo groups, /proc hidepid, world-readable .env/sockets, unexpected SUID).",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Intrusion == nil {
+				return "", fmt.Errorf("intrusion collector unavailable")
+			}
+			return mustJSON(deps.Intrusion.AuditIsolation()), nil
+		},
+	})
+
+	// 10. check_persistence
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "check_persistence",
+			Description:    "Audit persistence drift (authorized_keys, cron, systemd timers, sudoers, UID=0 users, /tmp & deleted executables).",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Intrusion == nil {
+				return "", fmt.Errorf("intrusion collector unavailable")
+			}
+			return mustJSON(deps.Intrusion.AuditPersistence()), nil
+		},
+	})
+
+	// 11. list_vulns
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "list_vulns",
+			Description:    "Return matched OSV.dev and CISA KEV vulnerability findings with exposure and patch availability.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Vulns != nil {
+				return mustJSON(deps.Vulns.LatestVulns()), nil
+			}
+			if deps.Store != nil {
+				vs, err := deps.Store.ListVulns(ctx, deps.NodeID, "")
+				if err != nil {
+					return "", err
+				}
+				return mustJSON(vs), nil
+			}
+			return "[]", nil
+		},
+	})
+
+	// 12. check_package_patch
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "check_package_patch",
+			Description:    "Check apt-cache/apk policy for an available upgrade version of a package.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Package string `json:"package"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			return collector.CheckPackagePatch(ctx, p.Package)
+		},
+	})
+
+	// 13. read_config_snippet (bounded & redacted; refuses /etc/shadow & private keys)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "read_config_snippet",
+			Description: "Read a bounded snippet (max 120 lines) from an allowed config path under /etc/nginx, /etc/caddy, /etc/systemd/system, or /etc/ssh (automatically redacted).",
+			Mode:        core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"path":{"type":"string"},
+					"max_lines":{"type":"integer"}
+				},
+				"required":["path"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Path     string `json:"path"`
+				MaxLines int    `json:"max_lines"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			clean := filepath.Clean(p.Path)
+			allowed := false
+			for _, pfx := range []string{"/etc/nginx/", "/etc/caddy/", "/etc/systemd/system/", "/etc/ssh/sshd_config"} {
+				if strings.HasPrefix(clean, pfx) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed || strings.Contains(clean, "shadow") || strings.Contains(clean, "_key") {
+				return "", fmt.Errorf("read_config_snippet denied for path %q", clean)
+			}
+			if p.MaxLines <= 0 || p.MaxLines > 120 {
+				p.MaxLines = 120
+			}
+			f, err := os.Open(clean)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			var b strings.Builder
+			scanner := bufio.NewScanner(io.LimitReader(f, 32*1024))
+			for i := 0; i < p.MaxLines && scanner.Scan(); i++ {
+				b.WriteString(scanner.Text())
+				b.WriteByte('\n')
+			}
+			return b.String(), nil
+		},
+	})
+
+	// 14. inspect_process
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "inspect_process",
+			Description:    "Inspect a PID's status, cmdline, exe symlink, cwd, and protection flags (redacted).",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"pid":{"type":"integer"}},"required":["pid"]}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				PID int `json:"pid"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil || p.PID <= 0 {
+				return "", fmt.Errorf("valid positive pid required")
+			}
+			dir := filepath.Join("/proc", strconv.Itoa(p.PID))
+			exe, _ := os.Readlink(filepath.Join(dir, "exe"))
+			cwd, _ := os.Readlink(filepath.Join(dir, "cwd"))
+			cmdBytes, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
+			cmdline := strings.TrimSpace(strings.ReplaceAll(string(cmdBytes), "\x00", " "))
+			statusBytes, err := os.ReadFile(filepath.Join(dir, "status"))
+			if err != nil {
+				return "", fmt.Errorf("process %d not found or unreadable: %w", p.PID, err)
+			}
+			name := ""
+			ppid := 0
+			for _, line := range strings.Split(string(statusBytes), "\n") {
+				if strings.HasPrefix(line, "Name:") {
+					name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+				} else if strings.HasPrefix(line, "PPid:") {
+					ppid, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")))
+				}
+			}
+			protected := false
+			canFreeze := true
+			if deps.Guard != nil {
+				protected = deps.Guard.IsProtectedProcess(p.PID, name, false)
+				canFreeze = deps.Guard.CanAutoFreeze(p.PID, name, false)
+			}
+			return mustJSON(map[string]any{
+				"pid":             p.PID,
+				"name":            name,
+				"ppid":            ppid,
+				"exe":             exe,
+				"cwd":             cwd,
+				"cmdline":         cmdline,
+				"is_protected":    protected,
+				"can_auto_freeze": canFreeze,
+			}), nil
+		},
+	})
+
+	// 15. audit_log_integrity
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "audit_log_integrity",
+			Description:    "Check watched log files for truncation without rotation, inode swaps, and journald liveness.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if deps.Intrusion == nil {
+				return "", fmt.Errorf("intrusion collector unavailable")
+			}
+			return mustJSON(deps.Intrusion.AuditLogIntegrity(ctx)), nil
+		},
+	})
+}
+
+func readTailLines(path string, n int) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 128*1024 {
+		data = data[len(data)-128*1024:]
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n"), nil
+}

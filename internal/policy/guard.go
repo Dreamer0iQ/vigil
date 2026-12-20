@@ -1,0 +1,703 @@
+package policy
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+)
+
+var (
+	// ErrAntiLockout indicates an action violates a hard-coded anti-lockout invariant.
+	ErrAntiLockout = errors.New("policy: anti-lockout invariant violated")
+	// ErrDangerousAction indicates an action contains disallowed raw shell or destructive patterns.
+	ErrDangerousAction = errors.New("policy: dangerous or raw-shell action rejected")
+)
+
+var (
+	tailscalePrefix = netip.MustParsePrefix("100.64.0.0/10")
+	linkLocalV4     = netip.MustParsePrefix("169.254.0.0/16")
+	linkLocalV6     = netip.MustParsePrefix("fe80::/10")
+	privateV4       = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
+
+	// Accepted publickey ubuntu from 203.0.113.10 port 54321 ssh2: ED25519 SHA256:abcd...
+	reSSHAcceptedKey = regexp.MustCompile(`Accepted\s+publickey\s+for\s+(\S+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?:\s+\S+\s+(SHA256:[A-Za-z0-9+/=]+)`)
+
+	// Destructive / raw shell signatures strictly forbidden inside action targets/params.
+	dangerousPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r`),
+		regexp.MustCompile(`(?i)\bmkfs(\.[a-z0-9]+)?\b`),
+		regexp.MustCompile(`(?i)\bdd\s+if=`),
+		regexp.MustCompile(`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`),
+		regexp.MustCompile(`(?i)(>|>>|rm\s|mv\s|truncate\s).*/etc/shadow`),
+		regexp.MustCompile(`(?i)\b(sh|bash|zsh|dash)\s+-c\b`),
+		regexp.MustCompile(`(?i)\bcurl\b.*\|\s*(sh|bash)\b`),
+		regexp.MustCompile(`(?i)\bwget\b.*\|\s*(sh|bash)\b`),
+		regexp.MustCompile(`(?i)\bchmod\s+777\s+/`),
+		regexp.MustCompile(`(?i)\b(reboot|poweroff|halt|shutdown|init\s+0)\b`),
+	}
+
+	protectedProcNames = map[string]struct{}{
+		"systemd":      {},
+		"init":         {},
+		"sshd":         {},
+		"vigil":        {},
+		"tailscaled":   {},
+		"journald":     {},
+		"systemd-jour": {},
+		"dbus-daemon":  {},
+	}
+
+	protectedServices = map[string]struct{}{
+		"ssh":              {},
+		"sshd":             {},
+		"ssh.service":      {},
+		"sshd.service":     {},
+		"systemd":          {},
+		"systemd-journald": {},
+		"vigil":            {},
+		"vigil.service":    {},
+		"tailscaled":       {},
+		"tailscaled.service": {},
+		"networking":       {},
+		"networkmanager":   {},
+	}
+)
+
+type whitelistEntry struct {
+	expiresAt time.Time
+	reason    string
+}
+
+// Guard implements core.PolicyGuard with hard-coded anti-lockout invariants,
+// owner SSH key fingerprint whitelisting, and TTY/PPID lineage protection.
+type Guard struct {
+	mu               sync.RWMutex
+	cfg              *config.Config
+	ownerIPs         map[string]whitelistEntry
+	ownerSeenEver    map[string]time.Time
+	ownerFPs         map[string]struct{}
+	activeSSHIPsFn   func() []string
+	wgActiveFn       func() bool
+	sshPort          int
+	procRoot         string
+	nowFn            func() time.Time
+	selfPID          int
+}
+
+var _ core.PolicyGuard = (*Guard)(nil)
+
+// NewGuard initializes a PolicyGuard from configuration.
+func NewGuard(cfg *config.Config) *Guard {
+	g := &Guard{
+		cfg:           cfg,
+		ownerIPs:      make(map[string]whitelistEntry),
+		ownerSeenEver: make(map[string]time.Time),
+		ownerFPs:      make(map[string]struct{}),
+		procRoot:      "/proc",
+		nowFn:         time.Now,
+		selfPID:       os.Getpid(),
+		sshPort:       detectSSHPort(),
+	}
+	if cfg != nil {
+		for _, fp := range cfg.Security.OwnerSSHFingerprints {
+			norm := normalizeSSHFingerprint(fp)
+			if norm != "" {
+				g.ownerFPs[norm] = struct{}{}
+			}
+		}
+	}
+	g.activeSSHIPsFn = g.defaultActiveSSHIPs
+	g.wgActiveFn = defaultWireGuardActive
+	return g
+}
+
+// SetProcRoot overrides /proc path (primarily for unit tests).
+func (g *Guard) SetProcRoot(root string) {
+	g.mu.Lock()
+	g.procRoot = root
+	g.mu.Unlock()
+}
+
+// SetNowFunc overrides time source (primarily for unit tests).
+func (g *Guard) SetNowFunc(fn func() time.Time) {
+	g.mu.Lock()
+	g.nowFn = fn
+	g.mu.Unlock()
+}
+
+// SetActiveSSHIPsFunc overrides active SSH session IP discovery.
+func (g *Guard) SetActiveSSHIPsFunc(fn func() []string) {
+	g.mu.Lock()
+	g.activeSSHIPsFn = fn
+	g.mu.Unlock()
+}
+
+// SetWireGuardActiveFunc overrides WireGuard active state check.
+func (g *Guard) SetWireGuardActiveFunc(fn func() bool) {
+	g.mu.Lock()
+	g.wgActiveFn = fn
+	g.mu.Unlock()
+}
+
+// SetSSHPort overrides the detected SSH port.
+func (g *Guard) SetSSHPort(port int) {
+	g.mu.Lock()
+	if port > 0 && port <= 65535 {
+		g.sshPort = port
+	}
+	g.mu.Unlock()
+}
+
+// SSHPort returns the active SSH daemon port (dynamically parsed via sshd -T with fallback 22).
+func (g *Guard) SSHPort() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.sshPort <= 0 {
+		return 22
+	}
+	return g.sshPort
+}
+
+// ParseSSHPort extracts the port number from `sshd -T` output, defaulting to 22.
+func ParseSSHPort(output string) int {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(strings.ToLower(line), "port ") {
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				if p, err := strconv.Atoi(parts[1]); err == nil && p > 0 && p <= 65535 {
+					return p
+				}
+			}
+		}
+	}
+	return 22
+}
+
+func detectSSHPort() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "sshd", "-T").Output(); err == nil {
+		if p := ParseSSHPort(string(out)); p > 0 {
+			return p
+		}
+	}
+	// Fallback: parse /etc/ssh/sshd_config directly.
+	if data, err := os.ReadFile("/etc/ssh/sshd_config"); err == nil {
+		return ParseSSHPort(string(data))
+	}
+	return 22
+}
+
+func normalizeSSHFingerprint(fp string) string {
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return ""
+	}
+	if !strings.HasPrefix(fp, "SHA256:") {
+		if strings.HasPrefix(strings.ToUpper(fp), "SHA256:") {
+			return "SHA256:" + fp[7:]
+		}
+		return fp
+	}
+	return fp
+}
+
+// WhitelistOwnerIP adds an IP to the dynamic owner whitelist for ttl (defaults to 2h if <= 0).
+func (g *Guard) WhitelistOwnerIP(ip string, ttl time.Duration, reason string) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	norm := addr.Unmap().String()
+
+	g.mu.Lock()
+	now := g.nowFn()
+	g.ownerIPs[norm] = whitelistEntry{
+		expiresAt: now.Add(ttl),
+		reason:    reason,
+	}
+	if _, seen := g.ownerSeenEver[norm]; !seen {
+		g.ownerSeenEver[norm] = now
+	}
+	g.mu.Unlock()
+}
+
+// ProcessSSHLogLine checks an auth/sshd log line for an accepted owner public key.
+// If matched, it auto-whitelists the source IP for 2h and returns (ip, true, isNewIP).
+func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP bool) {
+	m := reSSHAcceptedKey.FindStringSubmatch(line)
+	if len(m) < 4 {
+		return "", false, false
+	}
+	user, rawIP, fp := m[1], m[2], normalizeSSHFingerprint(m[3])
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.ownerFPs) == 0 {
+		return "", false, false
+	}
+	if _, ok := g.ownerFPs[fp]; !ok {
+		return "", false, false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return "", false, false
+	}
+	norm := addr.Unmap().String()
+	now := g.nowFn()
+	_, seen := g.ownerSeenEver[norm]
+	isNewIP = !seen
+	g.ownerSeenEver[norm] = now
+	g.ownerIPs[norm] = whitelistEntry{
+		expiresAt: now.Add(2 * time.Hour),
+		reason:    fmt.Sprintf("owner ssh key %s user=%s", fp, user),
+	}
+	return norm, true, isNewIP
+}
+
+// IsOwnerIP returns true if ip is protected by anti-lockout rules:
+// loopback, Tailscale 100.64.0.0/10, active SSH session IPs, active WireGuard/private mgmt,
+// or dynamically whitelisted via owner SSH key fingerprint.
+func (g *Guard) IsOwnerIP(ip string) bool {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || tailscalePrefix.Contains(addr) || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
+		return true
+	}
+
+	g.mu.RLock()
+	now := g.nowFn()
+	entry, ok := g.ownerIPs[addr.String()]
+	activeFn := g.activeSSHIPsFn
+	wgFn := g.wgActiveFn
+	g.mu.RUnlock()
+
+	if ok && now.Before(entry.expiresAt) {
+		return true
+	}
+	if activeFn != nil {
+		for _, sip := range activeFn() {
+			if sa, err := netip.ParseAddr(strings.TrimSpace(sip)); err == nil && sa.Unmap() == addr {
+				return true
+			}
+		}
+	}
+	if wgFn != nil && wgFn() {
+		for _, pfx := range privateV4 {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckAction enforces anti-lockout invariants and rejects raw-shell or destructive commands.
+func (g *Guard) CheckAction(action, target string, params map[string]any) error {
+	act := strings.ToLower(strings.TrimSpace(action))
+	tgt := strings.TrimSpace(target)
+
+	// Reject raw shell / arbitrary command execution tools outright.
+	switch act {
+	case "bash", "sh", "shell", "exec", "raw_shell", "run_command", "eval":
+		return fmt.Errorf("%w: action %q is forbidden", ErrDangerousAction, action)
+	}
+
+	// Scan target and string params for destructive patterns.
+	if err := scanDangerous(tgt); err != nil {
+		return err
+	}
+	for k, v := range params {
+		if err := scanDangerous(k); err != nil {
+			return err
+		}
+		if s, ok := v.(string); ok {
+			if err := scanDangerous(s); err != nil {
+				return err
+			}
+		}
+	}
+
+	switch act {
+	case "block_ip", "firewall_block", "ban_ip", "crowdsec_ban":
+		if g.IsOwnerIP(tgt) {
+			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		}
+		if ipVal, ok := params["ip"].(string); ok && g.IsOwnerIP(ipVal) {
+			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, ipVal)
+		}
+		if subAct, ok := params["op"].(string); ok && strings.EqualFold(subAct, "block_ip") && g.IsOwnerIP(tgt) {
+			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		}
+
+	case "close_port", "firewall_close_port":
+		port := parsePortTarget(tgt, params)
+		if port == g.SSHPort() || port == 22 {
+			return fmt.Errorf("%w: refusing to close SSH port %d", ErrAntiLockout, port)
+		}
+
+	case "firewall_action":
+		op := strings.ToLower(strings.TrimSpace(stringParam(params, "op")))
+		if op == "" {
+			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
+		}
+		if op == "block_ip" && g.IsOwnerIP(tgt) {
+			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		}
+		if op == "close_port" {
+			port := parsePortTarget(tgt, params)
+			if port == g.SSHPort() || port == 22 {
+				return fmt.Errorf("%w: refusing to close SSH port %d", ErrAntiLockout, port)
+			}
+		}
+
+	case "systemd_action":
+		op := strings.ToLower(strings.TrimSpace(stringParam(params, "op")))
+		if op == "" {
+			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
+		}
+		if (op == "stop" || op == "disable" || op == "mask") && isProtectedService(tgt) {
+			return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, tgt)
+		}
+
+	case "stop_service", "disable_service":
+		if isProtectedService(tgt) {
+			return fmt.Errorf("%w: refusing to stop/disable critical service %q", ErrAntiLockout, tgt)
+		}
+
+	case "kill_process", "freeze_process", "sigstop", "sigkill":
+		pid := parsePIDTarget(tgt, params)
+		name := stringParam(params, "name")
+		isInteractive := boolParam(params, "is_interactive")
+		if pid > 0 && g.IsInteractiveOwnerProcess(pid) {
+			isInteractive = true
+		}
+		if g.IsProtectedProcess(pid, name, isInteractive) {
+			return fmt.Errorf("%w: refusing to %s protected process pid=%d name=%q interactive=%v", ErrAntiLockout, act, pid, name, isInteractive)
+		}
+
+	case "docker_action":
+		op := strings.ToLower(strings.TrimSpace(stringParam(params, "op")))
+		if (op == "stop" || op == "pause" || op == "kill") && strings.Contains(strings.ToLower(tgt), "vigil") {
+			return fmt.Errorf("%w: refusing to %s vigil container %q", ErrAntiLockout, op, tgt)
+		}
+	}
+
+	return nil
+}
+
+// IsProtectedProcess returns true for PID 1, self, systemd, sshd, vigil, tailscaled,
+// and interactive owner SSH session processes.
+func (g *Guard) IsProtectedProcess(pid int, name string, isInteractive bool) bool {
+	if pid == 1 || (g.selfPID > 0 && pid == g.selfPID) {
+		return true
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
+	if _, ok := protectedProcNames[base]; ok {
+		return true
+	}
+	if strings.HasPrefix(base, "sshd:") || strings.HasPrefix(base, "systemd-") {
+		return true
+	}
+	if isInteractive {
+		return true
+	}
+	if pid > 0 && g.IsInteractiveOwnerProcess(pid) {
+		return true
+	}
+	return false
+}
+
+// CanAutoFreeze strictly forbids Auto-Freeze on protected system processes or
+// interactive owner SSH sessions (pts/* with sshd lineage).
+func (g *Guard) CanAutoFreeze(pid int, procName string, isInteractive bool) bool {
+	if pid <= 1 {
+		return false
+	}
+	if g.IsProtectedProcess(pid, procName, isInteractive) {
+		return false
+	}
+	if g.IsInteractiveOwnerProcess(pid) {
+		return false
+	}
+	return true
+}
+
+// IsInteractiveOwnerProcess inspects /proc/<pid> TTY and PPID lineage to detect
+// processes attached to an interactive SSH pseudo-terminal (pts/*).
+func (g *Guard) IsInteractiveOwnerProcess(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	g.mu.RLock()
+	procRoot := g.procRoot
+	g.mu.RUnlock()
+
+	if hasPTY(procRoot, pid) {
+		if g.hasSSHLineage(procRoot, pid) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPTY(procRoot string, pid int) bool {
+	// Fast check: fd/0, fd/1, fd/2 pointing to /dev/pts/*
+	for _, fd := range []string{"0", "1", "2"} {
+		target, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "fd", fd))
+		if err == nil && strings.Contains(target, "/dev/pts/") {
+			return true
+		}
+	}
+	// Fallback: check synthetic/test tty file if present.
+	if data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "tty")); err == nil {
+		s := strings.TrimSpace(string(data))
+		if strings.HasPrefix(s, "pts/") || strings.Contains(s, "/dev/pts/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
+	cur := pid
+	for depth := 0; depth < 16 && cur > 1; depth++ {
+		name, ppid, err := readProcNameAndPPID(procRoot, cur)
+		if err != nil {
+			break
+		}
+		lower := strings.ToLower(name)
+		if lower == "sshd" || strings.HasPrefix(lower, "sshd:") || strings.Contains(lower, "sshd-session") {
+			// If we can read SSH_CONNECTION from environ, confirm whether it belongs to a whitelisted IP.
+			// Fail-safe: if unreadable or matches owner IP, treat as owner SSH session.
+			if envIP := readSSHClientIP(procRoot, cur); envIP != "" {
+				if g.IsOwnerIP(envIP) {
+					return true
+				}
+				// Even non-matched SSH interactive PTY shouldn't be auto-frozen if env matches nothing?
+				// Check active owner list: if no owner FPs configured, protect all interactive SSH sessions.
+				g.mu.RLock()
+				hasFPs := len(g.ownerFPs) > 0
+				g.mu.RUnlock()
+				if !hasFPs {
+					return true
+				}
+				return false
+			}
+			return true
+		}
+		if ppid <= 1 || ppid == cur {
+			break
+		}
+		cur = ppid
+	}
+	return false
+}
+
+func readProcNameAndPPID(procRoot string, pid int) (string, int, error) {
+	statusPath := filepath.Join(procRoot, strconv.Itoa(pid), "status")
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		return "", 0, err
+	}
+	var name string
+	var ppid int
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "Name:") {
+			name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+		} else if strings.HasPrefix(line, "PPid:") {
+			ppid, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")))
+		}
+	}
+	return name, ppid, nil
+}
+
+func readSSHClientIP(procRoot string, pid int) string {
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "environ"))
+	if err != nil {
+		return ""
+	}
+	for _, entry := range strings.Split(string(data), "\x00") {
+		if strings.HasPrefix(entry, "SSH_CONNECTION=") {
+			val := strings.TrimPrefix(entry, "SSH_CONNECTION=")
+			fields := strings.Fields(val)
+			if len(fields) >= 1 {
+				return fields[0]
+			}
+		}
+		if strings.HasPrefix(entry, "SSH_CLIENT=") {
+			val := strings.TrimPrefix(entry, "SSH_CLIENT=")
+			fields := strings.Fields(val)
+			if len(fields) >= 1 {
+				return fields[0]
+			}
+		}
+	}
+	return ""
+}
+
+func (g *Guard) defaultActiveSSHIPs() []string {
+	var ips []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+			norm := addr.Unmap().String()
+			if _, ok := seen[norm]; !ok {
+				seen[norm] = struct{}{}
+				ips = append(ips, norm)
+			}
+		}
+	}
+	if v := os.Getenv("SSH_CONNECTION"); v != "" {
+		if f := strings.Fields(v); len(f) > 0 {
+			add(f[0])
+		}
+	}
+	if v := os.Getenv("SSH_CLIENT"); v != "" {
+		if f := strings.Fields(v); len(f) > 0 {
+			add(f[0])
+		}
+	}
+	// Best-effort check of `who` output for active ssh sessions.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "who").Output(); err == nil {
+		reParen := regexp.MustCompile(`\(([0-9a-fA-F.:]+)\)`)
+		for _, m := range reParen.FindAllStringSubmatch(string(out), -1) {
+			if len(m) > 1 {
+				add(m[1])
+			}
+		}
+	}
+	return ips
+}
+
+func defaultWireGuardActive() bool {
+	entries, err := os.ReadDir("/sys/class/net")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "wg") {
+			if data, err := os.ReadFile(filepath.Join("/sys/class/net", name, "operstate")); err == nil {
+				state := strings.TrimSpace(string(data))
+				if state == "up" || state == "unknown" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func scanDangerous(s string) error {
+	if s == "" {
+		return nil
+	}
+	for _, re := range dangerousPatterns {
+		if re.MatchString(s) {
+			return fmt.Errorf("%w: matched forbidden pattern in %q", ErrDangerousAction, s)
+		}
+	}
+	return nil
+}
+
+func isProtectedService(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if _, ok := protectedServices[n]; ok {
+		return true
+	}
+	trimmed := strings.TrimSuffix(n, ".service")
+	_, ok := protectedServices[trimmed]
+	return ok
+}
+
+func parsePortTarget(target string, params map[string]any) int {
+	if p, ok := params["port"]; ok {
+		switch v := p.(type) {
+		case int:
+			return v
+		case float64:
+			return int(v)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
+		}
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(target)); err == nil {
+		return n
+	}
+	return 0
+}
+
+func parsePIDTarget(target string, params map[string]any) int {
+	if p, ok := params["pid"]; ok {
+		switch v := p.(type) {
+		case int:
+			return v
+		case float64:
+			return int(v)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
+		}
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(target)); err == nil {
+		return n
+	}
+	return 0
+}
+
+func stringParam(params map[string]any, key string) string {
+	if params == nil {
+		return ""
+	}
+	if v, ok := params[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func boolParam(params map[string]any, key string) bool {
+	if params == nil {
+		return false
+	}
+	if v, ok := params[key].(bool); ok {
+		return v
+	}
+	return false
+}

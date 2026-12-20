@@ -1,0 +1,122 @@
+// Command vigil is the single-binary AI-assisted Linux security, survival,
+// and intrusion witness daemon.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+)
+
+// Build metadata injected via -ldflags.
+var (
+	Version   = "dev"
+	Commit    = "none"
+	BuildDate = "unknown"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		st := newStyler(os.Stderr)
+		st.fail(os.Stderr, "%v", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	cfgFlag, rest := extractGlobalConfigFlag(args)
+	if len(rest) == 0 {
+		printUsage(os.Stdout)
+		return nil
+	}
+
+	cmd := rest[0]
+	cmdArgs := rest[1:]
+	cfgPath := resolveConfigPath(cfgFlag)
+
+	switch cmd {
+	case "start":
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return runStart(ctx, cfgPath, cmdArgs)
+	case "setup":
+		return runSetup(cfgPath, cmdArgs)
+	case "status":
+		return runStatus(cfgPath)
+	case "scan":
+		return runScan(cfgPath)
+	case "hunt":
+		return runHunt(cfgPath)
+	case "vulns":
+		return runVulns(cfgPath)
+	case "doctor":
+		return runDoctor(cfgPath)
+	case "work":
+		return runWork(cfgPath, cmdArgs)
+	case "undo":
+		return runUndo(cfgPath, cmdArgs)
+	case "version", "-v", "--version":
+		fmt.Printf("%s vigil %s (%s, %s)\n", glyphBrand, Version, Commit, BuildDate)
+		return nil
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
+		return nil
+	default:
+		printUsage(os.Stderr)
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+// extractGlobalConfigFlag pulls --config / -c out regardless of whether it
+// precedes or follows the subcommand.
+func extractGlobalConfigFlag(args []string) (string, []string) {
+	var cfgPath string
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case (a == "--config" || a == "-c") && i+1 < len(args):
+			cfgPath = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--config="):
+			cfgPath = strings.TrimPrefix(a, "--config=")
+		case strings.HasPrefix(a, "-c="):
+			cfgPath = strings.TrimPrefix(a, "-c=")
+		default:
+			out = append(out, a)
+		}
+	}
+	return cfgPath, out
+}
+
+func printUsage(w *os.File) {
+	st := newStyler(w)
+	st.header(w, "autonomous Linux survival & security sentinel")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  vigil <command> [flags]")
+	fmt.Fprintln(w)
+	tw := newTable(w)
+	rows := [][2]string{
+		{"start", "Run daemon in configured role (solo, hub, or node)"},
+		{"setup", "Configure vigil interactively or via flags"},
+		{"status", "Show survival snapshot, ports, services, and spend"},
+		{"scan", "Run immediate deterministic security & survival scan"},
+		{"hunt", "Run AI threat hunt (or deterministic summary)"},
+		{"vulns", "Inventory packages/binaries and check OSV.dev + CISA KEV"},
+		{"doctor", "Verify host capabilities, config perms, and integrations"},
+		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
+		{"undo <id>", "Revert a journaled remediation action"},
+		{"version", "Print version, commit, and build date"},
+	}
+	for _, r := range rows {
+		fmt.Fprintf(tw, "  %s\t%s\n", r[0], st.dim(r[1]))
+	}
+	_ = tw.Flush()
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Global flags:")
+	fmt.Fprintln(w, "  -c, --config <path>  Config file path (default /etc/vigil/config.yaml)")
+}

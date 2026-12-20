@@ -1,0 +1,467 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"vigil/internal/agent"
+	"vigil/internal/collector"
+	"vigil/internal/core"
+	"vigil/internal/llm"
+	"vigil/internal/policy"
+	"vigil/internal/store"
+	"vigil/internal/telegram"
+)
+
+func runStatus(cfgPath string) error {
+	st := newStyler(os.Stdout)
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	guard := policy.NewGuard(cfg)
+	survival := collector.NewSurvivalCollector(cfg.NodeName, 10*time.Second, guard)
+	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
+	services := collector.NewServicesCollector(cfg.NodeName, 30*time.Second)
+
+	_, _ = survival.Collect(ctx)
+	_, _ = exposure.Collect(ctx)
+	_, _ = services.Collect(ctx)
+
+	m := survival.Latest()
+	ports := exposure.LatestPorts()
+	svcs := services.LatestServices()
+
+	st.header(os.Stdout, fmt.Sprintf("status  role=%s  node=%s", cfg.Role, cfg.NodeName))
+
+	// Survival summary.
+	st.section(os.Stdout, "Survival")
+	statusColor := st.green(strings.ToUpper(string(m.Status)))
+	if m.Status == core.SurvivalPressure {
+		statusColor = st.yellow(strings.ToUpper(string(m.Status)))
+	} else if m.Status == core.SurvivalCritical {
+		statusColor = st.red(strings.ToUpper(string(m.Status)))
+	}
+
+	tw := newTable(os.Stdout)
+	fmt.Fprintf(tw, "  Health\t%s\n", statusColor)
+	fmt.Fprintf(tw, "  PSI (10s)\tcpu=%.2f%%  mem=%.2f%%  io=%.2f%%\n", m.PSI.CPU.SomeAvg10, m.PSI.Mem.SomeAvg10, m.PSI.IO.SomeAvg10)
+	fmt.Fprintf(tw, "  Load / CPU\t%.2f %.2f %.2f (%d cores)  cpu=%.1f%%  iowait=%.1f%%  steal=%.1f%%\n",
+		m.Load1, m.Load5, m.Load15, m.NProc, m.CPUPct, m.IOWaitPct, m.StealPct)
+	memNote := ""
+	if m.MemLeakMBPerMin > 0.1 {
+		memNote = fmt.Sprintf("  trend=+%.1fMB/min", m.MemLeakMBPerMin)
+	}
+	fmt.Fprintf(tw, "  Memory\t%s avail / %s total%s\n", humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes), memNote)
+	fmt.Fprintf(tw, "  Disk /\t%.1f%% used (%s free)  inodes=%.1f%%\n", m.DiskPct, humanBytes(m.DiskFreeBytes), m.InodesPct)
+	if m.ConntrackMax > 0 {
+		fmt.Fprintf(tw, "  Conntrack\t%d / %d\n", m.ConntrackCount, m.ConntrackMax)
+	}
+	_ = tw.Flush()
+
+	if len(m.TopMem) > 0 || len(m.TopCPU) > 0 {
+		st.section(os.Stdout, "Top Offenders")
+		tw = newTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.dim("PID"), st.dim("NAME"), st.dim("CPU%"), st.dim("RSS"))
+		shown := map[int]struct{}{}
+		for _, p := range append(m.TopCPU, m.TopMem...) {
+			if _, ok := shown[p.PID]; ok || len(shown) >= 5 {
+				continue
+			}
+			shown[p.PID] = struct{}{}
+			fmt.Fprintf(tw, "  %d\t%s\t%.1f\t%s\n", p.PID, truncate(p.Name, 24), p.CPUPct, humanBytes(p.RSSBytes))
+		}
+		_ = tw.Flush()
+	}
+
+	// Exposed ports.
+	st.section(os.Stdout, fmt.Sprintf("Listening Ports (%d)", len(ports)))
+	if len(ports) == 0 {
+		fmt.Fprintf(os.Stdout, "  %s\n", st.dim("none detected"))
+	} else {
+		tw = newTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", st.dim("ADDR"), st.dim("SCOPE"), st.dim("PID"), st.dim("PROCESS"), st.dim("FLAGS"))
+		for _, p := range ports {
+			scope := "local"
+			if p.Public {
+				scope = st.yellow("public")
+			}
+			flags := strings.Join(p.Warnings, ",")
+			if p.OpenProxy {
+				flags = st.red("OPEN_PROXY")
+			} else if p.LoopbackSSRF {
+				flags = st.red("SSRF")
+			}
+			fmt.Fprintf(tw, "  %s:%d\t%s\t%d\t%s\t%s\n", p.LocalAddr, p.Port, scope, p.PID, truncate(p.ProcessName, 20), flags)
+		}
+		_ = tw.Flush()
+	}
+
+	// Services.
+	st.section(os.Stdout, fmt.Sprintf("Services (%d)", len(svcs)))
+	if len(svcs) == 0 {
+		fmt.Fprintf(os.Stdout, "  %s\n", st.dim("none detected"))
+	} else {
+		tw = newTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.dim("KIND"), st.dim("NAME"), st.dim("STATE"), st.dim("FLAGS"))
+		limit := len(svcs)
+		if limit > 15 {
+			limit = 15
+		}
+		for _, s := range svcs[:limit] {
+			state := s.State
+			if s.Active && s.Healthy {
+				state = st.green(state)
+			} else if !s.Active {
+				state = st.yellow(state)
+			}
+			var fl []string
+			if s.Privileged {
+				fl = append(fl, "privileged")
+			}
+			if s.DockerSockMounted {
+				fl = append(fl, "docker.sock")
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", s.Kind, truncate(s.Name, 32), state, strings.Join(fl, ","))
+		}
+		_ = tw.Flush()
+	}
+
+	// Today's LLM spend (best-effort read from SQLite store).
+	dbPath := filepath.Join(cfg.DataDir, "vigil.db")
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		if sqlStore, oErr := store.Open(dbPath); oErr == nil {
+			defer func() { _ = sqlStore.Close() }()
+			today := time.Now().UTC().Format("2006-01-02")
+			if spend, sErr := sqlStore.GetDailySpend(ctx, today); sErr == nil && spend != nil {
+				st.section(os.Stdout, "LLM Spend (UTC Today)")
+				fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
+					spend.TotalUSD, cfg.Provider.DailyBudgetUSD, spend.Calls, spend.TokensIn, spend.TokensOut, spend.CachedTokens)
+			}
+		}
+	}
+
+	return nil
+}
+
+func runScan(cfgPath string) error {
+	st := newStyler(os.Stdout)
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st.header(os.Stdout, fmt.Sprintf("scan  node=%s", cfg.NodeName))
+	guard := policy.NewGuard(cfg)
+	watchLogs := defaultWatchLogs(cfg)
+
+	cols := []core.Collector{
+		collector.NewSurvivalCollector(cfg.NodeName, 10*time.Second, guard),
+		collector.NewExposureCollector(cfg.NodeName, 30*time.Second),
+		collector.NewServicesCollector(cfg.NodeName, 30*time.Second),
+		collector.NewIntrusionCollector(cfg.NodeName, 60*time.Second, guard, cfg.Security.CanaryPaths, watchLogs),
+	}
+
+	var all []core.Signal
+	for _, c := range cols {
+		sigs, cErr := c.Collect(ctx)
+		if cErr != nil {
+			st.warn(os.Stdout, "%s collector error: %v", c.Name(), cErr)
+			continue
+		}
+		all = append(all, sigs...)
+	}
+
+	if len(all) == 0 {
+		st.ok(os.Stdout, "clean — zero findings across exposure, services, intrusion, and survival")
+		return nil
+	}
+
+	tw := newTable(os.Stdout)
+	fmt.Fprintf(tw, "  %s\t%s\t%s\n", st.dim("SEVERITY"), st.dim("SOURCE"), st.dim("FINDING"))
+	for _, sig := range all {
+		fmt.Fprintf(tw, "  %s\t%s\t%s\n", severityBadge(st, string(sig.Severity)), sig.Source, truncate(sig.Title, 72))
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(os.Stdout, "\n  %d finding(s)\n", len(all))
+	return nil
+}
+
+func runHunt(cfgPath string) error {
+	st := newStyler(os.Stdout)
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	st.header(os.Stdout, fmt.Sprintf("hunt  node=%s", cfg.NodeName))
+
+	if strings.TrimSpace(cfg.Provider.APIKey) == "" {
+		st.warn(os.Stdout, "no LLM API key configured — running deterministic deep security summary")
+		st.info(os.Stdout, "configure with: vigil setup --provider openrouter --api-key <key>")
+		fmt.Fprintln(os.Stdout)
+		return runScan(cfgPath)
+	}
+
+	sub, err := buildSubsystems(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer sub.close()
+
+	router := llm.NewRouter(cfg.Provider, sub.store)
+	engine := agent.New(router, sub.registry, sub.store, sub.bus)
+	st.info(os.Stdout, "running AI threat hunt via %s (%s)...", cfg.Provider.Preset, cfg.Provider.Model)
+
+	inc, err := engine.RunThreatHunt(ctx, cfg.NodeName)
+	if err != nil {
+		return fmt.Errorf("threat hunt failed: %w", err)
+	}
+	if inc == nil {
+		st.ok(os.Stdout, "threat hunt finished — no suspicious activity reported")
+		return nil
+	}
+
+	fmt.Fprintf(os.Stdout, "\n  %s  %s\n", severityBadge(st, string(inc.Severity)), st.bold(inc.Title))
+	if inc.Verdict != "" {
+		fmt.Fprintf(os.Stdout, "  verdict: %s  action: %s\n", inc.Verdict, inc.RecommendedAction)
+	}
+	if inc.Summary != "" {
+		fmt.Fprintf(os.Stdout, "\n  %s\n", inc.Summary)
+	}
+	return nil
+}
+
+func runVulns(cfgPath string) error {
+	st := newStyler(os.Stdout)
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	st.header(os.Stdout, fmt.Sprintf("vulns  node=%s", cfg.NodeName))
+	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
+	_, _ = exposure.Collect(ctx)
+	ports := exposure.LatestPorts()
+
+	vulns := collector.NewVulnsCollector(cfg.NodeName, 6*time.Hour, filepath.Join(cfg.DataDir, "vulns-cache.json"))
+	vulns.SetPortsProvider(exposure.LatestPorts)
+	pkgs := vulns.CollectInventory(ctx)
+	st.info(os.Stdout, "inventoried %d package(s)/module(s); querying OSV.dev + CISA KEV...", len(pkgs))
+
+	_, cErr := vulns.Collect(ctx)
+	if cErr != nil {
+		st.warn(os.Stdout, "vuln check warning: %v", cErr)
+	}
+	findings := vulns.LatestVulns()
+	if len(findings) == 0 {
+		st.ok(os.Stdout, "no known vulnerabilities matched")
+	} else {
+		tw := newTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
+			st.dim("CVE"), st.dim("CVSS"), st.dim("KEV"), st.dim("SCOPE"), st.dim("PACKAGE"), st.dim("PATCH"))
+		for _, f := range findings {
+			kev := st.dim("-")
+			if f.KEV {
+				kev = st.red("KEV")
+			}
+			scope := "local"
+			if f.Exposed {
+				scope = st.red("exposed")
+			}
+			patch := f.PatchVersion
+			if patch == "" {
+				patch = st.dim("none")
+			}
+			fmt.Fprintf(tw, "  %s\t%.1f\t%s\t%s\t%s@%s\t%s\n",
+				f.CVE, f.CVSS, kev, scope, f.Pkg, f.Version, patch)
+		}
+		_ = tw.Flush()
+	}
+
+	// Highlight older binaries bound to public ports.
+	var aged []core.PortExposure
+	for _, p := range ports {
+		if p.Public && p.BinaryAgeDays >= 90 {
+			aged = append(aged, p)
+		}
+	}
+	if len(aged) > 0 {
+		st.section(os.Stdout, "Aged Exposed Binaries (>=90d)")
+		for _, p := range aged {
+			fmt.Fprintf(os.Stdout, "  %s :%d %s (%.0f days old)\n", st.yellow(glyphWarn), p.Port, p.ProcessName, p.BinaryAgeDays)
+		}
+	}
+	return nil
+}
+
+func runDoctor(cfgPath string) error {
+	st := newStyler(os.Stdout)
+	cfg, exists, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("doctor  %s/%s  %s", runtime.GOOS, runtime.GOARCH, runtime.Version()))
+
+	// Kernel interfaces.
+	st.section(os.Stdout, "Host Capabilities")
+	checkFile := func(path, label string) {
+		if _, sErr := os.Stat(path); sErr == nil {
+			st.ok(os.Stdout, "%s (%s)", label, path)
+		} else {
+			st.warn(os.Stdout, "%s missing (%s)", label, path)
+		}
+	}
+	checkFile("/proc/pressure/cpu", "PSI CPU pressure")
+	checkFile("/proc/pressure/memory", "PSI Memory pressure")
+	checkFile("/proc/pressure/io", "PSI IO pressure")
+	if fd, iErr := syscall.InotifyInit1(syscall.IN_CLOEXEC); iErr == nil {
+		_ = syscall.Close(fd)
+		st.ok(os.Stdout, "inotify available (canary watcher)")
+	} else {
+		st.warn(os.Stdout, "inotify unavailable: %v", iErr)
+	}
+
+	// Config & permissions.
+	st.section(os.Stdout, "Config & Keys")
+	if exists {
+		fi, sErr := os.Stat(cfgPath)
+		if sErr == nil {
+			mode := fi.Mode().Perm()
+			if mode == 0o600 {
+				st.ok(os.Stdout, "config %s (mode %04o)", cfgPath, mode)
+			} else {
+				st.warn(os.Stdout, "config %s permissions %04o (recommend 0600)", cfgPath, mode)
+			}
+		}
+	} else {
+		st.warn(os.Stdout, "config %s not found (run 'vigil setup')", cfgPath)
+	}
+	if n := len(cfg.Security.OwnerSSHFingerprints); n > 0 {
+		st.ok(os.Stdout, "owner SSH fingerprints configured: %d", n)
+	} else {
+		st.warn(os.Stdout, "no owner SSH fingerprints configured")
+	}
+
+	// Optional CLI integrations.
+	st.section(os.Stdout, "CLI Wrappers")
+	for _, bin := range []string{"systemctl", "docker", "ufw", "nft", "cscli", "osqueryi", "lynis"} {
+		if p, lErr := exec.LookPath(bin); lErr == nil {
+			st.ok(os.Stdout, "%-10s %s", bin, st.dim(p))
+		} else {
+			st.info(os.Stdout, "%-10s %s", bin, st.dim("not installed (optional)"))
+		}
+	}
+
+	// Integrations connectivity.
+	st.section(os.Stdout, "Connectivity")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
+		router := llm.NewRouter(cfg.Provider, nil)
+		if lErr := router.TestConnection(ctx); lErr != nil {
+			st.fail(os.Stdout, "LLM (%s / %s): %v", cfg.Provider.Preset, cfg.Provider.Model, lErr)
+		} else {
+			st.ok(os.Stdout, "LLM (%s / %s) reachable", cfg.Provider.Preset, cfg.Provider.Model)
+		}
+	} else {
+		st.info(os.Stdout, "LLM API key not set (deterministic mode)")
+	}
+
+	if strings.TrimSpace(cfg.Telegram.BotToken) != "" {
+		tc := telegram.NewClient(cfg.Telegram.BotToken)
+		if me, tErr := tc.GetMe(ctx); tErr != nil {
+			st.fail(os.Stdout, "Telegram bot: %v", tErr)
+		} else {
+			st.ok(os.Stdout, "Telegram bot @%s reachable", me.Username)
+		}
+	} else {
+		st.info(os.Stdout, "Telegram bot token not set")
+	}
+
+	// Memory/disk check.
+	st.section(os.Stdout, "Resources")
+	var fsStat syscall.Statfs_t
+	target := cfg.DataDir
+	if _, sErr := os.Stat(target); sErr != nil {
+		target = "/"
+	}
+	if sErr := syscall.Statfs(target, &fsStat); sErr == nil {
+		freeBytes := fsStat.Bavail * uint64(fsStat.Bsize)
+		st.ok(os.Stdout, "disk free on %s: %s", target, humanBytes(freeBytes))
+	}
+	return nil
+}
+
+func runWork(_ string, args []string) error {
+	st := newStyler(os.Stdout)
+	dur := 30 * time.Minute
+	if len(args) > 0 {
+		parsed, err := time.ParseDuration(args[0])
+		if err != nil {
+			return fmt.Errorf("invalid duration %q (example: 30m, 2h): %w", args[0], err)
+		}
+		dur = parsed
+	}
+	until := time.Now().UTC().Add(dur)
+	st.header(os.Stdout, fmt.Sprintf("work window  %s", dur))
+	st.info(os.Stdout, "recommended quiet window until %s UTC", until.Format("15:04:05"))
+	fmt.Fprintf(os.Stdout, "  %s Telegram: /work %s\n", glyphArrow, dur)
+	minutes := int(dur.Minutes())
+	if minutes < 1 {
+		minutes = 1
+	}
+	fmt.Fprintf(os.Stdout, "  %s API:      POST /api/work  {\"minutes\":%d}\n", glyphArrow, minutes)
+	fmt.Fprintf(os.Stdout, "  %s Note:     critical, canary, and tamper alerts are never muted.\n", glyphArrow)
+	return nil
+}
+
+func runUndo(cfgPath string, args []string) error {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return fmt.Errorf("usage: vigil undo <actionID>")
+	}
+	actionID := strings.TrimSpace(args[0])
+	st := newStyler(os.Stdout)
+	cfg, _, err := loadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	sub, err := buildSubsystems(cfg, true)
+	if err != nil {
+		return err
+	}
+	defer sub.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rec, err := sub.journal.UndoAction(ctx, actionID)
+	if err != nil {
+		return fmt.Errorf("undo %s: %w", actionID, err)
+	}
+	st.ok(os.Stdout, "reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	return nil
+}

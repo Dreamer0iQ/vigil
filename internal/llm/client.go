@@ -1,0 +1,650 @@
+// Package llm implements an OpenAI-compatible HTTP client and tiered cost router
+// for vigil's AI triage and remediation workflows.
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"vigil/internal/core"
+)
+
+const (
+	defaultTimeout     = 60 * time.Second
+	defaultMaxRetries  = 2
+	defaultBaseBackoff = 200 * time.Millisecond
+	defaultMaxBackoff  = 5 * time.Second
+	defaultReferer     = "https://github.com/vigil"
+	defaultTitle       = "vigil"
+	maxErrorBodyBytes  = 4096
+)
+
+// Pricing defines per-million-token USD rates for an LLM model.
+type Pricing struct {
+	InputCostPerM       float64
+	OutputCostPerM      float64
+	CachedInputCostPerM float64
+}
+
+// ClientConfig configures an OpenAI-compatible chat completion Client.
+type ClientConfig struct {
+	Provider    string
+	BaseURL     string
+	APIKey      string
+	Model       string
+	Pricing     Pricing
+	Timeout     time.Duration
+	MaxRetries  int
+	BaseBackoff time.Duration
+	HTTPReferer string
+	XTitle      string
+	HTTPClient  *http.Client
+}
+
+// ClientOption customizes a Client or Router-managed Clients.
+type ClientOption func(*Client)
+
+// WithHTTPClient overrides the underlying HTTP client used for requests.
+func WithHTTPClient(hc *http.Client) ClientOption {
+	return func(c *Client) {
+		if hc != nil {
+			c.httpClient = hc
+		}
+	}
+}
+
+// WithTimeout sets the per-request HTTP timeout.
+func WithTimeout(d time.Duration) ClientOption {
+	return func(c *Client) {
+		if d > 0 {
+			c.timeout = d
+		}
+	}
+}
+
+// WithMaxRetries sets the maximum number of retry attempts on 429/5xx responses.
+func WithMaxRetries(n int) ClientOption {
+	return func(c *Client) {
+		if n >= 0 {
+			c.maxRetries = n
+		}
+	}
+}
+
+// WithBaseBackoff sets the initial retry backoff duration.
+func WithBaseBackoff(d time.Duration) ClientOption {
+	return func(c *Client) {
+		if d > 0 {
+			c.baseBackoff = d
+		}
+	}
+}
+
+// WithOpenRouterHeaders sets the HTTP-Referer and X-Title headers sent to OpenRouter.
+func WithOpenRouterHeaders(referer, title string) ClientOption {
+	return func(c *Client) {
+		if referer != "" {
+			c.httpReferer = referer
+		}
+		if title != "" {
+			c.xTitle = title
+		}
+	}
+}
+
+// Client implements core.LLMClient against any OpenAI-compatible chat completions API.
+type Client struct {
+	provider    string
+	baseURL     string
+	apiKey      string
+	model       string
+	pricing     Pricing
+	timeout     time.Duration
+	maxRetries  int
+	baseBackoff time.Duration
+	httpReferer string
+	xTitle      string
+	httpClient  *http.Client
+}
+
+var _ core.LLMClient = (*Client)(nil)
+
+// NewClient constructs a Client from cfg and optional overrides.
+func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if provider == "" {
+		provider = detectProvider(cfg.BaseURL)
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	maxRetries := cfg.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	baseBackoff := cfg.BaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultBaseBackoff
+	}
+	referer := cfg.HTTPReferer
+	if referer == "" {
+		referer = defaultReferer
+	}
+	title := cfg.XTitle
+	if title == "" {
+		title = defaultTitle
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: timeout}
+	}
+
+	c := &Client{
+		provider:    provider,
+		baseURL:     baseURL,
+		apiKey:      cfg.APIKey,
+		model:       strings.TrimSpace(cfg.Model),
+		pricing:     cfg.Pricing,
+		timeout:     timeout,
+		maxRetries:  maxRetries,
+		baseBackoff: baseBackoff,
+		httpReferer: referer,
+		xTitle:      title,
+		httpClient:  hc,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// ProviderName returns the configured provider identifier.
+func (c *Client) ProviderName() string { return c.provider }
+
+// ModelName returns the default model identifier.
+func (c *Client) ModelName() string { return c.model }
+
+// Pricing returns the configured per-million token pricing.
+func (c *Client) Pricing() Pricing { return c.pricing }
+
+// CalculateCost computes USD cost for a completion call, applying cached input rates when available.
+func CalculateCost(tokensIn, tokensOut, cachedTokens int, p Pricing) float64 {
+	if tokensIn < 0 {
+		tokensIn = 0
+	}
+	if tokensOut < 0 {
+		tokensOut = 0
+	}
+	if cachedTokens < 0 {
+		cachedTokens = 0
+	}
+	cached := cachedTokens
+	if cached > tokensIn {
+		cached = tokensIn
+	}
+	uncached := tokensIn - cached
+	cachedRate := p.CachedInputCostPerM
+	if cachedRate == 0 && p.InputCostPerM > 0 {
+		cachedRate = p.InputCostPerM
+	}
+	total := (float64(uncached)*p.InputCostPerM + float64(cached)*cachedRate + float64(tokensOut)*p.OutputCostPerM) / 1_000_000.0
+	return total
+}
+
+// --- OpenAI-compatible wire structs ---
+
+type chatCompletionReq struct {
+	Model       string           `json:"model"`
+	Messages    []wireMessage    `json:"messages"`
+	Tools       []wireTool       `json:"tools,omitempty"`
+	MaxTokens   int              `json:"max_tokens,omitempty"`
+	Temperature *float64         `json:"temperature,omitempty"`
+	Thinking    *thinkingControl `json:"thinking,omitempty"`
+}
+
+type thinkingControl struct {
+	Type string `json:"type"`
+}
+
+type wireMessage struct {
+	Role             string         `json:"role"`
+	Content          string         `json:"content"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
+	Name             string         `json:"name,omitempty"`
+}
+
+type wireTool struct {
+	Type     string       `json:"type"`
+	Function wireFunction `json:"function"`
+}
+
+type wireFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+type wireToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function wireFunctionCall `json:"function"`
+}
+
+type wireFunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type chatCompletionResp struct {
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index        int    `json:"index"`
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
+			Role             string         `json:"role"`
+			Content          *string        `json:"content"`
+			ReasoningContent string         `json:"reasoning_content"`
+			Reasoning        string         `json:"reasoning"`
+			ToolCalls        []wireToolCall `json:"tool_calls"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens         int `json:"prompt_tokens"`
+		CompletionTokens     int `json:"completion_tokens"`
+		PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+		PromptTokensDetails  *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+	Error *apiErrorBody `json:"error"`
+}
+
+type apiErrorBody struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+}
+
+// HTTPStatusError reports a non-2xx HTTP response from the LLM provider.
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("LLM API HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("LLM API HTTP %d", e.StatusCode)
+}
+
+// Chat executes an OpenAI-compatible chat completion request with bounded retries.
+func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
+	if c.baseURL == "" {
+		return nil, errors.New("LLM base URL is empty")
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = c.model
+	}
+	if model == "" {
+		return nil, errors.New("LLM model is empty")
+	}
+
+	wireReq := c.buildWireRequest(model, req)
+	payload, err := json.Marshal(wireReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal LLM request: %w", err)
+	}
+
+	endpoint := c.endpointURL()
+	maxAttempts := c.maxRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		reqCtx := ctx
+		var cancel context.CancelFunc
+		if c.timeout > 0 {
+			reqCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		}
+
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			return nil, fmt.Errorf("build LLM request: %w", err)
+		}
+		c.setHeaders(httpReq)
+
+		httpResp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			lastErr = fmt.Errorf("LLM request failed: %s", c.redact(err.Error()))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if attempt+1 < maxAttempts {
+				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, "")); sleepErr != nil {
+					return nil, sleepErr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
+		_ = httpResp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("read LLM response: %s", c.redact(readErr.Error()))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if attempt+1 < maxAttempts {
+				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, "")); sleepErr != nil {
+					return nil, sleepErr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+			msg := c.extractErrorMessage(body)
+			statusErr := &HTTPStatusError{StatusCode: httpResp.StatusCode, Message: msg}
+			lastErr = statusErr
+			if isRetryableStatus(httpResp.StatusCode) && attempt+1 < maxAttempts {
+				retryAfter := httpResp.Header.Get("Retry-After")
+				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, retryAfter)); sleepErr != nil {
+					return nil, sleepErr
+				}
+				continue
+			}
+			return nil, statusErr
+		}
+
+		resp, err := c.parseResponse(model, body)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+
+	return nil, lastErr
+}
+
+// TestConnection performs a minimal chat completion ping to verify credentials and model access.
+func (c *Client) TestConnection(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	_, err := c.Chat(ctx, core.LLMRequest{
+		Model:           c.model,
+		Messages:        []core.ChatMessage{{Role: "user", Content: "ping"}},
+		MaxTokens:       8,
+		DisableThinking: true,
+	})
+	return err
+}
+
+func (c *Client) buildWireRequest(model string, req core.LLMRequest) chatCompletionReq {
+	msgs := make([]wireMessage, 0, len(req.Messages)+1)
+	if req.System != "" {
+		msgs = append(msgs, wireMessage{
+			Role:    "system",
+			Content: req.System,
+		})
+	}
+	for _, m := range req.Messages {
+		wm := wireMessage{
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ToolCallID:       m.ToolCallID,
+			Name:             m.Name,
+		}
+		if len(m.ToolCalls) > 0 {
+			wm.ToolCalls = make([]wireToolCall, len(m.ToolCalls))
+			for i, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if strings.TrimSpace(args) == "" {
+					args = "{}"
+				}
+				wm.ToolCalls[i] = wireToolCall{
+					ID:   tc.ID,
+					Type: "function",
+					Function: wireFunctionCall{
+						Name:      tc.Name,
+						Arguments: args,
+					},
+				}
+			}
+		}
+		msgs = append(msgs, wm)
+	}
+
+	wr := chatCompletionReq{
+		Model:     model,
+		Messages:  msgs,
+		MaxTokens: req.MaxTokens,
+	}
+	if req.Temperature > 0 {
+		t := req.Temperature
+		wr.Temperature = &t
+	}
+	if req.DisableThinking {
+		wr.Thinking = &thinkingControl{Type: "disabled"}
+	}
+	if len(req.Tools) > 0 {
+		wr.Tools = make([]wireTool, len(req.Tools))
+		for i, spec := range req.Tools {
+			params := spec.ParametersJSON
+			if len(bytes.TrimSpace(params)) == 0 {
+				params = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			wr.Tools[i] = wireTool{
+				Type: "function",
+				Function: wireFunction{
+					Name:        spec.Name,
+					Description: spec.Description,
+					Parameters:  params,
+				},
+			}
+		}
+	}
+	return wr
+}
+
+func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMResponse, error) {
+	var parsed chatCompletionResp
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode LLM response: %w", err)
+	}
+	if parsed.Error != nil && parsed.Error.Message != "" {
+		return nil, fmt.Errorf("LLM API error: %s", c.redact(parsed.Error.Message))
+	}
+	if len(parsed.Choices) == 0 {
+		return nil, errors.New("LLM response contained no choices")
+	}
+
+	choice := parsed.Choices[0]
+	content := ""
+	if choice.Message.Content != nil {
+		content = *choice.Message.Content
+	}
+	reasoning := choice.Message.ReasoningContent
+	if reasoning == "" {
+		reasoning = choice.Message.Reasoning
+	}
+
+	var toolCalls []core.ToolCall
+	if len(choice.Message.ToolCalls) > 0 {
+		toolCalls = make([]core.ToolCall, len(choice.Message.ToolCalls))
+		for i, tc := range choice.Message.ToolCalls {
+			toolCalls[i] = core.ToolCall{
+				ID:        tc.ID,
+				Name:      tc.Function.Name,
+				Arguments: tc.Function.Arguments,
+			}
+		}
+	}
+
+	tokensIn := parsed.Usage.PromptTokens
+	tokensOut := parsed.Usage.CompletionTokens
+	cached := 0
+	if parsed.Usage.PromptTokensDetails != nil && parsed.Usage.PromptTokensDetails.CachedTokens > 0 {
+		cached = parsed.Usage.PromptTokensDetails.CachedTokens
+	} else if parsed.Usage.PromptCacheHitTokens > 0 {
+		cached = parsed.Usage.PromptCacheHitTokens
+	}
+
+	model := parsed.Model
+	if model == "" {
+		model = requestedModel
+	}
+
+	return &core.LLMResponse{
+		Content:          content,
+		ReasoningContent: reasoning,
+		ToolCalls:        toolCalls,
+		TokensIn:         tokensIn,
+		TokensOut:        tokensOut,
+		CachedTokens:     cached,
+		CostUSD:          CalculateCost(tokensIn, tokensOut, cached, c.pricing),
+		Model:            model,
+		Provider:         c.provider,
+		FinishReason:     choice.FinishReason,
+	}, nil
+}
+
+func (c *Client) setHeaders(req *http.Request) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if c.isOpenRouter() {
+		req.Header.Set("HTTP-Referer", c.httpReferer)
+		req.Header.Set("X-Title", c.xTitle)
+	}
+}
+
+func (c *Client) isOpenRouter() bool {
+	return c.provider == "openrouter" || strings.Contains(strings.ToLower(c.baseURL), "openrouter.ai")
+}
+
+func (c *Client) endpointURL() string {
+	base := strings.TrimRight(c.baseURL, "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	return base + "/chat/completions"
+}
+
+func (c *Client) extractErrorMessage(body []byte) string {
+	if len(body) > maxErrorBodyBytes {
+		body = body[:maxErrorBodyBytes]
+	}
+	var parsed struct {
+		Error *apiErrorBody `json:"error"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil && parsed.Error != nil && parsed.Error.Message != "" {
+		return c.redact(parsed.Error.Message)
+	}
+	return c.redact(strings.TrimSpace(string(body)))
+}
+
+func (c *Client) redact(s string) string {
+	if c.apiKey != "" && strings.Contains(s, c.apiKey) {
+		return strings.ReplaceAll(s, c.apiKey, "[REDACTED]")
+	}
+	return s
+}
+
+func (c *Client) backoffDuration(attempt int, retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > defaultMaxBackoff {
+				d = defaultMaxBackoff
+			}
+			return d
+		}
+	}
+	d := c.baseBackoff
+	for i := 0; i < attempt; i++ {
+		d *= 2
+		if d >= defaultMaxBackoff {
+			return defaultMaxBackoff
+		}
+	}
+	return d
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func detectProvider(baseURL string) string {
+	lower := strings.ToLower(baseURL)
+	switch {
+	case strings.Contains(lower, "openrouter.ai"):
+		return "openrouter"
+	case strings.Contains(lower, "deepseek.com"):
+		return "deepseek"
+	default:
+		return "custom"
+	}
+}
