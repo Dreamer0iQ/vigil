@@ -51,10 +51,6 @@ const (
 	defaultReverterTimeout = 30 * time.Second
 )
 
-type nodeScopedDeadmanStore interface {
-	ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error)
-}
-
 // NewJournal creates a Journal saving full action journal records under <dataDir>/snapshots/.
 func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 	if deadmanMinutes <= 0 {
@@ -392,40 +388,24 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 	if j.store != nil {
 		var err error
 		if localNodeID != "" {
-			if scoped, ok := j.store.(nodeScopedDeadmanStore); ok {
-				expired, err = scoped.ListExpiredDeadmanActionsForNode(ctx, localNodeID, now)
-			} else {
-				expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
-			}
+			expired, err = j.store.ListExpiredDeadmanActionsForNode(ctx, localNodeID, now)
 		} else {
 			expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
 		}
 		if err != nil {
-			return 0, err
+			// Fall back to local 0600 action snapshots on live DB outage so in-process
+			// Dead-Man's Switch auto-revert still recovers the host.
+			diskExpired, dErr := j.scanExpiredDiskActions(now)
+			if dErr != nil {
+				return 0, err
+			}
+			expired = diskExpired
 		}
 	} else {
-		entries, err := os.ReadDir(j.snapshotsDir)
+		var err error
+		expired, err = j.scanExpiredDiskActions(now)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return 0, nil
-			}
 			return 0, err
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			id := strings.TrimSuffix(e.Name(), ".json")
-			if !isSafeActionID(id) {
-				continue
-			}
-			rec, err := j.readActionFile(id)
-			if err != nil {
-				continue
-			}
-			if rec.Status == core.ActionStatusApplied && rec.DeadmanExpiresAt != nil && !now.Before(*rec.DeadmanExpiresAt) {
-				expired = append(expired, *rec)
-			}
 		}
 	}
 
@@ -477,6 +457,34 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 	return reverted, nil
 }
 
+func (j *Journal) scanExpiredDiskActions(now time.Time) ([]core.ActionRecord, error) {
+	entries, err := os.ReadDir(j.snapshotsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var expired []core.ActionRecord
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if !isSafeActionID(id) {
+			continue
+		}
+		rec, err := j.readActionFile(id)
+		if err != nil {
+			continue
+		}
+		if rec.Status == core.ActionStatusApplied && rec.DeadmanExpiresAt != nil && !now.Before(*rec.DeadmanExpiresAt) {
+			expired = append(expired, *rec)
+		}
+	}
+	return expired, nil
+}
+
 // Close cancels all pending in-process Dead-Man's Switch timers.
 func (j *Journal) Close() {
 	j.mu.Lock()
@@ -493,10 +501,9 @@ func (j *Journal) loadAction(ctx context.Context, id string) (*core.ActionRecord
 		if err == nil {
 			return rec, nil
 		}
-		if !errors.Is(err, core.ErrNotFound) {
-			return nil, err
-		}
-		// Fallback to disk record if present (e.g. written while store was unavailable).
+		// Fallback to local 0600 disk snapshot on ANY store error (including live Postgres
+		// outages, not only core.ErrNotFound) so UndoAction and in-process Dead-Man timers
+		// keep working even when the database drops mid-flight.
 		if diskRec, dErr := j.readActionFile(id); dErr == nil {
 			return diskRec, nil
 		}
@@ -510,6 +517,11 @@ func (j *Journal) persistStatus(ctx context.Context, rec *core.ActionRecord, sta
 	diskErr := j.writeActionFile(rec)
 	if j.store != nil {
 		if err := j.store.UpdateActionStatus(ctx, rec.ID, status); err != nil {
+			if diskErr == nil {
+				// Disk snapshot was durably updated; tolerate transient DB outage so
+				// UndoAction/ConfirmAction still succeed cleanly during a Postgres outage.
+				return nil
+			}
 			return err
 		}
 		return nil

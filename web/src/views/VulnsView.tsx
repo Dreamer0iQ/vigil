@@ -26,7 +26,7 @@ import {
   MagnifyingGlass,
   Prohibit,
 } from "@phosphor-icons/react";
-import { sevColor } from "../api";
+import { handleKeyboardActivate, sevColor } from "../api";
 
 export interface VulnFinding {
   id: string;
@@ -452,8 +452,12 @@ export function VulnsView({
                   return (
                     <Fragment key={grp.key}>
                       <Table.Tr
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isOpen}
                         style={{ cursor: "pointer" }}
                         onClick={() => toggleExpand(grp.key)}
+                        onKeyDown={(e) => handleKeyboardActivate(e, () => toggleExpand(grp.key), { selfOnly: true })}
                       >
                         <Table.Td>
                           <Group gap={8} wrap="nowrap">

@@ -121,14 +121,14 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 		t.Fatalf("ResolveConfigPath default returned empty path")
 	}
 
-	flagPath, rest, err := extractGlobalConfigFlag([]string{"status", "--config", "/tmp/c.yaml"})
+	flagPath, _, _, rest, err := extractGlobalFlags([]string{"status", "--config", "/tmp/c.yaml"})
 	if err != nil || flagPath != "/tmp/c.yaml" || len(rest) != 1 || rest[0] != "status" {
-		t.Fatalf("extractGlobalConfigFlag trailing: got (%q, %v, %v)", flagPath, rest, err)
+		t.Fatalf("extractGlobalFlags trailing: got (%q, %v, %v)", flagPath, rest, err)
 	}
 
-	flagPath, rest, err = extractGlobalConfigFlag([]string{"-c=/tmp/d.yaml", "scan"})
+	flagPath, _, _, rest, err = extractGlobalFlags([]string{"-c=/tmp/d.yaml", "scan"})
 	if err != nil || flagPath != "/tmp/d.yaml" || len(rest) != 1 || rest[0] != "scan" {
-		t.Fatalf("extractGlobalConfigFlag equals: got (%q, %v, %v)", flagPath, rest, err)
+		t.Fatalf("extractGlobalFlags equals: got (%q, %v, %v)", flagPath, rest, err)
 	}
 
 	for _, bad := range [][]string{
@@ -138,7 +138,7 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 		{"--config=", "status"},
 		{"-c=", "status"},
 	} {
-		if _, _, err := extractGlobalConfigFlag(bad); err == nil {
+		if _, _, _, _, err := extractGlobalFlags(bad); err == nil {
 			t.Fatalf("expected error for dangling config flag %v", bad)
 		}
 	}
@@ -380,10 +380,14 @@ func TestRunNodesRePinAPI(t *testing.T) {
 		t.Fatalf("setup failed: %v", err)
 	}
 
-	if err := run([]string{"-c", cfgPath, "nodes", "re-pin", "msk-node-1", "--sha256", "abc123def"}); err != nil {
+	validSHA := strings.Repeat("a1", 32)
+	if err := run([]string{"-c", cfgPath, "nodes", "re-pin", "msk-node-1", "--sha256", "abc123def"}); err == nil {
+		t.Fatalf("expected invalid short --sha256 to be rejected")
+	}
+	if err := run([]string{"-c", cfgPath, "nodes", "re-pin", "msk-node-1", "--sha256", validSHA}); err != nil {
 		t.Fatalf("vigil nodes re-pin with --sha256 failed: %v", err)
 	}
-	if calls != 1 || gotAuth != "Bearer hub-tok-456" || gotPath != "/api/nodes/msk-node-1/repin" || gotSHA != "abc123def" {
+	if calls != 1 || gotAuth != "Bearer hub-tok-456" || gotPath != "/api/nodes/msk-node-1/repin" || gotSHA != validSHA {
 		t.Fatalf("unexpected first call: calls=%d auth=%q path=%q sha=%q", calls, gotAuth, gotPath, gotSHA)
 	}
 
@@ -666,7 +670,7 @@ func TestWorkAndRePinUseHTTPSWhenTLSCertConfigured(t *testing.T) {
 			repinCalled = true
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":   true,
-				"node": core.NodeInfo{ID: "edge-tls-1", Status: core.NodeStatusOnline, BinarySHA256: "abcdef1234"},
+				"node": core.NodeInfo{ID: "edge-tls-1", Status: core.NodeStatusOnline, BinarySHA256: strings.Repeat("ab", 32)},
 			})
 		default:
 			http.NotFound(w, r)
@@ -711,7 +715,7 @@ func TestWorkAndRePinUseHTTPSWhenTLSCertConfigured(t *testing.T) {
 		t.Fatalf("expected runWork to hit HTTPS /api/work")
 	}
 
-	if err := runNodesRePin(cfgPath, []string{"edge-tls-1", "--sha256", "abcdef1234"}); err != nil {
+	if err := runNodesRePin(cfgPath, []string{"edge-tls-1", "--sha256", strings.Repeat("ab", 32)}); err != nil {
 		t.Fatalf("runNodesRePin over HTTPS failed: %v", err)
 	}
 	if !repinCalled {

@@ -20,6 +20,7 @@ import (
 	"vigil/internal/core"
 	"vigil/internal/llm"
 	"vigil/internal/policy"
+	"vigil/internal/tools"
 )
 
 const (
@@ -47,12 +48,13 @@ var untrustedContentTools = map[string]struct{}{
 }
 
 // partialUntrustedTools return structured telemetry that can still carry
-// attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, cron/unit paths, mount labels, OSV summaries).
+// attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, container Name/Image/WorkingDir, cron/unit paths, mount labels, OSV summaries).
 // They remain callable during PhaseResolve for operational context (with cmdline stripped during PhaseResolve),
 // and their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
 var partialUntrustedTools = map[string]struct{}{
 	"get_survival":      {},
 	"list_ports":        {},
+	"list_services":     {},
 	"check_persistence": {},
 	"audit_isolation":   {},
 	"list_vulns":        {},
@@ -102,6 +104,7 @@ type loopParams struct {
 	mutatingActionsSucceeded *atomic.Int32
 	readOnlyToolsExecuted    *atomic.Int32
 	requireReadOnlyToolCall  bool
+	evidenceCollector        *collectorEvidenceAccumulator
 	escalate                 bool
 	maxTokens                int
 }
@@ -538,10 +541,17 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted)
+		toolCtx := ctx
+		if p.phase == core.PhaseVerify {
+			toolCtx = tools.WithFreshCollect(ctx)
+		}
+		results := e.executeToolsParallel(toolCtx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
 			rawOut := res.Content
+			if !res.IsError && p.evidenceCollector != nil && !p.allowAction {
+				p.evidenceCollector.ObserveToolOutput(call.Name, rawOut)
+			}
 			if excludeUntrusted {
 				// Strip raw /proc/<pid>/cmdline fields from full JSON BEFORE truncation
 				// so large (>16KB) tool outputs are never truncated into invalid JSON first.

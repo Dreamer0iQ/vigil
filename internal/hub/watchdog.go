@@ -132,7 +132,9 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			continue
 		}
 
-		node.Status = core.NodeStatusOffline
+		if node.Status != core.NodeStatusTampered {
+			node.Status = core.NodeStatusOffline
+		}
 		node.UpdatedAt = now
 		s.saveNode(dbCtx, node)
 

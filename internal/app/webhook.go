@@ -72,14 +72,8 @@ func newSafeWebhookHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("alert webhook: too many redirects")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("alert webhook: unsupported redirect scheme %q", req.URL.Scheme)
-			}
-			return nil
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -252,6 +246,31 @@ func (n *AlertWebhookNotifier) NotifyMayday(ctx context.Context, nodeID, title, 
 		Summary:  summary,
 		Source:   "mayday",
 		TS:       n.nowFn().UTC(),
+	})
+}
+
+// NotifyDeadmanAction sends a high-severity webhook alert when a Dead-Man's
+// Switch action is armed and awaiting operator confirmation or automatic revert.
+func (n *AlertWebhookNotifier) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) error {
+	if n == nil || rec == nil {
+		return nil
+	}
+	exp := "unknown"
+	if rec.DeadmanExpiresAt != nil {
+		exp = rec.DeadmanExpiresAt.UTC().Format(time.RFC3339)
+	}
+	summary := fmt.Sprintf("Dead-Man's Switch armed for %s on %s (action=%s, target=%s, auto-revert=%s)",
+		rec.ActionType, rec.NodeID, rec.ID, rec.Target, exp)
+	return n.send(ctx, AlertWebhookPayload{
+		Event:      "deadman",
+		NodeID:     rec.NodeID,
+		Severity:   core.SeverityHigh,
+		Title:      fmt.Sprintf("DEADMAN ARMED: %s (%s)", rec.ActionType, rec.Target),
+		Summary:    summary,
+		IncidentID: rec.IncidentID,
+		Source:     "deadman",
+		Status:     rec.Status,
+		TS:         n.nowFn().UTC(),
 	})
 }
 

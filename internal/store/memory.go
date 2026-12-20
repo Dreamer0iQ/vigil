@@ -687,6 +687,45 @@ func (m *MemoryStore) ListVulns(_ context.Context, nodeID, status string) ([]cor
 	return out, nil
 }
 
+// CountOpenVulnsBySeverity aggregates open vulnerabilities keyed by
+// "open", "kev", "actionable", "critical", "high", "medium", and "low".
+func (m *MemoryStore) CountOpenVulnsBySeverity(_ context.Context) (map[string]int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := map[string]int{
+		"open":       0,
+		"kev":        0,
+		"actionable": 0,
+		"critical":   0,
+		"high":       0,
+		"medium":     0,
+		"low":        0,
+	}
+	for _, v := range m.vulns {
+		if v.Status != core.VulnStatusOpen {
+			continue
+		}
+		out["open"]++
+		if v.KEV {
+			out["kev"]++
+		}
+		if v.KEV || v.Exposed || v.CVSS >= 7.0 {
+			out["actionable"]++
+		}
+		switch {
+		case v.CVSS >= 9.0:
+			out["critical"]++
+		case v.CVSS >= 7.0:
+			out["high"]++
+		case v.CVSS >= 4.0:
+			out["medium"]++
+		default:
+			out["low"]++
+		}
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) UpdateVulnStatus(_ context.Context, id, status string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

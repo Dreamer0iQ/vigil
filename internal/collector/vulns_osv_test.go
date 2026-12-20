@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -798,5 +799,137 @@ func TestOSVDebianUrgencyWithdrawnSemverBranchesAndGoReplace(t *testing.T) {
 	refs := extractGoModuleRefs(bi, 1.0)
 	if len(refs) != 2 || refs[1].Name != "example.com/patched" || refs[1].Version != "v1.2.3" {
 		t.Fatalf("expected dep.Replace honored in extractGoModuleRefs, got %+v", refs)
+	}
+}
+
+func TestEnrichOSVStubsPrioritizesExposedListeningAndGHSAGOCVEAheadOfDistroStubs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	fetched := make(map[string]bool)
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/querybatch" {
+			var req struct {
+				Queries []osvQueryItem `json:"queries"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			results := make([]map[string]any, len(req.Queries))
+			for i, q := range req.Queries {
+				var id string
+				switch q.Package.Name {
+				case "exposed-web":
+					id = "UBUNTU-CVE-2026-5001"
+				case "internal-api":
+					id = "DSA-9901-1"
+				case "ghsa-unexposed-lib":
+					id = "GHSA-aaaa-bbbb-cccc"
+				case "go-unexposed-mod":
+					id = "GO-2026-7777"
+				case "cve-unexposed-lib":
+					id = "CVE-2026-7778"
+				default:
+					// High-value AND regular unexposed distro-only stubs (not in kevSet).
+					id = fmt.Sprintf("UBUNTU-CVE-2026-%04d", i+1)
+				}
+				// Real OSV querybatch returns only {id, modified} stubs WITHOUT aliases.
+				results[i] = map[string]any{
+					"vulns": []any{map[string]string{"id": id, "modified": "2026-12-20T00:00:00Z"}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/vulns/") {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			mu.Lock()
+			fetched[id] = true
+			mu.Unlock()
+
+			payload := map[string]any{
+				"id":       id,
+				"modified": "2026-12-20T00:00:00Z",
+				"summary":  "detail " + id,
+			}
+			switch id {
+			case "GHSA-aaaa-bbbb-cccc":
+				payload["aliases"] = []string{"CVE-2026-9001"} // Hidden KEV alias!
+			case "GO-2026-7777":
+				payload["aliases"] = []string{"CVE-2026-9002"} // Hidden KEV alias!
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer osvSrv.Close()
+
+	// Put 270 unexposed distro-only stubs FIRST (including 150 high-value unexposed linux/openssl
+	// distro stubs!) so they exceed the 250-fetch cap before the tail packages appear.
+	pkgs := make([]PackageRef, 0, maxVulnDetailFetch+30)
+	for i := 0; i < 150; i++ {
+		pkgs = append(pkgs, PackageRef{
+			Name:      fmt.Sprintf("linux-image-%03d", i),
+			Version:   "6.8.0-1",
+			Ecosystem: "Ubuntu:24.04:LTS",
+		})
+	}
+	for i := 0; i < 120; i++ {
+		pkgs = append(pkgs, PackageRef{
+			Name:      fmt.Sprintf("misc-distro-%03d", i),
+			Version:   "1.0.0",
+			Ecosystem: "Ubuntu:24.04:LTS",
+		})
+	}
+	pkgs = append(pkgs,
+		PackageRef{Name: "exposed-web", Version: "1.24.0", Ecosystem: "Ubuntu:24.04:LTS", Service: "nginx", Exposed: true},
+		PackageRef{Name: "internal-api", Version: "1.0.0", Ecosystem: "Debian:12", Service: "api-server", Exposed: false},
+		PackageRef{Name: "ghsa-unexposed-lib", Version: "2.1.0", Ecosystem: "npm"},
+		PackageRef{Name: "go-unexposed-mod", Version: "v1.4.0", Ecosystem: "Go"},
+		PackageRef{Name: "cve-unexposed-lib", Version: "3.0.0", Ecosystem: "PyPI"},
+	)
+
+	vc := NewVulnsCollector("node-osv-prio", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+
+	// KEV set contains the CVE aliases hidden inside GHSA-aaaa-bbbb-cccc and GO-2026-7777.
+	kevSet := map[string]struct{}{
+		"CVE-2026-9001": {},
+		"CVE-2026-9002": {},
+	}
+
+	findings, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(fetched) != maxVulnDetailFetch {
+		t.Fatalf("expected exactly %d detail fetches under cap, got %d", maxVulnDetailFetch, len(fetched))
+	}
+	for _, wantID := range []string{
+		"UBUNTU-CVE-2026-5001", // exposed
+		"DSA-9901-1",           // listening process
+		"GHSA-aaaa-bbbb-cccc",  // GHSA-* hidden KEV alias
+		"GO-2026-7777",         // GO-* hidden KEV alias
+		"CVE-2026-7778",        // canonical CVE-*
+	} {
+		if !fetched[wantID] {
+			t.Errorf("expected prioritized stub %q to be fetched within 250-fetch cap (starved by unexposed distro stubs)", wantID)
+		}
+	}
+
+	// Confirm the enriched GHSA-* and GO-* findings resolved their hidden KEV aliases!
+	byPkg := make(map[string]core.VulnFinding, len(findings))
+	for _, f := range findings {
+		byPkg[f.Pkg] = f
+	}
+	if f := byPkg["ghsa-unexposed-lib"]; !f.KEV || f.CVE != "CVE-2026-9001" {
+		t.Fatalf("expected GHSA-* stub to resolve KEV alias CVE-2026-9001, got %+v", f)
+	}
+	if f := byPkg["go-unexposed-mod"]; !f.KEV || f.CVE != "CVE-2026-9002" {
+		t.Fatalf("expected GO-* stub to resolve KEV alias CVE-2026-9002, got %+v", f)
 	}
 }

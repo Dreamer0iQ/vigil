@@ -8,7 +8,7 @@ import (
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion     int   = 5
+	latestSchemaVersion     int   = 6
 	// migrationDisableTimeoutSQL disables the pool's 15s statement_timeout for the
 	// current migration transaction so DDL and index creation never abort mid-flight.
 	migrationDisableTimeoutSQL = `SET LOCAL statement_timeout = '0'`
@@ -273,6 +273,13 @@ var schemaMigrations = []schemaMigration{
 			`CREATE INDEX IF NOT EXISTS idx_trust_rules_expires_at ON trust_rules (expires_at) WHERE expires_at IS NOT NULL`,
 		},
 	},
+	{
+		version: 6,
+		stmts: []string{
+			// Back LatestMetricsAllNodes DISTINCT ON (node_id) ORDER BY node_id, ts DESC, id DESC.
+			`CREATE INDEX IF NOT EXISTS idx_metrics_node_ts_id ON metrics_history (node_id, ts DESC, id DESC)`,
+		},
+	},
 }
 
 func (s *PostgresStore) migrate(ctx context.Context) error {
@@ -282,16 +289,17 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Disable the pool's 15s runtime statement_timeout BEFORE acquiring the
+	// advisory lock so waiting on a concurrent migration never aborts mid-wait,
+	// and DDL/index creation never aborts mid-flight.
+	if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
+		return fmt.Errorf("disable postgres migration statement_timeout: %w", err)
+	}
+
 	// Serialize concurrent Open() / migrate() callers across processes so DDL and
 	// trigger installation never contend or stall live event_chain writers.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationAdvisoryLockID); err != nil {
 		return fmt.Errorf("acquire postgres migration lock: %w", err)
-	}
-
-	// Disable the pool's 15s runtime statement_timeout for the duration of this
-	// migration transaction so DDL/index creation and backfills never abort mid-flight.
-	if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
-		return fmt.Errorf("disable postgres migration statement_timeout: %w", err)
 	}
 
 	var reg *string

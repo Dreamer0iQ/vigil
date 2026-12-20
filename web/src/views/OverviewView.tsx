@@ -20,7 +20,7 @@ import {
   ShieldWarning,
 } from "@phosphor-icons/react";
 import { Sparkline } from "../components/Sparkline";
-import { fmtBytes, fmtNum, fmtUSD } from "../api";
+import { fmtBytes, fmtNum, fmtUSD, handleKeyboardActivate } from "../api";
 
 interface OverviewViewProps {
   overview: any;
@@ -320,7 +320,10 @@ export function OverviewView({
         <Paper
           p="sm"
           className={onOpenIncidents ? "vigil-kpi-interactive" : undefined}
+          role={onOpenIncidents ? "button" : undefined}
+          tabIndex={onOpenIncidents ? 0 : undefined}
           onClick={onOpenIncidents}
+          onKeyDown={onOpenIncidents ? (e) => handleKeyboardActivate(e, onOpenIncidents) : undefined}
         >
           <Text size="xs" c="dimmed">Active Incidents</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
@@ -338,7 +341,10 @@ export function OverviewView({
         <Paper
           p="sm"
           className={onOpenVulns ? "vigil-kpi-interactive" : undefined}
+          role={onOpenVulns ? "button" : undefined}
+          tabIndex={onOpenVulns ? 0 : undefined}
           onClick={onOpenVulns}
+          onKeyDown={onOpenVulns ? (e) => handleKeyboardActivate(e, onOpenVulns) : undefined}
         >
           <Text size="xs" c="dimmed">Open Vulns</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
@@ -353,7 +359,14 @@ export function OverviewView({
             {fmtNum(overview?.kev_vulns)} KEV
           </Text>
         </Paper>
-        <Paper p="sm" className="vigil-kpi-interactive" onClick={onOpenGraph}>
+        <Paper
+          p="sm"
+          className="vigil-kpi-interactive"
+          role="button"
+          tabIndex={0}
+          onClick={onOpenGraph}
+          onKeyDown={(e) => handleKeyboardActivate(e, onOpenGraph)}
+        >
           <Text size="xs" c="dimmed">Nodes Online</Text>
           <Text size="xl" fw={600} className="num" mt={2}>
             {fmtNum(overview?.online_nodes)}/{fmtNum(overview?.node_count)}

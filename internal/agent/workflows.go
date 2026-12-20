@@ -163,19 +163,24 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		UpdatedAt:   now,
 	}
 	stepNum := 0
+	evidenceAcc := newCollectorEvidenceAccumulator()
 
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:   inc.ID,
-		nodeID:       nodeID,
-		phase:        core.PhaseHunt,
-		systemPrompt: sysThreatHunt,
-		hostPrefix:   hostPrefix,
-		userPrompt:   userMsg,
+		incidentID:        inc.ID,
+		nodeID:            nodeID,
+		phase:             core.PhaseHunt,
+		systemPrompt:      sysThreatHunt,
+		hostPrefix:        hostPrefix,
+		userPrompt:        userMsg,
+		evidenceCollector: evidenceAcc,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
+			if evidenceAcc.HasTargets() {
+				inc.Evidence = evidenceAcc.EncodeJSON("threat_hunt")
+			}
 			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
@@ -190,13 +195,14 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
 			nodeID, mustMarshalJSON(verdict))
 		escText, escErr := e.runLoop(runCtx, router, loopParams{
-			incidentID:   inc.ID,
-			nodeID:       nodeID,
-			phase:        core.PhaseHunt,
-			systemPrompt: sysEscalate,
-			hostPrefix:   hostPrefix,
-			userPrompt:   escPrompt,
-			escalate:     true,
+			incidentID:        inc.ID,
+			nodeID:            nodeID,
+			phase:             core.PhaseHunt,
+			systemPrompt:      sysEscalate,
+			hostPrefix:        hostPrefix,
+			userPrompt:        escPrompt,
+			evidenceCollector: evidenceAcc,
+			escalate:          true,
 		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
@@ -234,6 +240,9 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		}
 	}
 
+	if evidenceAcc.HasTargets() {
+		inc.Evidence = evidenceAcc.EncodeJSON("threat_hunt")
+	}
 	applyVerdictToIncident(inc, verdict)
 	saveCtx := ctx
 	if saveCtx.Err() != nil {
@@ -267,6 +276,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		Title:       fmt.Sprintf("Vulnerability Assessment (%d findings)", len(vulns)),
 		Severity:    core.SeverityWarn,
 		Verdict:     core.VerdictVulnRisk,
+		Evidence:    buildVulnCollectorEvidence(vulns, nil),
 		Status:      core.IncidentStatusOpen,
 		Fingerprint: fp,
 		CreatedAt:   now,
@@ -299,16 +309,21 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nSanitized Vulnerability Summary JSON:\n%s",
 		nodeID, len(vulns), string(sanitizedJSON))
 
+	vulnEvidenceAcc := newCollectorEvidenceAccumulator()
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:   inc.ID,
-		nodeID:       nodeID,
-		phase:        core.PhaseVuln,
-		systemPrompt: sysVulnAssess,
-		hostPrefix:   hostPrefix,
-		userPrompt:   userMsg,
+		incidentID:        inc.ID,
+		nodeID:            nodeID,
+		phase:             core.PhaseVuln,
+		systemPrompt:      sysVulnAssess,
+		hostPrefix:        hostPrefix,
+		userPrompt:        userMsg,
+		evidenceCollector: vulnEvidenceAcc,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
+			if extraPorts := vulnEvidenceAcc.PortsForVulns(vulns); len(extraPorts) > 0 {
+				inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
+			}
 			applyDeterministicVulnFallback(inc, vulns)
 			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveAndPublishIncident(ctx, inc)
@@ -317,6 +332,9 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		return inc, err
 	}
 
+	if extraPorts := vulnEvidenceAcc.PortsForVulns(vulns); len(extraPorts) > 0 {
+		inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
+	}
 	verdict := parseVerdict(respText, core.SeverityWarn)
 	if verdict.Verdict == "" {
 		verdict.Verdict = core.VerdictVulnRisk

@@ -13,6 +13,12 @@ export default defineConfig({
       output: {
         entryFileNames: "app.js",
         chunkFileNames: "chunk-[name].js",
+        manualChunks(id) {
+          if (id.includes("node_modules/@xyflow/")) {
+            return "xyflow";
+          }
+          return undefined;
+        },
         assetFileNames: (assetInfo) => {
           if (assetInfo.name && assetInfo.name.endsWith(".css")) {
             return "app.css";

@@ -15,10 +15,6 @@ import (
 
 const defaultIngestDBTimeout = 10 * time.Second
 
-type vulnBatchUpserter interface {
-	UpsertVulnsBatch(context.Context, []core.VulnFinding) error
-}
-
 func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) {
 	var hb HeartbeatPayload
 	if err := json.Unmarshal(env.Payload, &hb); err != nil {
@@ -156,16 +152,8 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 			}
 		}
 		if len(tp.Vulns) > 0 {
-			if batcher, ok := s.cfg.Store.(vulnBatchUpserter); ok {
-				if err := batcher.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
-					s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
-				}
-			} else {
-				for i := range tp.Vulns {
-					if err := s.cfg.Store.UpsertVuln(dbCtx, &tp.Vulns[i]); err != nil {
-						s.log.Warn("failed to persist remote node vuln", "node_id", sess.nodeID, "vuln_id", tp.Vulns[i].ID, "err", err)
-					}
-				}
+			if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+				s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
 			}
 		}
 	}

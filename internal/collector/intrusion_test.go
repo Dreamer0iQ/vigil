@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -813,5 +815,212 @@ func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
 			t.Fatalf("failed to read %s: %v", target, err)
 		}
 		waitForMayday(target)
+	}
+}
+
+func TestInotifyIgnoresBenignConfigAtomicTempRenameWhileDetectingKeyDeletion(t *testing.T) {
+	root := t.TempDir()
+	vigilDir := filepath.Join(root, "etc", "vigil")
+	keysDir := filepath.Join(root, "var", "lib", "vigil", "keys")
+	tlsDir := filepath.Join(root, "var", "lib", "vigil", "tls")
+	for _, d := range []string{vigilDir, keysDir, tlsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	configPath := filepath.Join(vigilDir, "config.yaml")
+	nodeKey := filepath.Join(keysDir, "node.key")
+	tlsCert := filepath.Join(tlsDir, "tls.crt")
+	tlsKey := filepath.Join(tlsDir, "tls.key")
+	caKey := filepath.Join(tlsDir, "ca.key")
+	for p, body := range map[string]string{
+		configPath: "role: hub\n",
+		nodeKey:    "ed25519-private-key",
+		tlsCert:    "public-cert-pem",
+		tlsKey:     "tls-private-key",
+		caKey:      "ca-private-key",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ic := NewIntrusionCollector("node-inotify-r5", time.Minute, nil, nil, nil)
+	ic.vigilConfigDir = vigilDir
+	ic.defaultKeyDir = keysDir
+	ic.defaultTLSDir = tlsDir
+
+	// 1. Auxiliary inotify watch mask (fanotify active -> metadataOnly=true) MUST be restricted
+	//    to genuine tamper/evasion events (IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF).
+	wantAuxMask := uint32(syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF)
+	if got := inotifyWatchMask(true); got != wantAuxMask {
+		t.Fatalf("inotifyWatchMask(true) = 0x%x, want 0x%x", got, wantAuxMask)
+	}
+
+	// 2. Unit filter verification: benign config/cert temp files are ignored, while *.key and keys/* NEVER are.
+	now := time.Now()
+	if !ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, "config.yaml.tmp"), syscall.IN_DELETE, true, now) {
+		t.Fatalf("expected config.yaml.tmp cleanup to be ignored")
+	}
+	if !ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, ".vigil-config-12345.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY, false, now) {
+		t.Fatalf("expected .vigil-config-*.tmp write to be ignored")
+	}
+	if !ic.shouldIgnoreInotifyEvent(filepath.Join(tlsDir, "tls.crt.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY|syscall.IN_DELETE, false, now) {
+		t.Fatalf("expected tls.crt.tmp write/cleanup to be ignored")
+	}
+	for _, mustAlert := range []struct {
+		path string
+		mask uint32
+		meta bool
+	}{
+		{nodeKey, syscall.IN_DELETE, true},
+		{filepath.Join(keysDir, "node.key.tmp"), syscall.IN_DELETE, true},
+		{filepath.Join(keysDir, "anything.tmp"), syscall.IN_MODIFY, false},
+		{tlsKey, syscall.IN_DELETE, true},
+		{filepath.Join(tlsDir, "tls.key.tmp"), syscall.IN_MODIFY, false},
+		{caKey, syscall.IN_DELETE, true},
+		{configPath, syscall.IN_DELETE, true},
+	} {
+		if ic.shouldIgnoreInotifyEvent(mustAlert.path, mustAlert.mask, mustAlert.meta, now) {
+			t.Errorf("expected path=%s mask=0x%x metadataOnly=%v to ALERT (not be ignored)", mustAlert.path, mustAlert.mask, mustAlert.meta)
+		}
+	}
+
+	// 3. Live auxiliary inotify (metadataOnly=true): atomic config.Save() and tls.crt temp-rename
+	//    must NOT fire MAYDAY, while deleting keys/node.key MUST fire MAYDAY.
+	hits := make(chan core.Signal, 32)
+	ic.SetMaydayCallback(func(sig core.Signal, _ int, _ bool) {
+		select {
+		case hits <- sig:
+		default:
+		}
+	})
+
+	ctxAux, cancelAux := context.WithCancel(context.Background())
+	doneAux := make(chan error, 1)
+	go func() {
+		doneAux <- ic.runInotifyWatcher(ctxAux, []string{vigilDir, keysDir, tlsDir}, true)
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+
+	// Simulate atomic config.Save(): create .tmp, write, rename over config.yaml, plus orphaned temp unlink.
+	cfgTmp := filepath.Join(vigilDir, "config.yaml.tmp")
+	if err := os.WriteFile(cfgTmp, []byte("role: hub\nupdated: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cfgTmp, configPath); err != nil {
+		t.Fatal(err)
+	}
+	orphanCfgTmp := filepath.Join(vigilDir, ".vigil-config-999.tmp")
+	if err := os.WriteFile(orphanCfgTmp, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(orphanCfgTmp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Auto-TLS cert atomic rename: tls.crt.tmp -> tls.crt.
+	certTmp := filepath.Join(tlsDir, "tls.crt.tmp")
+	if err := os.WriteFile(certTmp, []byte("rotated-cert-pem"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(certTmp, tlsCert); err != nil {
+		t.Fatal(err)
+	}
+
+	// Allow inotify loop to drain; NO MAYDAY should fire from atomic config/cert saves.
+	select {
+	case sig := <-hits:
+		cancelAux()
+		<-doneAux
+		t.Fatalf("unexpected false MAYDAY during atomic config/cert temp-rename: %+v", sig)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Now delete keys/node.key — MUST immediately fire CRITICAL MAYDAY!
+	if err := os.Remove(nodeKey); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sig := <-hits:
+		gotPath, _ := sig.RawData["path"].(string)
+		mayday, _ := sig.RawData["mayday"].(bool)
+		if gotPath != nodeKey || !mayday || sig.Severity != core.SeverityCritical || !sig.ForceImmediate {
+			t.Fatalf("expected CRITICAL MAYDAY for deleted %s, got %+v", nodeKey, sig)
+		}
+	case <-time.After(3 * time.Second):
+		cancelAux()
+		<-doneAux
+		t.Fatalf("timed out waiting for MAYDAY on key deletion %s", nodeKey)
+	}
+	cancelAux()
+	<-doneAux
+
+	// 4. Fallback inotify (metadataOnly=false) with SuppressSelfWrite: concurrent-safe suppression
+	//    silences self-initiated config/TLS atomic rotations while still catching ca.key deletion!
+	if err := os.WriteFile(nodeKey, []byte("restored-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ic.SuppressSelfWrite(configPath, 2*time.Second)
+			ic.SuppressSelfWrite(tlsCert, 2*time.Second)
+		}()
+	}
+	wg.Wait()
+
+	ctxFB, cancelFB := context.WithCancel(context.Background())
+	doneFB := make(chan error, 1)
+	go func() {
+		doneFB <- ic.runInotifyWatcher(ctxFB, []string{vigilDir, keysDir, tlsDir}, false)
+	}()
+	defer func() {
+		cancelFB()
+		<-doneFB
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+
+	cfgTmp2 := filepath.Join(vigilDir, ".vigil-config-777.tmp")
+	if err := os.WriteFile(cfgTmp2, []byte("role: hub\nrev: 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cfgTmp2, configPath); err != nil {
+		t.Fatal(err)
+	}
+	certTmp2 := filepath.Join(tlsDir, ".vigil-key-888.tmp")
+	if err := os.WriteFile(certTmp2, []byte("rotated-cert-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(certTmp2, tlsCert); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case sig := <-hits:
+		t.Fatalf("unexpected false MAYDAY during SuppressSelfWrite window: %+v", sig)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Deleting an unsuppressed key (ca.key) during the same window MUST still fire MAYDAY!
+	if err := os.Remove(caKey); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case sig := <-hits:
+			gotPath, _ := sig.RawData["path"].(string)
+			if gotPath == caKey && sig.Severity == core.SeverityCritical && sig.ForceImmediate {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for MAYDAY on ca.key deletion during SuppressSelfWrite window")
+		}
 	}
 }

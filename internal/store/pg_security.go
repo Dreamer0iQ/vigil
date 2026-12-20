@@ -509,6 +509,39 @@ func (s *PostgresStore) ListVulns(ctx context.Context, nodeID, status string) ([
 	return out, rows.Err()
 }
 
+// CountOpenVulnsBySeverity aggregates open vulnerabilities in a single SQL query
+// returning counts keyed by "open", "kev", "actionable", "critical", "high", "medium", and "low".
+func (s *PostgresStore) CountOpenVulnsBySeverity(ctx context.Context) (map[string]int, error) {
+	var openCount, kevCount, actionableCount, criticalCount, highCount, mediumCount, lowCount int
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::int,
+			COUNT(*) FILTER (WHERE kev)::int,
+			COUNT(*) FILTER (WHERE kev OR exposed OR cvss >= 7.0)::int,
+			COUNT(*) FILTER (WHERE cvss >= 9.0)::int,
+			COUNT(*) FILTER (WHERE cvss >= 7.0 AND cvss < 9.0)::int,
+			COUNT(*) FILTER (WHERE cvss >= 4.0 AND cvss < 7.0)::int,
+			COUNT(*) FILTER (WHERE cvss < 4.0)::int
+		FROM vulns
+		WHERE status = $1
+	`, core.VulnStatusOpen).Scan(
+		&openCount, &kevCount, &actionableCount,
+		&criticalCount, &highCount, &mediumCount, &lowCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]int{
+		"open":       openCount,
+		"kev":        kevCount,
+		"actionable": actionableCount,
+		"critical":   criticalCount,
+		"high":       highCount,
+		"medium":     mediumCount,
+		"low":        lowCount,
+	}, nil
+}
+
 func (s *PostgresStore) UpdateVulnStatus(ctx context.Context, id, status string) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE vulns SET status = $1, updated_at = $2 WHERE id = $3`,

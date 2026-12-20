@@ -83,6 +83,13 @@ jobs:
             printf "Verified: total test coverage %.1f%% >= %.1f%%\n", pct, min
           }'
 
+      - name: Run fuzz smoke tests (-fuzztime=1s)
+        run: |
+          go test -run=^$ -fuzz=^FuzzRedactorRedact$ -fuzztime=1s ./internal/policy
+          go test -run=^$ -fuzz=^FuzzCanonicalVerifySignedEvent$ -fuzztime=1s ./internal/hub
+          go test -run=^$ -fuzz=^FuzzParseAuthLogLine$ -fuzztime=1s ./internal/collector
+          go test -run=^$ -fuzz=^FuzzCompareVersion$ -fuzztime=1s ./internal/collector
+
   web-ui:
     name: Web UI Build & Bundle Sync (Mantine + Phosphor + React Flow)
     runs-on: ubuntu-latest
@@ -109,6 +116,10 @@ jobs:
         working-directory: web
         run: npm run build
 
+      - name: Run web UI unit tests
+        working-directory: web
+        run: npm test
+
       - name: Verify embedded static bundle matches web/src
         run: |
           if [ -n "$(git status --porcelain internal/web/static/)" ]; then
@@ -120,12 +131,12 @@ jobs:
 
       - name: Verify zero external CDN/font URLs in embedded web UI
         run: |
-          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/app.css; then
+          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/*.css; then
             echo "ERROR: External URL detected in HTML/CSS (UI must remain 100% self-contained)"
             exit 1
           fi
-          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/app.js; then
-            echo "ERROR: External CDN/font URL detected in app.js"
+          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/*.js; then
+            echo "ERROR: External CDN/font URL detected in embedded JS"
             exit 1
           fi
 

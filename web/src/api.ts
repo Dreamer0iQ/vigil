@@ -205,3 +205,25 @@ export const SSE_EVENTS = [
   "config_updated",
   "message",
 ];
+
+export interface KeyboardActivationEvent {
+  key: string;
+  target: EventTarget | null;
+  currentTarget: EventTarget | null;
+  preventDefault: () => void;
+}
+
+export function handleKeyboardActivate(
+  e: KeyboardActivationEvent,
+  onActivate?: () => void,
+  opts?: { selfOnly?: boolean }
+): boolean {
+  if (!onActivate) return false;
+  if (opts?.selfOnly && e.target !== e.currentTarget) return false;
+  if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+    e.preventDefault();
+    onActivate();
+    return true;
+  }
+  return false;
+}

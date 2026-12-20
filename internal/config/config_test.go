@@ -626,3 +626,112 @@ func TestWebTrustedProxiesValidationAndRoundtrip(t *testing.T) {
 		})
 	}
 }
+
+func TestKeylessLocalPresetsAndCustomLoopbackPricing(t *testing.T) {
+	wantPresets := map[string]string{
+		"ollama":   "http://127.0.0.1:11434/v1",
+		"vllm":     "http://127.0.0.1:8000/v1",
+		"lmstudio": "http://127.0.0.1:1234/v1",
+		"local":    "http://127.0.0.1:8080/v1",
+	}
+
+	dir := t.TempDir()
+	for name, wantURL := range wantPresets {
+		t.Run("preset_"+name, func(t *testing.T) {
+			def, ok := Presets[name]
+			if !ok {
+				t.Fatalf("Presets missing %q", name)
+			}
+			if def.BaseURL != wantURL {
+				t.Fatalf("Presets[%q].BaseURL = %q, want %q", name, def.BaseURL, wantURL)
+			}
+			if def.InputCostPerM != 0 || def.OutputCostPerM != 0 || def.CachedInputCostPerM != 0 {
+				t.Fatalf("Presets[%q] expected $0 costs, got %+v", name, def)
+			}
+
+			// ApplyPreset over DefaultConfig must zero OpenRouter defaults.
+			cfg := DefaultConfig()
+			if err := cfg.ApplyPreset(name); err != nil {
+				t.Fatalf("ApplyPreset(%q): %v", name, err)
+			}
+			if cfg.Provider.Preset != name || cfg.Provider.BaseURL != wantURL {
+				t.Fatalf("ApplyPreset(%q) provider = %+v", name, cfg.Provider)
+			}
+			if cfg.Provider.InputCostPerM != 0 || cfg.Provider.OutputCostPerM != 0 || cfg.Provider.CachedInputCostPerM != 0 {
+				t.Fatalf("ApplyPreset(%q) did not zero pricing: %+v", name, cfg.Provider)
+			}
+
+			// YAML Load with preset only must resolve loopback URL and $0 pricing (not OpenRouter defaults).
+			p := filepath.Join(dir, name+".yaml")
+			if err := os.WriteFile(p, []byte("provider:\n  preset: "+name+"\n"), 0o600); err != nil {
+				t.Fatalf("write yaml: %v", err)
+			}
+			loaded, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load(%q): %v", name, err)
+			}
+			if loaded.Provider.BaseURL != wantURL {
+				t.Fatalf("Load(%q) BaseURL = %q, want %q", name, loaded.Provider.BaseURL, wantURL)
+			}
+			if loaded.Provider.InputCostPerM != 0 || loaded.Provider.OutputCostPerM != 0 || loaded.Provider.CachedInputCostPerM != 0 {
+				t.Fatalf("Load(%q) inherited non-zero pricing: %+v", name, loaded.Provider)
+			}
+		})
+	}
+
+	// Custom preset with loopback URL and omitted costs defaults to $0 on Load and ApplyPreset.
+	loopbackURLs := []string{
+		"http://127.0.0.1:11434/v1",
+		"http://localhost:8000/v1",
+		"http://[::1]:1234/v1",
+	}
+	for i, rawURL := range loopbackURLs {
+		p := filepath.Join(dir, "custom-loopback-"+string(rune('a'+i))+".yaml")
+		yamlBody := "provider:\n  preset: custom\n  base_url: " + rawURL + "\n  model: llama3.1\n"
+		if err := os.WriteFile(p, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write custom loopback yaml: %v", err)
+		}
+		loaded, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load custom loopback %s: %v", rawURL, err)
+		}
+		if loaded.Provider.InputCostPerM != 0 || loaded.Provider.OutputCostPerM != 0 || loaded.Provider.CachedInputCostPerM != 0 {
+			t.Fatalf("Load custom loopback %s should default to $0 pricing, got %+v", rawURL, loaded.Provider)
+		}
+
+		cfg := DefaultConfig()
+		cfg.Provider.BaseURL = rawURL
+		if err := cfg.ApplyPreset("custom"); err != nil {
+			t.Fatalf("ApplyPreset custom loopback %s: %v", rawURL, err)
+		}
+		if cfg.Provider.InputCostPerM != 0 || cfg.Provider.OutputCostPerM != 0 || cfg.Provider.CachedInputCostPerM != 0 {
+			t.Fatalf("ApplyPreset custom loopback %s should zero OpenRouter defaults, got %+v", rawURL, cfg.Provider)
+		}
+	}
+
+	// Explicit non-zero costs on custom loopback URL MUST be honored.
+	pExplicit := filepath.Join(dir, "custom-loopback-explicit-cost.yaml")
+	if err := os.WriteFile(pExplicit, []byte("provider:\n  preset: custom\n  base_url: http://127.0.0.1:11434/v1\n  model: llama3.1\n  input_cost_per_m: 0.42\n  output_cost_per_m: 1.25\n"), 0o600); err != nil {
+		t.Fatalf("write explicit cost yaml: %v", err)
+	}
+	loadedExplicit, err := Load(pExplicit)
+	if err != nil {
+		t.Fatalf("Load explicit cost: %v", err)
+	}
+	if loadedExplicit.Provider.InputCostPerM != 0.42 || loadedExplicit.Provider.OutputCostPerM != 1.25 || loadedExplicit.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("explicit non-zero costs on custom loopback should be preserved, got %+v", loadedExplicit.Provider)
+	}
+
+	// Custom preset with a remote URL retains DefaultConfig pricing when costs are omitted.
+	pRemote := filepath.Join(dir, "custom-remote.yaml")
+	if err := os.WriteFile(pRemote, []byte("provider:\n  preset: custom\n  base_url: https://llm.example.com/v1\n  model: prod-model\n"), 0o600); err != nil {
+		t.Fatalf("write remote custom yaml: %v", err)
+	}
+	loadedRemote, err := Load(pRemote)
+	if err != nil {
+		t.Fatalf("Load remote custom: %v", err)
+	}
+	if loadedRemote.Provider.InputCostPerM != 0.15 || loadedRemote.Provider.OutputCostPerM != 0.60 {
+		t.Fatalf("remote custom URL should preserve default pricing, got %+v", loadedRemote.Provider)
+	}
+}

@@ -52,14 +52,14 @@ func TestParsePoolConfigTuning(t *testing.T) {
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion < 5 || LatestSchemaVersion() != latestSchemaVersion {
-		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want >= 5", latestSchemaVersion, LatestSchemaVersion())
+	if latestSchemaVersion != 6 || LatestSchemaVersion() != 6 {
+		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 6", latestSchemaVersion, LatestSchemaVersion())
 	}
 	if migrationDisableTimeoutSQL != "SET LOCAL statement_timeout = '0'" {
 		t.Fatalf("migrationDisableTimeoutSQL = %q, want SET LOCAL statement_timeout = '0'", migrationDisableTimeoutSQL)
 	}
-	var foundV3, foundV4, foundV5 bool
-	var joinedV3, joinedV4, joinedV5 string
+	var foundV3, foundV4, foundV5, foundV6 bool
+	var joinedV3, joinedV4, joinedV5, joinedV6 string
 	for _, m := range schemaMigrations {
 		switch m.version {
 		case 3:
@@ -71,6 +71,9 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 		case 5:
 			foundV5 = true
 			joinedV5 = strings.Join(m.stmts, "\n")
+		case 6:
+			foundV6 = true
+			joinedV6 = strings.Join(m.stmts, "\n")
 		}
 	}
 	if !foundV3 {
@@ -102,6 +105,29 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	}
 	if !strings.Contains(joinedV5, "idx_trust_rules_expires_at") || !strings.Contains(joinedV5, "ON trust_rules (expires_at)") {
 		t.Errorf("migration v5 missing idx_trust_rules_expires_at: %s", joinedV5)
+	}
+	if !foundV6 {
+		t.Fatal("migration v6 missing from schemaMigrations")
+	}
+	if !strings.Contains(joinedV6, "idx_metrics_node_ts_id") || !strings.Contains(joinedV6, "ON metrics_history (node_id, ts DESC, id DESC)") {
+		t.Errorf("migration v6 missing idx_metrics_node_ts_id on metrics_history (node_id, ts DESC, id DESC): %s", joinedV6)
+	}
+
+	// Ensure migrate() executes SET LOCAL statement_timeout = '0' BEFORE pg_advisory_xact_lock
+	// so waiting on a concurrent migration lock never aborts under the 15s runtime timeout.
+	migSrc, err := os.ReadFile("migrations.go")
+	if err != nil {
+		t.Fatalf("read migrations.go: %v", err)
+	}
+	fnIdx := strings.Index(string(migSrc), "func (s *PostgresStore) migrate(")
+	if fnIdx < 0 {
+		t.Fatal("migrate function not found in migrations.go")
+	}
+	fnBody := string(migSrc)[fnIdx:]
+	timeoutPos := strings.Index(fnBody, "migrationDisableTimeoutSQL")
+	lockPos := strings.Index(fnBody, "pg_advisory_xact_lock")
+	if timeoutPos < 0 || lockPos < 0 || timeoutPos > lockPos {
+		t.Fatalf("expected migrationDisableTimeoutSQL before pg_advisory_xact_lock in migrate(); timeoutPos=%d lockPos=%d", timeoutPos, lockPos)
 	}
 }
 
@@ -149,11 +175,20 @@ func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
 		t.Fatalf("commit tx: %v", err)
 	}
 
-	var idxCount int
-	if err := st.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'trust_rules' AND indexname = 'idx_trust_rules_expires_at'`,
-	).Scan(&idxCount); err != nil || idxCount != 1 {
-		t.Fatalf("expected idx_trust_rules_expires_at in pg_indexes, count=%d err=%v", idxCount, err)
+	for _, wantIdx := range []struct {
+		table string
+		name  string
+	}{
+		{table: "trust_rules", name: "idx_trust_rules_expires_at"},
+		{table: "metrics_history", name: "idx_metrics_node_ts_id"},
+	} {
+		var idxCount int
+		if err := st.pool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM pg_indexes WHERE tablename = $1 AND indexname = $2`,
+			wantIdx.table, wantIdx.name,
+		).Scan(&idxCount); err != nil || idxCount != 1 {
+			t.Fatalf("expected %s on %s in pg_indexes, count=%d err=%v", wantIdx.name, wantIdx.table, idxCount, err)
+		}
 	}
 }
 

@@ -56,6 +56,7 @@ type ServerConfig struct {
 	OnTamper         func(ctx context.Context, node core.NodeInfo, reason string)
 	OnMayday         func(ctx context.Context, node core.NodeInfo, ev core.SignedEvent)
 	OnNodeTelemetry  func(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding)
+	TLSFingerprint   string
 	Logger           *slog.Logger
 }
 
@@ -95,9 +96,19 @@ func (s *nodeSession) send(ctx context.Context, env Envelope) error {
 }
 
 func (s *nodeSession) close(code websocket.StatusCode, reason string) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_ = s.conn.Close(code, reason)
+	if s == nil || s.conn == nil {
+		return
+	}
+	if s.writeMu.TryLock() {
+		defer s.writeMu.Unlock()
+		if err := s.conn.Close(code, reason); err != nil {
+			_ = s.conn.CloseNow()
+		}
+		return
+	}
+	// A write is currently holding writeMu (e.g. stalled peer); abort immediately via CloseNow
+	// so forced teardown never blocks indefinitely waiting for writeMu.
+	_ = s.conn.CloseNow()
 }
 
 type pendingCommand struct {
@@ -117,6 +128,7 @@ type Server struct {
 
 	mu                    sync.RWMutex
 	closed                bool
+	tlsFP                 string
 	tokens                map[string]*joinToken
 	nodes                 map[string]core.NodeInfo
 	pinnedKeys            map[string]ed25519.PublicKey
@@ -180,6 +192,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pubKeyFP:              PubKeyFingerprint(pub),
 		log:                   cfg.Logger,
 		mux:                   http.NewServeMux(),
+		tlsFP:                 strings.TrimSpace(cfg.TLSFingerprint),
 		tokens:                make(map[string]*joinToken),
 		nodes:                 make(map[string]core.NodeInfo),
 		pinnedKeys:            make(map[string]ed25519.PublicKey),
@@ -225,6 +238,22 @@ func (s *Server) PublicKey() ed25519.PublicKey {
 // Fingerprint returns the hub's SHA256 public key fingerprint ("SHA256:<hex>").
 func (s *Server) Fingerprint() string {
 	return s.pubKeyFP
+}
+
+// SetTLSFingerprint records the hub's Auto-TLS Root CA (or leaf) SHA-256 fingerprint
+// ("SHA256:<hex>") so callers such as Telegram /addnode can include --tls-fp directly.
+func (s *Server) SetTLSFingerprint(fp string) {
+	s.mu.Lock()
+	s.tlsFP = strings.TrimSpace(fp)
+	s.mu.Unlock()
+}
+
+// TLSFingerprint returns the configured hub TLS certificate SHA-256 fingerprint, if any.
+func (s *Server) TLSFingerprint() string {
+	s.mu.RLock()
+	fp := s.tlsFP
+	s.mu.RUnlock()
+	return fp
 }
 
 // Handler returns the HTTP handler serving /ws and /health.
@@ -292,25 +321,19 @@ func (s *Server) Close() error {
 	return nil
 }
 
-type storePinger interface {
-	Ping(context.Context) error
-}
-
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.cfg.Store != nil {
-		if pinger, ok := s.cfg.Store.(storePinger); ok {
-			pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			err := pinger.Ping(pctx)
-			cancel()
-			if err != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok": false,
-					"db": "unreachable",
-				})
-				return
-			}
+		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := s.cfg.Store.Ping(pctx)
+		cancel()
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": false,
+				"db": "unreachable",
+			})
+			return
 		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -553,33 +576,20 @@ func (s *Server) authenticateOrEnroll(
 			if sigErr != nil {
 				reason = fmt.Sprintf("node %s failed challenge signature verification: %v", nodeID, sigErr)
 			}
-			s.mu.RLock()
-			_, hasActiveSession := s.conns[nodeID]
-			s.mu.RUnlock()
+			s.log.Warn("rejected unauthenticated node identity spoof attempt",
+				"node_id", nodeID, "pinned_fp", node.PubKeyFP, "got_fp", fp, "remote_addr", remoteAddr, "reason", reason)
 
 			notify := s.shouldAlertIdentityTamper(nodeID, now)
-			var createdInc *core.Incident
-			if hasActiveSession {
-				// Do NOT overwrite an active authenticated session's online status or chain head.
-				createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
-					"node_id":     node.ID,
-					"pubkey_fp":   node.PubKeyFP,
-					"got_fp":      fp,
-					"remote_addr": remoteAddr,
-					"reason":      reason,
-				})
-			} else {
-				node.Status = core.NodeStatusTampered
-				node.UpdatedAt = now
-				s.saveNode(dbCtx, node)
-				createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
-					"node_id":     node.ID,
-					"pubkey_fp":   node.PubKeyFP,
-					"got_fp":      fp,
-					"remote_addr": remoteAddr,
-					"reason":      reason,
-				})
-			}
+			// Never taint node.Status to NodeStatusTampered on an unauthenticated /ws handshake
+			// (whether the legitimate node is online or offline) so unauthenticated internet
+			// callers cannot DoS-taint enrolled nodes. Reject and record an audit alert instead.
+			createdInc := s.saveCriticalIncidentLocked(dbCtx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
+				"node_id":     node.ID,
+				"pubkey_fp":   node.PubKeyFP,
+				"got_fp":      fp,
+				"remote_addr": remoteAddr,
+				"reason":      reason,
+			})
 			lock.Unlock()
 
 			s.dispatchCriticalIncident(ctx, createdInc)
@@ -736,15 +746,15 @@ func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, rep
 		node.BinarySHA256 = reported
 	}
 	s.clearBinaryMismatchAlert(node.ID)
-	if node.Status == core.NodeStatusOffline {
-		node.Status = core.NodeStatusOnline
-	} else if node.Status == core.NodeStatusTampered {
+	if node.Status == core.NodeStatusOffline || node.Status == core.NodeStatusTampered {
 		hasNonBin, errNonBin := s.hasNonBinaryOpenTamper(ctx, node.ID)
 		hasBin, errBin := s.hasBinaryOpenIncident(ctx, node.ID)
 		if errNonBin != nil || errBin != nil {
-			s.log.Warn("refusing to clear tampered status due to incident lookup error",
-				"node_id", node.ID, "non_binary_err", errNonBin, "binary_err", errBin)
-		} else if !hasNonBin && !hasBin {
+			s.log.Warn("refusing to transition node to online due to incident lookup error",
+				"node_id", node.ID, "status", node.Status, "non_binary_err", errNonBin, "binary_err", errBin)
+		} else if hasNonBin {
+			node.Status = core.NodeStatusTampered
+		} else if !hasBin {
 			node.Status = core.NodeStatusOnline
 		}
 	}
