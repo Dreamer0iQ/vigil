@@ -306,6 +306,40 @@ func runScan(cfgPath string) error {
 	return nil
 }
 
+var huntBuildSubsystems = app.BuildSubsystems
+
+func isLoopbackLLMBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(strings.Trim(strings.ToLower(u.Hostname()), "[]")), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isKeylessLocalLLMProvider(p config.ProviderConfig) bool {
+	switch strings.ToLower(strings.TrimSpace(p.Preset)) {
+	case "ollama", "vllm", "lmstudio", "local":
+		return true
+	}
+	return isLoopbackLLMBaseURL(p.BaseURL)
+}
+
+func hasConfiguredLLM(p config.ProviderConfig) bool {
+	return strings.TrimSpace(p.APIKey) != "" || isKeylessLocalLLMProvider(p)
+}
+
 func runHunt(cfgPath string) error {
 	st := newStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
@@ -318,14 +352,14 @@ func runHunt(cfgPath string) error {
 
 	st.header(os.Stdout, fmt.Sprintf("hunt  node=%s", cfg.NodeName))
 
-	if strings.TrimSpace(cfg.Provider.APIKey) == "" {
+	if !hasConfiguredLLM(cfg.Provider) {
 		st.warn(os.Stdout, "no LLM API key configured — running deterministic deep security summary")
 		st.info(os.Stdout, "configure with: vigil setup --provider openrouter --api-key <key>")
 		fmt.Fprintln(os.Stdout)
 		return runScan(cfgPath)
 	}
 
-	sub, err := app.BuildSubsystems(ctx, cfg, cfgPath, true)
+	sub, err := huntBuildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
@@ -582,7 +616,7 @@ func runDoctor(cfgPath string) error {
 		}
 	}
 
-	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
+	if hasConfiguredLLM(cfg.Provider) {
 		router := llm.NewRouter(cfg.Provider, nil)
 		if lErr := router.TestConnection(ctx); lErr != nil {
 			failures++
@@ -1107,13 +1141,15 @@ func hasLiveVigilDaemon(procRoot string, selfPID int) bool {
 
 func runNodes(cfgPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+		return fmt.Errorf("usage: vigil nodes <re-pin|set-cloud> <args>")
 	}
 	switch strings.ToLower(strings.TrimSpace(args[0])) {
 	case "re-pin", "repin":
 		return runNodesRePin(cfgPath, args[1:])
+	case "set-cloud", "setcloud":
+		return runNodesSetCloud(cfgPath, args[1:])
 	default:
-		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", args[0])
+		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes <re-pin|set-cloud> <args>)", args[0])
 	}
 }
 
@@ -1329,6 +1365,153 @@ func runNodesRePin(cfgPath string, args []string) error {
 	} else {
 		st.ok(os.Stdout, "node %s binary hash cleared in PostgreSQL (status=%s, resolved %d incident(s))",
 			nodeID, node.Status, resolved)
+	}
+	return nil
+}
+
+type setCloudStore interface {
+	SetNodeCloudBinding(ctx context.Context, nodeID, provider, instanceID string) error
+	GetNode(ctx context.Context, id string) (*core.NodeInfo, error)
+	Close() error
+}
+
+var (
+	setCloudPrimaryTimeout  = 5 * time.Second
+	setCloudFallbackTimeout = 25 * time.Second
+	setCloudStoreOpenFn     = func(ctx context.Context, dsn string) (setCloudStore, error) {
+		return store.Open(ctx, dsn, 2)
+	}
+)
+
+func isValidCloudProviderFlag(p string) bool {
+	switch p {
+	case "hetzner", "proxmox", "webhook":
+		return true
+	default:
+		return false
+	}
+}
+
+func runNodesSetCloud(cfgPath string, args []string) error {
+	const usage = "usage: vigil nodes set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id> (or --clear)"
+	var nodeID, provider, instanceID string
+	clearBinding := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--provider" && i+1 < len(args):
+			provider = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i++
+		case strings.HasPrefix(a, "--provider="):
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--provider=")))
+		case a == "--provider":
+			return fmt.Errorf("--provider requires a value (hetzner, proxmox, or webhook)")
+		case (a == "--instance" || a == "--instance-id") && i+1 < len(args):
+			instanceID = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--instance="):
+			instanceID = strings.TrimSpace(strings.TrimPrefix(a, "--instance="))
+		case strings.HasPrefix(a, "--instance-id="):
+			instanceID = strings.TrimSpace(strings.TrimPrefix(a, "--instance-id="))
+		case a == "--instance" || a == "--instance-id":
+			return fmt.Errorf("%s requires a value", a)
+		case a == "--clear":
+			clearBinding = true
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (%s)", a, usage)
+		case nodeID == "":
+			nodeID = strings.TrimSpace(a)
+		default:
+			return fmt.Errorf("unexpected argument %q (%s)", a, usage)
+		}
+	}
+	if nodeID == "" {
+		return fmt.Errorf("%s", usage)
+	}
+	if clearBinding {
+		if provider != "" || instanceID != "" {
+			return fmt.Errorf("--clear cannot be combined with --provider or --instance")
+		}
+	} else {
+		if !isValidCloudProviderFlag(provider) {
+			return fmt.Errorf("invalid --provider %q (expected hetzner, proxmox, or webhook)", provider)
+		}
+		if instanceID == "" {
+			return fmt.Errorf("--instance is required when --provider is set (%s)", usage)
+		}
+	}
+
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("nodes set-cloud must be run on the hub (current role=%s)", cfg.Role)
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("nodes set-cloud  %s", nodeID))
+
+	baseURL, dialAddr, client := localWebAPIClient(cfg, setCloudPrimaryTimeout)
+	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/cloud"
+	payload, _ := json.Marshal(map[string]string{
+		"provider":    provider,
+		"instance_id": instanceID,
+	})
+
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), setCloudPrimaryTimeout)
+
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		httpCancel()
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	resp, reqErr := client.Do(req)
+	if reqErr == nil {
+		defer httpCancel()
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := strings.TrimSpace(string(body))
+			if msg == "" {
+				msg = resp.Status
+			}
+			return fmt.Errorf("POST %s returned %d: %s", endpoint, resp.StatusCode, msg)
+		}
+		if clearBinding {
+			st.ok(os.Stdout, "node %s cloud binding cleared", nodeID)
+		} else {
+			st.ok(os.Stdout, "node %s bound to cloud provider=%s instance=%s", nodeID, provider, instanceID)
+		}
+		return nil
+	}
+	httpCancel()
+
+	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly with a fresh timeout.
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
+	fbCtx, fbCancel := context.WithTimeout(context.Background(), setCloudFallbackTimeout)
+	defer fbCancel()
+
+	pgStore, pErr := setCloudStoreOpenFn(fbCtx, cfg.Database.EffectiveDSN())
+	if pErr != nil {
+		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
+	}
+	defer func() { _ = pgStore.Close() }()
+
+	if err := pgStore.SetNodeCloudBinding(fbCtx, nodeID, provider, instanceID); err != nil {
+		return fmt.Errorf("set cloud binding for node %s: %w", nodeID, err)
+	}
+	if clearBinding {
+		st.ok(os.Stdout, "node %s cloud binding cleared in PostgreSQL", nodeID)
+	} else {
+		st.ok(os.Stdout, "node %s bound in PostgreSQL to cloud provider=%s instance=%s", nodeID, provider, instanceID)
 	}
 	return nil
 }

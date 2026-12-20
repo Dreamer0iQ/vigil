@@ -735,3 +735,52 @@ func TestKeylessLocalPresetsAndCustomLoopbackPricing(t *testing.T) {
 		t.Fatalf("remote custom URL should preserve default pricing, got %+v", loadedRemote.Provider)
 	}
 }
+
+func TestHubNodeCloudBindingsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hub.yaml")
+
+	seed := `role: hub
+node_name: hub-1
+hub:
+  listen: 0.0.0.0:8443
+  node_cloud_bindings:
+    edge-1:
+      provider: hetzner
+      instance_id: "12345"
+    edge-2:
+      provider: proxmox
+      instance_id: pve1/qemu/101
+`
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatalf("write hub.yaml: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(loaded.Hub.NodeCloudBindings) != 2 {
+		t.Fatalf("expected 2 node_cloud_bindings, got %+v", loaded.Hub.NodeCloudBindings)
+	}
+	if got := loaded.Hub.NodeCloudBindings["edge-1"]; got.Provider != "hetzner" || got.InstanceID != "12345" {
+		t.Fatalf("edge-1 binding mismatch: %+v", got)
+	}
+	if got := loaded.Hub.NodeCloudBindings["edge-2"]; got.Provider != "proxmox" || got.InstanceID != "pve1/qemu/101" {
+		t.Fatalf("edge-2 binding mismatch: %+v", got)
+	}
+
+	outPath := filepath.Join(dir, "saved.yaml")
+	if err := loaded.Save(outPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("reload Save: %v", err)
+	}
+	if got := reloaded.Hub.NodeCloudBindings["edge-1"]; got.Provider != "hetzner" || got.InstanceID != "12345" {
+		t.Fatalf("reloaded edge-1 binding mismatch: %+v", got)
+	}
+	if got := reloaded.Hub.NodeCloudBindings["edge-2"]; got.Provider != "proxmox" || got.InstanceID != "pve1/qemu/101" {
+		t.Fatalf("reloaded edge-2 binding mismatch: %+v", got)
+	}
+}

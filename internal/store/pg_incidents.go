@@ -220,6 +220,18 @@ func (s *PostgresStore) CountIncidentsByStatus(ctx context.Context) (map[string]
 	return counts, rows.Err()
 }
 
+// CountOpenCriticalIncidents returns the count of critical or compromise incidents
+// in open or resolving status.
+func (s *PostgresStore) CountOpenCriticalIncidents(ctx context.Context) (int, error) {
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM incidents WHERE (severity = 'critical' OR verdict = 'compromise') AND status IN ('open', 'resolving')`,
+	).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *PostgresStore) UpdateIncidentStatus(ctx context.Context, id, status string) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE incidents SET status = $1, updated_at = $2 WHERE id = $3`,

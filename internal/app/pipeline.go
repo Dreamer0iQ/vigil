@@ -191,12 +191,122 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 		} else if err != nil && !errors.Is(err, agent.ErrPaused) {
 			slog.Warn("agent triage failed", "incident", inc.ID, "err", err)
 		}
+	} else if !a.hasLLMKey() && inc != nil {
+		applyDeterministicTriage(inc)
+		if a.sub != nil && a.sub.Store != nil {
+			sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if err := a.sub.Store.SaveIncident(sCtx, inc); err != nil {
+				slog.Warn("save tier-0 triaged incident failed", "incident", inc.ID, "err", err)
+			}
+			sCancel()
+		}
+		if a.sub != nil && a.sub.Bus != nil {
+			a.sub.Bus.Publish(core.BusEvent{
+				Type:       "incident_updated",
+				NodeID:     inc.NodeID,
+				IncidentID: inc.ID,
+				Payload:    *inc,
+				TS:         inc.UpdatedAt,
+			})
+		}
 	}
 	if a.notifierFn != nil {
 		// Detach from expired triage context so operator alerts are never dropped on timeout.
 		nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer nCancel()
 		a.notifierFn(nCtx, inc)
+	}
+}
+
+// applyDeterministicTriage populates Verdict, Severity, RecommendedAction, CanResolve,
+// RiskLevel, and Summary when operating in pure Tier-0 mode (no LLM provider configured)
+// so Telegram renders actionable Resolve/Contain buttons and Tier-0 handlers can execute.
+func applyDeterministicTriage(inc *core.Incident) {
+	if inc == nil {
+		return
+	}
+	lower := strings.ToLower(inc.Title + " " + inc.Source + " " + inc.Evidence)
+	if inc.Verdict == "" {
+		switch {
+		case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
+			inc.Severity = core.SeverityCritical
+			inc.Verdict = core.VerdictCompromise
+		case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion") || strings.Contains(lower, "syn_recv") || strings.Contains(lower, "flood"):
+			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+				inc.Severity = core.SeverityHigh
+			}
+			inc.Verdict = core.VerdictAttack
+		case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed"):
+			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+				inc.Severity = core.SeverityHigh
+			}
+			inc.Verdict = core.VerdictOutage
+		case strings.Contains(lower, "cve-") || strings.Contains(lower, "vuln"):
+			inc.Verdict = core.VerdictVulnRisk
+		default:
+			inc.Verdict = core.VerdictMisconfig
+		}
+	}
+	if inc.Severity == "" {
+		inc.Severity = core.SeverityWarn
+	}
+
+	if inc.RecommendedAction == "" || inc.RecommendedAction == core.ActionNone {
+		hasIP := extractTargetIP(inc) != ""
+		hasPID := extractTargetPID(inc) > 1
+		_, unitErr := ExtractServiceUnit(inc)
+		hasUnit := unitErr == nil
+
+		switch inc.Verdict {
+		case core.VerdictCompromise, core.VerdictAttack:
+			if hasIP || hasPID || hasUnit {
+				inc.RecommendedAction = core.ActionContain
+			} else {
+				inc.RecommendedAction = core.ActionManual
+			}
+		case core.VerdictOutage:
+			if hasUnit {
+				inc.RecommendedAction = core.ActionResolve
+				inc.CanResolve = true
+			} else if hasIP || hasPID {
+				inc.RecommendedAction = core.ActionContain
+			} else {
+				inc.RecommendedAction = core.ActionManual
+			}
+		default:
+			switch {
+			case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && hasUnit:
+				inc.RecommendedAction = core.ActionResolve
+				inc.CanResolve = true
+			case hasIP:
+				inc.RecommendedAction = core.ActionContain
+			default:
+				inc.RecommendedAction = core.ActionManual
+			}
+		}
+	}
+	if inc.RiskLevel == "" {
+		inc.RiskLevel = deterministicRiskFromSeverity(inc.Severity)
+	}
+	if strings.TrimSpace(inc.Summary) == "" {
+		base := strings.TrimSpace(inc.Title)
+		if base != "" {
+			inc.Summary = "[tier-0 deterministic triage] " + base
+		} else {
+			inc.Summary = "[tier-0 deterministic triage]"
+		}
+	}
+	inc.UpdatedAt = time.Now().UTC()
+}
+
+func deterministicRiskFromSeverity(sev core.Severity) string {
+	switch sev {
+	case core.SeverityCritical, core.SeverityHigh:
+		return "high"
+	case core.SeverityWarn:
+		return "medium"
+	default:
+		return "low"
 	}
 }
 
@@ -217,7 +327,7 @@ func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 		}
 	}
 	if sig.RawData != nil {
-		for _, k := range []string{"ip", "remote_ip", "src_ip", "attacker_ip"} {
+		for _, k := range []string{"ip", "source_ip", "remote_ip", "src_ip", "attacker_ip"} {
 			if rawIP, ok := sig.RawData[k].(string); ok {
 				if ip := strings.TrimSpace(rawIP); ip != "" {
 					if trusted, err := st.IsTrusted(ctx, "ip", ip); err == nil && trusted {

@@ -448,8 +448,8 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	// Mandatory post-action verification pass (strictly read-only; must execute >= 1 read-only tool call).
-	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools that the issue is resolved or contained.",
-		inc.ID, approvedAction, truncateString(resolveText, 4096))
+	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nSanitized Context JSON:\n%s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools against the targets in Sanitized Context JSON that the issue is resolved or contained.",
+		inc.ID, approvedAction, resolveContextJSON, wrapUntrustedToolOutput("phase_resolve_summary", truncateString(resolveText, 4096)))
 
 	var verifyReadOnlyTools atomic.Int32
 	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
@@ -556,7 +556,7 @@ func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} 
 	case core.ActionFreeze:
 		names = []string{"freeze_process"}
 	case core.ActionContain:
-		names = []string{"freeze_process", "firewall_action", "save_evidence", "crowdsec_ban"}
+		names = []string{"freeze_process", "firewall_action", "systemd_action", "docker_action", "save_evidence", "crowdsec_ban"}
 	case core.ActionResolve:
 		names = []string{"systemd_action", "docker_action", "firewall_action", "undo_action"}
 	default:

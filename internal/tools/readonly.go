@@ -158,7 +158,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				if !strings.HasPrefix(resolved, "/var/log/") {
 					return "", fmt.Errorf("read_logs symlink escapes /var/log/")
 				}
-				return readTailLines(resolved, p.Lines)
+				return readTailLinesInRoot("/var/log", strings.TrimPrefix(resolved, "/var/log/"), p.Lines)
 			}
 			return "", fmt.Errorf("specify unit or path")
 		},
@@ -515,13 +515,25 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 }
 
 func readTailLines(path string, n int) (string, error) {
-	const maxTailBytes = 128 * 1024
-	f, err := os.Open(path)
+	f, err := openRegularNoFollow(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	return readTailLinesFromFile(f, n)
+}
 
+func readTailLinesInRoot(rootDir, relPath string, n int) (string, error) {
+	f, err := openRegularNoFollowInRoot(rootDir, relPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return readTailLinesFromFile(f, n)
+}
+
+func readTailLinesFromFile(f *os.File, n int) (string, error) {
+	const maxTailBytes = 128 * 1024
 	if fi, sErr := f.Stat(); sErr == nil && fi.Mode().IsRegular() && fi.Size() > maxTailBytes {
 		if _, seekErr := f.Seek(fi.Size()-maxTailBytes, io.SeekStart); seekErr != nil {
 			return "", seekErr

@@ -24,10 +24,15 @@ import (
 type countingIncidentStore struct {
 	*store.MemoryStore
 	listIncidentsCalls atomic.Int64
+	mu                 sync.Mutex
+	seenStatuses       []string
 }
 
 func (s *countingIncidentStore) ListIncidents(ctx context.Context, filter core.IncidentFilter) ([]core.Incident, error) {
 	s.listIncidentsCalls.Add(1)
+	s.mu.Lock()
+	s.seenStatuses = append(s.seenStatuses, filter.Status)
+	s.mu.Unlock()
 	return s.MemoryStore.ListIncidents(ctx, filter)
 }
 
@@ -254,7 +259,7 @@ func TestCheckBinarySHA256SingleQueryAndNonBlockingServerClose(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// 1. checkBinarySHA256 must run at most 1 ListIncidents query (consolidated openTamperIncidents).
+	// 1. checkBinarySHA256 must query ONLY active statuses (open & resolving), never unbounded Status="".
 	sha := strings.Repeat("e", 64)
 	node := core.NodeInfo{
 		ID:           "single-query-node",
@@ -263,12 +268,21 @@ func TestCheckBinarySHA256SingleQueryAndNonBlockingServerClose(t *testing.T) {
 		BinarySHA256: sha,
 	}
 	st.listIncidentsCalls.Store(0)
+	st.mu.Lock()
+	st.seenStatuses = nil
+	st.mu.Unlock()
 	mismatch, _, _ := srv.checkBinarySHA256(ctx, &node, sha)
 	if mismatch || node.Status != core.NodeStatusOnline {
 		t.Fatalf("unexpected checkBinarySHA256 result: mismatch=%v status=%q", mismatch, node.Status)
 	}
-	if calls := st.listIncidentsCalls.Load(); calls != 1 {
-		t.Fatalf("checkBinarySHA256 ran %d ListIncidents queries, want 1", calls)
+	if calls := st.listIncidentsCalls.Load(); calls != 2 {
+		t.Fatalf("checkBinarySHA256 ran %d ListIncidents queries, want 2 (open + resolving)", calls)
+	}
+	st.mu.Lock()
+	gotStatuses := append([]string(nil), st.seenStatuses...)
+	st.mu.Unlock()
+	if len(gotStatuses) != 2 || gotStatuses[0] != core.IncidentStatusOpen || gotStatuses[1] != core.IncidentStatusResolving {
+		t.Fatalf("checkBinarySHA256 queried statuses %v, want [open resolving]", gotStatuses)
 	}
 
 	// 2. Server.Close must be non-blocking via CloseNow even when a pre-auth WS client stalls mid-handshake.
@@ -322,9 +336,10 @@ func TestNodeClientCoalescedChainStatePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	keyDir := filepath.Join(dataDir, "keys")
 	keyPath := filepath.Join(keyDir, "node.key")
-	chainPath := filepath.Join(keyDir, "chain_state.json")
+	chainPath := filepath.Join(dataDir, "chain_state.json")
 	_, priv, _ := GenerateKeyPair()
 
 	client, err := NewNodeClient(ClientConfig{

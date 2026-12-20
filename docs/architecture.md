@@ -44,10 +44,12 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 | Type | Direction | Purpose |
 | :--- | :--- | :--- |
 | `challenge` | Hub → Node | Sends a single-use random `nonce`, `hub_pubkey`, and `hub_pubkey_fp` immediately after WebSocket upgrade |
-| `hello` | Node → Hub | Proves Ed25519 key possession over canonicalized fields (`node_id`, `node_name`, `pubkey`, `nonce`, optional one-time `join_token`, `binary_sha256`, `boot_id`, `uptime_sec`, cloud metadata, `last_seq`) |
+| `hello` | Node → Hub | Proves Ed25519 key possession over canonicalized fields (`node_id`, `node_name`, `pubkey`, `nonce`, optional one-time `join_token`, `binary_sha256`, `boot_id`, `uptime_sec`, `last_seq`) |
 | `hello_ack` | Hub → Node | Confirms enrollment/auth and returns the hub's authoritative chain head (`last_seq`, `last_hash`) |
 | `heartbeat` | Node → Hub | Periodic liveness report carrying `boot_id`, `uptime_sec`, `binary_sha256`, and `last_seq` |
 | `event` | Node → Hub | Single hash-chained, Ed25519-signed telemetry or security event |
+| `event_ack` | Hub → Node | Confirms durable persistence of `seq` / `hash` on the hub so the node can advance its local spool |
+| `node_telemetry` | Node → Hub | Periodic signed snapshot of listening ports, service states, and survival metrics for the Defense Graph and `/metrics` |
 | `mayday` | Node → Hub | Highest-priority signed tamper/security alert (e.g., `fanotify` hit on `/etc/vigil` or canary path) |
 | `command` | Hub → Node | Hub-signed `CommandRequest` executed strictly through the node's typed `ToolRegistry` |
 | `command_ack` | Node → Hub | Correlated `CommandResponse` returned to the hub |
@@ -58,7 +60,7 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 1. **Bootstrap enrollment**: Operator mints a one-time join token via Telegram (`/addnode`) or the Web UI. The node enrolls with `vigil setup --join <hub-url> --token <one-time-token> --hub-fp <hub-ed25519-fp> --tls-fp <hub-ca-tls-fp>`.
 2. **Mutual identity**: Nodes pin the hub's Ed25519 public key fingerprint (`hub.pinned_hub_fp`). The hub records the node's public key on enrollment and rejects any subsequent key mismatch.
 3. **Chained events**: Every `event` carries a strictly increasing `seq` per `node_id` and hashes the previous event's digest.
-4. **Database immutability**: On `solo` and `hub`, PostgreSQL 16 stores events in `event_chain` protected by trigger `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE ON event_chain`), raising an exception if any process attempts to rewrite or delete witness history.
+4. **Database immutability**: On `solo` and `hub`, PostgreSQL 16 stores events in `event_chain` protected by triggers `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE ON event_chain`) and `trg_event_chain_no_truncate` (`BEFORE TRUNCATE ON event_chain`), raising an exception if any process attempts to rewrite, delete, or truncate witness history.
 5. **Witness alerts**: Key drift, `binary_sha256` changes, sequence gaps, or missed heartbeats beyond `hub.heartbeat_timeout_sec` (default `60s`) generate critical incidents on the hub.
 
 ## Dual-Pass AI Engine & Typed Tools
@@ -76,4 +78,4 @@ When deterministic rules escalate an event (or an operator runs `/hunt` / `/ask`
 - **`proxmox`** — Trigger node/VM containment against a Proxmox API `endpoint`.
 - **`webhook`** — Send a signed/authenticated HTTP POST to a custom `webhook_url` with optional `webhook_headers`.
 
-When a node enrolls on a hub, it may report `cloud_provider` and `cloud_instance_id` so Telegram and Web UI incident cards can offer one-tap out-of-band containment directly for that node.
+To prevent confused-deputy attacks, the hub **ignores** any node-self-reported `cloud_provider` or `cloud_instance_id`. Hub operators explicitly bind cloud targets to enrolled nodes via `vigil nodes set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>` (or authenticated `POST /api/nodes/{id}/cloud`), enabling one-tap out-of-band containment in Telegram and Web UI incident cards.

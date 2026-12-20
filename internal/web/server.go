@@ -23,10 +23,11 @@ import (
 var staticFS embed.FS
 
 const (
-	authCookieName      = "vigil_token"
-	maskedSecretDisplay = "••••••••"
-	defaultSSEKeepalive = 15 * time.Second
-	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	authCookieName       = "vigil_token"
+	maskedSecretDisplay  = "••••••••"
+	defaultSSEKeepalive  = 15 * time.Second
+	defaultMaxSSEClients = 64
+	maxRequestBodyBytes  = 1 << 20 // 1 MiB
 )
 
 // Deps supplies all optional and required subsystems wired into the web server.
@@ -67,6 +68,8 @@ type Server struct {
 
 	localPaused    atomic.Bool
 	keepaliveEvery time.Duration
+	maxSSEClients  int
+	sseClients     atomic.Int32
 	loginLimiter   *loginRateLimiter
 
 	workMu    sync.RWMutex
@@ -110,6 +113,7 @@ func New(deps Deps) *Server {
 		authToken:      token,
 		staticSub:      sub,
 		keepaliveEvery: defaultSSEKeepalive,
+		maxSSEClients:  defaultMaxSSEClients,
 		loginLimiter:   newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
 		workPhase:      core.DeployNormal,
 		stopCh:         make(chan struct{}),
@@ -209,6 +213,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
 	mux.HandleFunc("POST /api/nodes/token", s.requireAuth(s.handleCreateNodeToken))
 	mux.HandleFunc("POST /api/nodes/{id}/cloud", s.requireAuth(s.handleNodeCloudAction))
+	mux.HandleFunc("PUT /api/nodes/{id}/cloud", s.requireAuth(s.handleSetNodeCloudBinding))
 	mux.HandleFunc("POST /api/nodes/{id}/repin", s.requireAuth(s.handleNodeRePin))
 
 	mux.HandleFunc("GET /api/graph", s.requireAuth(s.handleGraphOverview))

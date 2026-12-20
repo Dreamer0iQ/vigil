@@ -36,6 +36,8 @@ const (
 var (
 	// ErrNodeNotConnected is returned when dispatching a command to an offline/unknown node.
 	ErrNodeNotConnected = errors.New("node not connected")
+	// ErrNodeTampered is returned when dispatching a command to a node quarantined in tampered state.
+	ErrNodeTampered = errors.New("node is tampered")
 	// ErrCommandTimeout is returned when a node does not respond to a command before timeout.
 	ErrCommandTimeout = errors.New("command timed out")
 	// ErrInvalidToken is returned when a join token is missing, unknown, expired, or already used.
@@ -549,7 +551,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch env.Type {
 		case MsgHeartbeat:
-			s.handleHeartbeat(ctx, sess, env)
+			if s.handleHeartbeat(ctx, sess, env) {
+				return
+			}
 		case MsgEvent:
 			if s.handleSignedEvent(ctx, sess, env, false) {
 				return
@@ -561,7 +565,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case MsgCommandAck:
 			s.handleCommandAck(ctx, sess, env)
 		case MsgNodeTelemetry:
-			s.handleNodeTelemetry(ctx, sess, env)
+			if s.handleNodeTelemetry(ctx, sess, env) {
+				return
+			}
 		default:
 			s.sendError(ctx, sess, "unknown_type", fmt.Sprintf("unsupported message type %q", env.Type))
 		}
@@ -688,6 +694,11 @@ func (s *Server) authenticateOrEnroll(
 		if binaryMismatch {
 			// Quarantine binary-tampered nodes: reject and close the session instead of admitting into s.conns.
 			return node, "", "binary_tampered", binaryTamperReason
+		}
+		if targetStatus == core.NodeStatusTampered {
+			// Quarantine nodes still in tampered state (e.g. unresolved log_tampering or
+			// node_identity_tampered) even if the binary hash matches.
+			return node, "", "node_tampered", fmt.Sprintf("node %s is quarantined in tampered state", nodeID)
 		}
 		return node, targetStatus, "", ""
 	}
@@ -841,8 +852,8 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 		node = *stored
 	}
 
-	// Single ListIncidents pass: resolve open/resolving binary_sha256 incidents and check
-	// for any remaining open/resolving non-binary tamper incidents (fail-closed on DB error).
+	// Query only active statuses (open, resolving) to avoid scanning all historical closed incidents:
+	// resolve active binary_sha256 incidents and check for remaining non-binary tamper incidents (fail-closed on DB error).
 	hasNonBin := false
 	var listErr error
 	if s.cfg.Store != nil {
@@ -850,12 +861,9 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 		logFP := "log_tampering:" + nodeID
 		idFP := "node_identity_tampered:" + nodeID
 		var incs []core.Incident
-		incs, listErr = s.cfg.Store.ListIncidents(dbCtx, core.IncidentFilter{NodeID: nodeID})
+		incs, listErr = s.listActiveNodeIncidents(dbCtx, nodeID)
 		if listErr == nil {
 			for _, inc := range incs {
-				if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
-					continue
-				}
 				switch inc.Fingerprint {
 				case binFP:
 					if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, inc.ID, core.IncidentStatusResolved); uErr != nil {
@@ -912,32 +920,60 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 	return node, nil
 }
 
-// openTamperIncidents inspects a node's incidents with a single ListIncidents query to
-// detect any open or resolving non-binary tamper (log_tampering / node_identity_tampered)
-// and binary_sha256 tamper incidents.
+// listActiveNodeIncidents returns only open and resolving incidents for nodeID so
+// reconnect/re-pin paths never scan unbounded historical closed/resolved rows.
+func (s *Server) listActiveNodeIncidents(ctx context.Context, nodeID string) ([]core.Incident, error) {
+	if s.cfg.Store == nil {
+		return nil, nil
+	}
+	openIncs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+		NodeID: nodeID,
+		Status: core.IncidentStatusOpen,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resolvingIncs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+		NodeID: nodeID,
+		Status: core.IncidentStatusResolving,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(resolvingIncs) == 0 {
+		return openIncs, nil
+	}
+	return append(openIncs, resolvingIncs...), nil
+}
+
+// openTamperIncidents inspects a node's active (open/resolving) incidents to detect
+// any non-binary tamper (log_tampering / node_identity_tampered) and binary_sha256 tamper incidents.
 func (s *Server) openTamperIncidents(ctx context.Context, nodeID string) (hasNonBinary bool, hasBinary bool, err error) {
 	if s.cfg.Store == nil {
 		return false, false, nil
 	}
-	incs, err := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{NodeID: nodeID})
-	if err != nil {
-		return false, false, err
-	}
 	logFP := "log_tampering:" + nodeID
 	idFP := "node_identity_tampered:" + nodeID
 	binFP := "binary_sha256:" + nodeID
-	for _, inc := range incs {
-		if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
-			continue
+
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+		incs, listErr := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
+			NodeID: nodeID,
+			Status: status,
+		})
+		if listErr != nil {
+			return false, false, listErr
 		}
-		switch inc.Fingerprint {
-		case logFP, idFP:
-			hasNonBinary = true
-		case binFP:
-			hasBinary = true
-		}
-		if hasNonBinary && hasBinary {
-			break
+		for _, inc := range incs {
+			switch inc.Fingerprint {
+			case logFP, idFP:
+				hasNonBinary = true
+			case binFP:
+				hasBinary = true
+			}
+			if hasNonBinary && hasBinary {
+				return true, true, nil
+			}
 		}
 	}
 	return hasNonBinary, hasBinary, nil
@@ -998,7 +1034,34 @@ func (s *Server) consumeJoinToken(token, nodeID, nodeName string, now time.Time)
 	return name, true
 }
 
+// evictSession immediately removes a live session for nodeID from s.conns and
+// fails any in-flight commands for that session, returning the evicted session
+// so the caller can close its WebSocket after flushing any final error frame.
+// When sess is nil, whichever active session is currently registered for nodeID is evicted.
+func (s *Server) evictSession(nodeID string, sess *nodeSession) *nodeSession {
+	s.mu.Lock()
+	target := sess
+	if cur, ok := s.conns[nodeID]; ok {
+		if target == nil || cur.id == target.id {
+			target = cur
+			delete(s.conns, nodeID)
+		}
+	}
+	for id, p := range s.pending {
+		if p.nodeID == nodeID && (target == nil || p.sessID == target.id) {
+			close(p.ch)
+			delete(s.pending, id)
+		}
+	}
+	s.mu.Unlock()
+	return target
+}
+
 func (s *Server) flagIdentityTampered(ctx context.Context, nodeID, reason string) {
+	s.flagIdentityTamperedSession(ctx, nodeID, reason, nil, "")
+}
+
+func (s *Server) flagIdentityTamperedSession(ctx context.Context, nodeID, reason string, sess *nodeSession, errMsg string) {
 	lock := s.getNodeLock(nodeID)
 	lock.Lock()
 
@@ -1016,9 +1079,19 @@ func (s *Server) flagIdentityTampered(ctx context.Context, nodeID, reason string
 	notify := s.shouldAlertIdentityTamper(node.ID, now)
 	lock.Unlock()
 
+	target := s.evictSession(node.ID, sess)
 	s.dispatchCriticalIncident(ctx, createdInc)
 	if notify && s.cfg.OnTamper != nil {
 		s.cfg.OnTamper(ctx, node, reason)
+	}
+	if sess != nil && errMsg != "" {
+		s.sendError(ctx, sess, "node_identity_tampered", errMsg)
+	}
+	if target != nil {
+		target.close(websocket.StatusPolicyViolation, "node_identity_tampered")
+	}
+	if sess != nil && (target == nil || target.id != sess.id) {
+		sess.close(websocket.StatusPolicyViolation, "node_identity_tampered")
 	}
 }
 

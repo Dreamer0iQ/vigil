@@ -397,19 +397,27 @@ type WebConfig struct {
 	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
 }
 
+// CloudBindingConfig maps an enrolled node to a Hub-operator-assigned cloud
+// provider and instance ID for Layer-4 kill-switch / firewall isolation.
+type CloudBindingConfig struct {
+	Provider   string `yaml:"provider" json:"provider"`
+	InstanceID string `yaml:"instance_id" json:"instance_id"`
+}
+
 // HubConfig configures hub listener or node-to-hub transport and authentication.
 type HubConfig struct {
-	Listen              string `yaml:"listen" json:"listen"`
-	URL                 string `yaml:"url" json:"url"`
-	KeyPath             string `yaml:"key_path" json:"key_path"`
-	PinnedHubFP         string `yaml:"pinned_hub_fp" json:"pinned_hub_fp"`
-	HubTLSCertFP        string `yaml:"hub_tls_cert_fp,omitempty" json:"hub_tls_cert_fp,omitempty"`
-	TLSCAFile           string `yaml:"tls_ca_file,omitempty" json:"tls_ca_file,omitempty"`
-	HeartbeatTimeoutSec int    `yaml:"heartbeat_timeout_sec" json:"heartbeat_timeout_sec"`
-	TLSCertPath         string `yaml:"tls_cert_path" json:"tls_cert_path"`
-	TLSKeyPath          string `yaml:"tls_key_path" json:"tls_key_path"`
-	AutoTLS             bool   `yaml:"auto_tls" json:"auto_tls"`
-	AllowInsecureWS     bool   `yaml:"allow_insecure_ws" json:"allow_insecure_ws"`
+	Listen              string                        `yaml:"listen" json:"listen"`
+	URL                 string                        `yaml:"url" json:"url"`
+	KeyPath             string                        `yaml:"key_path" json:"key_path"`
+	PinnedHubFP         string                        `yaml:"pinned_hub_fp" json:"pinned_hub_fp"`
+	HubTLSCertFP        string                        `yaml:"hub_tls_cert_fp,omitempty" json:"hub_tls_cert_fp,omitempty"`
+	TLSCAFile           string                        `yaml:"tls_ca_file,omitempty" json:"tls_ca_file,omitempty"`
+	HeartbeatTimeoutSec int                           `yaml:"heartbeat_timeout_sec" json:"heartbeat_timeout_sec"`
+	TLSCertPath         string                        `yaml:"tls_cert_path" json:"tls_cert_path"`
+	TLSKeyPath          string                        `yaml:"tls_key_path" json:"tls_key_path"`
+	AutoTLS             bool                          `yaml:"auto_tls" json:"auto_tls"`
+	AllowInsecureWS     bool                          `yaml:"allow_insecure_ws" json:"allow_insecure_ws"`
+	NodeCloudBindings   map[string]CloudBindingConfig `yaml:"node_cloud_bindings,omitempty" json:"node_cloud_bindings,omitempty"`
 }
 
 // SecurityConfig defines guardrails, canary paths, deadman timers, and log watches.

@@ -219,6 +219,7 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 		} else {
 			tr = &http.Transport{}
 		}
+		tr.Proxy = nil
 		tr.DialContext = dialFn
 		defer tr.CloseIdleConnections()
 

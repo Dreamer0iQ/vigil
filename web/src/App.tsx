@@ -32,6 +32,7 @@ import {
   SquaresFour,
   StopCircle,
   Sun,
+  X,
 } from "@phosphor-icons/react";
 import { api, ApiError, humanizeActionLabel, SSE_EVENTS } from "./api";
 import { buildUrlHash, formatTabCount, parseUrlHash, SettingsSubTab, VALID_TABS } from "./routes";
@@ -104,11 +105,13 @@ export function App() {
   const [newNodeCmd, setNewNodeCmd] = useState("");
   const [newNodeWarning, setNewNodeWarning] = useState("");
   const [copiedNodeCmd, setCopiedNodeCmd] = useState(false);
+  const [addNodeLoading, setAddNodeLoading] = useState(false);
 
   const [addTrustOpen, setAddTrustOpen] = useState(false);
   const [trustScope, setTrustScope] = useState("port");
   const [trustMatch, setTrustMatch] = useState("");
   const [trustNote, setTrustNote] = useState("");
+  const [addTrustLoading, setAddTrustLoading] = useState(false);
 
   const [confirmState, setConfirmState] = useState<{
     title: string;
@@ -159,23 +162,37 @@ export function App() {
     }
   }, [authed, handleApiError]);
 
-  const loadGraph = useCallback(
-    async (nodeId?: string | null) => {
+  const loadGraphOverview = useCallback(async () => {
+    try {
+      const ov = await api("/api/graph");
+      setGraphOverview(ov);
+    } catch (err) {
+      handleApiError(err, "Failed to load graph");
+    }
+  }, [handleApiError]);
+
+  const loadGraphNode = useCallback(
+    async (target: string | null) => {
+      if (!target) {
+        setGraphDetail(null);
+        return;
+      }
       try {
-        const ov = await api("/api/graph");
-        setGraphOverview(ov);
-        const target = nodeId !== undefined ? nodeId : selectedGraphNode;
-        if (target) {
-          const det = await api(`/api/graph/${encodeURIComponent(target)}`);
-          setGraphDetail(det);
-        } else {
-          setGraphDetail(null);
-        }
+        const det = await api(`/api/graph/${encodeURIComponent(target)}`);
+        setGraphDetail(det);
       } catch (err) {
-        handleApiError(err, "Failed to load graph");
+        handleApiError(err, "Failed to load node graph");
       }
     },
-    [selectedGraphNode, handleApiError]
+    [handleApiError]
+  );
+
+  const loadGraph = useCallback(
+    async (nodeId?: string | null) => {
+      const target = nodeId !== undefined ? nodeId : selectedGraphNode;
+      await Promise.all([loadGraphOverview(), loadGraphNode(target)]);
+    },
+    [selectedGraphNode, loadGraphOverview, loadGraphNode]
   );
 
   const loadIncidents = useCallback(
@@ -291,7 +308,7 @@ export function App() {
   useEffect(() => {
     if (!authed) return;
     if (tab === "overview") loadOverview();
-    if (tab === "graph") loadGraph();
+    if (tab === "graph") loadGraphOverview();
     if (tab === "incidents") loadIncidents();
     if (tab === "vulns") loadVulns();
     if (tab === "nodes") loadNodesAndTrust();
@@ -304,13 +321,18 @@ export function App() {
     tab,
     settingsTab,
     loadOverview,
-    loadGraph,
+    loadGraphOverview,
     loadIncidents,
     loadVulns,
     loadNodesAndTrust,
     loadProviders,
     loadAudit,
   ]);
+
+  useEffect(() => {
+    if (!authed || tab !== "graph") return;
+    void loadGraphNode(selectedGraphNode);
+  }, [authed, tab, selectedGraphNode, loadGraphNode]);
 
   // Open deep-linked incident drawer (#incidents/<id>) once authenticated
   useEffect(() => {
@@ -972,36 +994,41 @@ export function App() {
 
       {/* Ask Modal */}
       <Modal opened={askOpen} onClose={() => setAskOpen(false)} title="Ask vigil (read-only)">
-        <Stack gap="sm">
-          <Textarea
-            placeholder="Why did RAM spike? What owns port 1080?"
-            minRows={3}
-            value={askPrompt}
-            onChange={(e) => setAskPrompt(e.currentTarget.value)}
-          />
-          {askAnswer && <pre className="vigil-code-block">{askAnswer}</pre>}
-          <Group justify="flex-end">
-            <Button
-              variant="filled"
-              className="vigil-btn-primary"
-              loading={askLoading}
-              onClick={async () => {
-                if (!askPrompt.trim()) return;
-                setAskLoading(true);
-                try {
-                  const res = await api("/api/ask", { method: "POST", body: { prompt: askPrompt.trim() } });
-                  setAskAnswer(res.answer || "(empty response)");
-                } catch (err) {
-                  handleApiError(err, "Ask failed");
-                } finally {
-                  setAskLoading(false);
-                }
-              }}
-            >
-              Ask
-            </Button>
-          </Group>
-        </Stack>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!askPrompt.trim() || askLoading) return;
+            setAskLoading(true);
+            try {
+              const res = await api("/api/ask", { method: "POST", body: { prompt: askPrompt.trim() } });
+              setAskAnswer(res.answer || "(empty response)");
+            } catch (err) {
+              handleApiError(err, "Ask failed");
+            } finally {
+              setAskLoading(false);
+            }
+          }}
+        >
+          <Stack gap="sm">
+            <Textarea
+              placeholder="Why did RAM spike? What owns port 1080?"
+              minRows={3}
+              value={askPrompt}
+              onChange={(e) => setAskPrompt(e.currentTarget.value)}
+            />
+            {askAnswer && <pre className="vigil-code-block">{askAnswer}</pre>}
+            <Group justify="flex-end">
+              <Button
+                type="submit"
+                variant="filled"
+                className="vigil-btn-primary"
+                loading={askLoading}
+              >
+                Ask
+              </Button>
+            </Group>
+          </Stack>
+        </form>
       </Modal>
 
       {/* Add Node Modal */}
@@ -1014,106 +1041,125 @@ export function App() {
         }}
         title="Enroll Remote Node"
       >
-        <Stack gap="sm">
-          <TextInput
-            label="Node Name"
-            placeholder="vps-edge-01"
-            value={newNodeName}
-            onChange={(e) => setNewNodeName(e.currentTarget.value)}
-            classNames={{ input: "mono" }}
-          />
-          {newNodeWarning && (
-            <Text size="xs" style={{ color: "var(--vigil-warn)" }}>
-              {newNodeWarning}
-            </Text>
-          )}
-          {newNodeCmd && (
-            <>
-              <Group justify="space-between" align="center">
-                <Text size="xs" c="dimmed">Run on the remote server (15m one-time token):</Text>
-                <Button
-                  size="xs"
-                  variant="default"
-                  leftSection={copiedNodeCmd ? <Check size={13} /> : <Copy size={13} />}
-                  onClick={async () => {
-                    try {
-                      if (navigator.clipboard?.writeText) {
-                        await navigator.clipboard.writeText(newNodeCmd);
-                      } else {
-                        const ta = document.createElement("textarea");
-                        ta.value = newNodeCmd;
-                        ta.style.position = "fixed";
-                        ta.style.opacity = "0";
-                        document.body.appendChild(ta);
-                        ta.select();
-                        document.execCommand("copy");
-                        document.body.removeChild(ta);
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!newNodeName.trim() || addNodeLoading) return;
+            setAddNodeLoading(true);
+            try {
+              const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });
+              setNewNodeCmd(res.command || "");
+              setNewNodeWarning(res.warning || "");
+              setCopiedNodeCmd(false);
+            } catch (err) {
+              handleApiError(err, "Failed to generate join token");
+            } finally {
+              setAddNodeLoading(false);
+            }
+          }}
+        >
+          <Stack gap="sm">
+            <TextInput
+              label="Node Name"
+              placeholder="vps-edge-01"
+              value={newNodeName}
+              onChange={(e) => setNewNodeName(e.currentTarget.value)}
+              classNames={{ input: "mono" }}
+            />
+            {newNodeWarning && (
+              <Text size="xs" style={{ color: "var(--vigil-warn)" }}>
+                {newNodeWarning}
+              </Text>
+            )}
+            {newNodeCmd && (
+              <>
+                <Group justify="space-between" align="center">
+                  <Text size="xs" c="dimmed">Run on the remote server (15m one-time token):</Text>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    leftSection={copiedNodeCmd ? <Check size={13} /> : <Copy size={13} />}
+                    onClick={async () => {
+                      try {
+                        if (navigator.clipboard?.writeText) {
+                          await navigator.clipboard.writeText(newNodeCmd);
+                        } else {
+                          const ta = document.createElement("textarea");
+                          ta.value = newNodeCmd;
+                          ta.style.position = "fixed";
+                          ta.style.opacity = "0";
+                          document.body.appendChild(ta);
+                          ta.select();
+                          document.execCommand("copy");
+                          document.body.removeChild(ta);
+                        }
+                        setCopiedNodeCmd(true);
+                        toast("Join command copied", "ok");
+                        setTimeout(() => setCopiedNodeCmd(false), 2000);
+                      } catch {
+                        toast("Failed to copy join command", "err");
                       }
-                      setCopiedNodeCmd(true);
-                      toast("Join command copied", "ok");
-                      setTimeout(() => setCopiedNodeCmd(false), 2000);
-                    } catch {
-                      toast("Failed to copy join command", "err");
-                    }
-                  }}
-                >
-                  {copiedNodeCmd ? "Copied" : "Copy"}
-                </Button>
-              </Group>
-              <Code block>{newNodeCmd}</Code>
-            </>
-          )}
-          <Group justify="flex-end">
-            <Button
-              variant="filled"
-              className="vigil-btn-primary"
-              onClick={async () => {
-                if (!newNodeName.trim()) return;
-                try {
-                  const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });
-                  setNewNodeCmd(res.command || "");
-                  setNewNodeWarning(res.warning || "");
-                  setCopiedNodeCmd(false);
-                } catch (err) {
-                  handleApiError(err, "Failed to generate join token");
-                }
-              }}
-            >
-              Generate Token
-            </Button>
-          </Group>
-        </Stack>
+                    }}
+                  >
+                    {copiedNodeCmd ? "Copied" : "Copy"}
+                  </Button>
+                </Group>
+                <Code block>{newNodeCmd}</Code>
+              </>
+            )}
+            <Group justify="flex-end">
+              <Button
+                type="submit"
+                variant="filled"
+                className="vigil-btn-primary"
+                loading={addNodeLoading}
+              >
+                Generate Token
+              </Button>
+            </Group>
+          </Stack>
+        </form>
       </Modal>
 
       {/* Add Trust Rule Modal */}
       <Modal opened={addTrustOpen} onClose={() => setAddTrustOpen(false)} title="Add Trust Rule (30d TTL)">
-        <Stack gap="sm">
-          <TextInput label="Scope" value={trustScope} onChange={(e) => setTrustScope(e.currentTarget.value)} classNames={{ input: "mono" }} />
-          <TextInput label="Match Expression" placeholder="443 or 100.64.0.10" value={trustMatch} onChange={(e) => setTrustMatch(e.currentTarget.value)} classNames={{ input: "mono" }} />
-          <TextInput label="Note" placeholder="Why this is expected" value={trustNote} onChange={(e) => setTrustNote(e.currentTarget.value)} />
-          <Group justify="flex-end">
-            <Button
-              variant="filled"
-              className="vigil-btn-primary"
-              onClick={async () => {
-                if (!trustMatch.trim()) return;
-                try {
-                  await api("/api/trust", {
-                    method: "POST",
-                    body: { scope: trustScope, match_expr: trustMatch.trim(), note: trustNote.trim(), ttl_days: 30 },
-                  });
-                  setAddTrustOpen(false);
-                  toast("Trust rule saved", "ok");
-                  await loadNodesAndTrust();
-                } catch (err) {
-                  handleApiError(err, "Failed to save trust rule");
-                }
-              }}
-            >
-              Save Rule
-            </Button>
-          </Group>
-        </Stack>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!trustMatch.trim() || addTrustLoading) return;
+            setAddTrustLoading(true);
+            try {
+              await api("/api/trust", {
+                method: "POST",
+                body: { scope: trustScope, match_expr: trustMatch.trim(), note: trustNote.trim(), ttl_days: 30 },
+              });
+              setAddTrustOpen(false);
+              toast("Trust rule saved", "ok");
+              await loadNodesAndTrust();
+            } catch (err) {
+              handleApiError(err, "Failed to save trust rule");
+            } finally {
+              setAddTrustLoading(false);
+            }
+          }}
+        >
+          <Stack gap="sm">
+            <TextInput label="Scope" value={trustScope} onChange={(e) => setTrustScope(e.currentTarget.value)} classNames={{ input: "mono" }} />
+            <TextInput label="Match Expression" placeholder="443 or 100.64.0.10" value={trustMatch} onChange={(e) => setTrustMatch(e.currentTarget.value)} classNames={{ input: "mono" }} />
+            <TextInput label="Note" placeholder="Why this is expected" value={trustNote} onChange={(e) => setTrustNote(e.currentTarget.value)} />
+            <Group justify="flex-end">
+              <Button
+                type="submit"
+                variant="filled"
+                className="vigil-btn-primary"
+                loading={addTrustLoading}
+              >
+                Save Rule
+              </Button>
+            </Group>
+          </Stack>
+        </form>
       </Modal>
 
       {/* Confirm Modal */}
@@ -1143,8 +1189,8 @@ export function App() {
       {/* Subtle Toast */}
       {toastMsg && (
         <Paper
-          role="status"
-          aria-live="polite"
+          role={toastMsg.kind === "err" ? "alert" : "status"}
+          aria-live={toastMsg.kind === "err" ? "assertive" : "polite"}
           p="xs"
           px="sm"
           style={{
@@ -1155,7 +1201,18 @@ export function App() {
             borderColor: toastMsg.kind === "err" ? "var(--vigil-crit)" : "var(--vigil-ok)",
           }}
         >
-          <Text size="xs" fw={500}>{toastMsg.text}</Text>
+          <Group gap="xs" wrap="nowrap" align="center">
+            <Text size="xs" fw={500}>{toastMsg.text}</Text>
+            <ActionIcon
+              size="xs"
+              variant="subtle"
+              color="gray"
+              aria-label="Dismiss notification"
+              onClick={() => setToastMsg(null)}
+            >
+              <X size={12} />
+            </ActionIcon>
+          </Group>
         </Paper>
       )}
     </div>

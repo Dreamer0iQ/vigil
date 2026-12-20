@@ -91,7 +91,24 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 
 	ch := make(chan core.CommandResponse, 1)
 
+	// Refuse command dispatch to quarantined/tampered nodes (check both in-memory cache and store).
+	s.mu.RLock()
+	cachedNode, hasCached := s.nodes[nodeID]
+	s.mu.RUnlock()
+	if hasCached && cachedNode.Status == core.NodeStatusTampered {
+		return nil, fmt.Errorf("%w: %s", ErrNodeTampered, nodeID)
+	}
+	if !hasCached && s.cfg.Store != nil {
+		if stored, err := s.cfg.Store.GetNode(cctx, nodeID); err == nil && stored != nil && stored.Status == core.NodeStatusTampered {
+			return nil, fmt.Errorf("%w: %s", ErrNodeTampered, nodeID)
+		}
+	}
+
 	s.mu.Lock()
+	if node, ok := s.nodes[nodeID]; ok && node.Status == core.NodeStatusTampered {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrNodeTampered, nodeID)
+	}
 	sess, ok := s.conns[nodeID]
 	if !ok {
 		s.mu.Unlock()

@@ -7,7 +7,7 @@ export default defineConfig({
   build: {
     outDir: "../internal/web/static",
     emptyOutDir: true,
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     assetsInlineLimit: 0,
     rollupOptions: {
       output: {
@@ -31,8 +31,12 @@ export default defineConfig({
           return undefined;
         },
         assetFileNames: (assetInfo) => {
-          if (assetInfo.name && assetInfo.name.endsWith(".css")) {
+          const name = assetInfo.names?.[0] ?? assetInfo.name ?? "";
+          if (name === "index.css" || name === "style.css" || name === "main.css") {
             return "app.css";
+          }
+          if (name.endsWith(".css")) {
+            return "chunk-[name][extname]";
           }
           return "asset-[name][extname]";
         },

@@ -276,6 +276,20 @@ func (m *MemoryStore) CountIncidentsByStatus(_ context.Context) (map[string]int,
 	return counts, nil
 }
 
+// CountOpenCriticalIncidents returns the count of critical or compromise incidents
+// in open or resolving status.
+func (m *MemoryStore) CountOpenCriticalIncidents(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, inc := range m.incidents {
+		if (inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise) && isActiveIncidentStatus(inc.Status) {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (m *MemoryStore) UpdateIncidentStatus(_ context.Context, id, status string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -794,6 +808,22 @@ func (m *MemoryStore) ListNodes(_ context.Context) ([]core.NodeInfo, error) {
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
+}
+
+// SetNodeCloudBinding updates the Hub-operator-assigned cloud provider and instance ID
+// for an enrolled node. Returns core.ErrNotFound if nodeID does not exist.
+func (m *MemoryStore) SetNodeCloudBinding(_ context.Context, nodeID, provider, instanceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.nodes[nodeID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	n.CloudProvider = strings.ToLower(strings.TrimSpace(provider))
+	n.CloudInstanceID = strings.TrimSpace(instanceID)
+	n.UpdatedAt = time.Now().UTC()
+	m.nodes[nodeID] = n
+	return nil
 }
 
 func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {

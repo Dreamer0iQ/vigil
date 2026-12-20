@@ -50,9 +50,10 @@ func TestNodeClientRechainsPreHandshakeEventsAndPersistsChainState(t *testing.T)
 		t.Fatalf("CreateJoinToken: %v", err)
 	}
 
-	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	keyDir := filepath.Join(dataDir, "keys")
 	keyPath := filepath.Join(keyDir, "node.key")
-	chainPath := filepath.Join(keyDir, "chain_state.json")
+	chainPath := filepath.Join(dataDir, "chain_state.json")
 	_, nodePriv, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateKeyPair: %v", err)

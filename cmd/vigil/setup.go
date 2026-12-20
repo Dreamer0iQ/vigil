@@ -299,7 +299,7 @@ func runSetup(cfgPath string, args []string) error {
 		}
 		if *apiKey != "" {
 			cfg.Provider.APIKey = strings.TrimSpace(*apiKey)
-		} else if interactive && cfg.Provider.APIKey == "" {
+		} else if interactive && cfg.Provider.APIKey == "" && !isKeylessLocalLLMProvider(cfg.Provider) {
 			k := promptSecret(reader, os.Stdout, fmt.Sprintf("LLM API key for %s (enter to skip)", cfg.Provider.Preset), false)
 			if k != "" {
 				cfg.Provider.APIKey = k

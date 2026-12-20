@@ -175,6 +175,7 @@ vigil vulns                      # Inventory packages + Go buildinfo against OSV
 vigil work 30m                   # Open quiet deploy/maintenance window (never mutes critical/tamper)
 vigil undo <id>                  # Revert a journaled remediation action
 vigil nodes re-pin <id> [--sha256 <hex>]  # Authorize a planned node binary upgrade on the hub
+vigil nodes set-cloud <id> --provider <hetzner|proxmox|webhook> --instance <id>  # Bind Layer-4 cloud kill-switch target on the hub
 vigil healthcheck                # Role-aware liveness probe (API+DB for solo/hub; daemon+key for node)
 ```
 

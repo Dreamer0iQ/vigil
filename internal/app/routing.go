@@ -16,6 +16,7 @@ import (
 	"vigil/internal/agent"
 	"vigil/internal/cloud"
 	"vigil/internal/collector"
+	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/llm"
 	"vigil/internal/policy"
@@ -1429,15 +1430,88 @@ func (a *App) undoActionByID(ctx context.Context, actionID string) (string, erro
 	return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
 }
 
-func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo {
-	if nodeID != "" && a.sub.Store != nil {
-		if n, err := a.sub.Store.GetNode(ctx, nodeID); err == nil && n != nil {
-			return *n
+func lookupNodeCloudBinding(bindings map[string]config.CloudBindingConfig, nodeID, nodeName string) (config.CloudBindingConfig, bool) {
+	if len(bindings) == 0 {
+		return config.CloudBindingConfig{}, false
+	}
+	if id := strings.TrimSpace(nodeID); id != "" {
+		if b, ok := bindings[id]; ok {
+			return b, true
 		}
 	}
+	if name := strings.TrimSpace(nodeName); name != "" && name != strings.TrimSpace(nodeID) {
+		if b, ok := bindings[name]; ok {
+			return b, true
+		}
+	}
+	return config.CloudBindingConfig{}, false
+}
+
+// boundCloudController fills missing CloudProvider / CloudInstanceID on a NodeInfo
+// from Hub-operator-assigned config.yaml bindings (hub.node_cloud_bindings) without
+// overriding an explicit Hub-DB binding or ever trusting node-self-reported values.
+type boundCloudController struct {
+	core.CloudController
+	provider   string
+	instanceID string
+}
+
+func (b *boundCloudController) apply(node core.NodeInfo) core.NodeInfo {
+	if strings.TrimSpace(node.CloudProvider) == "" && b.provider != "" {
+		node.CloudProvider = b.provider
+	}
+	if strings.TrimSpace(node.CloudInstanceID) == "" && b.instanceID != "" {
+		node.CloudInstanceID = b.instanceID
+	}
+	return node
+}
+
+func (b *boundCloudController) FirewallLock(ctx context.Context, node core.NodeInfo) error {
+	return b.CloudController.FirewallLock(ctx, b.apply(node))
+}
+
+func (b *boundCloudController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {
+	return b.CloudController.Snapshot(ctx, b.apply(node))
+}
+
+func (b *boundCloudController) PowerOff(ctx context.Context, node core.NodeInfo) error {
+	return b.CloudController.PowerOff(ctx, b.apply(node))
+}
+
+func (b *boundCloudController) Suspend(ctx context.Context, node core.NodeInfo) error {
+	return b.CloudController.Suspend(ctx, b.apply(node))
+}
+
+func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo {
 	a.cfgMu.RLock()
-	c := *a.cfg
+	var c config.Config
+	if a.cfg != nil {
+		c = *a.cfg
+	}
 	a.cfgMu.RUnlock()
+
+	if nodeID != "" && a.sub != nil && a.sub.Store != nil {
+		if n, err := a.sub.Store.GetNode(ctx, nodeID); err == nil && n != nil {
+			out := *n
+			if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, out.ID, out.Name); ok {
+				if strings.TrimSpace(out.CloudProvider) == "" && strings.TrimSpace(b.Provider) != "" {
+					out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
+				}
+				if strings.TrimSpace(out.CloudInstanceID) == "" && strings.TrimSpace(b.InstanceID) != "" {
+					out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
+				}
+			}
+			return out
+		}
+	}
+	if nodeID != "" && nodeID != c.NodeName {
+		out := core.NodeInfo{ID: nodeID, Name: nodeID}
+		if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, nodeID, ""); ok {
+			out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
+			out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
+		}
+		return out
+	}
 	return core.NodeInfo{
 		ID:              nodeID,
 		Name:            c.NodeName,
@@ -1447,21 +1521,56 @@ func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo 
 }
 
 func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
+	a.cfgMu.RLock()
+	var nodeCloudCfg config.CloudConfig
+	var localName string
+	var binding config.CloudBindingConfig
+	var hasBinding bool
+	if a.cfg != nil {
+		nodeCloudCfg = a.cfg.Cloud
+		localName = a.cfg.NodeName
+		binding, hasBinding = lookupNodeCloudBinding(a.cfg.Hub.NodeCloudBindings, node.ID, node.Name)
+	}
+	a.cfgMu.RUnlock()
+
+	isRemote := node.ID != "" && node.ID != localName
 	prov := strings.ToLower(strings.TrimSpace(node.CloudProvider))
+	boundProv := strings.ToLower(strings.TrimSpace(binding.Provider))
+	boundID := strings.TrimSpace(binding.InstanceID)
+
+	if prov == "" && hasBinding {
+		prov = boundProv
+		if prov == "" && boundID != "" {
+			prov = strings.ToLower(strings.TrimSpace(nodeCloudCfg.Provider))
+		}
+	}
 	if prov != "" && prov != "none" && prov != "noop" {
-		a.cfgMu.RLock()
-		nodeCloudCfg := a.cfg.Cloud
-		localName := a.cfg.NodeName
-		a.cfgMu.RUnlock()
 		nodeCloudCfg.Provider = prov
 		// Security invariant: NEVER copy node-reported CloudInstanceID into nodeCloudCfg.InstanceID
 		// (which would bypass Hetzner shared-firewall scoping), and keep FirewallScopedOverride
 		// strictly sourced from hub config. For remote nodes, clear hub InstanceID so a remote
-		// node without a pinned ID cannot fall back to targeting the hub host itself.
-		if node.ID != "" && node.ID != localName {
+		// node without a Hub-operator-assigned ID cannot fall back to targeting the hub host itself.
+		if isRemote {
 			nodeCloudCfg.InstanceID = ""
 		}
-		return cloud.New(nodeCloudCfg)
+		ctrl := cloud.New(nodeCloudCfg)
+		if hasBinding && (boundProv != "" || boundID != "") {
+			return &boundCloudController{
+				CloudController: ctrl,
+				provider:        prov,
+				instanceID:      boundID,
+			}
+		}
+		return ctrl
+	}
+	if isRemote {
+		hubProv := strings.ToLower(strings.TrimSpace(nodeCloudCfg.Provider))
+		if hubProv != "" && hubProv != "none" && hubProv != "noop" {
+			// Remote node has neither a DB binding nor a hub.node_cloud_bindings entry;
+			// clear hub InstanceID so it cannot target the hub host itself.
+			nodeCloudCfg.InstanceID = ""
+			return cloud.New(nodeCloudCfg)
+		}
 	}
 	return a.cloudCtrl
 }
@@ -1542,7 +1651,8 @@ func isSafeUnitName(s string) bool {
 }
 
 // ExtractServiceUnit extracts and validates a systemd unit name from incident
-// JSON evidence, proposed plan, or title.
+// JSON evidence, raw evidence text, proposed plan, or title (always checking
+// immutable collector evidence before LLM-generated proposed_plan).
 func ExtractServiceUnit(inc *core.Incident) (string, error) {
 	if inc == nil {
 		return "", errors.New("incident required")
@@ -1554,8 +1664,24 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 				return strings.TrimSpace(v), nil
 			}
 		}
+		if list, ok := raw["services"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if isSafeUnitName(v) {
+						return strings.TrimSpace(v), nil
+					}
+				case map[string]any:
+					for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
+						if s, ok := v[k].(string); ok && isSafeUnitName(s) {
+							return strings.TrimSpace(s), nil
+						}
+					}
+				}
+			}
+		}
 	}
-	for _, field := range []string{inc.ProposedPlan, inc.Evidence, inc.Title} {
+	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
 		if m := reUnitToken.FindStringSubmatch(field); len(m) > 1 && isSafeUnitName(m[1]) {
 			return m[1], nil
 		}
@@ -1567,20 +1693,43 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 	return "", fmt.Errorf("no valid systemd unit found in incident %s", inc.ID)
 }
 
+func parsePositivePID(v any) int {
+	switch n := v.(type) {
+	case float64:
+		i := int(n)
+		if float64(i) == n && i > 1 {
+			return i
+		}
+	case int:
+		if n > 1 {
+			return n
+		}
+	case int64:
+		if n > 1 {
+			return int(n)
+		}
+	case string:
+		if p, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && p > 1 {
+			return p
+		}
+	}
+	return 0
+}
+
 func extractTargetPID(inc *core.Incident) int {
 	if inc == nil {
 		return 0
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
-		switch v := raw["pid"].(type) {
-		case float64:
-			if v > 1 {
-				return int(v)
-			}
-		case string:
-			if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && p > 1 {
-				return p
+		if pid := parsePositivePID(raw["pid"]); pid > 1 {
+			return pid
+		}
+		if list, ok := raw["pids"].([]any); ok {
+			for _, item := range list {
+				if pid := parsePositivePID(item); pid > 1 {
+					return pid
+				}
 			}
 		}
 	}
@@ -1594,16 +1743,50 @@ func extractTargetPID(inc *core.Incident) int {
 	return 0
 }
 
+func parseIPCandidate(raw string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		return addr.Unmap().String()
+	}
+	return ""
+}
+
 func extractTargetIP(inc *core.Incident) string {
 	if inc == nil {
 		return ""
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
-		for _, k := range []string{"ip", "remote_ip", "src_ip", "attacker_ip"} {
+		for _, k := range []string{"ip", "source_ip", "remote_ip", "src_ip", "attacker_ip"} {
 			if v, ok := raw[k].(string); ok {
-				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
-					return addr.String()
+				if ip := parseIPCandidate(v); ip != "" {
+					return ip
+				}
+			}
+		}
+		if list, ok := raw["ips"].([]any); ok {
+			for _, item := range list {
+				if v, ok := item.(string); ok {
+					if ip := parseIPCandidate(v); ip != "" {
+						return ip
+					}
+				}
+			}
+		}
+		if list, ok := raw["top_sources"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if ip := parseIPCandidate(v); ip != "" {
+						return ip
+					}
+				case map[string]any:
+					for _, k := range []string{"ip", "source_ip", "remote_ip"} {
+						if s, ok := v[k].(string); ok {
+							if ip := parseIPCandidate(s); ip != "" {
+								return ip
+							}
+						}
+					}
 				}
 			}
 		}

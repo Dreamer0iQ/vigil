@@ -467,6 +467,11 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services, sub.Journal)
 
 	var cfgSaveMu sync.Mutex
+	suppressSelfWrite := func(path string) {
+		if sub.Intrusion != nil && strings.TrimSpace(path) != "" {
+			sub.Intrusion.SuppressSelfWrite(path, 3*time.Second)
+		}
+	}
 	client, err := hub.NewNodeClient(hub.ClientConfig{
 		HubURL:          cfg.Hub.URL,
 		NodeID:          cfg.NodeName,
@@ -482,6 +487,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		CloudProvider:   cfg.Cloud.Provider,
 		CloudInstanceID: cfg.Cloud.InstanceID,
 		Logger:          slog.Default(),
+		OnSelfWrite:     suppressSelfWrite,
 		OnHubPinned: func(fp string) {
 			fp = strings.TrimSpace(fp)
 			if fp == "" {
@@ -493,9 +499,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				return
 			}
 			cfg.Hub.PinnedHubFP = fp
-			if sub.Intrusion != nil {
-				sub.Intrusion.SuppressSelfWrite(cfgPath, 3*time.Second)
-			}
+			suppressSelfWrite(cfgPath)
 			if err := cfg.Save(cfgPath); err != nil {
 				slog.Warn("failed to persist pinned hub fingerprint", "path", cfgPath, "err", err)
 			} else {
@@ -513,9 +517,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				return
 			}
 			cfg.Hub.HubTLSCertFP = fp
-			if sub.Intrusion != nil {
-				sub.Intrusion.SuppressSelfWrite(cfgPath, 3*time.Second)
-			}
+			suppressSelfWrite(cfgPath)
 			if err := cfg.Save(cfgPath); err != nil {
 				slog.Warn("failed to persist pinned hub TLS cert fingerprint", "path", cfgPath, "err", err)
 			} else {
@@ -523,6 +525,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 			}
 		},
 		OnEnrolled: func() {
+			suppressSelfWrite(tokPath)
 			if err := os.Remove(tokPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("failed to delete single-use join token", "path", tokPath, "err", err)
 			} else if err == nil {
@@ -537,6 +540,11 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 		return fmt.Errorf("init node client: %w", err)
 	}
+	defer func() {
+		if err := client.Close(); err != nil {
+			slog.Warn("node client close failed", "err", err)
+		}
+	}()
 
 	if sub.Journal != nil {
 		sub.Journal.SetOnReverted(func(rec core.ActionRecord) {

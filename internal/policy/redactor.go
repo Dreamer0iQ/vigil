@@ -62,13 +62,13 @@ var (
 	reBearer = regexp.MustCompile(`(?i)\b(Authorization\\?["']?\s*:\s*\\?["']?(?:Bearer|Basic)\s+)([^\s"';,}{\\]{4,})`)
 
 	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
-	// including JSON-quoted keys ({"password": "..."}) and prefixed env vars such as
-	// POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
-	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b(["']?\s*[:=]\s*["']?)([^\s"',;}{\]]{8,})(["']?)`)
+	// including JSON-quoted keys ({"password": "..."}), escaped JSON (\"password\":\"...\"),
+	// and prefixed env vars such as POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
+	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;}{\]\\]{8,})((?:\\?["'])?)`)
 
-	// Matches 64-character (256-bit) pure-hex values in KV assignments (env, YAML, JSON),
+	// Matches 64-character (256-bit) pure-hex values in KV assignments (env, YAML, JSON, escaped JSON),
 	// filtered by isSafeHexHashKey to avoid redacting SHA256 fingerprints, digests, or hashes.
-	reKVHex256 = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*["']?)([0-9a-fA-F]{64})\b(["']?)`)
+	reKVHex256 = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]+)((?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([0-9a-fA-F]{64})\b((?:\\?["'])?)`)
 
 	// Matches standalone high-entropy base64/hex-like candidate tokens (aligned with minEntropyLen=24)
 	// without \b stripping trailing '=' / '==' base64 padding.

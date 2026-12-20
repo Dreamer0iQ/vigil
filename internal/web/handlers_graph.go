@@ -370,7 +370,9 @@ func truncateLabel(s string, maxRunes int) string {
 	return string(r[:maxRunes-1]) + "…"
 }
 
-func (s *Server) loadGraphBackingData(ctx context.Context) ([]core.Incident, []core.ActionRecord, []core.VulnFinding, []core.ServiceStatus, []core.PortExposure) {
+const graphBackingLimit = 500
+
+func (s *Server) loadGraphBackingData(ctx context.Context, nodeID string) ([]core.Incident, []core.ActionRecord, []core.VulnFinding, []core.ServiceStatus, []core.PortExposure) {
 	var (
 		incidents     []core.Incident
 		actions       []core.ActionRecord
@@ -379,16 +381,16 @@ func (s *Server) loadGraphBackingData(ctx context.Context) ([]core.Incident, []c
 		localPorts    []core.PortExposure
 	)
 	if s.deps.Store != nil {
-		if list, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Limit: 200}); err == nil {
+		if list, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{NodeID: nodeID, Limit: graphBackingLimit}); err == nil {
 			incidents = list
 		}
-		if list, err := s.deps.Store.ListActions(ctx, "", "", 200); err == nil {
+		if list, err := s.deps.Store.ListActions(ctx, "", nodeID, graphBackingLimit); err == nil {
 			actions = list
 		}
-		if list, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
+		if list, err := s.deps.Store.ListVulns(ctx, nodeID, core.VulnStatusOpen); err == nil {
 			vulns = append(vulns, list...)
 		}
-		if list, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusQuarantined); err == nil {
+		if list, err := s.deps.Store.ListVulns(ctx, nodeID, core.VulnStatusQuarantined); err == nil {
 			vulns = append(vulns, list...)
 		}
 	}
@@ -404,7 +406,7 @@ func (s *Server) loadGraphBackingData(ctx context.Context) ([]core.Incident, []c
 func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	localName, known := s.collectKnownNodes(ctx)
-	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx)
+	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx, "")
 
 	var snapshots map[string]core.NodeSnapshot
 	if s.deps.Store != nil {
@@ -492,7 +494,7 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx)
+	incidents, actions, vulns, localServices, localPorts := s.loadGraphBackingData(ctx, id)
 	isLocalNode := nodeInfo.ID == localName || nodeInfo.Name == localName
 	var remoteSnap *core.NodeSnapshot
 	if !isLocalNode && s.deps.Store != nil {

@@ -585,6 +585,21 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if ns, err := s.ListNodes(ctx); err != nil || len(ns) != 1 {
 			t.Fatalf("ListNodes: %+v err=%v", ns, err)
 		}
+		if err := s.SetNodeCloudBinding(ctx, "node-a", " Hetzner ", " 998877 "); err != nil {
+			t.Fatalf("SetNodeCloudBinding: %v", err)
+		}
+		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.Name != "prod-1" || n.PubKeyFP != "fp123" {
+			t.Fatalf("GetNode after SetNodeCloudBinding: %+v err=%v", n, err)
+		}
+		if err := s.SetNodeCloudBinding(ctx, "node-a", "", ""); err != nil {
+			t.Fatalf("SetNodeCloudBinding clear: %v", err)
+		}
+		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "" || n.CloudInstanceID != "" {
+			t.Fatalf("GetNode after clearing cloud binding: %+v err=%v", n, err)
+		}
+		if err := s.SetNodeCloudBinding(ctx, "missing-node", "hetzner", "123"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for SetNodeCloudBinding on missing node, got %v", err)
+		}
 		if err := s.DeleteNode(ctx, "node-a"); err != nil {
 			t.Fatalf("DeleteNode: %v", err)
 		}
@@ -721,6 +736,55 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 		if counts[core.IncidentStatusMuted] < 1 || counts[core.IncidentStatusOpen] < 2 || counts[core.IncidentStatusResolving] < 1 {
 			t.Fatalf("unexpected counts for seeded statuses: %v", counts)
+		}
+	})
+
+	t.Run("count_open_critical_incidents", func(t *testing.T) {
+		now := time.Now().UTC()
+		seed := []core.Incident{
+			{ID: "crit-open-1", NodeID: "crit-node", Source: "intrusion", Title: "crit open", Severity: core.SeverityCritical, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now},
+			{ID: "crit-rsv-1", NodeID: "crit-node", Source: "intrusion", Title: "crit resolving", Severity: core.SeverityCritical, Status: core.IncidentStatusResolving, CreatedAt: now, UpdatedAt: now},
+			{ID: "comp-open-1", NodeID: "crit-node", Source: "intrusion", Title: "high compromise open", Severity: core.SeverityHigh, Verdict: core.VerdictCompromise, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now},
+			{ID: "crit-res-1", NodeID: "crit-node", Source: "intrusion", Title: "crit resolved", Severity: core.SeverityCritical, Status: core.IncidentStatusResolved, CreatedAt: now, UpdatedAt: now},
+			{ID: "crit-muted-1", NodeID: "crit-node", Source: "intrusion", Title: "crit muted", Severity: core.SeverityCritical, Status: core.IncidentStatusMuted, CreatedAt: now, UpdatedAt: now},
+			{ID: "high-open-1", NodeID: "crit-node", Source: "intrusion", Title: "high open", Severity: core.SeverityHigh, Verdict: core.VerdictAttack, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now},
+		}
+		for i := range seed {
+			inc := seed[i]
+			if err := s.SaveIncident(ctx, &inc); err != nil {
+				t.Fatalf("SaveIncident %s: %v", inc.ID, err)
+			}
+		}
+
+		got, err := s.CountOpenCriticalIncidents(ctx)
+		if err != nil {
+			t.Fatalf("CountOpenCriticalIncidents: %v", err)
+		}
+		all, err := s.ListIncidents(ctx, core.IncidentFilter{})
+		if err != nil {
+			t.Fatalf("ListIncidents: %v", err)
+		}
+		want := 0
+		for _, inc := range all {
+			if (inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise) &&
+				(inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving) {
+				want++
+			}
+		}
+		if got != want || got < 3 {
+			t.Fatalf("CountOpenCriticalIncidents = %d, want %d (at least 3 seeded)", got, want)
+		}
+
+		// Resolving one critical incident must decrement the count by 1.
+		if err := s.UpdateIncidentStatus(ctx, "crit-open-1", core.IncidentStatusResolved); err != nil {
+			t.Fatalf("UpdateIncidentStatus: %v", err)
+		}
+		after, err := s.CountOpenCriticalIncidents(ctx)
+		if err != nil {
+			t.Fatalf("CountOpenCriticalIncidents after resolve: %v", err)
+		}
+		if after != got-1 {
+			t.Fatalf("CountOpenCriticalIncidents after resolve = %d, want %d", after, got-1)
 		}
 	})
 
