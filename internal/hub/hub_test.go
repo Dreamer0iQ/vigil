@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1847,7 +1848,19 @@ func TestSignedCommandAckVerification(t *testing.T) {
 
 	st := store.NewMemoryStore()
 	defer st.Close()
-	srv, err := NewServer(ServerConfig{Store: st, Bus: bus.New()})
+
+	var tamperMu sync.Mutex
+	tamperReasons := make(map[string]string)
+
+	srv, err := NewServer(ServerConfig{
+		Store: st,
+		Bus:   bus.New(),
+		OnTamper: func(_ context.Context, node core.NodeInfo, reason string) {
+			tamperMu.Lock()
+			tamperReasons[node.ID] = reason
+			tamperMu.Unlock()
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1857,8 +1870,6 @@ func TestSignedCommandAckVerification(t *testing.T) {
 	defer ts.Close()
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
 
-	tok, _ := srv.CreateJoinToken("ack-node")
-	_, priv, _ := GenerateKeyPair()
 	_, wrongPriv, _ := GenerateKeyPair()
 
 	type dispRes struct {
@@ -1866,19 +1877,19 @@ func TestSignedCommandAckVerification(t *testing.T) {
 		err  error
 	}
 
-	startSession := func(joinTok string) (*websocket.Conn, string, chan dispRes, string) {
-		conn, nonce := dialAndHello(t, ctx, wsURL, "ack-node", joinTok, priv, strings.Repeat("d", 64))
+	startSession := func(nodeID string, priv ed25519.PrivateKey, joinTok string) (*websocket.Conn, string, chan dispRes, string) {
+		conn, nonce := dialAndHello(t, ctx, wsURL, nodeID, joinTok, priv, strings.Repeat("d", 64))
 		waitForCondition(t, 2*time.Second, func() bool {
 			srv.mu.RLock()
-			cur := srv.conns["ack-node"]
+			cur := srv.conns[nodeID]
 			srv.mu.RUnlock()
 			return cur != nil && cur.nonce == nonce
-		}, "ack-node session registered after HelloAck")
+		}, nodeID+" session registered after HelloAck")
 
-		cmdID := "cmd-sig-" + nonce[:8]
+		cmdID := "cmd-sig-" + nodeID + "-" + nonce[:8]
 		dispDone := make(chan dispRes, 1)
 		go func() {
-			resp, err := srv.DispatchCommand(ctx, "ack-node", core.CommandRequest{
+			resp, err := srv.DispatchCommand(ctx, nodeID, core.CommandRequest{
 				ID:         cmdID,
 				Action:     "get_survival",
 				TimeoutSec: 5,
@@ -1893,7 +1904,7 @@ func TestSignedCommandAckVerification(t *testing.T) {
 		return conn, nonce, dispDone, cmdID
 	}
 
-	assertRejectedAndClosed := func(label string, conn *websocket.Conn, dispDone chan dispRes) {
+	assertTamperedAndClosed := func(label, nodeID string, conn *websocket.Conn, dispDone chan dispRes) {
 		var errEnv Envelope
 		if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
 			t.Fatalf("%s: expected error envelope, got (%+v, %v)", label, errEnv, err)
@@ -1918,41 +1929,74 @@ func TestSignedCommandAckVerification(t *testing.T) {
 		}
 		waitForCondition(t, 2*time.Second, func() bool {
 			srv.mu.RLock()
-			_, connected := srv.conns["ack-node"]
+			_, connected := srv.conns[nodeID]
 			srv.mu.RUnlock()
 			return !connected
 		}, label+" session evicted")
+
+		// Tamper parity: NodeStatusTampered latched, critical NODE_IDENTITY_TAMPERED persisted,
+		// OnTamper fired, and subsequent DispatchCommand quarantined with ErrNodeTampered.
+		node, err := st.GetNode(ctx, nodeID)
+		if err != nil {
+			t.Fatalf("%s: GetNode(%s): %v", label, nodeID, err)
+		}
+		if node.Status != core.NodeStatusTampered {
+			t.Fatalf("%s: node status = %q, want %q", label, node.Status, core.NodeStatusTampered)
+		}
+		inc, err := st.GetIncidentByFingerprint(ctx, nodeID, "node_identity_tampered:"+nodeID)
+		if err != nil || inc == nil {
+			t.Fatalf("%s: expected NODE_IDENTITY_TAMPERED incident, got inc=%+v err=%v", label, inc, err)
+		}
+		if inc.Title != "NODE_IDENTITY_TAMPERED" || inc.Severity != core.SeverityCritical {
+			t.Fatalf("%s: unexpected incident title=%q severity=%q", label, inc.Title, inc.Severity)
+		}
+		tamperMu.Lock()
+		reason := tamperReasons[nodeID]
+		tamperMu.Unlock()
+		if !strings.Contains(reason, "command_ack_bad_signature") {
+			t.Fatalf("%s: OnTamper reason = %q, want substring command_ack_bad_signature", label, reason)
+		}
+		if _, err := srv.DispatchCommand(ctx, nodeID, core.CommandRequest{Action: "get_survival", TimeoutSec: 1}); !errors.Is(err, ErrNodeTampered) {
+			t.Fatalf("%s: expected ErrNodeTampered after quarantine, got %v", label, err)
+		}
 	}
 
-	// 1. Unsigned command_ack must reject pending command, evict session, and close with StatusPolicyViolation.
-	conn1, nonce1, disp1, cmdID1 := startSession(tok)
+	// 1. Unsigned command_ack must quarantine node, persist NODE_IDENTITY_TAMPERED, fire OnTamper,
+	//    reject pending command, evict session, and close with StatusPolicyViolation.
+	tok1, _ := srv.CreateJoinToken("ack-node-unsigned")
+	_, priv1, _ := GenerateKeyPair()
+	conn1, nonce1, disp1, cmdID1 := startSession("ack-node-unsigned", priv1, tok1)
 	defer conn1.CloseNow()
 	fakeResp1 := core.CommandResponse{ID: cmdID1, OK: true, Output: "forged"}
-	unsignedEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp1.ID, "ack-node", fakeResp1, "")
+	unsignedEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp1.ID, "ack-node-unsigned", fakeResp1, "")
 	unsignedEnv.Nonce = nonce1
 	unsignedEnv.TS = time.Now().UTC()
 	_ = wsjson.Write(ctx, conn1, unsignedEnv)
-	assertRejectedAndClosed("unsigned command_ack", conn1, disp1)
+	assertTamperedAndClosed("unsigned command_ack", "ack-node-unsigned", conn1, disp1)
 
-	// 2. Wrong-key signed command_ack on a reconnected session must also reject + evict + close.
-	conn2, nonce2, disp2, cmdID2 := startSession("")
+	// 2. Wrong-key signed command_ack must also quarantine + alert + evict + close.
+	tok2, _ := srv.CreateJoinToken("ack-node-wrongkey")
+	_, priv2, _ := GenerateKeyPair()
+	conn2, nonce2, disp2, cmdID2 := startSession("ack-node-wrongkey", priv2, tok2)
 	defer conn2.CloseNow()
 	fakeResp2 := core.CommandResponse{ID: cmdID2, OK: true, Output: "forged"}
 	now := time.Now().UTC()
 	badSig := SignBytes(wrongPriv, canonicalCommandAckBytes(fakeResp2, nonce2, now))
-	badKeyEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp2.ID, "ack-node", fakeResp2, badSig)
+	badKeyEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp2.ID, "ack-node-wrongkey", fakeResp2, badSig)
 	badKeyEnv.Nonce = nonce2
 	badKeyEnv.TS = now
 	_ = wsjson.Write(ctx, conn2, badKeyEnv)
-	assertRejectedAndClosed("wrong-key command_ack", conn2, disp2)
+	assertTamperedAndClosed("wrong-key command_ack", "ack-node-wrongkey", conn2, disp2)
 
 	// 3. On a fresh valid session, wrong-nonce command_ack is rejected with error while valid signed ack succeeds.
-	conn3, nonce3, disp3, cmdID3 := startSession("")
+	tok3, _ := srv.CreateJoinToken("ack-node-valid")
+	_, priv3, _ := GenerateKeyPair()
+	conn3, nonce3, disp3, cmdID3 := startSession("ack-node-valid", priv3, tok3)
 	defer conn3.CloseNow()
 	fakeResp3 := core.CommandResponse{ID: cmdID3, OK: true, Output: "forged"}
 	now3 := time.Now().UTC()
-	badNonceSig := SignBytes(priv, canonicalCommandAckBytes(fakeResp3, "wrong-nonce", now3))
-	badNonceEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp3.ID, "ack-node", fakeResp3, badNonceSig)
+	badNonceSig := SignBytes(priv3, canonicalCommandAckBytes(fakeResp3, "wrong-nonce", now3))
+	badNonceEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp3.ID, "ack-node-valid", fakeResp3, badNonceSig)
 	badNonceEnv.Nonce = "wrong-nonce"
 	badNonceEnv.TS = now3
 	_ = wsjson.Write(ctx, conn3, badNonceEnv)
@@ -1964,8 +2008,8 @@ func TestSignedCommandAckVerification(t *testing.T) {
 	// Pending command must still be waiting; now send valid signed ack.
 	goodResp := core.CommandResponse{ID: cmdID3, OK: true, Output: "verified-ok"}
 	goodTS := time.Now().UTC()
-	goodSig := SignBytes(priv, canonicalCommandAckBytes(goodResp, nonce3, goodTS))
-	goodEnv, _ := marshalEnvelope(MsgCommandAck, goodResp.ID, "ack-node", goodResp, goodSig)
+	goodSig := SignBytes(priv3, canonicalCommandAckBytes(goodResp, nonce3, goodTS))
+	goodEnv, _ := marshalEnvelope(MsgCommandAck, goodResp.ID, "ack-node-valid", goodResp, goodSig)
 	goodEnv.Nonce = nonce3
 	goodEnv.TS = goodTS
 	if err := wsjson.Write(ctx, conn3, goodEnv); err != nil {
@@ -2049,9 +2093,7 @@ func TestCloudInstanceIDHijackRejectedOnReconnect(t *testing.T) {
 	}
 
 	// Hub operator assigns the authoritative cloud binding out-of-band.
-	enrolled.CloudProvider = "hetzner"
-	enrolled.CloudInstanceID = "11111"
-	if err := st.UpsertNode(ctx, enrolled); err != nil {
+	if err := st.SetNodeCloudBinding(ctx, "cloud-node", "hetzner", "11111"); err != nil {
 		t.Fatal(err)
 	}
 

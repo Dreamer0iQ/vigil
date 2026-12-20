@@ -75,7 +75,7 @@ Install and configure `vigil` in `solo` mode (`install.sh` verifies SHA-256 chec
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
   --role solo \
-  --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
+  --db-url "postgres://vigil:${POSTGRES_PASSWORD}@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider openrouter \
   --api-key "$OPENROUTER_API_KEY" \
   --tg-token "$TELEGRAM_BOT_TOKEN" \
@@ -97,7 +97,7 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --role hub \
   --hub-listen 0.0.0.0:8443 \
   --hub-url wss://hub.example.com:8443 \
-  --db-url "postgres://vigil:vigil@127.0.0.1:5432/vigil?sslmode=disable" \
+  --db-url "postgres://vigil:${POSTGRES_PASSWORD}@127.0.0.1:5432/vigil?sslmode=disable" \
   --provider deepseek \
   --api-key "$DEEPSEEK_API_KEY" \
   --tg-token "$TELEGRAM_BOT_TOKEN" \
@@ -229,7 +229,7 @@ Repository layout:
 - **Live event stream** — `GET /api/stream` (Server-Sent Events; disable proxy buffering when fronting with Nginx or Caddy).
 - **Database retention** — Automatic periodic pruning keeps PostgreSQL disk usage bounded with configurable windows (`database.retention_metrics_days`: 14, `retention_steps_days`: 30, `retention_usage_days`: 90, `retention_incidents_days`: 90) while preserving the append-only `event_chain` witness ledger.
 - **Planned node upgrades** — `install.sh` backs up the existing binary, verifies `vigil version` and `systemctl restart vigil` (automatically rolling back and restarting the previous binary on failure), and auto-skips `vigil setup` when `/etc/vigil/config.yaml` already exists (or when `--skip-setup` is passed). Before restarting an upgraded remote `node`, authorize its new binary on the hub with `vigil nodes re-pin <node-id>` (or **Nodes → Re-pin binary hash** in the Web UI).
-- **systemd limits** — Default unit sets `MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `ReadWritePaths=/var/lib/vigil /etc/vigil -/etc/ufw -/etc/nftables.conf`, `PrivateTmp=false` (so vigil can inspect host `/tmp` and `/var/tmp`).
+- **systemd limits** — Default unit sets `MemoryMax=512M` (`192M` for `node`), `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `ReadWritePaths=/var/lib/vigil /etc/vigil -/etc/ufw -/etc/nftables.conf`, `PrivateTmp=false` (so vigil can inspect host `/tmp` and `/var/tmp`).
 - **PostgreSQL backups** — Run `pg_dump --format=custom` on a schedule and verify with `pg_restore --list` (see [docs/deployment.md](docs/deployment.md)).
 - **Diagnostics** — Run `vigil doctor` after installs, upgrades, or firewall changes to verify permissions, `fanotify`/`inotify`, database connectivity, and integrations.
 

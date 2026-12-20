@@ -189,6 +189,15 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	if eng != nil && a.hasLLMKey() && !eng.IsPaused() {
 		if triaged, err := eng.TriageIncident(tCtx, inc); err == nil && triaged != nil {
 			inc = triaged
+			if isTier0BudgetFallback(inc) {
+				prevAction, prevCanResolve := inc.RecommendedAction, inc.CanResolve
+				if inc.RecommendedAction == "" || inc.RecommendedAction == core.ActionNone || inc.RecommendedAction == core.ActionManual {
+					applyDeterministicAction(inc)
+				}
+				if inc.RecommendedAction != prevAction || inc.CanResolve != prevCanResolve {
+					runDeterministic = true
+				}
+			}
 		} else if err != nil && !errors.Is(err, agent.ErrPaused) {
 			slog.Warn("agent triage failed; falling back to tier-0 deterministic triage", "incident", inc.ID, "err", err)
 			if inc != nil && !errors.Is(ctx.Err(), context.Canceled) {
@@ -226,6 +235,13 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	}
 }
 
+func isTier0BudgetFallback(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	return strings.Contains(inc.Summary, "[tier-0 fallback:")
+}
+
 // applyDeterministicTriage populates Verdict, Severity, RecommendedAction, CanResolve,
 // RiskLevel, and Summary when operating in pure Tier-0 mode (no LLM provider configured)
 // or when LLM triage fails due to provider errors or budget exhaustion, so Telegram
@@ -261,41 +277,7 @@ func applyDeterministicTriage(inc *core.Incident) {
 	}
 
 	if inc.RecommendedAction == "" || inc.RecommendedAction == core.ActionNone {
-		hasIP := extractTargetIP(inc) != ""
-		hasPID := extractTargetPID(inc) > 1
-		hasContainer := extractTargetContainer(inc) != ""
-		port, _ := extractTargetPort(inc)
-		hasPort := port > 0
-		_, unitErr := ExtractServiceUnit(inc)
-		hasUnit := unitErr == nil
-
-		switch inc.Verdict {
-		case core.VerdictCompromise, core.VerdictAttack:
-			if hasIP || hasPID || hasContainer || hasUnit || hasPort {
-				inc.RecommendedAction = core.ActionContain
-			} else {
-				inc.RecommendedAction = core.ActionManual
-			}
-		case core.VerdictOutage:
-			if hasContainer || hasUnit {
-				inc.RecommendedAction = core.ActionResolve
-				inc.CanResolve = true
-			} else if hasIP || hasPID || hasPort {
-				inc.RecommendedAction = core.ActionContain
-			} else {
-				inc.RecommendedAction = core.ActionManual
-			}
-		default:
-			switch {
-			case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && (hasContainer || hasUnit):
-				inc.RecommendedAction = core.ActionResolve
-				inc.CanResolve = true
-			case hasIP || (hasPort && isExposureOrPortIncident(inc)):
-				inc.RecommendedAction = core.ActionContain
-			default:
-				inc.RecommendedAction = core.ActionManual
-			}
-		}
+		applyDeterministicAction(inc)
 	}
 	if inc.RiskLevel == "" {
 		inc.RiskLevel = deterministicRiskFromSeverity(inc.Severity)
@@ -309,6 +291,47 @@ func applyDeterministicTriage(inc *core.Incident) {
 		}
 	}
 	inc.UpdatedAt = time.Now().UTC()
+}
+
+func applyDeterministicAction(inc *core.Incident) {
+	if inc == nil {
+		return
+	}
+	hasIP := extractTargetIP(inc) != ""
+	hasPID := extractTargetPID(inc) > 1
+	hasContainer := extractTargetContainer(inc) != ""
+	port, _ := extractTargetPort(inc)
+	hasPort := port > 0
+	_, unitErr := ExtractServiceUnit(inc)
+	hasUnit := unitErr == nil
+
+	switch inc.Verdict {
+	case core.VerdictCompromise, core.VerdictAttack:
+		if hasIP || hasPID || hasContainer || hasUnit || hasPort {
+			inc.RecommendedAction = core.ActionContain
+		} else {
+			inc.RecommendedAction = core.ActionManual
+		}
+	case core.VerdictOutage:
+		if hasContainer || hasUnit {
+			inc.RecommendedAction = core.ActionResolve
+			inc.CanResolve = true
+		} else if hasIP || hasPID || hasPort {
+			inc.RecommendedAction = core.ActionContain
+		} else {
+			inc.RecommendedAction = core.ActionManual
+		}
+	default:
+		switch {
+		case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && (hasContainer || hasUnit):
+			inc.RecommendedAction = core.ActionResolve
+			inc.CanResolve = true
+		case hasIP || (hasPort && isExposureOrPortIncident(inc)):
+			inc.RecommendedAction = core.ActionContain
+		default:
+			inc.RecommendedAction = core.ActionManual
+		}
+	}
 }
 
 func deterministicRiskFromSeverity(sev core.Severity) string {

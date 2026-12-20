@@ -782,6 +782,10 @@ func (m *MemoryStore) UpsertNode(_ context.Context, node *core.NodeInfo) error {
 	cp := *node
 	cp.LastHeartbeat = cp.LastHeartbeat.UTC()
 	cp.UpdatedAt = cp.UpdatedAt.UTC()
+	if existing, ok := m.nodes[node.ID]; ok {
+		cp.CloudProvider = existing.CloudProvider
+		cp.CloudInstanceID = existing.CloudInstanceID
+	}
 	m.nodes[node.ID] = cp
 	return nil
 }

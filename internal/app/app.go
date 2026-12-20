@@ -901,8 +901,15 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	} else {
 		a.engine.CancelAll()
 	}
+	// Wait for signal producers (sub.Manager.Start, signedEventQueueLoop, HTTP/TG loops)
+	// before draining triage and vulnAssessWG so Add(1) can never race with Wait().
+	wg.Wait()
+	if a.routedEngine != nil {
+		a.routedEngine.CancelAll()
+	} else {
+		a.engine.CancelAll()
+	}
 	a.triage.wait()
 	a.vulnAssessWG.Wait()
-	wg.Wait()
 	return runErr
 }

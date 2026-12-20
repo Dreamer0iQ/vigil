@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import {
   Badge,
   Button,
@@ -110,7 +110,9 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (saving) return;
     setSaving(true);
     try {
       const payload: any = {
@@ -210,167 +212,170 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
       </Paper>
 
       <Paper p="md">
-        <Stack gap="md">
-          <Group justify="space-between" wrap="wrap">
-            <Text size="sm" fw={600}>Provider Configuration</Text>
-            <Select
-              aria-label="Primary provider preset"
-              value={preset}
-              onChange={handlePreset}
-              data={PRIMARY_PRESET_OPTIONS}
-              allowDeselect={false}
-              w={220}
-            />
-          </Group>
-
-          <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
-            <TextInput
-              label="Base URL"
-              value={baseURL}
-              onChange={(e) => setBaseURL(e.currentTarget.value)}
-              classNames={{ input: "mono" }}
-            />
-            <TextInput
-              label="Model"
-              value={model}
-              onChange={(e) => setModel(e.currentTarget.value)}
-              classNames={{ input: "mono" }}
-            />
-            <PasswordInput
-              label="API Key (leave blank to keep existing)"
-              placeholder={provider?.has_api_key ? provider.api_key_masked || "••••••••" : "sk-..."}
-              value={apiKey}
-              onChange={(e) => setApiKey(e.currentTarget.value)}
-              classNames={{ input: "mono" }}
-            />
-            <NumberInput
-              label="Daily Budget (USD)"
-              value={budget}
-              onChange={setBudget}
-              min={0}
-              step={0.5}
-              decimalScale={2}
-              classNames={{ input: "mono num" }}
-            />
-          </SimpleGrid>
-
-          <Divider />
-
-          <Stack gap="sm">
-            <Switch
-              label="Enable Tier-2 escalation on compromise"
-              checked={tier2Enabled}
-              onChange={(e) => setTier2Enabled(e.currentTarget.checked)}
-            />
-            {tier2Enabled && (
-              <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
-                <TextInput
-                  label="Tier-2 Model"
-                  placeholder="anthropic/claude-sonnet-4"
-                  value={tier2Model}
-                  onChange={(e) => setTier2Model(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-                <TextInput
-                  label="Tier-2 Base URL (optional)"
-                  placeholder="Inherits primary Base URL"
-                  value={tier2BaseURL}
-                  onChange={(e) => setTier2BaseURL(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-                <NumberInput
-                  label="Tier-2 Input Cost ($ / 1M tokens)"
-                  value={tier2InputCost}
-                  onChange={setTier2InputCost}
-                  min={0}
-                  step={0.1}
-                  decimalScale={4}
-                  classNames={{ input: "mono num" }}
-                />
-                <NumberInput
-                  label="Tier-2 Output Cost ($ / 1M tokens)"
-                  value={tier2OutputCost}
-                  onChange={setTier2OutputCost}
-                  min={0}
-                  step={0.5}
-                  decimalScale={4}
-                  classNames={{ input: "mono num" }}
-                />
-                <PasswordInput
-                  label="Tier-2 API Key (optional, leave blank to inherit/keep)"
-                  placeholder={provider?.has_tier2_api_key ? provider.tier2_api_key_masked || "••••••••" : "sk-..."}
-                  value={tier2APIKey}
-                  onChange={(e) => setTier2APIKey(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-              </SimpleGrid>
-            )}
-          </Stack>
-
-          <Divider />
-
-          <Stack gap="sm">
+        <form onSubmit={handleSubmit}>
+          <Stack gap="md">
             <Group justify="space-between" wrap="wrap">
-              <div>
-                <Text size="sm" fw={600}>Failover Provider (Optional)</Text>
-                <Text size="xs" c="dimmed">
-                  Used automatically when the primary LLM endpoint is unavailable or rate-limited.
-                </Text>
-              </div>
+              <Text size="sm" fw={600}>Provider Configuration</Text>
               <Select
-                aria-label="Fallback provider preset"
-                value={fallbackPreset}
-                onChange={handleFallbackPreset}
-                data={FALLBACK_PRESET_OPTIONS}
+                aria-label="Primary provider preset"
+                value={preset}
+                onChange={handlePreset}
+                data={PRIMARY_PRESET_OPTIONS}
                 allowDeselect={false}
                 w={220}
               />
             </Group>
-            {fallbackPreset && (
-              <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
-                <TextInput
-                  label="Fallback Base URL"
-                  value={fallbackBaseURL}
-                  onChange={(e) => setFallbackBaseURL(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-                <TextInput
-                  label="Fallback Model"
-                  value={fallbackModel}
-                  onChange={(e) => setFallbackModel(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-                <PasswordInput
-                  label="Fallback API Key (leave blank to keep existing)"
-                  placeholder={provider?.has_fallback_api_key ? provider.fallback_api_key_masked || "••••••••" : "sk-..."}
-                  value={fallbackAPIKey}
-                  onChange={(e) => setFallbackAPIKey(e.currentTarget.value)}
-                  classNames={{ input: "mono" }}
-                />
-              </SimpleGrid>
-            )}
-          </Stack>
 
-          <Group justify="flex-end" gap="xs">
-            <Button
-              variant="default"
-              leftSection={<PlugsConnected size={14} />}
-              loading={testing}
-              onClick={onTest}
-            >
-              Test Connection
-            </Button>
-            <Button
-              variant="filled"
-              className="vigil-btn-primary"
-              leftSection={<FloppyDisk size={14} />}
-              loading={saving}
-              onClick={handleSubmit}
-            >
-              Save Changes
-            </Button>
-          </Group>
-        </Stack>
+            <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
+              <TextInput
+                label="Base URL"
+                value={baseURL}
+                onChange={(e) => setBaseURL(e.currentTarget.value)}
+                classNames={{ input: "mono" }}
+              />
+              <TextInput
+                label="Model"
+                value={model}
+                onChange={(e) => setModel(e.currentTarget.value)}
+                classNames={{ input: "mono" }}
+              />
+              <PasswordInput
+                label="API Key (leave blank to keep existing)"
+                placeholder={provider?.has_api_key ? provider.api_key_masked || "••••••••" : "sk-..."}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.currentTarget.value)}
+                classNames={{ input: "mono" }}
+              />
+              <NumberInput
+                label="Daily Budget (USD)"
+                value={budget}
+                onChange={setBudget}
+                min={0}
+                step={0.5}
+                decimalScale={2}
+                classNames={{ input: "mono num" }}
+              />
+            </SimpleGrid>
+
+            <Divider />
+
+            <Stack gap="sm">
+              <Switch
+                label="Enable Tier-2 escalation on compromise"
+                checked={tier2Enabled}
+                onChange={(e) => setTier2Enabled(e.currentTarget.checked)}
+              />
+              {tier2Enabled && (
+                <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
+                  <TextInput
+                    label="Tier-2 Model"
+                    placeholder="anthropic/claude-sonnet-4"
+                    value={tier2Model}
+                    onChange={(e) => setTier2Model(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                  <TextInput
+                    label="Tier-2 Base URL (optional)"
+                    placeholder="Inherits primary Base URL"
+                    value={tier2BaseURL}
+                    onChange={(e) => setTier2BaseURL(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                  <NumberInput
+                    label="Tier-2 Input Cost ($ / 1M tokens)"
+                    value={tier2InputCost}
+                    onChange={setTier2InputCost}
+                    min={0}
+                    step={0.1}
+                    decimalScale={4}
+                    classNames={{ input: "mono num" }}
+                  />
+                  <NumberInput
+                    label="Tier-2 Output Cost ($ / 1M tokens)"
+                    value={tier2OutputCost}
+                    onChange={setTier2OutputCost}
+                    min={0}
+                    step={0.5}
+                    decimalScale={4}
+                    classNames={{ input: "mono num" }}
+                  />
+                  <PasswordInput
+                    label="Tier-2 API Key (optional, leave blank to inherit/keep)"
+                    placeholder={provider?.has_tier2_api_key ? provider.tier2_api_key_masked || "••••••••" : "sk-..."}
+                    value={tier2APIKey}
+                    onChange={(e) => setTier2APIKey(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                </SimpleGrid>
+              )}
+            </Stack>
+
+            <Divider />
+
+            <Stack gap="sm">
+              <Group justify="space-between" wrap="wrap">
+                <div>
+                  <Text size="sm" fw={600}>Failover Provider (Optional)</Text>
+                  <Text size="xs" c="dimmed">
+                    Used automatically when the primary LLM endpoint is unavailable or rate-limited.
+                  </Text>
+                </div>
+                <Select
+                  aria-label="Fallback provider preset"
+                  value={fallbackPreset}
+                  onChange={handleFallbackPreset}
+                  data={FALLBACK_PRESET_OPTIONS}
+                  allowDeselect={false}
+                  w={220}
+                />
+              </Group>
+              {fallbackPreset && (
+                <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
+                  <TextInput
+                    label="Fallback Base URL"
+                    value={fallbackBaseURL}
+                    onChange={(e) => setFallbackBaseURL(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                  <TextInput
+                    label="Fallback Model"
+                    value={fallbackModel}
+                    onChange={(e) => setFallbackModel(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                  <PasswordInput
+                    label="Fallback API Key (leave blank to keep existing)"
+                    placeholder={provider?.has_fallback_api_key ? provider.fallback_api_key_masked || "••••••••" : "sk-..."}
+                    value={fallbackAPIKey}
+                    onChange={(e) => setFallbackAPIKey(e.currentTarget.value)}
+                    classNames={{ input: "mono" }}
+                  />
+                </SimpleGrid>
+              )}
+            </Stack>
+
+            <Group justify="flex-end" gap="xs">
+              <Button
+                type="button"
+                variant="default"
+                leftSection={<PlugsConnected size={14} />}
+                loading={testing}
+                onClick={onTest}
+              >
+                Test Connection
+              </Button>
+              <Button
+                type="submit"
+                variant="filled"
+                className="vigil-btn-primary"
+                leftSection={<FloppyDisk size={14} />}
+                loading={saving}
+              >
+                Save Changes
+              </Button>
+            </Group>
+          </Stack>
+        </form>
       </Paper>
     </Stack>
   );

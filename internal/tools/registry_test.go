@@ -198,8 +198,16 @@ func TestRegistryParameterConfusionAndSecurityHardening(t *testing.T) {
 	if !r3.IsError {
 		t.Fatalf("expected read_logs leading-dash unit rejected, got %+v", r3)
 	}
-	// read_config_snippet blocks .key/.pem/id_ed25519 and sshd_config* prefix bypass.
-	for _, p := range []string{"/etc/ssh/sshd_config_backup", "/etc/nginx/ssl/server.key", "/etc/nginx/ssl/server.pem", "/etc/nginx/id_ed25519"} {
+	// read_config_snippet blocks .key/.pem/id_ed25519/htpasswd and sshd_config* prefix bypass.
+	for _, p := range []string{
+		"/etc/ssh/sshd_config_backup",
+		"/etc/nginx/ssl/server.key",
+		"/etc/nginx/ssl/server.pem",
+		"/etc/nginx/id_ed25519",
+		"/etc/nginx/.htpasswd",
+		"/etc/nginx/htpasswd",
+		"/etc/nginx/conf.d/admin.htpasswd",
+	} {
 		r := reg.Execute(ctx, core.ToolCall{ID: "rc", Name: "read_config_snippet", Arguments: `{"path":"` + p + `"}`}, false)
 		if !r.IsError {
 			t.Fatalf("expected read_config_snippet(%s) denied, got %+v", p, r)

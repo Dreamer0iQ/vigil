@@ -32,7 +32,6 @@ const (
 	heartbeatMaxSkew            = 2 * time.Minute
 	identityTamperAlertCooldown = 5 * time.Minute
 	maxConcurrentCloseWorkers   = 32
-	sessionShutdownDeadline     = 500 * time.Millisecond
 )
 
 var (
@@ -142,22 +141,46 @@ func (s *nodeSession) close(code websocket.StatusCode, reason string) {
 	_ = s.conn.CloseNow()
 }
 
-func (s *nodeSession) closeWithDeadline(code websocket.StatusCode, reason string, deadline time.Duration) {
-	if s == nil || s.conn == nil {
+// closeNow immediately tears down the underlying WebSocket without waiting for
+// coder/websocket's hardcoded 5-second close handshake, then cancels the session's
+// read context so any in-flight handler exits promptly.
+func (s *nodeSession) closeNow() {
+	if s == nil {
 		return
 	}
-	if deadline <= 0 {
-		s.close(code, reason)
-		return
-	}
-	timer := time.AfterFunc(deadline, func() {
-		if s.readCancel != nil {
-			s.readCancel()
-		}
+	if s.conn != nil {
 		_ = s.conn.CloseNow()
-	})
-	defer timer.Stop()
-	s.close(code, reason)
+	}
+	if s.readCancel != nil {
+		s.readCancel()
+	}
+}
+
+func closeSessionsNow(sessions []*nodeSession) {
+	if len(sessions) == 0 {
+		return
+	}
+	workers := maxConcurrentCloseWorkers
+	if len(sessions) < workers {
+		workers = len(sessions)
+	}
+	sem := make(chan struct{}, workers)
+	var closeWG sync.WaitGroup
+	for _, sess := range sessions {
+		if sess == nil {
+			continue
+		}
+		closeWG.Add(1)
+		sem <- struct{}{}
+		go func(sess *nodeSession) {
+			defer func() {
+				<-sem
+				closeWG.Done()
+			}()
+			sess.closeNow()
+		}(sess)
+	}
+	closeWG.Wait()
 }
 
 type pendingCommand struct {
@@ -372,28 +395,9 @@ func (s *Server) Close() error {
 				_ = c.CloseNow()
 			}
 		}
-		// Gracefully close authenticated sessions concurrently using a bounded worker pool
-		// and a short per-session deadline so slow peers cannot exhaust shutdown budgets.
-		if len(sessions) > 0 {
-			workers := maxConcurrentCloseWorkers
-			if len(sessions) < workers {
-				workers = len(sessions)
-			}
-			sem := make(chan struct{}, workers)
-			var closeWG sync.WaitGroup
-			for _, sess := range sessions {
-				closeWG.Add(1)
-				sem <- struct{}{}
-				go func(sess *nodeSession) {
-					defer func() {
-						<-sem
-						closeWG.Done()
-					}()
-					sess.closeWithDeadline(websocket.StatusGoingAway, "hub shutting down", sessionShutdownDeadline)
-				}(sess)
-			}
-			closeWG.Wait()
-		}
+		// Immediately abort authenticated sessions concurrently via CloseNow using a bounded
+		// worker pool so coder/websocket's hardcoded 5s close handshake cannot stall shutdown.
+		closeSessionsNow(sessions)
 		for _, c := range rawConns {
 			_ = c.CloseNow()
 		}
@@ -468,7 +472,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		_ = conn.Close(websocket.StatusGoingAway, "hub shutting down")
+		_ = conn.CloseNow()
 		return
 	}
 	s.activeConns[conn] = struct{}{}
@@ -477,7 +481,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		delete(s.activeConns, conn)
 		s.mu.Unlock()
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		_ = conn.CloseNow()
 	}()
 
 	sessID, _ := GenerateToken(8)
@@ -568,7 +572,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if old != nil && old.id != sess.id {
 		old.markReady(ErrNodeNotConnected)
-		old.closeWithDeadline(websocket.StatusNormalClosure, "superseded by new connection", sessionShutdownDeadline)
+		old.closeNow()
 	}
 	defer s.unregisterSession(nodeID, sess)
 	defer sess.markReady(ErrNodeNotConnected)
@@ -1154,6 +1158,7 @@ func (s *Server) flagIdentityTamperedSession(ctx context.Context, nodeID, reason
 
 	now := time.Now().UTC()
 	node := s.getOrLoadNode(ctx, nodeID)
+	s.refreshCloudBindingFromStore(ctx, &node)
 	node.Status = core.NodeStatusTampered
 	node.UpdatedAt = now
 	s.saveNode(ctx, node)
@@ -1366,7 +1371,6 @@ func (s *Server) getOrLoadNode(ctx context.Context, nodeID string) core.NodeInfo
 	n, ok := s.nodes[nodeID]
 	s.mu.RUnlock()
 	if ok {
-		s.refreshCloudBindingFromStore(ctx, &n)
 		return n
 	}
 	if s.cfg.Store != nil {

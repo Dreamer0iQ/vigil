@@ -1933,7 +1933,8 @@ func extractTargetPort(inc *core.Incident) (int, string) {
 		return 0, ""
 	}
 	var raw map[string]any
-	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+	isStructuredJSON := json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil
+	if isStructuredJSON {
 		proto := ""
 		for _, pk := range []string{"proto", "protocol"} {
 			if s, ok := raw[pk].(string); ok {
@@ -1988,30 +1989,33 @@ func extractTargetPort(inc *core.Incident) (int, string) {
 		}
 	}
 
-	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
-		if m := rePortToken.FindStringSubmatch(field); len(m) > 1 {
-			if port := parseValidPort(m[1]); port > 0 {
-				return port, normalizePortProto(m[2])
+	if !isStructuredJSON {
+		for _, field := range []string{inc.Evidence, inc.Title} {
+			if m := rePortToken.FindStringSubmatch(field); len(m) > 1 {
+				if port := parseValidPort(m[1]); port > 0 {
+					return port, normalizePortProto(m[2])
+				}
 			}
-		}
-		if m := rePortProtoToken.FindStringSubmatch(field); len(m) > 1 {
-			if port := parseValidPort(m[1]); port > 0 {
-				return port, normalizePortProto(m[2])
+			if m := rePortProtoToken.FindStringSubmatch(field); len(m) > 1 {
+				if port := parseValidPort(m[1]); port > 0 {
+					return port, normalizePortProto(m[2])
+				}
 			}
 		}
 	}
 	return 0, ""
 }
 
-// ExtractServiceUnit extracts and validates a systemd unit name from incident
-// JSON evidence, raw evidence text, proposed plan, or title (always checking
-// immutable collector evidence before LLM-generated proposed_plan).
+// ExtractServiceUnit extracts and validates a systemd unit name strictly from
+// collector-authored incident Evidence JSON, immutable Fingerprint, or non-JSON
+// collector evidence/title. Untrusted LLM-authored ProposedPlan is never scanned.
 func ExtractServiceUnit(inc *core.Incident) (string, error) {
 	if inc == nil {
 		return "", errors.New("incident required")
 	}
 	var raw map[string]any
-	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+	isStructuredJSON := json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil
+	if isStructuredJSON {
 		for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
 			if v, ok := raw[k].(string); ok && isSafeUnitName(v) {
 				return strings.TrimSpace(v), nil
@@ -2034,14 +2038,27 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 			}
 		}
 	}
-	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
-		if m := reUnitToken.FindStringSubmatch(field); len(m) > 1 && isSafeUnitName(m[1]) {
-			return m[1], nil
+
+	// Immutable collector fingerprint: service_down:<node>:systemd:<unit>
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	if idx := strings.Index(fpLower, ":systemd:"); idx >= 0 {
+		cand := strings.TrimSpace(fp[idx+len(":systemd:"):])
+		if isSafeUnitName(cand) {
+			return cand, nil
 		}
 	}
-	title := strings.TrimSpace(inc.Title)
-	if isSafeUnitName(title) {
-		return title, nil
+
+	if !isStructuredJSON {
+		for _, field := range []string{inc.Evidence, inc.Title} {
+			if m := reUnitToken.FindStringSubmatch(field); len(m) > 1 && isSafeUnitName(m[1]) {
+				return m[1], nil
+			}
+		}
+		title := strings.TrimSpace(inc.Title)
+		if isSafeUnitName(title) {
+			return title, nil
+		}
 	}
 	return "", fmt.Errorf("no valid systemd unit found in incident %s", inc.ID)
 }
@@ -2074,7 +2091,8 @@ func extractTargetPID(inc *core.Incident) int {
 		return 0
 	}
 	var raw map[string]any
-	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+	isStructuredJSON := json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil
+	if isStructuredJSON {
 		if pid := parsePositivePID(raw["pid"]); pid > 1 {
 			return pid
 		}
@@ -2086,10 +2104,23 @@ func extractTargetPID(inc *core.Incident) int {
 			}
 		}
 	}
-	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
-		if m := rePIDToken.FindStringSubmatch(field); len(m) > 1 {
-			if p, err := strconv.Atoi(m[1]); err == nil && p > 1 {
+
+	// Immutable collector fingerprint: proxy_fanout:<node>:<pid>:<port>
+	fp := strings.TrimSpace(inc.Fingerprint)
+	if strings.HasPrefix(strings.ToLower(fp), "proxy_fanout:") {
+		if parts := strings.SplitN(fp, ":", 4); len(parts) == 4 {
+			if p := parsePositivePID(parts[2]); p > 1 {
 				return p
+			}
+		}
+	}
+
+	if !isStructuredJSON {
+		for _, field := range []string{inc.Evidence, inc.Title} {
+			if m := rePIDToken.FindStringSubmatch(field); len(m) > 1 {
+				if p, err := strconv.Atoi(m[1]); err == nil && p > 1 {
+					return p
+				}
 			}
 		}
 	}

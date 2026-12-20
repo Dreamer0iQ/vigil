@@ -210,12 +210,12 @@ Keeping the Web UI and Hub WebSocket inside a Tailscale tailnet eliminates publi
 `vigil setup` generates a hardened unit file at `/etc/systemd/system/vigil.service` with resource limits designed to keep the daemon alive under host stress without starving workloads:
 
 ```ini
-MemoryMax=128M
+MemoryMax=512M   # 512M for solo/hub; 192M for node
 CPUQuota=15%
 OOMScoreAdjust=-500
 NoNewPrivileges=false
 ProtectSystem=full
-PrivateTmp=true
+PrivateTmp=false
 ```
 
 Enable and verify:

@@ -70,6 +70,7 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 
 	var createdInc *core.Incident
 	if mismatch {
+		s.refreshCloudBindingFromStore(dbCtx, &node)
 		createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+node.ID, tamperReason, map[string]any{
 			"old_binary_sha256": node.BinarySHA256,
 			"new_binary_sha256": hb.BinarySHA256,
@@ -321,6 +322,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	fireMayday := isMayday || strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY")
 	var maydayInc *core.Incident
 	if fireMayday {
+		s.refreshCloudBindingFromStore(dbCtx, &node)
 		title := "MAYDAY: " + ev.EventType
 		maydayInc = s.saveCriticalIncidentLocked(dbCtx, node, title, fmt.Sprintf("mayday:%s:%d", node.ID, ev.Seq),
 			fmt.Sprintf("Immediate MAYDAY alert received from node %s (seq %d): %s", node.Name, ev.Seq, ev.EventType),
@@ -409,6 +411,7 @@ func (s *Server) sendEventAck(ctx context.Context, sess *nodeSession, seq int64,
 }
 
 func (s *Server) flagLogTamperingLocked(ctx context.Context, node core.NodeInfo, ev core.SignedEvent, reason string) (core.NodeInfo, *core.Incident) {
+	s.refreshCloudBindingFromStore(ctx, &node)
 	node.Status = core.NodeStatusTampered
 	node.UpdatedAt = time.Now().UTC()
 	s.saveNode(ctx, node)

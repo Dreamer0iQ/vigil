@@ -302,7 +302,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	}
 	if cfg.Tier2Enabled && t2Model != "" {
 		if t2Base == "" {
-			t2Base = cfg.BaseURL
+			t2Base = strings.TrimSpace(cfg.BaseURL)
 		}
 		t2Provider := t2Preset
 		if t2Provider == "" || t2Provider == "custom" {
@@ -315,7 +315,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			t2Provider = t1Provider
 		}
 		t2Key := cfg.Tier2APIKey
-		if t2Key == "" && !isLocalKeylessProvider(t2Provider) {
+		if t2Key == "" && !isLocalKeylessProvider(t2Provider) && t2Base == strings.TrimSpace(cfg.BaseURL) {
 			t2Key = cfg.APIKey
 		}
 		t2 = NewClient(ClientConfig{

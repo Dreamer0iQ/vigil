@@ -520,7 +520,7 @@ var defaultConfigSnippetRoots = configSnippetRoots{
 
 func matchAllowedConfigRoot(path string, roots configSnippetRoots) (rootDir, relPath string, ok bool) {
 	lower := strings.ToLower(path)
-	for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519"} {
+	for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519", "htpasswd"} {
 		if strings.Contains(lower, denied) {
 			return "", "", false
 		}

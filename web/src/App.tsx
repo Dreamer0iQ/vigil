@@ -51,6 +51,8 @@ export function App() {
   const initialRoute = useMemo(() => parseUrlHash(window.location.hash), []);
   const { colorScheme, toggleColorScheme } = useMantineColorScheme();
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootRetrying, setBootRetrying] = useState(false);
   const [loginToken, setLoginToken] = useState("");
   const [loginError, setLoginError] = useState("");
   const [tab, setTab] = useState(initialRoute.tab);
@@ -151,13 +153,17 @@ export function App() {
       setPorts(Array.isArray(ps) ? ps : []);
       setServices(Array.isArray(sv) ? sv : []);
       setOverviewLoading(false);
+      setBootError(null);
       setAuthed(true);
-    } catch (err) {
+    } catch (err: any) {
       if (err instanceof ApiError && err.status === 401) {
+        setBootError(null);
         setAuthed(false);
       } else if (authed) {
         setOverviewLoading(false);
         handleApiError(err, "Failed to load overview");
+      } else {
+        setBootError(err?.message || "Unable to connect to vigil backend");
       }
     }
   }, [authed, handleApiError]);
@@ -371,7 +377,8 @@ export function App() {
         type === "incident_updated" ||
         type === "node_online" ||
         type === "node_offline" ||
-        type === "node_repinned"
+        type === "node_repinned" ||
+        type === "node_updated"
       ) {
         if (curTab === "graph") void loaders.loadGraph();
         if (curTab === "incidents") void loaders.loadIncidents();
@@ -557,7 +564,52 @@ export function App() {
     }
   };
 
+  const handleBootRetry = async () => {
+    setBootRetrying(true);
+    try {
+      await loadOverview();
+    } finally {
+      setBootRetrying(false);
+    }
+  };
+
   if (authed === null) {
+    if (bootError) {
+      return (
+        <div className="vigil-login-wrap">
+          <Paper p="xl" w={380} style={{ maxWidth: "100%" }} role="alert">
+            <Stack gap="md">
+              <Group justify="space-between">
+                <Group gap="xs">
+                  <SentinelLogo size={26} />
+                  <Text size="lg" fw={600} style={{ letterSpacing: "-0.02em" }}>vigil</Text>
+                </Group>
+                <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme" aria-label="Toggle theme">
+                  {colorScheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+                </ActionIcon>
+              </Group>
+              <Stack gap={4}>
+                <Text size="sm" fw={600} style={{ color: "var(--vigil-crit)" }}>
+                  Unable to reach vigil server
+                </Text>
+                <Text size="xs" c="dimmed" className="mono">
+                  {bootError}
+                </Text>
+              </Stack>
+              <Button
+                fullWidth
+                variant="filled"
+                className="vigil-btn-primary"
+                loading={bootRetrying}
+                onClick={handleBootRetry}
+              >
+                Retry
+              </Button>
+            </Stack>
+          </Paper>
+        </div>
+      );
+    }
     return (
       <div className="vigil-login-wrap">
         <SentinelLogo size={36} />
@@ -1011,6 +1063,7 @@ export function App() {
         >
           <Stack gap="sm">
             <Textarea
+              aria-label="Ask vigil a question"
               placeholder="Why did RAM spike? What owns port 1080?"
               minRows={3}
               value={askPrompt}

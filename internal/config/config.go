@@ -735,6 +735,7 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Provider.Preset = preset
 	} else if explicitPreset.Provider.BaseURL != "" && isLoopbackBaseURL(cfg.Provider.BaseURL) {
+		cfg.Provider.Preset = "local"
 		if explicitPreset.Provider.InputCostPerM == nil {
 			cfg.Provider.InputCostPerM = 0
 		}

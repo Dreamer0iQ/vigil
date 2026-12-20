@@ -52,14 +52,14 @@ func TestParsePoolConfigTuning(t *testing.T) {
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion != 6 || LatestSchemaVersion() != 6 {
-		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 6", latestSchemaVersion, LatestSchemaVersion())
+	if latestSchemaVersion != 7 || LatestSchemaVersion() != 7 {
+		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 7", latestSchemaVersion, LatestSchemaVersion())
 	}
 	if migrationDisableTimeoutSQL != "SET LOCAL statement_timeout = '0'" {
 		t.Fatalf("migrationDisableTimeoutSQL = %q, want SET LOCAL statement_timeout = '0'", migrationDisableTimeoutSQL)
 	}
-	var foundV3, foundV4, foundV5, foundV6 bool
-	var joinedV3, joinedV4, joinedV5, joinedV6 string
+	var foundV3, foundV4, foundV5, foundV6, foundV7 bool
+	var joinedV3, joinedV4, joinedV5, joinedV6, joinedV7 string
 	for _, m := range schemaMigrations {
 		switch m.version {
 		case 3:
@@ -74,6 +74,9 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 		case 6:
 			foundV6 = true
 			joinedV6 = strings.Join(m.stmts, "\n")
+		case 7:
+			foundV7 = true
+			joinedV7 = strings.Join(m.stmts, "\n")
 		}
 	}
 	if !foundV3 {
@@ -111,6 +114,12 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	}
 	if !strings.Contains(joinedV6, "idx_metrics_node_ts_id") || !strings.Contains(joinedV6, "ON metrics_history (node_id, ts DESC, id DESC)") {
 		t.Errorf("migration v6 missing idx_metrics_node_ts_id on metrics_history (node_id, ts DESC, id DESC): %s", joinedV6)
+	}
+	if !foundV7 {
+		t.Fatal("migration v7 missing from schemaMigrations")
+	}
+	if !strings.Contains(joinedV7, "DROP INDEX IF EXISTS idx_metrics_node_ts") {
+		t.Errorf("migration v7 missing DROP INDEX IF EXISTS idx_metrics_node_ts: %s", joinedV7)
 	}
 
 	// Ensure migrate() executes SET LOCAL statement_timeout = '0' BEFORE pg_advisory_xact_lock
@@ -189,6 +198,13 @@ func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
 		).Scan(&idxCount); err != nil || idxCount != 1 {
 			t.Fatalf("expected %s on %s in pg_indexes, count=%d err=%v", wantIdx.name, wantIdx.table, idxCount, err)
 		}
+	}
+
+	var legacyIdxCount int
+	if err := st.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'metrics_history' AND indexname = 'idx_metrics_node_ts'`,
+	).Scan(&legacyIdxCount); err != nil || legacyIdxCount != 0 {
+		t.Fatalf("expected superseded idx_metrics_node_ts to be dropped by v7 migration, count=%d err=%v", legacyIdxCount, err)
 	}
 }
 

@@ -591,12 +591,12 @@ func applyDeterministicTriage(inc *core.Incident) {
 	case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
 		inc.Severity = core.SeverityCritical
 		inc.Verdict = core.VerdictCompromise
-	case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion"):
+	case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion") || strings.Contains(lower, "syn_recv") || strings.Contains(lower, "flood"):
 		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 			inc.Severity = core.SeverityHigh
 		}
 		inc.Verdict = core.VerdictAttack
-	case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash"):
+	case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed") || strings.Contains(lower, "restarting") || strings.HasPrefix(strings.ToLower(inc.Fingerprint), "service_down:"):
 		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 			inc.Severity = core.SeverityHigh
 		}
@@ -608,7 +608,180 @@ func applyDeterministicTriage(inc *core.Incident) {
 			inc.Verdict = core.VerdictMisconfig
 		}
 	}
+	applyDeterministicTriageAction(inc)
 	applyDeterministicBudgetFallback(inc, "deterministic tier-0 triage")
+}
+
+func applyDeterministicTriageAction(inc *core.Incident) {
+	if inc == nil {
+		return
+	}
+	hasIP, hasPID, hasService, hasPort := extractDeterministicCollectorTargets(inc)
+	inc.CanResolve = false
+	switch inc.Verdict {
+	case core.VerdictCompromise, core.VerdictAttack:
+		if hasIP || hasPID || hasService || hasPort {
+			inc.RecommendedAction = core.ActionContain
+		} else {
+			inc.RecommendedAction = core.ActionManual
+		}
+	case core.VerdictOutage:
+		if hasService {
+			inc.RecommendedAction = core.ActionResolve
+			inc.CanResolve = true
+		} else if hasIP || hasPID || hasPort {
+			inc.RecommendedAction = core.ActionContain
+		} else {
+			inc.RecommendedAction = core.ActionManual
+		}
+	default:
+		switch {
+		case strings.EqualFold(strings.TrimSpace(inc.Source), "services") && hasService:
+			inc.RecommendedAction = core.ActionResolve
+			inc.CanResolve = true
+		case hasIP || (hasPort && isExposureOrPortIncident(inc)):
+			inc.RecommendedAction = core.ActionContain
+		default:
+			inc.RecommendedAction = core.ActionManual
+		}
+	}
+}
+
+func extractDeterministicCollectorTargets(inc *core.Incident) (hasIP, hasPID, hasService, hasPort bool) {
+	if inc == nil {
+		return false, false, false, false
+	}
+	scope := &actionTargetScope{
+		ips:      make(map[string]struct{}),
+		services: make(map[string]struct{}),
+		ports:    make(map[int]struct{}),
+		pids:     make(map[int]struct{}),
+		entities: make(map[string]struct{}),
+	}
+	scope.extractFingerprintTargets(inc.Fingerprint)
+	scope.extractCollectorJSONTargets(inc.Source, inc.Evidence)
+
+	// Cover additional collector fingerprint and JSON field aliases used by Tier-0 routing.
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	for _, prefix := range []string{"open_port:", "exposed_port:"} {
+		if strings.HasPrefix(fpLower, prefix) {
+			if idx := strings.LastIndexByte(fp, ':'); idx >= 0 {
+				var p int
+				if _, err := fmt.Sscanf(strings.TrimSpace(fp[idx+1:]), "%d", &p); err == nil && p >= 1 && p <= 65535 {
+					scope.ports[p] = struct{}{}
+				}
+			}
+		}
+	}
+	if idx := strings.Index(fpLower, ":docker:"); idx >= 0 {
+		cand := strings.TrimSpace(fp[idx+len(":docker:"):])
+		if isValidCollectorTargetIdent(cand) {
+			if norm := normalizeServiceToken(cand); norm != "" {
+				scope.services[norm] = struct{}{}
+			}
+		}
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &obj); err == nil && len(obj) > 0 {
+		for _, k := range []string{"src_ip", "attacker_ip"} {
+			if raw, ok := obj[k].(string); ok {
+				if norm, ok := normalizeIPToken(raw); ok {
+					scope.ips[norm] = struct{}{}
+				}
+			}
+		}
+		for _, k := range []string{"local_port", "exposed_port"} {
+			if p, ok := jsonIntValue(obj[k]); ok && p >= 1 && p <= 65535 {
+				scope.ports[p] = struct{}{}
+			}
+		}
+		if list, ok := obj["ports"].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					for _, k := range []string{"port", "local_port", "exposed_port"} {
+						if p, ok := jsonIntValue(m[k]); ok && p >= 1 && p <= 65535 {
+							scope.ports[p] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		for _, k := range []string{"systemd_unit", "container_name", "docker_container"} {
+			if raw, ok := obj[k].(string); ok && isValidCollectorTargetIdent(raw) {
+				if norm := normalizeServiceToken(raw); norm != "" {
+					scope.services[norm] = struct{}{}
+				}
+			}
+		}
+		if kindStr, _ := obj["kind"].(string); strings.EqualFold(strings.TrimSpace(kindStr), "docker") ||
+			strings.EqualFold(strings.TrimSpace(kindStr), "systemd") ||
+			strings.EqualFold(strings.TrimSpace(inc.Source), "docker") {
+			if raw, ok := obj["name"].(string); ok && isValidCollectorTargetIdent(raw) {
+				if norm := normalizeServiceToken(raw); norm != "" {
+					scope.services[norm] = struct{}{}
+				}
+			}
+		}
+		if list, ok := obj["services"].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					for _, k := range []string{"unit", "service", "systemd_unit", "container", "name"} {
+						if raw, ok := m[k].(string); ok && isValidCollectorTargetIdent(raw) {
+							if norm := normalizeServiceToken(raw); norm != "" {
+								scope.services[norm] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+		if list, ok := obj["containers"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if isValidCollectorTargetIdent(v) {
+						if norm := normalizeServiceToken(v); norm != "" {
+							scope.services[norm] = struct{}{}
+						}
+					}
+				case map[string]any:
+					for _, k := range []string{"container", "container_name", "name"} {
+						if raw, ok := v[k].(string); ok && isValidCollectorTargetIdent(raw) {
+							if norm := normalizeServiceToken(raw); norm != "" {
+								scope.services[norm] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return len(scope.ips) > 0, len(scope.pids) > 0, len(scope.services) > 0, len(scope.ports) > 0
+}
+
+func isExposureOrPortIncident(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(inc.Source), "exposure") {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, prefix := range []string{"open_proxy:", "unauth_redis:", "unauth_docker:", "http_exposure:", "proxy_fanout:", "open_port:", "exposed_port:"} {
+		if strings.HasPrefix(fp, prefix) {
+			return true
+		}
+	}
+	title := strings.ToLower(inc.Title)
+	for _, needle := range []string{"open proxy", "open port", "exposed on port", "http exposure", "unauthenticated"} {
+		if strings.Contains(title, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyDeterministicVulnFallback(inc *core.Incident, vulns []core.VulnFinding) {
@@ -643,8 +816,10 @@ func applyDeterministicBudgetFallback(inc *core.Incident, note string) {
 	}
 	if inc.RecommendedAction == "" {
 		inc.RecommendedAction = core.ActionManual
+		inc.CanResolve = false
+	} else if inc.RecommendedAction != core.ActionResolve {
+		inc.CanResolve = false
 	}
-	inc.CanResolve = false
 	inc.RiskLevel = riskFromSeverity(inc.Severity)
 	prefix := "[tier-0 fallback: daily LLM budget exceeded]"
 	if note != "" {

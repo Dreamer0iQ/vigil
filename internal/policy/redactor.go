@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // SecretFinding describes a single redacted secret without exposing its raw value.
@@ -365,12 +366,16 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 	return out, findings
 }
 
-const maxKVQuotedValueLen = 4096
+const (
+	maxKVQuotedValueLen         = 4096
+	maxKVUnclosedQuotedValueLen = 256
+)
 
 // scanKVSecretValue parses the value immediately following a reKVSecret key+separator match.
 // It supports escaped JSON quotes (\"...\" and \'...\'), plain double/single quotes with spaces
-// and backslash escapes ("..." and '...'), and unquoted (or truncated unclosed-quote) values >= 8 chars,
-// all in strict O(n) linear time bounded by maxKVQuotedValueLen with zero regex backtracking.
+// and backslash escapes ("..." and '...'), unclosed truncated quoted values (up to newline or
+// maxKVUnclosedQuotedValueLen), and unquoted values >= 8 chars, all in strict O(n) linear time
+// bounded by maxKVQuotedValueLen with zero regex backtracking.
 func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd, closeStart, closeEnd int, ok bool) {
 	if pos >= len(s) {
 		return 0, 0, 0, 0, 0, 0, false
@@ -418,7 +423,7 @@ func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd,
 			}
 			i++
 		}
-		return scanUnquotedKVSecretValue(s, pos, oEnd)
+		return scanUnclosedQuotedKVSecretValue(s, pos, oEnd, q)
 	}
 
 	// 2. Plain double- or single-quoted values (e.g. password="my secret \"pass\" phrase").
@@ -446,11 +451,33 @@ func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd,
 			}
 			i++
 		}
-		return scanUnquotedKVSecretValue(s, pos, oEnd)
+		return scanUnclosedQuotedKVSecretValue(s, pos, oEnd, 0)
 	}
 
 	// 3. Unquoted value.
 	return scanUnquotedKVSecretValue(s, pos, pos)
+}
+
+func scanUnclosedQuotedKVSecretValue(s string, openStart, valStart int, stopQuote byte) (int, int, int, int, int, int, bool) {
+	limit := len(s)
+	if valStart+maxKVUnclosedQuotedValueLen < limit {
+		limit = valStart + maxKVUnclosedQuotedValueLen
+	}
+	i := valStart
+	for i < limit {
+		c := s[i]
+		if c == '\r' || c == '\n' || (stopQuote != 0 && c == stopQuote) {
+			break
+		}
+		i++
+	}
+	for i > valStart && i < len(s) && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	if i-valStart < 8 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return openStart, valStart, valStart, i, i, i, true
 }
 
 func scanUnquotedKVSecretValue(s string, openStart, valStart int) (int, int, int, int, int, int, bool) {

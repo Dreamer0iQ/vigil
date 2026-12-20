@@ -58,10 +58,27 @@ type statusJSONReport struct {
 	DailyBudgetUSD float64   `json:"daily_budget_usd,omitempty"`
 }
 
+func isHelpFlag(arg string) bool {
+	switch strings.TrimSpace(arg) {
+	case "-h", "--help", "-help":
+		return true
+	default:
+		return false
+	}
+}
+
 func runStatus(cfgPath string, args []string) error {
 	jsonOut := false
 	for _, a := range args {
 		switch strings.TrimSpace(a) {
+		case "-h", "--help", "-help":
+			fmt.Fprintln(os.Stdout, "Usage: vigil status [--json]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Show live survival snapshot, listening ports, services, open incidents, and daily LLM spend.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --json    Output machine-readable JSON")
+			return nil
 		case "--json":
 			jsonOut = true
 		default:
@@ -780,6 +797,12 @@ func localWebAPIClient(cfg *config.Config, timeout time.Duration) (baseURL, dial
 }
 
 func runWork(cfgPath string, args []string) error {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		fmt.Fprintln(os.Stdout, "Usage: vigil work [duration]")
+		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(os.Stdout, "Open a quiet deploy/maintenance window (default 30m; critical/canary/tamper alerts are never muted).")
+		return nil
+	}
 	st := newStyler(os.Stdout)
 	dur := 30 * time.Minute
 	if len(args) > 0 {
@@ -870,6 +893,12 @@ var (
 )
 
 func runUndo(cfgPath string, args []string) error {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		fmt.Fprintln(os.Stdout, "Usage: vigil undo <actionID>")
+		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(os.Stdout, "Revert a journaled remediation action (falls back to local disk journal if PostgreSQL is unreachable).")
+		return nil
+	}
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return fmt.Errorf("usage: vigil undo <actionID>")
 	}
@@ -919,6 +948,15 @@ func runMigrate(cfgPath string, args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil migrate [--db-url <dsn>] [--timeout 5m]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Run PostgreSQL schema migrations under advisory lock and print the schema version.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --db-url, --dsn <dsn>   Override PostgreSQL connection URL/DSN")
+			fmt.Fprintln(os.Stdout, "  --timeout <duration>    Migration timeout (default 5m)")
+			return nil
 		case (a == "--db-url" || a == "--dsn") && i+1 < len(args):
 			dbURLOverride = strings.TrimSpace(args[i+1])
 			i++
@@ -979,6 +1017,14 @@ func runHealthcheck(cfgPath string, args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil healthcheck [--timeout 4s]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Run a role-aware liveness probe (API+DB for solo/hub; daemon+key for node).")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --timeout <duration>    Probe timeout (default 4s)")
+			return nil
 		case a == "--timeout" && i+1 < len(args):
 			d, err := time.ParseDuration(strings.TrimSpace(args[i+1]))
 			if err != nil || d <= 0 {
@@ -1143,7 +1189,16 @@ func runNodes(cfgPath string, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: vigil nodes <re-pin|set-cloud> <args>")
 	}
-	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	if isHelpFlag(sub) || sub == "help" {
+		fmt.Fprintln(os.Stdout, "Usage: vigil nodes <subcommand> [args]")
+		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(os.Stdout, "Subcommands:")
+		fmt.Fprintln(os.Stdout, "  re-pin <node-id> [--sha256 <hex>]                                         Authorize planned node binary upgrade")
+		fmt.Fprintln(os.Stdout, "  set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>  Bind Layer-4 cloud kill-switch target (or --clear)")
+		return nil
+	}
+	switch sub {
 	case "re-pin", "repin":
 		return runNodesRePin(cfgPath, args[1:])
 	case "set-cloud", "setcloud":
@@ -1258,6 +1313,14 @@ func runNodesRePin(cfgPath string, args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Authorize a planned node binary upgrade on the hub (clears pin if --sha256 is omitted).")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --sha256 <hex>    Expected 64-character SHA-256 hex digest of the new node binary")
+			return nil
 		case a == "--sha256" && i+1 < len(args):
 			sha256Hex = strings.TrimSpace(args[i+1])
 			i++
@@ -1399,6 +1462,17 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil nodes set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>")
+			fmt.Fprintln(os.Stdout, "       vigil nodes set-cloud <node-id> --clear")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Bind or clear a Layer-4 cloud kill-switch target for a hub node.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --provider <name>           Cloud provider: hetzner, proxmox, or webhook")
+			fmt.Fprintln(os.Stdout, "  --instance, --instance-id   Cloud server/VM/instance identifier")
+			fmt.Fprintln(os.Stdout, "  --clear                     Remove any existing cloud kill-switch binding")
+			return nil
 		case a == "--provider" && i+1 < len(args):
 			provider = strings.ToLower(strings.TrimSpace(args[i+1]))
 			i++

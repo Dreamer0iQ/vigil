@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,6 +43,8 @@ var (
 		{netip.MustParsePrefix("fe80::/10"), "IPv6 link-local"},
 		{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 metadata"},
 		{netip.MustParsePrefix("100.100.100.200/32"), "Alibaba Cloud metadata"},
+		{netip.MustParsePrefix("192.0.0.192/32"), "Oracle Cloud metadata"},
+		{netip.MustParsePrefix("64:ff9b::/96"), "IPv4/IPv6 NAT64 translation"},
 		{netip.MustParsePrefix("0.0.0.0/8"), "unspecified / this-network"},
 	}
 )
@@ -62,12 +65,13 @@ func isBlockedEgressIP(addr netip.Addr) (string, bool) {
 	return "", false
 }
 
-func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if base == nil {
-		base = &net.Dialer{
+func safeEgressDialFunc(dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialFn == nil {
+		base := &net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}
+		dialFn = base.DialContext
 	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -78,7 +82,7 @@ func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, 
 			if reason, blocked := isBlockedEgressIP(ip); blocked {
 				return nil, fmt.Errorf("egress SSRF blocked for %s (%s)", ip.Unmap(), reason)
 			}
-			return base.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return dialFn(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -104,7 +108,7 @@ func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, 
 		}
 		var lastErr error
 		for _, ip := range validIPs {
-			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -114,37 +118,52 @@ func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, 
 	}
 }
 
+func isDefaultTransportDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) bool {
+	if fn == nil {
+		return false
+	}
+	def, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || def == nil || def.DialContext == nil {
+		return false
+	}
+	return reflect.ValueOf(fn).Pointer() == reflect.ValueOf(def.DialContext).Pointer()
+}
+
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func newSafeHTTPTransport(base *http.Transport) *http.Transport {
 	var tr *http.Transport
+	var baseDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	if base != nil {
 		tr = base.Clone()
+		if tr.DialContext != nil && !isDefaultTransportDialContext(tr.DialContext) {
+			baseDial = tr.DialContext
+		}
 	} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = def.Clone()
 	} else {
 		tr = &http.Transport{}
 	}
 	tr.Proxy = nil
-	tr.DialContext = safeEgressDialContext(&net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	})
+	tr.DialContext = safeEgressDialFunc(baseDial)
 	return tr
 }
 
 func ensureSafeHTTPClient(client *http.Client) *http.Client {
 	if client == nil {
 		return &http.Client{
-			Timeout:   defaultHTTPTimeout,
-			Transport: newSafeHTTPTransport(nil),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       defaultHTTPTimeout,
+			Transport:     newSafeHTTPTransport(nil),
+			CheckRedirect: noRedirect,
 		}
 	}
 	c := *client
+	c.CheckRedirect = noRedirect
 	if c.Transport == nil {
 		c.Transport = newSafeHTTPTransport(nil)
-	} else if tr, ok := c.Transport.(*http.Transport); ok && tr.DialContext == nil {
+	} else if tr, ok := c.Transport.(*http.Transport); ok {
 		c.Transport = newSafeHTTPTransport(tr)
 	}
 	return &c

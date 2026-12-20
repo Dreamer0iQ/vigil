@@ -656,9 +656,7 @@ func TestHubIgnoresNodeSelfReportedCloudInstanceID(t *testing.T) {
 	}
 
 	// 3. Hub operator explicitly binds authoritative cloud identity in Store; reconnect MUST preserve it.
-	n2.CloudProvider = "proxmox"
-	n2.CloudInstanceID = "pve1/qemu/101"
-	if err := st.UpsertNode(ctx, n2); err != nil {
+	if err := st.SetNodeCloudBinding(ctx, "deputy-node", "proxmox", "pve1/qemu/101"); err != nil {
 		t.Fatal(err)
 	}
 	dialHello("", "hetzner", "999999")

@@ -93,10 +93,10 @@ func TestParseSSHPublicKeyFingerprint(t *testing.T) {
 }
 
 func TestRenderSystemdUnitHardening(t *testing.T) {
-	unit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml")
+	unit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml", core.RoleSolo)
 	for _, want := range []string{
 		"ExecStart=/usr/local/bin/vigil start --config /etc/vigil/config.yaml",
-		"MemoryMax=128M",
+		"MemoryMax=512M",
 		"CPUQuota=15%",
 		"OOMScoreAdjust=-500",
 		"ProtectSystem=full",
@@ -112,6 +112,14 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 	}
 	if strings.Contains(unit, "PrivateTmp=true") {
 		t.Errorf("systemd unit must not set PrivateTmp=true (blinds host /tmp inspection):\n%s", unit)
+	}
+	hubUnit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml", core.RoleHub)
+	if !strings.Contains(hubUnit, "MemoryMax=512M\n") {
+		t.Errorf("hub systemd unit should set MemoryMax=512M:\n%s", hubUnit)
+	}
+	nodeUnit := renderSystemdUnit("/usr/local/bin/vigil", "/etc/vigil/config.yaml", core.RoleNode)
+	if !strings.Contains(nodeUnit, "MemoryMax=192M\n") {
+		t.Errorf("node systemd unit should set MemoryMax=192M:\n%s", nodeUnit)
 	}
 }
 

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"vigil/internal/core"
 )
 
@@ -112,6 +110,7 @@ func (s *Server) watchdogLoop(ctx context.Context) {
 // as offline while emitting a SeverityCritical alert with the last 10 preserved event_chain entries.
 func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 	nodes := s.ListNodes()
+	var staleSessions []*nodeSession
 	for _, snap := range nodes {
 		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 		lock := s.getNodeLock(snap.ID)
@@ -159,12 +158,13 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			"last_events":    tail,
 		})
 
-		s.mu.Lock()
-		stale := s.conns[node.ID]
-		delete(s.conns, node.ID)
-		s.mu.Unlock()
+		stale := s.evictSession(node.ID, nil)
 		lock.Unlock()
 		dbCancel()
+
+		if stale != nil {
+			staleSessions = append(staleSessions, stale)
+		}
 
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.publishBus(core.BusEvent{
@@ -177,10 +177,8 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			},
 			TS: now,
 		})
-		if stale != nil {
-			stale.close(websocket.StatusGoingAway, "heartbeat timeout")
-		}
 	}
+	closeSessionsNow(staleSessions)
 }
 
 // ProbeNodeExternal checks HTTP/HTTPS or TCP availability directly from the hub,

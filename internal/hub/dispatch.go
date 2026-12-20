@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"vigil/internal/core"
 )
 
@@ -202,13 +200,10 @@ func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env En
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalCommandAckBytes(resp, env.Nonce, env.TS), env.Signature); err != nil {
 		s.log.Warn("invalid command_ack signature", "node_id", sess.nodeID, "cmd_id", resp.ID, "err", err)
-		evicted := s.evictSession(sess.nodeID, sess)
-		s.sendError(ctx, sess, "invalid_command_ack_signature", "invalid command_ack signature")
-		if evicted != nil {
-			evicted.close(websocket.StatusPolicyViolation, "invalid command_ack signature")
-		} else {
-			sess.close(websocket.StatusPolicyViolation, "invalid command_ack signature")
-		}
+		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+		reason := fmt.Sprintf("command_ack_bad_signature from %s (cmd_id=%s): %v", sess.nodeID, resp.ID, err)
+		s.flagIdentityTamperedSession(dbCtx, sess.nodeID, reason, sess, "invalid command_ack signature")
+		dbCancel()
 		return true
 	}
 

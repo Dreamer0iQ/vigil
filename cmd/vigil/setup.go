@@ -74,7 +74,20 @@ func runSetup(cfgPath string, args []string) error {
 	noSystemd := fs.Bool("no-systemd", false, "Skip writing /etc/systemd/system/vigil.service")
 	nonInteractive := fs.Bool("non-interactive", false, "Skip all interactive prompts (use flags and defaults)")
 
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stdout, "Usage: vigil setup [flags]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Configure vigil interactively or via flags and generate a hardened systemd unit.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fs.SetOutput(os.Stdout)
+			fs.PrintDefaults()
+			return nil
+		}
 		return err
 	}
 
@@ -413,7 +426,7 @@ func runSetup(cfgPath string, args []string) error {
 		if err != nil || binPath == "" {
 			binPath = "/usr/local/bin/vigil"
 		}
-		unit := renderSystemdUnit(binPath, cfgPath)
+		unit := renderSystemdUnit(binPath, cfgPath, cfg.Role)
 		// #nosec G306 -- systemd unit files in /etc/systemd/system require 0644 permissions
 		if err := os.WriteFile(systemdUnitPath, []byte(unit), 0o644); err != nil {
 			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
@@ -431,11 +444,23 @@ func runSetup(cfgPath string, args []string) error {
 	return nil
 }
 
-func renderSystemdUnit(binPath, cfgPath string) string {
+func systemdMemoryMaxForRole(role core.Role) string {
+	switch role {
+	case core.RoleNode:
+		return "192M"
+	case core.RoleHub, core.RoleSolo:
+		return "512M"
+	default:
+		return "512M"
+	}
+}
+
+func renderSystemdUnit(binPath, cfgPath string, role core.Role) string {
 	rwPaths := mergeUnique(
 		[]string{"/var/lib/vigil", "/etc/vigil", "-/etc/ufw", "-/etc/nftables.conf"},
 		[]string{filepath.Dir(cfgPath)},
 	)
+	memMax := systemdMemoryMaxForRole(role)
 	return fmt.Sprintf(`[Unit]
 Description=vigil autonomous Linux security and survival sentinel
 After=network-online.target
@@ -446,7 +471,7 @@ Type=simple
 ExecStart=%s start --config %s
 Restart=always
 RestartSec=5
-MemoryMax=128M
+MemoryMax=%s
 CPUQuota=15%%
 OOMScoreAdjust=-500
 NoNewPrivileges=false
@@ -458,7 +483,7 @@ LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
-`, binPath, cfgPath, strings.Join(rwPaths, " "))
+`, binPath, cfgPath, memMax, strings.Join(rwPaths, " "))
 }
 
 func detectAuthorizedKeysFiles() []string {
