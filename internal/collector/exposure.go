@@ -51,6 +51,7 @@ type ExposureCollector struct {
 	fanOutThreshold  int
 	enableActiveScan bool
 	latestPorts      []core.PortExposure
+	probedHTTP       map[string]time.Time
 }
 
 var _ core.Collector = (*ExposureCollector)(nil)
@@ -68,6 +69,7 @@ func NewExposureCollector(nodeID string, interval time.Duration) *ExposureCollec
 		systemdDirs:      []string{"/etc/systemd/system"},
 		fanOutThreshold:  20,
 		enableActiveScan: true,
+		probedHTTP:       make(map[string]time.Time),
 	}
 }
 
@@ -155,6 +157,8 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 
 		// Bounded read-only active probes on loopback/listening port.
+		var httpFindings []string
+		var redisUnauth, dockerUnauth bool
 		if activeScan && pe.Port > 0 && pe.Port != 22 {
 			targetHost := "127.0.0.1"
 			if conn.Proto == "tcp6" && !pe.Public {
@@ -174,12 +178,27 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				}
 				if pe.Port == 6379 {
 					if probeRedisUnauth(ctx, targetHost, pe.Port) {
+						redisUnauth = true
 						pe.Warnings = append(pe.Warnings, "unauthenticated Redis PING succeeded")
 					}
 				}
 				if pe.Port == 2375 || pe.Port == 2376 {
 					if probeDockerUnauth(ctx, targetHost, pe.Port) {
+						dockerUnauth = true
 						pe.Warnings = append(pe.Warnings, "unauthenticated Docker API /version exposed")
+					}
+				}
+				// Auto-probe newly seen public HTTP listeners (bounded, cached by listener key).
+				if pe.Public && !pe.OpenProxy && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
+					c.mu.Lock()
+					_, alreadyProbed := c.probedHTTP[key]
+					if !alreadyProbed && len(c.probedHTTP) < 128 {
+						c.probedHTTP[key] = now
+					}
+					c.mu.Unlock()
+					if !alreadyProbed {
+						httpFindings = ProbeHTTPExposure(ctx, targetHost, pe.Port)
+						pe.Warnings = append(pe.Warnings, httpFindings...)
 					}
 				}
 			}
@@ -225,6 +244,65 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 			})
 		}
 
+		if redisUnauth {
+			sev := core.SeverityHigh
+			if pe.Public {
+				sev = core.SeverityCritical
+			}
+			signals = append(signals, core.Signal{
+				Source:         "exposure",
+				NodeID:         c.nodeID,
+				Fingerprint:    fmt.Sprintf("unauth_redis:%s:%d", c.nodeID, pe.Port),
+				Title:          fmt.Sprintf("Unauthenticated Redis exposed on port %d (%s)", pe.Port, pe.LocalAddr),
+				Severity:       sev,
+				ForceImmediate: pe.Public,
+				RawData: map[string]any{
+					"port":       pe.Port,
+					"local_addr": pe.LocalAddr,
+					"pid":        pe.PID,
+					"process":    pe.ProcessName,
+					"public":     pe.Public,
+				},
+				TS: now,
+			})
+		}
+		if dockerUnauth {
+			sev := core.SeverityCritical
+			signals = append(signals, core.Signal{
+				Source:         "exposure",
+				NodeID:         c.nodeID,
+				Fingerprint:    fmt.Sprintf("unauth_docker:%s:%d", c.nodeID, pe.Port),
+				Title:          fmt.Sprintf("Unauthenticated Docker API exposed on port %d (%s)", pe.Port, pe.LocalAddr),
+				Severity:       sev,
+				ForceImmediate: pe.Public,
+				RawData: map[string]any{
+					"port":       pe.Port,
+					"local_addr": pe.LocalAddr,
+					"pid":        pe.PID,
+					"process":    pe.ProcessName,
+					"public":     pe.Public,
+				},
+				TS: now,
+			})
+		}
+		if len(httpFindings) > 0 {
+			signals = append(signals, core.Signal{
+				Source:      "exposure",
+				NodeID:      c.nodeID,
+				Fingerprint: fmt.Sprintf("http_exposure:%s:%d", c.nodeID, pe.Port),
+				Title:       fmt.Sprintf("HTTP exposure on port %d (%s): %s", pe.Port, pe.ProcessName, strings.Join(httpFindings, "; ")),
+				Severity:    core.SeverityHigh,
+				RawData: map[string]any{
+					"port":       pe.Port,
+					"local_addr": pe.LocalAddr,
+					"pid":        pe.PID,
+					"process":    pe.ProcessName,
+					"findings":   httpFindings,
+				},
+				TS: now,
+			})
+		}
+
 		ports = append(ports, pe)
 	}
 
@@ -265,7 +343,7 @@ var (
 	reNginxRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:/|/root)\s*;`)
 	reNginxAutoindex = regexp.MustCompile(`(?mi)^\s*autoindex\s+on\s*;`)
 	reNginxAlias     = regexp.MustCompile(`(?m)^\s*location\s+([^\s{]+)\s*\{[^}]*\balias\s+([^\s;]+)\s*;`)
-	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+\*\s+(?:/|/root)\s*$`)
+	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:\*\s+)?(?:/|/root)\s*$`)
 )
 
 // AuditPostDeployDirs scans systemd unit files and nginx/caddy configs for risky directives.
@@ -317,7 +395,13 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.EqualFold(line, "User=root") {
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if strings.EqualFold(key, "User") && strings.EqualFold(val, "root") {
 			out = append(out, AuditFinding{
 				Rule:     "systemd_user_root",
 				File:     path,
@@ -325,11 +409,11 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 				Severity: core.SeverityWarn,
 			})
 		}
-		if line == "WorkingDirectory=/" || line == "WorkingDirectory=/root" {
+		if strings.EqualFold(key, "WorkingDirectory") && (val == "/" || val == "/root" || val == "/root/" || strings.HasPrefix(val, "/root/")) {
 			out = append(out, AuditFinding{
 				Rule:     "systemd_bad_workdir",
 				File:     path,
-				Detail:   fmt.Sprintf("service uses %s in %s", line, filepath.Base(path)),
+				Detail:   fmt.Sprintf("service uses %s=%s in %s", key, val, filepath.Base(path)),
 				Severity: core.SeverityWarn,
 			})
 		}
@@ -371,17 +455,17 @@ func AuditWebConfig(path, content string) []AuditFinding {
 }
 
 // CheckOpenProxy probes host:port for unauthenticated SOCKS5, SOCKS4, and HTTP CONNECT proxying,
-// and checks whether HTTP CONNECT allows loopback-SSRF dialing.
+// and checks whether each proxy allows loopback-SSRF dialing.
 func CheckOpenProxy(ctx context.Context, host string, port int) (openProxy bool, loopbackSSRF bool, detail string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 
-	// 1. SOCKS5 no-auth handshake: \x05\x01\x00 -> \x05\x00
-	if ok := probeSOCKS5(ctx, addr); ok {
-		return true, false, "SOCKS5 no-auth accepted"
+	// 1. SOCKS5 no-auth handshake + CONNECT 127.0.0.1:1 SSRF check.
+	if ok, ssrf, msg := probeSOCKS5(ctx, addr); ok {
+		return true, ssrf, msg
 	}
-	// 2. SOCKS4 probe
-	if ok := probeSOCKS4(ctx, addr); ok {
-		return true, false, "SOCKS4 proxy accepted"
+	// 2. SOCKS4 probe against 127.0.0.1:1.
+	if ok, ssrf, msg := probeSOCKS4(ctx, addr); ok {
+		return true, ssrf, msg
 	}
 	// 3. HTTP CONNECT probe against a dummy loopback target (tests open HTTP proxy + loopback-SSRF).
 	httpOpen, ssrf, msg := probeHTTPConnect(ctx, addr)
@@ -391,42 +475,79 @@ func CheckOpenProxy(ctx context.Context, host string, port int) (openProxy bool,
 	return false, false, ""
 }
 
-func probeSOCKS5(ctx context.Context, addr string) bool {
+func probeSOCKS5(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return false
+		return false, false, ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(600 * time.Millisecond))
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		return false
+		return false, false, ""
 	}
-	buf := make([]byte, 2)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		return false
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(conn, greet); err != nil {
+		return false, false, ""
 	}
-	return buf[0] == 0x05 && buf[1] == 0x00
+	if greet[0] != 0x05 || greet[1] != 0x00 {
+		return false, false, ""
+	}
+	// Test loopback-SSRF via CONNECT 127.0.0.1:1 (closed port).
+	connectReq := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x01}
+	if _, err := conn.Write(connectReq); err != nil {
+		return true, false, "SOCKS5 no-auth accepted"
+	}
+	respHdr := make([]byte, 4)
+	if _, err := io.ReadFull(conn, respHdr); err != nil {
+		return true, false, "SOCKS5 no-auth accepted"
+	}
+	if respHdr[0] != 0x05 {
+		return true, false, "SOCKS5 no-auth accepted"
+	}
+	// REP 0x00 = succeeded, 0x05 = connection refused (dialed loopback!).
+	// REP 0x02 = connection not allowed by ruleset (policy-blocked).
+	switch respHdr[1] {
+	case 0x00:
+		return true, true, "SOCKS5 no-auth accepted and allowed CONNECT 127.0.0.1:1"
+	case 0x05:
+		return true, true, "SOCKS5 no-auth accepted and attempted loopback dial (connection refused)"
+	case 0x02:
+		return true, false, "SOCKS5 no-auth accepted (loopback blocked by ruleset)"
+	default:
+		return true, false, fmt.Sprintf("SOCKS5 no-auth accepted (rep=0x%02x)", respHdr[1])
+	}
 }
 
-func probeSOCKS4(ctx context.Context, addr string) bool {
+func probeSOCKS4(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return false
+		return false, false, ""
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
-	// CONNECT 127.0.0.1:80, empty userid
-	req := []byte{0x04, 0x01, 0x00, 0x50, 127, 0, 0, 1, 0x00}
+	// CONNECT 127.0.0.1:1, empty userid
+	req := []byte{0x04, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00}
 	if _, err := conn.Write(req); err != nil {
-		return false
+		return false, false, ""
 	}
 	buf := make([]byte, 8)
 	if _, err := io.ReadFull(conn, buf); err != nil {
-		return false
+		return false, false, ""
 	}
-	return buf[0] == 0x00 && buf[1] == 0x5A
+	if buf[0] != 0x00 {
+		return false, false, ""
+	}
+	switch buf[1] {
+	case 0x5A:
+		return true, true, "SOCKS4 proxy granted CONNECT 127.0.0.1:1"
+	case 0x5B:
+		// Rejected or failed; cannot confirm loopback dial without distinguishing policy vs refused.
+		return true, false, "SOCKS4 proxy responded rejected/failed (0x5b)"
+	default:
+		return false, false, ""
+	}
 }
 
 func probeHTTPConnect(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
@@ -466,7 +587,7 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 		},
 	}
 	base := "http://" + net.JoinHostPort(host, strconv.Itoa(port))
-	paths := []string{"/.env", "/.git/config", "/swagger.json", "/docs", "/metrics", "/debug/pprof"}
+	paths := []string{"/.env", "/.git/config", "/swagger.json", "/docs", "/metrics", "/debug/pprof", "/../etc/passwd", "/%2e%2e/etc/passwd"}
 	var findings []string
 
 	for _, p := range paths {
@@ -506,6 +627,10 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 			case "/docs":
 				if strings.Contains(strings.ToLower(content), "swagger") || strings.Contains(strings.ToLower(content), "redoc") {
 					findings = append(findings, "exposed API /docs (HTTP 200)")
+				}
+			case "/../etc/passwd", "/%2e%2e/etc/passwd":
+				if strings.Contains(content, "root:x:0:0:") {
+					findings = append(findings, "path traversal exposes /etc/passwd via "+p)
 				}
 			}
 		}
@@ -559,8 +684,20 @@ func probeDockerUnauth(ctx context.Context, host string, port int) bool {
 	return resp.StatusCode == http.StatusOK && strings.Contains(string(body), "ApiVersion")
 }
 
-// DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED sockets.
+// DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED sockets,
+// excluding inbound client connections accepted on that PID's own listening ports.
 func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
+	listenPortsByPID := make(map[int]map[int]struct{})
+	for _, c := range conns {
+		if c.PID <= 0 || c.State != tcpStateListen || c.LocalPort <= 0 {
+			continue
+		}
+		if listenPortsByPID[c.PID] == nil {
+			listenPortsByPID[c.PID] = make(map[int]struct{})
+		}
+		listenPortsByPID[c.PID][c.LocalPort] = struct{}{}
+	}
+
 	byPID := make(map[int]map[string]struct{})
 	for _, c := range conns {
 		if c.PID <= 0 || c.State != tcpStateEstablished {
@@ -568,6 +705,12 @@ func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
 		}
 		if !isPublicBind(c.RemoteAddr) {
 			continue
+		}
+		// Skip inbound visitor connections hitting a port this PID listens on.
+		if lports, ok := listenPortsByPID[c.PID]; ok {
+			if _, isInbound := lports[c.LocalPort]; isInbound {
+				continue
+			}
 		}
 		if byPID[c.PID] == nil {
 			byPID[c.PID] = make(map[string]struct{})
@@ -738,7 +881,7 @@ func isPublicBind(addrStr string) bool {
 
 func isInterestingLocalPort(port int) bool {
 	switch port {
-	case 80, 443, 1080, 2375, 2376, 3000, 3128, 5000, 6379, 8000, 8080, 8081, 8443, 8888, 9000, 9090:
+	case 80, 443, 1080, 1081, 2375, 2376, 3000, 3128, 5000, 6379, 7890, 8000, 8080, 8081, 8118, 8443, 8888, 9000, 9050, 9090, 10808:
 		return true
 	}
 	return false

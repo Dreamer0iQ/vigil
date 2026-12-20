@@ -196,7 +196,7 @@ func CalculateCost(tokensIn, tokensOut, cachedTokens int, p Pricing) float64 {
 	}
 	uncached := tokensIn - cached
 	cachedRate := p.CachedInputCostPerM
-	if cachedRate == 0 && p.InputCostPerM > 0 {
+	if cachedRate < 0 && p.InputCostPerM > 0 {
 		cachedRate = p.InputCostPerM
 	}
 	total := (float64(uncached)*p.InputCostPerM + float64(cached)*cachedRate + float64(tokensOut)*p.OutputCostPerM) / 1_000_000.0
@@ -457,7 +457,7 @@ func (c *Client) buildWireRequest(model string, req core.LLMRequest) chatComplet
 		Messages:  msgs,
 		MaxTokens: req.MaxTokens,
 	}
-	if req.Temperature > 0 {
+	if req.Temperature >= 0 {
 		t := req.Temperature
 		wr.Temperature = &t
 	}

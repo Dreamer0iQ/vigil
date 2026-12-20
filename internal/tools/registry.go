@@ -164,21 +164,41 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 	// Check PolicyGuard before invoking any action tool.
 	if r.guard != nil && spec.Mode == core.ToolModeAction {
 		var params map[string]any
-		_ = json.Unmarshal(rawArgs, &params)
-		target := ""
-		for _, k := range []string{"target", "ip", "unit", "service", "container", "pid", "port", "path"} {
-			if v, ok := params[k]; ok && v != nil {
-				target = fmt.Sprintf("%v", v)
-				break
-			}
-		}
-		if err := r.guard.CheckAction(call.Name, target, params); err != nil {
+		if err := json.Unmarshal(rawArgs, &params); err != nil {
 			return core.ToolResult{
 				CallID:     call.ID,
 				Name:       call.Name,
-				Content:    fmt.Sprintf("error: policy denied: %v", err),
+				Content:    fmt.Sprintf("error: invalid JSON arguments: %v", err),
 				IsError:    true,
 				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		var targets []string
+		seenTarget := make(map[string]struct{})
+		for _, k := range []string{"target", "ip", "unit", "service", "container", "pid", "port", "path"} {
+			if v, ok := params[k]; ok && v != nil {
+				tval := fmt.Sprintf("%v", v)
+				if tval == "" {
+					continue
+				}
+				if _, dup := seenTarget[tval]; !dup {
+					seenTarget[tval] = struct{}{}
+					targets = append(targets, tval)
+				}
+			}
+		}
+		if len(targets) == 0 {
+			targets = []string{""}
+		}
+		for _, target := range targets {
+			if err := r.guard.CheckAction(call.Name, target, params); err != nil {
+				return core.ToolResult{
+					CallID:     call.ID,
+					Name:       call.Name,
+					Content:    fmt.Sprintf("error: policy denied: %v", err),
+					IsError:    true,
+					DurationMS: time.Since(start).Milliseconds(),
+				}
 			}
 		}
 	}

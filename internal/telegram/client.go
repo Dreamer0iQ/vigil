@@ -5,10 +5,13 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -446,30 +449,26 @@ func TruncateRunes(s string, maxRunes int) string {
 	return b.String()
 }
 
+// shortCallbackToken produces a deterministic 13-byte alias ("#<12 hex chars>")
+// for callback arguments that exceed Telegram's 64-byte callback_data limit.
+func shortCallbackToken(arg string) string {
+	sum := sha256.Sum256([]byte(arg))
+	return "#" + hex.EncodeToString(sum[:6])
+}
+
 // callbackData builds compact "act:<verb>:<arg>" callback_data guaranteed <= 64 bytes.
+// It never silently truncates arg to a prefix (which could collide with another node/incident ID);
+// over-length arguments are hashed to a deterministic short token instead.
 func callbackData(verb, arg string) string {
 	prefix := "act:" + verb + ":"
 	if len(prefix)+len(arg) <= MaxCallbackDataBytes {
 		return prefix + arg
 	}
-	budget := MaxCallbackDataBytes - len(prefix)
-	if budget <= 0 {
-		return prefix[:MaxCallbackDataBytes]
+	token := shortCallbackToken(arg)
+	log.Printf("telegram: callback_data for verb=%q exceeds %d bytes (len=%d); using hashed alias %s instead of truncating",
+		verb, MaxCallbackDataBytes, len(prefix)+len(arg), token)
+	if len(prefix)+len(token) <= MaxCallbackDataBytes {
+		return prefix + token
 	}
-	return prefix + truncateBytesUTF8(arg, budget)
-}
-
-func truncateBytesUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	i := 0
-	for i < len(s) {
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if i+size > maxBytes {
-			break
-		}
-		i += size
-	}
-	return s[:i]
+	return prefix[:MaxCallbackDataBytes]
 }

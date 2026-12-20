@@ -36,12 +36,23 @@ func TestDefaultConfigAndPresets(t *testing.T) {
 	if cfg.Provider.BaseURL != "https://openrouter.ai/api/v1" || cfg.Provider.Model != "deepseek/deepseek-v4.1-flash-1214" {
 		t.Fatalf("unexpected openrouter preset: %+v", cfg.Provider)
 	}
+	if cfg.Provider.InputCostPerM != 0.15 || cfg.Provider.OutputCostPerM != 0.60 || cfg.Provider.CachedInputCostPerM != 0.003 {
+		t.Fatalf("unexpected openrouter pricing: %+v", cfg.Provider)
+	}
+	if cfg.Database.Host != "127.0.0.1" || cfg.Database.Port != 5432 ||
+		cfg.Database.User != "vigil" || cfg.Database.Name != "vigil" ||
+		cfg.Database.SSLMode != "disable" || cfg.Database.MaxConns != 10 {
+		t.Fatalf("unexpected database defaults: %+v", cfg.Database)
+	}
 
 	if err := cfg.ApplyPreset("deepseek"); err != nil {
 		t.Fatalf("ApplyPreset deepseek failed: %v", err)
 	}
 	if cfg.Provider.BaseURL != "https://api.deepseek.com/v1" || cfg.Provider.Model != "deepseek-flash" {
 		t.Fatalf("unexpected deepseek preset: %+v", cfg.Provider)
+	}
+	if cfg.Provider.InputCostPerM != 0.15 || cfg.Provider.OutputCostPerM != 0.60 || cfg.Provider.CachedInputCostPerM != 0.003 {
+		t.Fatalf("unexpected deepseek pricing: %+v", cfg.Provider)
 	}
 
 	cfg.Provider.BaseURL = "https://custom.local/v1"
@@ -55,6 +66,52 @@ func TestDefaultConfigAndPresets(t *testing.T) {
 
 	if err := cfg.ApplyPreset("nonexistent"); err == nil {
 		t.Fatal("expected error for unknown preset")
+	}
+}
+
+func TestDatabaseDSNAndRedaction(t *testing.T) {
+	// Constructed DSN with special characters in password and custom port/sslmode.
+	db := DatabaseConfig{
+		Host:     "db.internal",
+		Port:     5433,
+		User:     "vigil_user",
+		Password: "p@ss:w/ord?1#2",
+		Name:     "vigil_prod",
+		SSLMode:  "require",
+	}
+	got := db.EffectiveDSN()
+	want := "postgres://vigil_user:p%40ss%3Aw%2Ford%3F1%232@db.internal:5433/vigil_prod?sslmode=require"
+	if got != want {
+		t.Fatalf("EffectiveDSN() = %q, want %q", got, want)
+	}
+	redacted := db.RedactedDSN()
+	wantRedacted := "postgres://vigil_user:***@db.internal:5433/vigil_prod?sslmode=require"
+	if redacted != wantRedacted {
+		t.Fatalf("RedactedDSN() = %q, want %q", redacted, wantRedacted)
+	}
+
+	// Explicit DSN overrides individual fields.
+	db.DSN = "postgres://admin:supersecret@10.0.0.5:5432/customdb?sslmode=verify-full"
+	if db.EffectiveDSN() != db.DSN {
+		t.Fatalf("explicit DSN should win: got %q", db.EffectiveDSN())
+	}
+	if got := db.RedactedDSN(); got != "postgres://admin:***@10.0.0.5:5432/customdb?sslmode=verify-full" {
+		t.Fatalf("RedactedDSN explicit = %q", got)
+	}
+
+	// Zero-value config uses safe defaults without password.
+	var zero DatabaseConfig
+	if got := zero.EffectiveDSN(); got != "postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable" {
+		t.Fatalf("zero EffectiveDSN() = %q", got)
+	}
+	if got := zero.RedactedDSN(); got != "postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable" {
+		t.Fatalf("zero RedactedDSN() = %q", got)
+	}
+
+	// IPv6 host handling.
+	ipv6 := DatabaseConfig{Host: "::1", Port: 5432, User: "vigil", Name: "vigil", SSLMode: "disable"}
+	if got := ipv6.EffectiveDSN(); got != "postgres://vigil@[::1]:5432/vigil?sslmode=disable" {
+		t.Fatalf("IPv6 EffectiveDSN() = %q", got)
 	}
 }
 
@@ -111,10 +168,14 @@ func TestEnvOverridesAndPresetResolutionOnLoad(t *testing.T) {
 	t.Setenv("VIGIL_TG_TOKEN", "env-tg-token")
 	t.Setenv("VIGIL_WEB_TOKEN", "env-web-token")
 	t.Setenv("VIGIL_CLOUD_TOKEN", "env-cloud-token")
+	t.Setenv("DATABASE_URL", "postgres://fallback:pw@127.0.0.1:5432/fb?sslmode=disable")
 
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Database.DSN != "postgres://fallback:pw@127.0.0.1:5432/fb?sslmode=disable" {
+		t.Fatalf("DATABASE_URL not applied: %q", cfg.Database.DSN)
 	}
 	if cfg.Provider.BaseURL != "https://api.deepseek.com/v1" || cfg.Provider.Model != "deepseek-flash" {
 		t.Fatalf("expected deepseek preset defaults on load, got %+v", cfg.Provider)
@@ -125,5 +186,15 @@ func TestEnvOverridesAndPresetResolutionOnLoad(t *testing.T) {
 		cfg.Cloud.APIToken != "env-cloud-token" {
 		t.Fatalf("env overrides not applied: api=%q tg=%q web=%q cloud=%q",
 			cfg.Provider.APIKey, cfg.Telegram.BotToken, cfg.Web.AuthToken, cfg.Cloud.APIToken)
+	}
+
+	// VIGIL_DATABASE_URL takes precedence over DATABASE_URL.
+	t.Setenv("VIGIL_DATABASE_URL", "postgres://primary:pw@10.0.0.1:5432/vigil?sslmode=require")
+	cfg2, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with VIGIL_DATABASE_URL failed: %v", err)
+	}
+	if cfg2.Database.DSN != "postgres://primary:pw@10.0.0.1:5432/vigil?sslmode=require" {
+		t.Fatalf("VIGIL_DATABASE_URL should override DATABASE_URL, got %q", cfg2.Database.DSN)
 	}
 }

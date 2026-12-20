@@ -47,6 +47,7 @@ func TestHetznerController(t *testing.T) {
 	var reqs []captured
 
 	const secret = "hetzner-super-secret-token"
+	var fwApplyTo string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
@@ -56,8 +57,14 @@ func TestHetznerController(t *testing.T) {
 			auth:   r.Header.Get("Authorization"),
 			body:   string(b),
 		})
+		applyToResp := fwApplyTo
 		mu.Unlock()
 
+		if r.Method == http.MethodGet && r.URL.Path == "/firewalls/42" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"firewall":{"id":42,"apply_to":` + applyToResp + `}}`))
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/actions/create_image") {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"image":{"id":987654},"action":{"id":123}}`))
@@ -86,8 +93,19 @@ func TestHetznerController(t *testing.T) {
 	ctx := context.Background()
 	node := core.NodeInfo{ID: "srv-1", Name: "web-1", CloudInstanceID: "12345"}
 
+	// Case 1: FirewallID scoped strictly to server 12345 -> set_rules on firewall 42.
+	mu.Lock()
+	fwApplyTo = `[{"type":"server","server":{"id":12345}}]`
+	mu.Unlock()
 	if err := ctrl.FirewallLock(ctx, node); err != nil {
-		t.Fatalf("FirewallLock: %v", err)
+		t.Fatalf("FirewallLock(scoped): %v", err)
+	}
+	// Case 2: Shared FirewallID covering multiple servers -> creates per-server firewall instead of wiping 42.
+	mu.Lock()
+	fwApplyTo = `[{"type":"server","server":{"id":12345}},{"type":"server","server":{"id":67890}}]`
+	mu.Unlock()
+	if err := ctrl.FirewallLock(ctx, node); err != nil {
+		t.Fatalf("FirewallLock(shared): %v", err)
 	}
 	snapID, err := ctrl.Snapshot(ctx, node)
 	if err != nil || snapID != "987654" {
@@ -111,16 +129,19 @@ func TestHetznerController(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(reqs) != 5 {
-		mu.Unlock()
-		t.Fatalf("got %d requests, want 5", len(reqs))
-	}
 	wantPaths := []string{
+		"/firewalls/42",
 		"/firewalls/42/actions/set_rules",
+		"/firewalls/42",
+		"/firewalls",
 		"/servers/12345/actions/create_image",
 		"/servers/12345/actions/poweroff",
 		"/servers/12345/actions/shutdown",
 		"/firewalls",
+	}
+	if len(reqs) != len(wantPaths) {
+		mu.Unlock()
+		t.Fatalf("got %d requests (%+v), want %d", len(reqs), reqs, len(wantPaths))
 	}
 	for i, wp := range wantPaths {
 		if reqs[i].path != wp {

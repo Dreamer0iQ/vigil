@@ -10,8 +10,11 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -161,24 +164,55 @@ func defaultAccessLogs() []string {
 	}
 }
 
-type subsystems struct {
-	cfg       *config.Config
-	store     core.Store
-	bus       core.EventBus
-	guard     *policy.Guard
-	redactor  *policy.Redactor
-	journal   *policy.Journal
-	survival  *collector.SurvivalCollector
-	exposure  *collector.ExposureCollector
-	services  *collector.ServicesCollector
-	intrusion *collector.IntrusionCollector
-	vulns     *collector.VulnsCollector
-	ddosLogs  *collector.DDOSLogsCollector
-	registry  *tools.Registry
-	manager   *collector.Manager
+// deadmanNotifyStore wraps core.Store solely for policy.Journal so newly armed
+// Dead-Man's Switch actions trigger a Telegram confirmation card.
+type deadmanNotifyStore struct {
+	core.Store
+	mu     sync.RWMutex
+	notify func(ctx context.Context, rec *core.ActionRecord)
 }
 
-func buildSubsystems(cfg *config.Config, openStore bool) (*subsystems, error) {
+func (d *deadmanNotifyStore) setNotifier(fn func(ctx context.Context, rec *core.ActionRecord)) {
+	d.mu.Lock()
+	d.notify = fn
+	d.mu.Unlock()
+}
+
+func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRecord) error {
+	if err := d.Store.SaveAction(ctx, rec); err != nil {
+		return err
+	}
+	if rec != nil && rec.DeadmanExpiresAt != nil && rec.Status == core.ActionStatusApplied {
+		d.mu.RLock()
+		fn := d.notify
+		d.mu.RUnlock()
+		if fn != nil {
+			cp := *rec
+			go fn(context.Background(), &cp)
+		}
+	}
+	return nil
+}
+
+type subsystems struct {
+	cfg            *config.Config
+	store          core.Store
+	deadmanWrapper *deadmanNotifyStore
+	bus            core.EventBus
+	guard          *policy.Guard
+	redactor       *policy.Redactor
+	journal        *policy.Journal
+	survival       *collector.SurvivalCollector
+	exposure       *collector.ExposureCollector
+	services       *collector.ServicesCollector
+	intrusion      *collector.IntrusionCollector
+	vulns          *collector.VulnsCollector
+	ddosLogs       *collector.DDOSLogsCollector
+	registry       *tools.Registry
+	manager        *collector.Manager
+}
+
+func buildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, openStore bool) (*subsystems, error) {
 	if cfg.DataDir == "" {
 		cfg.DataDir = systemDataDir
 	}
@@ -187,19 +221,30 @@ func buildSubsystems(cfg *config.Config, openStore bool) (*subsystems, error) {
 	}
 
 	var st core.Store
-	if openStore {
-		dbPath := filepath.Join(cfg.DataDir, "vigil.db")
-		sqlStore, err := store.Open(dbPath)
+	var dmWrapper *deadmanNotifyStore
+	var journalStore core.Store
+	if openStore && cfg.Role != core.RoleNode {
+		openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		pgStore, err := store.Open(openCtx, cfg.Database.EffectiveDSN(), int32(cfg.Database.MaxConns))
+		cancel()
 		if err != nil {
-			return nil, fmt.Errorf("open store %s: %w", dbPath, err)
+			return nil, fmt.Errorf(
+				"connect PostgreSQL (%s): %w\n  %s start PostgreSQL: docker compose up -d postgres\n  %s or set DSN via: vigil setup --db-url <postgres://...> (or VIGIL_DATABASE_URL)",
+				cfg.Database.RedactedDSN(), err, glyphArrow, glyphArrow,
+			)
 		}
-		st = sqlStore
+		st = pgStore
+		dmWrapper = &deadmanNotifyStore{Store: pgStore}
+		journalStore = dmWrapper
 	}
 
 	eventBus := bus.New()
 	guard := policy.NewGuard(cfg)
 	redactor := policy.NewRedactor()
-	journal := policy.NewJournal(cfg.DataDir, st, cfg.Security.DeadmanMinutes)
+	journal := policy.NewJournal(cfg.DataDir, journalStore, cfg.Security.DeadmanMinutes)
+	if strings.TrimSpace(cfgPath) != "" {
+		journal.SetConfigPath(cfgPath)
+	}
 
 	nodeID := cfg.NodeName
 	if nodeID == "" {
@@ -239,20 +284,21 @@ func buildSubsystems(cfg *config.Config, openStore bool) (*subsystems, error) {
 	manager.Register(ddosLogs)
 
 	return &subsystems{
-		cfg:       cfg,
-		store:     st,
-		bus:       eventBus,
-		guard:     guard,
-		redactor:  redactor,
-		journal:   journal,
-		survival:  survival,
-		exposure:  exposure,
-		services:  services,
-		intrusion: intrusion,
-		vulns:     vulns,
-		ddosLogs:  ddosLogs,
-		registry:  registry,
-		manager:   manager,
+		cfg:            cfg,
+		store:          st,
+		deadmanWrapper: dmWrapper,
+		bus:            eventBus,
+		guard:          guard,
+		redactor:       redactor,
+		journal:        journal,
+		survival:       survival,
+		exposure:       exposure,
+		services:       services,
+		intrusion:      intrusion,
+		vulns:          vulns,
+		ddosLogs:       ddosLogs,
+		registry:       registry,
+		manager:        manager,
 	}, nil
 }
 
@@ -318,7 +364,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string, st styler)
 
 	st.header(os.Stdout, fmt.Sprintf("role=node  node=%s", cfg.NodeName))
 
-	sub, err := buildSubsystems(cfg, false)
+	sub, err := buildSubsystems(ctx, cfg, cfgPath, false)
 	if err != nil {
 		return err
 	}
@@ -331,13 +377,15 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string, st styler)
 	}
 	st.ok(os.Stdout, "node identity %s", hub.PubKeyFingerprint(pub))
 
+	tokPath := joinTokenPath(cfg)
 	joinTok := strings.TrimSpace(os.Getenv("VIGIL_JOIN_TOKEN"))
 	if joinTok == "" {
-		if raw, err := os.ReadFile(joinTokenPath(cfg)); err == nil {
+		if raw, err := os.ReadFile(tokPath); err == nil {
 			joinTok = strings.TrimSpace(string(raw))
 		}
 	}
 
+	var cfgSaveMu sync.Mutex
 	client, err := hub.NewNodeClient(hub.ClientConfig{
 		HubURL:          cfg.Hub.URL,
 		NodeID:          cfg.NodeName,
@@ -349,6 +397,30 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string, st styler)
 		CloudProvider:   cfg.Cloud.Provider,
 		CloudInstanceID: cfg.Cloud.InstanceID,
 		Logger:          slog.Default(),
+		OnHubPinned: func(fp string) {
+			fp = strings.TrimSpace(fp)
+			if fp == "" {
+				return
+			}
+			cfgSaveMu.Lock()
+			defer cfgSaveMu.Unlock()
+			if cfg.Hub.PinnedHubFP == fp {
+				return
+			}
+			cfg.Hub.PinnedHubFP = fp
+			if err := cfg.Save(cfgPath); err != nil {
+				slog.Warn("failed to persist pinned hub fingerprint", "path", cfgPath, "err", err)
+			} else {
+				slog.Info("pinned hub fingerprint (TOFU)", "fp", fp, "path", cfgPath)
+			}
+		},
+		OnEnrolled: func() {
+			if err := os.Remove(tokPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("failed to delete single-use join token", "path", tokPath, "err", err)
+			} else if err == nil {
+				slog.Info("removed single-use join token after enrollment", "path", tokPath)
+			}
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("init node client: %w", err)
@@ -415,11 +487,18 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 	}
 	st.header(os.Stdout, fmt.Sprintf("role=%s  node=%s", roleLabel, cfg.NodeName))
 
-	sub, err := buildSubsystems(cfg, true)
+	sub, err := buildSubsystems(ctx, cfg, cfgPath, true)
 	if err != nil {
 		return err
 	}
 	defer sub.close()
+
+	// Startup recovery sweep for any Dead-Man's Switch timers that expired while stopped.
+	if reverted, rErr := sub.journal.RevertExpiredDeadman(ctx); rErr != nil {
+		slog.Warn("startup deadman sweep failed", "err", rErr)
+	} else if reverted > 0 {
+		st.warn(os.Stdout, "auto-reverted %d expired Dead-Man's Switch action(s) on startup", reverted)
+	}
 
 	var cfgMu sync.RWMutex
 	router := llm.NewRouter(cfg.Provider, sub.store)
@@ -429,11 +508,12 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 	var (
 		hubSrv     *hub.Server
 		hubHTTP    *http.Server
+		hubFP      string
 		tgBot      *telegram.Bot
 		workMu     sync.RWMutex
 		workUntil  time.Time
+		lazyNotif  = &lazyNotifier{}
 		notifierFn = func(nCtx context.Context, inc *core.Incident) {}
-		textFn     = func(nCtx context.Context, text string) {}
 	)
 
 	getDeployPhase := func() (core.DeployPhase, time.Time) {
@@ -455,7 +535,26 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		return sub.services.Phase(), until
 	}
 
-	execActionTool := func(aCtx context.Context, toolName string, args map[string]any) (string, error) {
+	isRemoteNode := func(nodeID string) bool {
+		return hubSrv != nil && nodeID != "" && nodeID != cfg.NodeName
+	}
+
+	execActionTool := func(aCtx context.Context, nodeID, toolName string, args map[string]any) (string, error) {
+		if isRemoteNode(nodeID) {
+			resp, err := hubSrv.DispatchCommand(aCtx, nodeID, core.CommandRequest{
+				ID:     newIncidentID(),
+				NodeID: nodeID,
+				Action: toolName,
+				Params: args,
+			})
+			if err != nil {
+				return "", fmt.Errorf("remote %s on %s: %w", toolName, nodeID, err)
+			}
+			if !resp.OK {
+				return resp.Output, fmt.Errorf("remote %s on %s failed: %s", toolName, nodeID, resp.Error)
+			}
+			return resp.Output, nil
+		}
 		raw, err := json.Marshal(args)
 		if err != nil {
 			return "", err
@@ -469,6 +568,23 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			return res.Content, errors.New(res.Content)
 		}
 		return res.Content, nil
+	}
+
+	undoActionByID := func(uCtx context.Context, actionID string) (string, error) {
+		if sub.store != nil && hubSrv != nil {
+			if rec, err := sub.store.GetAction(uCtx, actionID); err == nil && rec != nil && isRemoteNode(rec.NodeID) {
+				out, err := execActionTool(uCtx, rec.NodeID, "undo_action", map[string]any{"action_id": actionID})
+				if err != nil {
+					return out, err
+				}
+				return fmt.Sprintf("Reverted %s on remote node %s (%s %s)", rec.ID, rec.NodeID, rec.ActionType, rec.Target), nil
+			}
+		}
+		rec, err := sub.journal.UndoAction(uCtx, actionID)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
 	}
 
 	resolveNodeInfo := func(nCtx context.Context, nodeID string) core.NodeInfo {
@@ -488,6 +604,21 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		}
 	}
 
+	cloudForNode := func(node core.NodeInfo) core.CloudController {
+		prov := strings.ToLower(strings.TrimSpace(node.CloudProvider))
+		if prov != "" && prov != "none" && prov != "noop" {
+			cfgMu.RLock()
+			nodeCloudCfg := cfg.Cloud
+			cfgMu.RUnlock()
+			nodeCloudCfg.Provider = prov
+			if strings.TrimSpace(node.CloudInstanceID) != "" {
+				nodeCloudCfg.InstanceID = strings.TrimSpace(node.CloudInstanceID)
+			}
+			return cloud.New(nodeCloudCfg)
+		}
+		return cloudCtrl
+	}
+
 	// Start Hub server when role=hub.
 	if enableHub {
 		hKeyPath := hubKeyPath(cfg)
@@ -499,16 +630,22 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		hubSrv, err = hub.NewServer(hub.ServerConfig{
 			Store:            sub.store,
 			Bus:              sub.bus,
+			Notifier:         lazyNotif,
 			HubPrivKey:       priv,
 			HeartbeatTimeout: hbTimeout,
 			Logger:           slog.Default(),
 			OnTamper: func(tCtx context.Context, node core.NodeInfo, reason string) {
-				msg := fmt.Sprintf("CRITICAL: Node %s tampered — %s", node.Name, reason)
-				textFn(tCtx, msg)
+				summary := fmt.Sprintf("Node %s tampered — %s", node.Name, reason)
+				if err := lazyNotif.notifyTamperAlert(tCtx, node.ID, "CRITICAL: NODE_TAMPERED", summary); err != nil {
+					slog.Warn("telegram tamper alert failed", "node", node.ID, "err", err)
+				}
 			},
 			OnMayday: func(mCtx context.Context, node core.NodeInfo, ev core.SignedEvent) {
-				msg := fmt.Sprintf("MAYDAY from node %s: %s (seq=%d)", node.Name, ev.EventType, ev.Seq)
-				textFn(mCtx, msg)
+				title := "MAYDAY: " + ev.EventType
+				summary := fmt.Sprintf("MAYDAY from node %s (seq=%d): %s", node.Name, ev.Seq, ev.EventType)
+				if err := lazyNotif.notifyTamperAlert(mCtx, node.ID, title, summary); err != nil {
+					slog.Warn("telegram mayday alert failed", "node", node.ID, "err", err)
+				}
 			},
 		})
 		if err != nil {
@@ -516,6 +653,7 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		}
 		hubSrv.Start(ctx)
 		defer func() { _ = hubSrv.Close() }()
+		hubFP = hubSrv.Fingerprint()
 
 		listenAddr := cfg.Hub.Listen
 		if strings.TrimSpace(listenAddr) == "" {
@@ -526,12 +664,22 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			Handler:           hubSrv.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
-		st.ok(os.Stdout, "hub identity %s", hubSrv.Fingerprint())
+		st.ok(os.Stdout, "hub identity %s", hubFP)
 		if cfg.Hub.TLSCertPath != "" && cfg.Hub.TLSKeyPath != "" {
 			st.ok(os.Stdout, "hub listening on https://%s (TLS)", listenAddr)
 		} else {
 			st.warn(os.Stdout, "hub listening on http://%s (plaintext WS; configure hub.tls_cert_path/tls_key_path for TLS)", listenAddr)
 		}
+	}
+
+	// Route remote-node ExecuteResolve actions through hubSrv.DispatchCommand so
+	// actions targeting enrolled nodes never execute locally on the hub.
+	routedEngine := &hubRoutingEngine{
+		inner:     engine,
+		localNode: cfg.NodeName,
+		hub:       hubSrv,
+		store:     sub.store,
+		bus:       sub.bus,
 	}
 
 	// Wire Telegram bot if configured.
@@ -542,16 +690,17 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			hubDisp = hubSrv
 		}
 		tgBot = telegram.New(telegram.Options{
-			Config:      cfg.Telegram,
-			Client:      tgClient,
-			Store:       sub.store,
-			Agent:       engine,
-			Hub:         hubDisp,
-			Bus:         sub.bus,
-			HubURL:      cfg.Hub.URL,
-			NodeID:      cfg.NodeName,
-			DailyBudget: cfg.Provider.DailyBudgetUSD,
-			Logger:      log.New(os.Stderr, "[telegram] ", log.LstdFlags),
+			Config:         cfg.Telegram,
+			Client:         tgClient,
+			Store:          sub.store,
+			Agent:          routedEngine,
+			Hub:            hubDisp,
+			HubFingerprint: hubFP,
+			Bus:            sub.bus,
+			HubURL:         cfg.Hub.URL,
+			NodeID:         cfg.NodeName,
+			DailyBudget:    cfg.Provider.DailyBudgetUSD,
+			Logger:         log.New(os.Stderr, "[telegram] ", log.LstdFlags),
 			Callbacks: telegram.Callbacks{
 				OnScan: func(sCtx context.Context) (string, error) {
 					sigs := sub.manager.CollectOnce(sCtx)
@@ -565,20 +714,17 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 					setWorkWindow(dur)
 					return nil
 				},
-				OnUndo: func(uCtx context.Context, actionID string) (string, error) {
-					rec, err := sub.journal.UndoAction(uCtx, actionID)
-					if err != nil {
-						return "", err
-					}
-					return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
+				OnUndo: undoActionByID,
+				OnConfirm: func(cCtx context.Context, actionID string) error {
+					return sub.journal.ConfirmAction(cCtx, actionID)
 				},
 				OnUnban: func(uCtx context.Context, ip string) (string, error) {
-					return execActionTool(uCtx, "firewall_action", map[string]any{"action": "unban", "ip": ip})
+					return execActionTool(uCtx, cfg.NodeName, "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
 				},
 				OnBanIP: func(bCtx context.Context, ip, reason string) error {
-					_, err := execActionTool(bCtx, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
+					_, err := execActionTool(bCtx, cfg.NodeName, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
 					if err != nil {
-						_, err = execActionTool(bCtx, "firewall_action", map[string]any{"action": "ban", "ip": ip, "reason": reason})
+						_, err = execActionTool(bCtx, cfg.NodeName, "firewall_action", map[string]any{"op": "block_ip", "ip": ip})
 					}
 					return err
 				},
@@ -587,14 +733,29 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 						return errors.New("incident required")
 					}
 					exp := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
-					return sub.store.SaveTrustRule(tCtx, &core.TrustRule{
+					if err := sub.store.SaveTrustRule(tCtx, &core.TrustRule{
 						ID:        newIncidentID(),
 						Scope:     "fingerprint",
 						MatchExpr: inc.Fingerprint,
 						Note:      fmt.Sprintf("Trusted via Telegram for %dd", days),
 						ExpiresAt: &exp,
 						CreatedAt: time.Now().UTC(),
+					}); err != nil {
+						return err
+					}
+					inc.Status = core.IncidentStatusIgnored
+					inc.UpdatedAt = time.Now().UTC()
+					if err := sub.store.UpdateIncidentStatus(tCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
+						return err
+					}
+					sub.bus.Publish(core.BusEvent{
+						Type:       "incident_updated",
+						NodeID:     inc.NodeID,
+						IncidentID: inc.ID,
+						Payload:    inc,
+						TS:         inc.UpdatedAt,
 					})
+					return nil
 				},
 				OnGetSurvival: func(_ context.Context) (*core.SurvivalMetrics, error) {
 					m := sub.survival.Latest()
@@ -610,36 +771,51 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 					if inc == nil {
 						return "", errors.New("incident required")
 					}
-					return execActionTool(dCtx, "systemd_action", map[string]any{"action": "disable", "unit": inc.Title})
-				},
-				OnCloudLock: func(cCtx context.Context, nodeID string) (string, error) {
-					n := resolveNodeInfo(cCtx, nodeID)
-					if err := cloudCtrl.FirewallLock(cCtx, n); err != nil {
-						return "", err
-					}
-					return fmt.Sprintf("Cloud firewall locked for %s (%s)", n.Name, cloudCtrl.ProviderName()), nil
-				},
-				OnCloudSnapOff: func(cCtx context.Context, nodeID string) (string, error) {
-					n := resolveNodeInfo(cCtx, nodeID)
-					snap, err := cloudCtrl.Snapshot(cCtx, n)
+					unit, err := extractServiceUnit(inc)
 					if err != nil {
 						return "", err
 					}
-					if err := cloudCtrl.PowerOff(cCtx, n); err != nil {
+					return execActionTool(dCtx, inc.NodeID, "systemd_action", map[string]any{
+						"op":          "disable",
+						"unit":        unit,
+						"incident_id": inc.ID,
+					})
+				},
+				OnCloudLock: func(cCtx context.Context, nodeID string) (string, error) {
+					n := resolveNodeInfo(cCtx, nodeID)
+					ctrl := cloudForNode(n)
+					if err := ctrl.FirewallLock(cCtx, n); err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("Cloud firewall locked for %s (%s)", n.Name, ctrl.ProviderName()), nil
+				},
+				OnCloudSnapOff: func(cCtx context.Context, nodeID string) (string, error) {
+					n := resolveNodeInfo(cCtx, nodeID)
+					ctrl := cloudForNode(n)
+					snap, err := ctrl.Snapshot(cCtx, n)
+					if err != nil {
+						return "", err
+					}
+					if err := ctrl.PowerOff(cCtx, n); err != nil {
 						return "", fmt.Errorf("snapshot %s taken, poweroff failed: %w", snap, err)
 					}
 					return fmt.Sprintf("Snapshot %s created and %s powered off", snap, n.Name), nil
 				},
 			},
 		})
+		lazyNotif.set(tgBot)
+		if sub.deadmanWrapper != nil {
+			sub.deadmanWrapper.setNotifier(func(_ context.Context, rec *core.ActionRecord) {
+				dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				if err := tgBot.NotifyDeadmanAction(dCtx, rec); err != nil {
+					slog.Warn("telegram deadman notify failed", "action", rec.ID, "err", err)
+				}
+			})
+		}
 		notifierFn = func(nCtx context.Context, inc *core.Incident) {
 			if err := tgBot.NotifyIncident(nCtx, inc); err != nil {
 				slog.Warn("telegram incident notify failed", "err", err)
-			}
-		}
-		textFn = func(nCtx context.Context, text string) {
-			if err := tgBot.NotifyText(nCtx, text); err != nil {
-				slog.Warn("telegram text notify failed", "err", err)
 			}
 		}
 		sub.ddosLogs.SetOwnerNewIPCallback(func(ev collector.OwnerLoginEvent) {
@@ -701,9 +877,9 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		}()
 	}
 
-	// Signal -> Incident persistence + bounded AI triage pipeline.
-	sub.manager.SetSignalHandler(func(sCtx context.Context, sig core.Signal) {
-		if shouldSuppressInDeployPhase(sub.services.Phase(), sig) {
+	// Signal -> Incident persistence + bounded AI triage pipeline (shared by local collectors and remote hub signed_events).
+	ingestSignal := func(sCtx context.Context, sig core.Signal, checkLocalDeploy bool) {
+		if checkLocalDeploy && shouldSuppressInDeployPhase(sub.services.Phase(), sig) {
 			return
 		}
 		inc, isNew := upsertSignalIncident(sCtx, sub.store, sub.redactor, sig)
@@ -742,6 +918,10 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			}
 			slog.Warn("triage queue full; dropping incident triage", "incident", inc.ID, "source", inc.Source)
 		}
+	}
+
+	sub.manager.SetSignalHandler(func(sCtx context.Context, sig core.Signal) {
+		ingestSignal(sCtx, sig, true)
 	})
 
 	sub.intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
@@ -780,9 +960,10 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		},
 		Store:           sub.store,
 		EventBus:        sub.bus,
-		AgentEngine:     engine,
+		AgentEngine:     routedEngine,
 		HubDispatcher:   hubDisp,
 		CloudController: cloudCtrl,
+		CloudForNodeFn:  cloudForNode,
 		LLMStatusFn: func(lCtx context.Context) core.ProviderStatus {
 			return router.Status(lCtx)
 		},
@@ -812,18 +993,18 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			return findings, nil
 		},
 		UndoFn: func(uCtx context.Context, actionID string) error {
-			_, err := sub.journal.UndoAction(uCtx, actionID)
+			_, err := undoActionByID(uCtx, actionID)
 			return err
 		},
 		ConfirmFn: func(cCtx context.Context, actionID string) error {
 			return sub.journal.ConfirmAction(cCtx, actionID)
 		},
-		DisableServiceFn: func(dCtx context.Context, _ string, service string) error {
-			_, err := execActionTool(dCtx, "systemd_action", map[string]any{"action": "disable", "unit": service})
+		DisableServiceFn: func(dCtx context.Context, nodeID string, service string) error {
+			_, err := execActionTool(dCtx, nodeID, "systemd_action", map[string]any{"op": "disable", "unit": service})
 			return err
 		},
-		RestoreServiceFn: func(rCtx context.Context, _ string, service string) error {
-			_, err := execActionTool(rCtx, "systemd_action", map[string]any{"action": "enable", "unit": service})
+		RestoreServiceFn: func(rCtx context.Context, nodeID string, service string) error {
+			_, err := execActionTool(rCtx, nodeID, "systemd_action", map[string]any{"op": "enable", "unit": service})
 			return err
 		},
 		WorkWindowFn:  setWorkWindow,
@@ -869,6 +1050,25 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 		defer wg.Done()
 		persistMetricsLoop(ctx, sub.survival, sub.store)
 	}()
+	// Periodically sweep expired Dead-Man's Switch actions.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		deadmanSweepLoop(ctx, sub.journal)
+	}()
+
+	if hubSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			signedEventLoop(ctx, sub.bus, ingestSignal)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			externalProbeLoop(ctx, hubSrv, sub.store, sub.bus)
+		}()
+	}
 
 	if tgBot != nil {
 		wg.Add(1)
@@ -877,6 +1077,11 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 			if err := tgBot.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("telegram bot exited", "err", err)
 			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dailyDigestLoop(ctx, tgBot, cfg.Telegram.DigestHourUTC)
 		}()
 	}
 
@@ -923,6 +1128,435 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, st styler
 	triageWG.Wait()
 	wg.Wait()
 	return runErr
+}
+
+// lazyNotifier breaks the circular dependency between hub.Server (needs Notifier)
+// and telegram.Bot (needs HubDispatcher + HubFingerprint) without typed-nil traps.
+type lazyNotifier struct {
+	mu  sync.RWMutex
+	bot *telegram.Bot
+}
+
+func (n *lazyNotifier) set(b *telegram.Bot) {
+	n.mu.Lock()
+	n.bot = b
+	n.mu.Unlock()
+}
+
+func (n *lazyNotifier) NotifyIncident(ctx context.Context, inc *core.Incident) error {
+	n.mu.RLock()
+	b := n.bot
+	n.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	return b.NotifyIncident(ctx, inc)
+}
+
+func (n *lazyNotifier) NotifyText(ctx context.Context, text string) error {
+	n.mu.RLock()
+	b := n.bot
+	n.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	return b.NotifyText(ctx, text)
+}
+
+func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, summary string) error {
+	n.mu.RLock()
+	b := n.bot
+	n.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
+}
+
+// hubRoutingEngine ensures ExecuteResolve targeting a remote node on the hub
+// dispatches signed commands to that node via hub.Server.DispatchCommand rather
+// than mutating the hub host locally.
+type hubRoutingEngine struct {
+	inner     core.AgentEngine
+	localNode string
+	hub       *hub.Server
+	store     core.Store
+	bus       core.EventBus
+}
+
+func (e *hubRoutingEngine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.Incident, error) {
+	return e.inner.TriageIncident(ctx, inc)
+}
+func (e *hubRoutingEngine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
+	return e.inner.RunThreatHunt(ctx, nodeID)
+}
+func (e *hubRoutingEngine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
+	return e.inner.AssessVulns(ctx, nodeID, vulns)
+}
+func (e *hubRoutingEngine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
+	return e.inner.AskChat(ctx, nodeID, prompt)
+}
+func (e *hubRoutingEngine) CancelAll()           { e.inner.CancelAll() }
+func (e *hubRoutingEngine) SetPaused(paused bool) { e.inner.SetPaused(paused) }
+func (e *hubRoutingEngine) IsPaused() bool        { return e.inner.IsPaused() }
+
+func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
+	if e.hub == nil || inc == nil || inc.NodeID == "" || inc.NodeID == e.localNode {
+		return e.inner.ExecuteResolve(ctx, inc, approvedAction)
+	}
+	if e.IsPaused() {
+		return inc, agent.ErrPaused
+	}
+
+	req, nextStatus, err := buildRemoteActionRequest(inc, approvedAction)
+	if err != nil {
+		return inc, err
+	}
+	resp, err := e.hub.DispatchCommand(ctx, inc.NodeID, req)
+	if err != nil {
+		return inc, fmt.Errorf("dispatch %s to node %s: %w", req.Action, inc.NodeID, err)
+	}
+	now := time.Now().UTC()
+	if e.store != nil {
+		_ = e.store.SaveAgentStep(ctx, &core.AgentStep{
+			ID:         newIncidentID(),
+			IncidentID: inc.ID,
+			StepNum:    1,
+			Phase:      core.PhaseResolve,
+			ToolName:   req.Action,
+			ToolArgs:   mustMarshalJSON(req.Params),
+			ToolOutput: truncate(firstNonEmpty(resp.Output, resp.Error), 2048),
+			Reasoning:  fmt.Sprintf("dispatched remotely to node %s (ok=%v)", inc.NodeID, resp.OK),
+			CreatedAt:  now,
+		})
+	}
+	if !resp.OK {
+		return inc, fmt.Errorf("remote %s on %s failed: %s", req.Action, inc.NodeID, resp.Error)
+	}
+	inc.Status = nextStatus
+	inc.UpdatedAt = now
+	if e.store != nil {
+		_ = e.store.UpdateIncidentStatus(ctx, inc.ID, nextStatus)
+	}
+	if e.bus != nil {
+		e.bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    inc,
+			TS:         now,
+		})
+	}
+	return inc, nil
+}
+
+func buildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction) (core.CommandRequest, string, error) {
+	req := core.CommandRequest{
+		ID:         newIncidentID(),
+		NodeID:     inc.NodeID,
+		IncidentID: inc.ID,
+	}
+	switch action {
+	case core.ActionDisableService:
+		unit, err := extractServiceUnit(inc)
+		if err != nil {
+			return req, "", err
+		}
+		req.Action = "systemd_action"
+		req.Params = map[string]any{"op": "disable", "unit": unit, "incident_id": inc.ID}
+		return req, core.IncidentStatusResolved, nil
+	case core.ActionFreeze:
+		pid := extractTargetPID(inc)
+		if pid <= 1 {
+			return req, "", fmt.Errorf("cannot freeze on node %s: no valid PID found in incident %s", inc.NodeID, inc.ID)
+		}
+		req.Action = "freeze_process"
+		req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
+		return req, core.IncidentStatusContained, nil
+	case core.ActionContain:
+		if ip := extractTargetIP(inc); ip != "" {
+			req.Action = "firewall_action"
+			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
+		if pid := extractTargetPID(inc); pid > 1 {
+			req.Action = "freeze_process"
+			req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
+		if unit, err := extractServiceUnit(inc); err == nil {
+			req.Action = "systemd_action"
+			req.Params = map[string]any{"op": "stop", "unit": unit, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
+		return req, "", fmt.Errorf("cannot contain on node %s: no target IP, PID, or systemd unit found in incident %s", inc.NodeID, inc.ID)
+	case core.ActionResolve:
+		if unit, err := extractServiceUnit(inc); err == nil {
+			req.Action = "systemd_action"
+			req.Params = map[string]any{"op": "restart", "unit": unit, "incident_id": inc.ID}
+			return req, core.IncidentStatusResolved, nil
+		}
+		if ip := extractTargetIP(inc); ip != "" {
+			req.Action = "firewall_action"
+			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
+			return req, core.IncidentStatusResolved, nil
+		}
+		if pid := extractTargetPID(inc); pid > 1 {
+			req.Action = "freeze_process"
+			req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
+			return req, core.IncidentStatusResolved, nil
+		}
+		return req, "", fmt.Errorf("cannot resolve remotely on node %s: no actionable target found in incident %s", inc.NodeID, inc.ID)
+	default:
+		return req, "", fmt.Errorf("unsupported remote action %q for node %s", action, inc.NodeID)
+	}
+}
+
+var (
+	reUnitToken = regexp.MustCompile(`(?i)\b([a-zA-Z0-9@_.-]+\.(?:service|socket|timer))\b`)
+	reSafeUnit  = regexp.MustCompile(`^[a-zA-Z0-9@_.:-]+$`)
+	rePIDToken  = regexp.MustCompile(`(?i)\bpid[:=\s]+(\d+)\b`)
+)
+
+func isSafeUnitName(s string) bool {
+	s = strings.TrimSpace(s)
+	return s != "" && !strings.HasPrefix(s, "-") && len(s) <= 128 && reSafeUnit.MatchString(s)
+}
+
+func extractServiceUnit(inc *core.Incident) (string, error) {
+	if inc == nil {
+		return "", errors.New("incident required")
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+		for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
+			if v, ok := raw[k].(string); ok && isSafeUnitName(v) {
+				return strings.TrimSpace(v), nil
+			}
+		}
+	}
+	for _, field := range []string{inc.ProposedPlan, inc.Evidence, inc.Title} {
+		if m := reUnitToken.FindStringSubmatch(field); len(m) > 1 && isSafeUnitName(m[1]) {
+			return m[1], nil
+		}
+	}
+	title := strings.TrimSpace(inc.Title)
+	if isSafeUnitName(title) {
+		return title, nil
+	}
+	return "", fmt.Errorf("no valid systemd unit found in incident %s", inc.ID)
+}
+
+func extractTargetPID(inc *core.Incident) int {
+	if inc == nil {
+		return 0
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+		switch v := raw["pid"].(type) {
+		case float64:
+			if v > 1 {
+				return int(v)
+			}
+		case string:
+			if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && p > 1 {
+				return p
+			}
+		}
+	}
+	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
+		if m := rePIDToken.FindStringSubmatch(field); len(m) > 1 {
+			if p, err := strconv.Atoi(m[1]); err == nil && p > 1 {
+				return p
+			}
+		}
+	}
+	return 0
+}
+
+func extractTargetIP(inc *core.Incident) string {
+	if inc == nil {
+		return ""
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+		for _, k := range []string{"ip", "remote_ip", "src_ip", "attacker_ip"} {
+			if v, ok := raw[k].(string); ok {
+				if addr, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
+					return addr.String()
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func mustMarshalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func deadmanSweepLoop(ctx context.Context, j *policy.Journal) {
+	if j == nil {
+		return
+	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if reverted, err := j.RevertExpiredDeadman(ctx); err != nil {
+				slog.Warn("deadman sweep failed", "err", err)
+			} else if reverted > 0 {
+				slog.Info("auto-reverted expired deadman action(s)", "count", reverted)
+			}
+		}
+	}
+}
+
+func dailyDigestLoop(ctx context.Context, bot *telegram.Bot, hourUTC int) {
+	if bot == nil {
+		return
+	}
+	if hourUTC < 0 || hourUTC > 23 {
+		hourUTC = 8
+	}
+	for {
+		now := time.Now().UTC()
+		next := time.Date(now.Year(), now.Month(), now.Day(), hourUTC, 0, 0, 0, time.UTC)
+		if !next.After(now) {
+			next = next.Add(24 * time.Hour)
+		}
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			dCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := bot.SendDailyDigest(dCtx); err != nil {
+				slog.Warn("daily digest send failed", "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func signedEventLoop(ctx context.Context, eventBus core.EventBus, ingest func(context.Context, core.Signal, bool)) {
+	if eventBus == nil {
+		return
+	}
+	ch, unsub := eventBus.Subscribe(128)
+	defer unsub()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case busEv, ok := <-ch:
+			if !ok {
+				return
+			}
+			if busEv.Type != "signed_event" {
+				continue
+			}
+			var ev core.SignedEvent
+			switch p := busEv.Payload.(type) {
+			case core.SignedEvent:
+				ev = p
+			case *core.SignedEvent:
+				if p == nil {
+					continue
+				}
+				ev = *p
+			default:
+				continue
+			}
+			if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
+				// hub.Server already emits a critical incident and triggers OnMayday.
+				continue
+			}
+			if !strings.HasPrefix(ev.EventType, "signal:") {
+				continue
+			}
+			var sig core.Signal
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &sig); err != nil {
+				slog.Debug("unmarshal remote signed signal failed", "node", ev.NodeID, "seq", ev.Seq, "err", err)
+				continue
+			}
+			sig.NodeID = ev.NodeID
+			if sig.Source == "" {
+				sig.Source = strings.TrimPrefix(ev.EventType, "signal:")
+			}
+			if sig.Severity == "" {
+				sig.Severity = core.SeverityWarn
+			}
+			if sig.TS.IsZero() {
+				sig.TS = ev.TS
+			}
+			if sig.Title == "" {
+				sig.Title = fmt.Sprintf("Remote event %s (seq=%d)", ev.EventType, ev.Seq)
+			}
+			ingest(ctx, sig, false)
+		}
+	}
+}
+
+func externalProbeLoop(ctx context.Context, hubSrv *hub.Server, st core.Store, eventBus core.EventBus) {
+	if hubSrv == nil || st == nil {
+		return
+	}
+	runOnce := func() {
+		baselines, err := st.ListBaselines(ctx, "hub:probe_url:")
+		if err != nil {
+			return
+		}
+		for _, b := range baselines {
+			nodeID := strings.TrimPrefix(b.Key, "hub:probe_url:")
+			target := strings.TrimSpace(strings.Trim(b.ValueJSON, `"`))
+			if nodeID == "" || target == "" {
+				continue
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			res, _ := hubSrv.ProbeNodeExternal(pCtx, target)
+			cancel()
+			_ = st.SetBaseline(ctx, "hub:probe_result:"+nodeID, mustMarshalJSON(res))
+			if eventBus != nil {
+				eventBus.Publish(core.BusEvent{
+					Type:    "node_probe",
+					NodeID:  nodeID,
+					Payload: res,
+					TS:      res.CheckedAt,
+				})
+			}
+		}
+	}
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			runOnce()
+		case <-ticker.C:
+			runOnce()
+		}
+	}
 }
 
 func persistMetricsLoop(ctx context.Context, col *collector.SurvivalCollector, st core.Store) {

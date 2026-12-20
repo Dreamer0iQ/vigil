@@ -189,10 +189,7 @@ func TestGuardInteractiveTTYAutoFreezeDenied(t *testing.T) {
 func TestJournalSnapshotUndoAndConfirm(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	st, err := store.Open(filepath.Join(tmp, "vigil.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	j := NewJournal(tmp, st, 5)
@@ -246,5 +243,42 @@ func TestJournalSnapshotUndoAndConfirm(t *testing.T) {
 	got, _ := st.GetAction(ctx, rec2.ID)
 	if got.Status != core.ActionStatusConfirmed {
 		t.Fatalf("expected confirmed status, got %s", got.Status)
+	}
+
+	// Path traversal ID must be rejected in UndoAction and ConfirmAction.
+	if _, err := j.UndoAction(ctx, "../../etc/passwd"); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected traversal undo rejected, got %v", err)
+	}
+	if err := j.ConfirmAction(ctx, "../bad"); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected traversal confirm rejected, got %v", err)
+	}
+}
+
+func TestRedactorBroadKVAndBearerAndGuardIPv6ULA(t *testing.T) {
+	input := strings.Join([]string{
+		"DB_PASS=mySecret99",
+		"PGPASSWORD=pgPass1234",
+		"REDIS_PASS=redisPass1",
+		"API_SECRET=apiSec9876",
+		"Authorization: Bearer eyShortTok12345",
+	}, "\n")
+	out, findings := Redact(input)
+	if len(findings) < 5 {
+		t.Fatalf("expected >= 5 findings, got %d: %+v\nout=%s", len(findings), findings, out)
+	}
+	for _, raw := range []string{"mySecret99", "pgPass1234", "redisPass1", "apiSec9876", "eyShortTok12345"} {
+		if strings.Contains(out, raw) {
+			t.Fatalf("secret %q leaked in output: %s", raw, out)
+		}
+	}
+
+	g := NewGuard(config.DefaultConfig())
+	g.SetWireGuardActiveFunc(func() bool { return true })
+	if !g.IsOwnerIP("fd00::42") {
+		t.Fatalf("expected IPv6 ULA fd00::42 protected when WireGuard is active")
+	}
+	g.SetWireGuardActiveFunc(func() bool { return false })
+	if g.IsOwnerIP("fd00::42") {
+		t.Fatalf("expected IPv6 ULA fd00::42 not protected when WireGuard is inactive")
 	}
 }

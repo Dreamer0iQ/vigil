@@ -17,10 +17,7 @@ import (
 func TestRegistryEnforcesReadOnlyAndNoBash(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	st, err := store.Open(filepath.Join(tmp, "vigil.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	cfg := config.DefaultConfig()
@@ -100,10 +97,7 @@ func TestRegistryRedactsOutputsAndSavesEvidence(t *testing.T) {
 	}
 
 	// Forensic vault save_evidence test
-	st, err := store.Open(filepath.Join(tmp, "ev.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 	sampleFile := filepath.Join(tmp, "sample.txt")
 	_ = os.WriteFile(sampleFile, []byte("TOKEN="+secret+"\n"), 0o600)
@@ -134,10 +128,7 @@ func TestRegistryRedactsOutputsAndSavesEvidence(t *testing.T) {
 func TestUndoActionTool(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	st, err := store.Open(filepath.Join(tmp, "u.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	j := policy.NewJournal(tmp, st, 5)
@@ -157,5 +148,64 @@ func TestUndoActionTool(t *testing.T) {
 	res := reg.Execute(ctx, core.ToolCall{ID: "u1", Name: "undo_action", Arguments: `{"action_id":"` + rec.ID + `"}`}, true)
 	if res.IsError || !called {
 		t.Fatalf("undo_action tool failed: called=%v res=%+v", called, res)
+	}
+}
+
+func TestRegistryParameterConfusionAndSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	j := policy.NewJournal(tmp, st, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig()), Journal: j})
+
+	// Parameter-confusion anti-lockout bypass must be blocked.
+	cases := []struct {
+		tool string
+		args string
+	}{
+		{"systemd_action", `{"target":"nginx","op":"stop","unit":"sshd.service"}`},
+		{"firewall_action", `{"target":"203.0.113.55","op":"block_ip","ip":"127.0.0.1"}`},
+		{"docker_action", `{"target":"web","op":"stop","container":"vigil"}`},
+		{"systemd_action", `{not-json`},
+	}
+	for _, tc := range cases {
+		res := reg.Execute(ctx, core.ToolCall{ID: "pc", Name: tc.tool, Arguments: tc.args}, true)
+		if !res.IsError {
+			t.Fatalf("expected %s(%s) rejected, got ok: %+v", tc.tool, tc.args, res)
+		}
+	}
+
+	// http_probe authority confusion & non-loopback check_proxy blocked.
+	r1 := reg.Execute(ctx, core.ToolCall{ID: "hp", Name: "http_probe", Arguments: `{"host":"127.0.0.1","port":80,"path":"@evil.com/"}`}, false)
+	if !r1.IsError {
+		t.Fatalf("expected http_probe @evil.com rejected, got %+v", r1)
+	}
+	r2 := reg.Execute(ctx, core.ToolCall{ID: "cp", Name: "check_proxy", Arguments: `{"host":"8.8.8.8","port":1080}`}, false)
+	if !r2.IsError {
+		t.Fatalf("expected check_proxy non-loopback rejected, got %+v", r2)
+	}
+	// Flag injection rejected.
+	r3 := reg.Execute(ctx, core.ToolCall{ID: "rl", Name: "read_logs", Arguments: `{"unit":"-f"}`}, false)
+	if !r3.IsError {
+		t.Fatalf("expected read_logs leading-dash unit rejected, got %+v", r3)
+	}
+	// read_config_snippet blocks .key/.pem/id_ed25519 and sshd_config* prefix bypass.
+	for _, p := range []string{"/etc/ssh/sshd_config_backup", "/etc/nginx/ssl/server.key", "/etc/nginx/ssl/server.pem", "/etc/nginx/id_ed25519"} {
+		r := reg.Execute(ctx, core.ToolCall{ID: "rc", Name: "read_config_snippet", Arguments: `{"path":"` + p + `"}`}, false)
+		if !r.IsError {
+			t.Fatalf("expected read_config_snippet(%s) denied, got %+v", p, r)
+		}
+	}
+	// docker_action reverter must be registered (no "no reverter registered" error on restart no-op undo).
+	rec, err := j.RecordAndArm(ctx, "inc-d", "n1", "docker_action", "web", map[string]any{"op": "restart", "container": "web"}, map[string]any{"op": "restart", "container": "web"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.UndoAction(ctx, rec.ID); err != nil {
+		t.Fatalf("expected docker_action reverter registered, got err: %v", err)
 	}
 }

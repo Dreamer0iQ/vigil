@@ -54,8 +54,11 @@ var (
 	// Matches JWTs (header.payload.signature).
 	reJWT = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 
-	// Matches common key/value secret assignments for entropy screening.
-	reKVSecret = regexp.MustCompile(`(?i)\b(api[_-]?key|secret|token|password|passwd|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key)\b(\s*[:=]\s*["']?)([^\s"',;}{]{16,})(["']?)`)
+	// Matches Authorization: Bearer <token> headers.
+	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)([^\s"';,}{]{8,})`)
+
+	// Matches common key/value secret assignments for sensitive keys (>= 8 chars).
+	reKVSecret = regexp.MustCompile(`(?i)\b(api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key)\b(\s*[:=]\s*["']?)([^\s"',;}{]{8,})(["']?)`)
 
 	// Matches standalone high-entropy base64/hex-like candidate tokens.
 	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{32,}\b`)
@@ -170,7 +173,28 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		return sub[1] + sub[2] + ":" + repl + "@" + sub[4]
 	})
 
-	// 3. Key-value secret assignments (lower threshold since key name indicates sensitivity).
+	// 2b. Authorization: Bearer <token> headers.
+	out = reBearer.ReplaceAllStringFunc(out, func(match string) string {
+		sub := reBearer.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		tok := sub[2]
+		if strings.HasPrefix(tok, "[REDACTED:") {
+			return match
+		}
+		repl, h := formatRedaction("bearer_token", tok)
+		findings = append(findings, SecretFinding{
+			Class:   "bearer_token",
+			Hash8:   h,
+			Offset:  strings.Index(text, tok),
+			Length:  len(tok),
+			Entropy: round2(ShannonEntropy(tok)),
+		})
+		return sub[1] + repl
+	})
+
+	// 3. Key-value secret assignments (key name explicitly indicates sensitivity).
 	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
 		sub := reKVSecret.FindStringSubmatch(match)
 		if len(sub) < 5 {
@@ -181,7 +205,7 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 			return match
 		}
 		ent := ShannonEntropy(val)
-		if ent < 3.0 && len(val) < 20 {
+		if ent < 2.0 && len(val) < 12 {
 			return match
 		}
 		repl, h := formatRedaction("kv_secret", val)

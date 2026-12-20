@@ -12,6 +12,7 @@
     incidentFilter: "all",
     incidentSearch: "",
     activeIncidentId: null,
+    activeIncidentNodeId: null,
     vulns: [],
     vulnStatus: "",
     nodes: [],
@@ -34,9 +35,15 @@
     "ready",
     "agent_step",
     "signal",
+    "signed_event",
     "incident",
+    "incident_created",
+    "incident_updated",
+    "node_online",
+    "node_offline",
     "heartbeat",
     "mayday",
+    "metrics",
     "audit",
     "killswitch",
     "vuln",
@@ -561,6 +568,7 @@
       const steps = data.agent_steps || [];
       const artifacts = data.evidence || [];
       state.activeIncidentId = inc.id;
+      state.activeIncidentNodeId = inc.node_id || "local";
 
       $("drawer-severity").className = "badge " + severityClass(inc.severity);
       $("drawer-severity").textContent = inc.severity || "info";
@@ -623,6 +631,7 @@
 
   function closeDrawer() {
     state.activeIncidentId = null;
+    state.activeIncidentNodeId = null;
     $("drawer-backdrop").classList.add("hidden");
     $("incident-drawer").classList.add("hidden");
   }
@@ -630,6 +639,21 @@
   async function handleIncidentAction(action) {
     const id = state.activeIncidentId;
     if (!id) return;
+    if (action === "cloud_lock" || action === "cloud_snap_off") {
+      const nodeId = state.activeIncidentNodeId || "local";
+      const cloudAct = action === "cloud_lock" ? "firewall_lock" : "snap_off";
+      const label = action === "cloud_lock" ? "Cloud Firewall Lock" : "Snapshot & Power Off";
+      openConfirm(label, `Execute "${label}" on node "${nodeId}" via out-of-band cloud controller?`, async () => {
+        try {
+          const res = await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action: cloudAct } });
+          toast(`${label} completed` + (res.snapshot_id ? ` (${res.snapshot_id})` : ""), "ok");
+          await Promise.all([openIncident(id), loadIncidents(), refreshOverview()]);
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+      return;
+    }
     try {
       if (action === "trust") {
         await api(`/api/incidents/${encodeURIComponent(id)}/trust`, { method: "POST", body: { ttl_days: 30 } });
@@ -689,8 +713,11 @@
     if (type === "killswitch" && ev && ev.payload && typeof ev.payload.paused === "boolean") {
       setKillSwitchUI(ev.payload.paused);
     }
-    if (type === "incident" && state.tab === "incidents") {
+    if ((type === "incident" || type === "incident_created" || type === "incident_updated" || type === "mayday") && state.tab === "incidents") {
       loadIncidents();
+    }
+    if ((type === "node_online" || type === "node_offline") && state.tab === "nodes") {
+      loadNodes();
     }
     if ((type === "vuln" || type === "vuln_scan") && state.tab === "vulns") {
       loadVulns();
@@ -698,7 +725,14 @@
     if (type === "audit" && state.tab === "audit") {
       loadAudit();
     }
-    if (type === "deploy_phase") {
+    if (
+      type === "deploy_phase" ||
+      type === "metrics" ||
+      type === "incident_created" ||
+      type === "incident_updated" ||
+      type === "node_online" ||
+      type === "node_offline"
+    ) {
       refreshOverview();
     }
 
@@ -708,9 +742,23 @@
     renderTrace();
   }
 
+  function matchesTraceFilter(type, filter) {
+    if (filter === "all") return true;
+    if (filter === "incident") {
+      return type === "incident" || type === "incident_created" || type === "incident_updated";
+    }
+    if (filter === "signal") {
+      return type === "signal" || type === "signed_event";
+    }
+    if (filter === "heartbeat") {
+      return type === "heartbeat" || type === "node_online" || type === "node_offline";
+    }
+    return type === filter;
+  }
+
   function renderTrace() {
     const listEl = $("trace-list");
-    const filtered = state.trace.filter((item) => state.traceFilter === "all" || item.type === state.traceFilter);
+    const filtered = state.trace.filter((item) => matchesTraceFilter(item.type, state.traceFilter));
     $("trace-count").textContent = filtered.length + " events";
 
     if (!filtered.length) {
@@ -872,13 +920,11 @@
         const action = btn.dataset.cloud;
         const id = btn.dataset.id;
         const name = btn.dataset.name;
+        const cloudAct = action === "power_off" ? "snap_off" : action;
         const label = action === "power_off" ? "Snapshot & Power Off" : action === "firewall_lock" ? "Cloud Firewall Lock" : "Create Snapshot";
         openConfirm(label, `Execute "${label}" on node "${name}" via out-of-band cloud controller?`, async () => {
           try {
-            if (action === "power_off") {
-              await api(`/api/nodes/${encodeURIComponent(id)}/cloud`, { method: "POST", body: { action: "snapshot" } });
-            }
-            const res = await api(`/api/nodes/${encodeURIComponent(id)}/cloud`, { method: "POST", body: { action } });
+            const res = await api(`/api/nodes/${encodeURIComponent(id)}/cloud`, { method: "POST", body: { action: cloudAct } });
             toast(`${label} completed` + (res.snapshot_id ? ` (${res.snapshot_id})` : ""), "ok");
           } catch (err) {
             toast(err.message, "err");
@@ -1004,11 +1050,17 @@
       tier2_enabled: $("prov-tier2-enabled").checked,
       tier2_base_url: $("prov-tier2-url").value.trim(),
       tier2_model: $("prov-tier2-model").value.trim(),
-      daily_budget_usd: parseFloat($("prov-budget").value) || 0,
       input_cost_per_m: parseFloat($("prov-cost-in").value) || 0,
       output_cost_per_m: parseFloat($("prov-cost-out").value) || 0,
       cached_input_cost_per_m: parseFloat($("prov-cost-cache").value) || 0,
     };
+    const budgetRaw = $("prov-budget").value.trim();
+    if (budgetRaw !== "") {
+      const budgetVal = parseFloat(budgetRaw);
+      if (Number.isFinite(budgetVal) && budgetVal >= 0) {
+        payload.daily_budget_usd = budgetVal;
+      }
+    }
     const key = $("prov-api-key").value.trim();
     if (key) payload.api_key = key;
     const t2key = $("prov-tier2-key").value.trim();

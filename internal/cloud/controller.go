@@ -160,16 +160,28 @@ func (h *hetznerController) FirewallLock(ctx context.Context, node core.NodeInfo
 	if err != nil {
 		return err
 	}
+	serverID, serverIDErr := strconv.ParseInt(id, 10, 64)
 	if fwID := strings.TrimSpace(h.cfg.FirewallID); fwID != "" {
-		// Setting an empty rules list drops all inbound/outbound traffic on Hetzner Cloud firewalls.
-		_, err = h.doJSON(ctx, http.MethodPost, "/firewalls/"+fwID+"/actions/set_rules", map[string]any{
-			"rules": []any{},
-		})
-		return err
+		explicitlyScoped := strings.TrimSpace(h.cfg.InstanceID) != "" &&
+			strings.TrimSpace(node.CloudInstanceID) == strings.TrimSpace(h.cfg.InstanceID)
+		if explicitlyScoped || strings.TrimSpace(node.CloudInstanceID) == "" {
+			// Setting an empty rules list drops all inbound/outbound traffic on Hetzner Cloud firewalls.
+			_, err = h.doJSON(ctx, http.MethodPost, "/firewalls/"+fwID+"/actions/set_rules", map[string]any{
+				"rules": []any{},
+			})
+			return err
+		}
+		if serverIDErr == nil && h.isFirewallScopedToServer(ctx, fwID, serverID) {
+			_, err = h.doJSON(ctx, http.MethodPost, "/firewalls/"+fwID+"/actions/set_rules", map[string]any{
+				"rules": []any{},
+			})
+			return err
+		}
+		// Shared or unscoped FirewallID: do not wipe traffic for unrelated servers.
+		// Fall through to creating a dedicated per-server lockdown firewall.
 	}
-	serverID, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return fmt.Errorf("hetzner: invalid numeric server ID %q: %w", id, err)
+	if serverIDErr != nil {
+		return fmt.Errorf("hetzner: invalid numeric server ID %q: %w", id, serverIDErr)
 	}
 	_, err = h.doJSON(ctx, http.MethodPost, "/firewalls", map[string]any{
 		"name":  fmt.Sprintf("vigil-lock-%s-%d", safeLabel(node.ID, id), time.Now().UTC().Unix()),
@@ -184,6 +196,33 @@ func (h *hetznerController) FirewallLock(ctx context.Context, node core.NodeInfo
 		},
 	})
 	return err
+}
+
+// isFirewallScopedToServer verifies via Hetzner API that fwID applies strictly
+// to the single target serverID (no label selectors and no other servers).
+func (h *hetznerController) isFirewallScopedToServer(ctx context.Context, fwID string, serverID int64) bool {
+	body, err := h.doJSON(ctx, http.MethodGet, "/firewalls/"+fwID, nil)
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Firewall struct {
+			ApplyTo []struct {
+				Type   string `json:"type"`
+				Server *struct {
+					ID int64 `json:"id"`
+				} `json:"server"`
+			} `json:"apply_to"`
+		} `json:"firewall"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	if len(parsed.Firewall.ApplyTo) != 1 {
+		return false
+	}
+	target := parsed.Firewall.ApplyTo[0]
+	return target.Type == "server" && target.Server != nil && target.Server.ID == serverID
 }
 
 func (h *hetznerController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {

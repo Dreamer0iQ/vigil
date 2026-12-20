@@ -49,6 +49,8 @@ type ClientConfig struct {
 	CloudInstanceID   string
 	BinarySHA256      string
 	Logger            *slog.Logger
+	OnHubPinned       func(fingerprint string)
+	OnEnrolled        func()
 }
 
 // eventRing is a bounded thread-unsafe ring buffer holding signed events in ascending seq order.
@@ -276,8 +278,12 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("decode hub pubkey: %w", err)
 	}
-	if c.cfg.PinnedHubFP != "" && PubKeyFingerprint(hubPub) != c.cfg.PinnedHubFP {
-		return fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", c.cfg.PinnedHubFP, PubKeyFingerprint(hubPub))
+	hubFP := PubKeyFingerprint(hubPub)
+	c.mu.Lock()
+	pinnedFP := c.cfg.PinnedHubFP
+	c.mu.Unlock()
+	if pinnedFP != "" && hubFP != pinnedFP {
+		return fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", pinnedFP, hubFP)
 	}
 
 	// Step 2: Send signed Hello.
@@ -332,14 +338,22 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 		return fmt.Errorf("hub rejected hello: %s", ack.Message)
 	}
 
+	var onPinned func(string)
+	var onEnrolled func()
 	c.mu.Lock()
 	c.conn = conn
 	c.hubPubKey = hubPub
 	c.lastAck = ack
 	c.connected = true
+	// Persist TOFU pin on first successful authenticated handshake.
+	if c.cfg.PinnedHubFP == "" && hubFP != "" {
+		c.cfg.PinnedHubFP = hubFP
+		onPinned = c.cfg.OnHubPinned
+	}
 	// Clear single-use join token once enrolled.
 	if tok != "" {
 		c.joinToken = ""
+		onEnrolled = c.cfg.OnEnrolled
 	}
 	// If hub is ahead of our in-memory chain state (e.g. client restarted), sync chain head.
 	if ack.LastSeq > c.lastSeq {
@@ -350,6 +364,13 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	}
 	toReplay := c.ring.after(ack.LastSeq)
 	c.mu.Unlock()
+
+	if onPinned != nil {
+		onPinned(hubFP)
+	}
+	if onEnrolled != nil {
+		onEnrolled()
+	}
 
 	// Step 4: Replay buffered signed events in strict ascending seq order.
 	for _, ev := range toReplay {

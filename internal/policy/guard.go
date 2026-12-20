@@ -35,6 +35,7 @@ var (
 		netip.MustParsePrefix("172.16.0.0/12"),
 		netip.MustParsePrefix("192.168.0.0/16"),
 	}
+	ulaV6 = netip.MustParsePrefix("fc00::/7")
 
 	// Accepted publickey ubuntu from 203.0.113.10 port 54321 ssh2: ED25519 SHA256:abcd...
 	reSSHAcceptedKey = regexp.MustCompile(`Accepted\s+publickey\s+for\s+(\S+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?:\s+\S+\s+(SHA256:[A-Za-z0-9+/=]+)`)
@@ -312,6 +313,9 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 		}
 	}
 	if wgFn != nil && wgFn() {
+		if ulaV6.Contains(addr) {
+			return true
+		}
 		for _, pfx := range privateV4 {
 			if pfx.Contains(addr) {
 				return true

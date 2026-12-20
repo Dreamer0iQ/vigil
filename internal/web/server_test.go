@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -130,7 +129,7 @@ func (c *fakeCloud) ProviderName() string { return "hetzner" }
 type testEnv struct {
 	srv   *Server
 	ts    *httptest.Server
-	store *store.SQLiteStore
+	store *store.MemoryStore
 	bus   *bus.Bus
 	cfg   *config.Config
 	agent *fakeAgent
@@ -140,11 +139,7 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, token string) *testEnv {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "vigil.db")
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	st := store.NewMemoryStore()
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := config.DefaultConfig()
@@ -177,6 +172,7 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 		EventBus:        eb,
 		AgentEngine:     ag,
 		HubDispatcher:   hub,
+		HubFingerprint:  "SHA256:test-web-hub-fp",
 		CloudController: cloud,
 		TestLLMFn:       func(context.Context) error { return nil },
 		SurvivalFn: func(context.Context) core.SurvivalMetrics {
@@ -537,7 +533,15 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 	var tokResp map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&tokResp)
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK || !strings.Contains(tokResp["command"].(string), "tok-prod-us-1") {
+	cmdStr, _ := tokResp["command"].(string)
+	hubURLStr, _ := tokResp["hub_url"].(string)
+	if r.StatusCode != http.StatusOK ||
+		!strings.Contains(cmdStr, "vigil setup --join ") ||
+		strings.Contains(cmdStr, "vigil join ") ||
+		!strings.Contains(cmdStr, "tok-prod-us-1") ||
+		!strings.Contains(cmdStr, "--node-name 'prod-us-1'") ||
+		!strings.Contains(cmdStr, "--hub-fp 'SHA256:test-web-hub-fp'") ||
+		!strings.Contains(hubURLStr, ":8443") {
 		t.Fatalf("unexpected join token response: %d %+v", r.StatusCode, tokResp)
 	}
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/nodes/node-1/cloud", "tok", map[string]string{"action": "snapshot"})
@@ -753,3 +757,93 @@ func TestSSEStreamTerminatesOnClose(t *testing.T) {
 	}
 }
 
+func TestSecureCookieBehindProxyAndPerNodeCloudSnapOff(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "proxy-tok"
+	cfg.Role = core.RoleHub
+
+	perNodeCloud := &fakeCloud{}
+	globalCloud := &fakeCloud{}
+	hub := &fakeHub{
+		nodes: []core.NodeInfo{
+			{ID: "pve-1", Name: "proxmox-1", Status: core.NodeStatusOnline, CloudProvider: "proxmox"},
+		},
+	}
+
+	srv := New(Deps{
+		Config:          cfg,
+		Store:           st,
+		HubDispatcher:   hub,
+		CloudController: globalCloud,
+		CloudForNodeFn: func(n core.NodeInfo) core.CloudController {
+			if n.CloudProvider == "proxmox" {
+				return perNodeCloud
+			}
+			return globalCloud
+		},
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Secure cookie set behind TLS-terminating reverse proxy.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/login", bytes.NewBufferString(`{"token":"proxy-tok"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	foundSecure := false
+	for _, c := range resp.Cookies() {
+		if c.Name == authCookieName && c.Secure {
+			foundSecure = true
+		}
+	}
+	if !foundSecure {
+		t.Fatalf("expected Secure cookie when X-Forwarded-Proto=https, got %+v", resp.Cookies())
+	}
+
+	// Per-node CloudForNodeFn + atomic snap_off.
+	r := doReq(t, http.MethodPost, ts.URL+"/api/nodes/pve-1/cloud", "proxy-tok", map[string]string{"action": "snap_off"})
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || body["snapshot_id"] != "snap-123" {
+		t.Fatalf("snap_off failed: %d %+v", r.StatusCode, body)
+	}
+	perNodeCloud.mu.Lock()
+	gotPerNode := strings.Join(perNodeCloud.actions, ",")
+	perNodeCloud.mu.Unlock()
+	if gotPerNode != "snapshot:pve-1,power_off:pve-1" {
+		t.Fatalf("expected per-node snapshot+power_off, got %q", gotPerNode)
+	}
+	globalCloud.mu.Lock()
+	gotGlobal := len(globalCloud.actions)
+	globalCloud.mu.Unlock()
+	if gotGlobal != 0 {
+		t.Fatalf("expected global cloud controller unused for pve-1, got %d actions", gotGlobal)
+	}
+
+	// Freeze resolve action transitions status to contained cleanly.
+	inc := &core.Incident{
+		ID:       "inc-freeze-1",
+		NodeID:   "pve-1",
+		Title:    "Crypto miner",
+		Severity: core.SeverityCritical,
+		Status:   core.IncidentStatusOpen,
+	}
+	if err := st.SaveIncident(context.Background(), inc); err != nil {
+		t.Fatal(err)
+	}
+	r = doReq(t, http.MethodPost, ts.URL+"/api/incidents/inc-freeze-1/resolve", "proxy-tok", map[string]string{"action": "freeze"})
+	var resolved core.Incident
+	_ = json.NewDecoder(r.Body).Decode(&resolved)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || resolved.Status != core.IncidentStatusContained {
+		t.Fatalf("freeze resolve failed: %d %+v", r.StatusCode, resolved)
+	}
+}

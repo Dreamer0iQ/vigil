@@ -219,6 +219,8 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 	}
 	now := time.Now().UTC()
 	var res []core.ServiceStatus
+	var ids []string
+	idxByID := make(map[string]int)
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -226,6 +228,7 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 			continue
 		}
 		var row struct {
+			ID     string `json:"ID"`
 			Names  string `json:"Names"`
 			Image  string `json:"Image"`
 			State  string `json:"State"`
@@ -239,6 +242,7 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 		sockMounted := strings.Contains(row.Mounts, "docker.sock")
 		active := row.State == "running"
 		healthy := active && !strings.Contains(strings.ToLower(row.Status), "unhealthy")
+		idx := len(res)
 		res = append(res, core.ServiceStatus{
 			Name:              name,
 			Kind:              core.ServiceKindDocker,
@@ -250,7 +254,74 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 			DockerSockMounted: sockMounted,
 			UpdatedAt:         now,
 		})
+		if row.ID != "" && !strings.HasPrefix(row.ID, "-") && len(ids) < 50 {
+			ids = append(ids, row.ID)
+			idxByID[row.ID] = idx
+		}
 	}
+
+	// Follow up with bounded docker inspect for accurate Privileged, Mounts (/, /root, docker.sock), and Created age.
+	if len(ids) > 0 {
+		inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		args := append([]string{"inspect"}, ids...)
+		if inspOut, err := exec.CommandContext(inspectCtx, "docker", args...).Output(); err == nil {
+			var inspected []struct {
+				ID      string `json:"Id"`
+				Name    string `json:"Name"`
+				Created string `json:"Created"`
+				HostConfig struct {
+					Privileged bool `json:"Privileged"`
+				} `json:"HostConfig"`
+				Mounts []struct {
+					Source string `json:"Source"`
+				} `json:"Mounts"`
+			}
+			if json.Unmarshal(inspOut, &inspected) == nil {
+				for _, item := range inspected {
+					idx := -1
+					for shortID, i := range idxByID {
+						if strings.HasPrefix(item.ID, shortID) {
+							idx = i
+							break
+						}
+					}
+					if idx < 0 {
+						continue
+					}
+					if item.HostConfig.Privileged {
+						res[idx].Privileged = true
+					}
+					for _, m := range item.Mounts {
+						src := strings.TrimSpace(m.Source)
+						if strings.Contains(src, "docker.sock") {
+							res[idx].DockerSockMounted = true
+						}
+						if src == "/" || src == "/root" || strings.HasPrefix(src, "/root/") {
+							// Mark risky host root mount in SubState so existing signal/UI surfaces it.
+							tag := fmt.Sprintf("host_mount=%s", src)
+							if !strings.Contains(res[idx].SubState, tag) {
+								res[idx].SubState = strings.TrimSpace(res[idx].SubState + " [" + tag + "]")
+							}
+							res[idx].DockerSockMounted = res[idx].DockerSockMounted || src == "/" || src == "/root" || strings.HasPrefix(src, "/root/")
+						}
+					}
+					if item.Created != "" {
+						if t, terr := time.Parse(time.RFC3339Nano, item.Created); terr == nil {
+							ageDays := int(now.Sub(t).Hours() / 24)
+							if ageDays >= 180 {
+								tag := fmt.Sprintf("stale_age=%dd", ageDays)
+								if !strings.Contains(res[idx].SubState, tag) {
+									res[idx].SubState = strings.TrimSpace(res[idx].SubState + " [" + tag + "]")
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	return res, nil
 }
 

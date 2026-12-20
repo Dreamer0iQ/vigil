@@ -364,12 +364,13 @@ func newTestBot(t *testing.T, srv *mockTGServer, store *fakeStore, agent *fakeAg
 		Agent:       agent,
 		Hub:         hub,
 		Callbacks:   cbs,
-		HubURL:      "https://hub.example.com:8443",
-		NodeID:      "prod-1",
-		DailyBudget: 2.50,
-		Logger:      log.New(io.Discard, "", 0),
-		Now:         func() time.Time { return fixedNow },
-		PollTimeout: 1,
+		HubURL:         "https://hub.example.com:8443",
+		HubFingerprint: "SHA256:test-hub-fp",
+		NodeID:         "prod-1",
+		DailyBudget:    2.50,
+		Logger:         log.New(io.Discard, "", 0),
+		Now:            func() time.Time { return fixedNow },
+		PollTimeout:    1,
 	})
 }
 
@@ -669,7 +670,9 @@ func TestCommandsAndFreeTextChat(t *testing.T) {
 
 	// /addnode
 	out = sendCmd("/addnode edge-1")
-	if hub.lastName != "edge-1" || !strings.Contains(out, "--join https://hub.example.com:8443 --token join-tok-xyz") || !strings.Contains(out, "Dreamer0iQ/vigil/main/scripts/install.sh") {
+	if hub.lastName != "edge-1" ||
+		!strings.Contains(out, "--join https://hub.example.com:8443 --token join-tok-xyz --node-name edge-1 --hub-fp SHA256:test-hub-fp") ||
+		!strings.Contains(out, "Dreamer0iQ/vigil/main/scripts/install.sh") {
 		t.Fatalf("unexpected /addnode output: %s", out)
 	}
 
@@ -767,5 +770,104 @@ func TestTokenRedactedOnError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("token leaked in error message: %v", err)
+	}
+}
+
+func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
+	srv := newMockTGServer(t, "secret-token")
+	var confirmedID string
+	var lockedNode string
+	cbs := Callbacks{
+		OnConfirm: func(_ context.Context, actionID string) error {
+			confirmedID = actionID
+			return nil
+		},
+		OnCloudLock: func(_ context.Context, nodeID string) (string, error) {
+			lockedNode = nodeID
+			return "locked", nil
+		},
+	}
+
+	bot := newTestBot(t, srv, newFakeStore(), nil, &fakeHub{token: "t1"}, cbs, time.Date(2026, 12, 20, 23, 30, 0, 0, time.UTC))
+
+	// OnConfirm is invoked by act:keep: (disarming Dead-Man's Switch).
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 1,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-keep",
+			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
+			Data:    "act:keep:act-dm-1",
+		},
+	})
+	if confirmedID != "act-dm-1" {
+		t.Fatalf("OnConfirm got %q, want act-dm-1", confirmedID)
+	}
+
+	// NotifyTamperAlert sends Cloud Lock & Snap+Off buttons even during quiet hours,
+	// and preserves long node IDs via short alias map instead of truncating.
+	longNodeID := "prod-eu-west-very-long-node-identifier-exceeding-fifty-bytes-0123456789"
+	srv.resetCalls()
+	if err := bot.NotifyTamperAlert(context.Background(), longNodeID, "MAYDAY", "etc/vigil modified"); err != nil {
+		t.Fatalf("NotifyTamperAlert: %v", err)
+	}
+	sends := srv.getCalls("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 tamper sendMessage, got %d", len(sends))
+	}
+	rm, _ := sends[0].Body["reply_markup"].(map[string]any)
+	rows, _ := rm["inline_keyboard"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 keyboard row, got %+v", rm)
+	}
+	btns, _ := rows[0].([]any)
+	if len(btns) != 2 {
+		t.Fatalf("expected 2 cloud buttons, got %+v", btns)
+	}
+	lockBtn, _ := btns[0].(map[string]any)
+	lockData, _ := lockBtn["callback_data"].(string)
+	if len(lockData) > MaxCallbackDataBytes {
+		t.Fatalf("lock callback_data too long: %d bytes", len(lockData))
+	}
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 2,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-lock",
+			Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
+			Data:    lockData,
+		},
+	})
+	if lockedNode != longNodeID {
+		t.Fatalf("expected full long nodeID %q, got %q", longNodeID, lockedNode)
+	}
+
+	// Unknown short alias is rejected cleanly.
+	lockedNode = ""
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 3,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-stale",
+			Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
+			Data:    "act:cloudlock:#deadbeef0000",
+		},
+	})
+	if lockedNode != "" {
+		t.Fatalf("expected stale short alias to be rejected, got %q", lockedNode)
+	}
+
+	// Empty HubURL refuses to print literal "<hub-url>".
+	noURLBot := New(Options{
+		Config: config.TelegramConfig{BotToken: srv.tokenStr, AllowedChatIDs: []int64{1001}},
+		Client: NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
+		Hub:    &fakeHub{token: "t1"},
+		Logger: log.New(io.Discard, "", 0),
+	})
+	srv.resetCalls()
+	noURLBot.HandleUpdate(context.Background(), Update{
+		UpdateID: 4,
+		Message:  &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/addnode edge-2"},
+	})
+	sends = srv.getCalls("sendMessage")
+	if len(sends) != 1 || strings.Contains(sends[0].Body["text"].(string), "<hub-url>") {
+		t.Fatalf("expected clear error when HubURL unset, got %+v", sends)
 	}
 }

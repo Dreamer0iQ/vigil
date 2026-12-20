@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,17 +22,21 @@ import (
 )
 
 const (
-	defaultOSVBatchURL = "https://api.osv.dev/v1/querybatch"
-	defaultCISAKEVURL  = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	defaultOSVBatchURL   = "https://api.osv.dev/v1/querybatch"
+	defaultCISAKEVURL    = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	maxInventoryPackages = 3000
+	osvBatchChunkSize    = 500
+	maxVulnDetailFetch   = 100
+	vulnDetailConc       = 6
 )
 
 // PackageRef identifies a discovered software package or Go module dependency.
 type PackageRef struct {
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Ecosystem string `json:"ecosystem"` // Go, Debian, Alpine, etc.
-	Service   string `json:"service"`
-	Exposed   bool   `json:"exposed"`
+	Name      string  `json:"name"`
+	Version   string  `json:"version"`
+	Ecosystem string  `json:"ecosystem"` // Go, Debian, Alpine, etc.
+	Service   string  `json:"service"`
+	Exposed   bool    `json:"exposed"`
 	BinaryAge float64 `json:"binary_age_days,omitempty"`
 }
 
@@ -41,6 +47,7 @@ type VulnsCollector struct {
 	nodeID        string
 	interval      time.Duration
 	cachePath     string
+	procRoot      string
 	osvURL        string
 	kevURL        string
 	osReleasePath string
@@ -49,6 +56,7 @@ type VulnsCollector struct {
 	inventoryFn   func(ctx context.Context) []PackageRef
 	latest        []core.VulnFinding
 	kevSet        map[string]struct{}
+	vulnCache     map[string]osvVuln
 }
 
 var _ core.Collector = (*VulnsCollector)(nil)
@@ -62,12 +70,21 @@ func NewVulnsCollector(nodeID string, interval time.Duration, cachePath string) 
 		nodeID:        nodeID,
 		interval:      interval,
 		cachePath:     cachePath,
+		procRoot:      "/proc",
 		osvURL:        defaultOSVBatchURL,
 		kevURL:        defaultCISAKEVURL,
 		osReleasePath: "/etc/os-release",
 		httpClient:    &http.Client{Timeout: 20 * time.Second},
 		kevSet:        make(map[string]struct{}),
+		vulnCache:     make(map[string]osvVuln),
 	}
+}
+
+// SetProcRoot overrides /proc (for tests).
+func (c *VulnsCollector) SetProcRoot(root string) {
+	c.mu.Lock()
+	c.procRoot = root
+	c.mu.Unlock()
 }
 
 // SetEndpoints overrides OSV.dev and CISA KEV URLs (for mock testing or mirrors).
@@ -137,7 +154,14 @@ func (c *VulnsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 		return nil, nil
 	}
 
-	kevSet, _ := c.FetchCISAKEV(ctx)
+	kevSet, kevErr := c.FetchCISAKEV(ctx)
+	if kevErr != nil || len(kevSet) == 0 {
+		c.mu.RLock()
+		if len(c.kevSet) > 0 {
+			kevSet = c.kevSet
+		}
+		c.mu.RUnlock()
+	}
 	findings, err := c.QueryOSVBatch(ctx, pkgs, kevSet)
 	if err != nil {
 		// Fall back to cached findings if offline.
@@ -347,17 +371,23 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		pkgs = append(pkgs, p)
 	}
 
-	// 1. Go debug/buildinfo from listening PIDs.
+	// 1. Go debug/buildinfo from listening PIDs & collect listening service names for exposure correlation.
 	c.mu.RLock()
 	portsFn := c.portsFn
 	osReleasePath := c.osReleasePath
+	procRoot := c.procRoot
 	c.mu.RUnlock()
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	var ports []core.PortExposure
 	if portsFn != nil {
-		for _, pe := range portsFn() {
+		ports = portsFn()
+		for _, pe := range ports {
 			if pe.PID <= 0 {
 				continue
 			}
-			exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pe.PID))
+			exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe"))
 			if err != nil {
 				continue
 			}
@@ -375,14 +405,14 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		}
 	}
 
-	// 2. Debian/Ubuntu packages (dpkg-query) - capped for fast batch queries.
+	// 2. Debian/Ubuntu packages (dpkg-query) - up to maxInventoryPackages, chunked in querybatch.
 	if _, err := exec.LookPath("dpkg-query"); err == nil {
 		detectedEco := detectDPKGEcosystem(osReleasePath)
 		out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Package}\t${Version}\n").Output()
 		if err == nil {
 			scanner := bufio.NewScanner(bytes.NewReader(out))
 			count := 0
-			for scanner.Scan() && count < 300 {
+			for scanner.Scan() && count < maxInventoryPackages {
 				parts := strings.Split(scanner.Text(), "\t")
 				if len(parts) == 2 {
 					eco := detectedEco
@@ -393,7 +423,8 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 							eco = "Debian"
 						}
 					}
-					add(PackageRef{Name: parts[0], Version: parts[1], Ecosystem: eco})
+					svc, exposed := correlatePackageExposure(parts[0], ports)
+					add(PackageRef{Name: parts[0], Version: parts[1], Ecosystem: eco, Service: svc, Exposed: exposed})
 					count++
 				}
 			}
@@ -406,10 +437,12 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		if err == nil {
 			scanner := bufio.NewScanner(bytes.NewReader(out))
 			count := 0
-			for scanner.Scan() && count < 300 {
+			for scanner.Scan() && count < maxInventoryPackages {
 				line := strings.TrimSpace(scanner.Text())
 				if idx := strings.LastIndex(line, "-"); idx > 0 {
-					add(PackageRef{Name: line[:idx], Version: line[idx+1:], Ecosystem: "Alpine"})
+					pkgName := line[:idx]
+					svc, exposed := correlatePackageExposure(pkgName, ports)
+					add(PackageRef{Name: pkgName, Version: line[idx+1:], Ecosystem: "Alpine", Service: svc, Exposed: exposed})
 					count++
 				}
 			}
@@ -417,6 +450,49 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	}
 
 	return pkgs
+}
+
+var servicePackageAliases = map[string][]string{
+	"nginx":    {"nginx"},
+	"php":      {"php", "php-fpm"},
+	"openssh":  {"sshd"},
+	"sshd":     {"sshd"},
+	"caddy":    {"caddy"},
+	"postgres": {"postgres"},
+	"redis":    {"redis-server", "redis"},
+	"node":     {"node"},
+	"python":   {"python", "uvicorn", "gunicorn"},
+	"docker":   {"dockerd"},
+	"apache":   {"apache2", "httpd"},
+}
+
+func correlatePackageExposure(pkgName string, ports []core.PortExposure) (service string, exposed bool) {
+	if len(ports) == 0 {
+		return "", false
+	}
+	lowerPkg := strings.ToLower(pkgName)
+	for _, pe := range ports {
+		if !pe.Public {
+			continue
+		}
+		proc := strings.ToLower(strings.TrimSpace(pe.ProcessName))
+		if proc == "" {
+			continue
+		}
+		if strings.HasPrefix(lowerPkg, proc) || strings.Contains(proc, lowerPkg) {
+			return pe.ProcessName, true
+		}
+		for pkgPrefix, procNames := range servicePackageAliases {
+			if strings.HasPrefix(lowerPkg, pkgPrefix) {
+				for _, pn := range procNames {
+					if strings.Contains(proc, pn) {
+						return pe.ProcessName, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // InspectGoBinary parses embedded Go buildinfo from an ELF binary path without executing it.
@@ -504,93 +580,277 @@ type osvQueryItem struct {
 	} `json:"package"`
 }
 
+type osvVuln struct {
+	ID       string   `json:"id"`
+	Modified string   `json:"modified,omitempty"`
+	Aliases  []string `json:"aliases"`
+	Summary  string   `json:"summary"`
+	Details  string   `json:"details"`
+	Severity []struct {
+		Type  string `json:"type"`
+		Score string `json:"score"`
+	} `json:"severity"`
+	DatabaseSpecific struct {
+		Severity string `json:"severity"`
+	} `json:"database_specific"`
+	Affected []struct {
+		Ranges []struct {
+			Events []struct {
+				Fixed string `json:"fixed"`
+			} `json:"events"`
+		} `json:"ranges"`
+	} `json:"affected"`
+}
+
+func (v osvVuln) isStub() bool {
+	return len(v.Aliases) == 0 && v.Summary == "" && v.Details == "" && len(v.Affected) == 0 && len(v.Severity) == 0
+}
+
 type osvBatchResp struct {
 	Results []struct {
-		Vulns []struct {
-			ID       string   `json:"id"`
-			Aliases  []string `json:"aliases"`
-			Summary  string   `json:"summary"`
-			Details  string   `json:"details"`
-			Severity []struct {
-				Type  string `json:"type"`
-				Score string `json:"score"`
-			} `json:"severity"`
-			Affected []struct {
-				Ranges []struct {
-					Events []struct {
-						Fixed string `json:"fixed"`
-					} `json:"events"`
-				} `json:"ranges"`
-			} `json:"affected"`
-		} `json:"vulns"`
+		Vulns []osvVuln `json:"vulns"`
 	} `json:"results"`
 }
 
-// QueryOSVBatch queries OSV.dev querybatch for pkgs and annotates CISA KEV status.
-func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, kevSet map[string]struct{}) ([]core.VulnFinding, error) {
+func deriveOSVVulnBaseURL(batchURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(batchURL), "/")
+	if strings.HasSuffix(trimmed, "/querybatch") {
+		return strings.TrimSuffix(trimmed, "/querybatch") + "/vulns/"
+	}
+	return trimmed + "/vulns/"
+}
+
+func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id string) (osvVuln, bool) {
+	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") {
+		return osvVuln{}, false
+	}
 	c.mu.RLock()
-	url := c.osvURL
-	client := c.httpClient
+	cached, ok := c.vulnCache[id]
 	c.mu.RUnlock()
+	if ok {
+		return cached, true
+	}
 
-	queries := make([]osvQueryItem, len(pkgs))
-	for i, p := range pkgs {
-		queries[i].Version = p.Version
-		queries[i].Package.Name = p.Name
-		queries[i].Package.Ecosystem = p.Ecosystem
-	}
-	bodyBytes, err := json.Marshal(map[string]any{"queries": queries})
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+url.PathEscape(id), nil)
 	if err != nil {
-		return nil, err
+		return osvVuln{}, false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return osvVuln{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("OSV querybatch status %d", resp.StatusCode)
+		return osvVuln{}, false
+	}
+	var detail osvVuln
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&detail); err != nil {
+		return osvVuln{}, false
+	}
+	if detail.ID == "" {
+		detail.ID = id
+	}
+	c.mu.Lock()
+	if c.vulnCache == nil {
+		c.vulnCache = make(map[string]osvVuln)
+	}
+	c.vulnCache[id] = detail
+	c.mu.Unlock()
+	return detail, true
+}
+
+func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, batches []osvBatchResp) {
+	// Collect unique stub IDs capped at maxVulnDetailFetch.
+	seen := make(map[string]struct{})
+	var todo []string
+	for _, b := range batches {
+		for _, res := range b.Results {
+			for _, v := range res.Vulns {
+				if v.ID == "" || !v.isStub() {
+					continue
+				}
+				if _, ok := seen[v.ID]; ok {
+					continue
+				}
+				seen[v.ID] = struct{}{}
+				todo = append(todo, v.ID)
+				if len(todo) >= maxVulnDetailFetch {
+					break
+				}
+			}
+			if len(todo) >= maxVulnDetailFetch {
+				break
+			}
+		}
+		if len(todo) >= maxVulnDetailFetch {
+			break
+		}
+	}
+	if len(todo) == 0 {
+		return
 	}
 
-	var parsed osvBatchResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed); err != nil {
-		return nil, err
+	baseURL := deriveOSVVulnBaseURL(batchURL)
+	fetched := make(map[string]osvVuln, len(todo))
+	var fmu sync.Mutex
+	sem := make(chan struct{}, vulnDetailConc)
+	var wg sync.WaitGroup
+	for _, id := range todo {
+		id := id
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, id); ok {
+				fmu.Lock()
+				fetched[id] = d
+				fmu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
+
+	if len(fetched) == 0 {
+		return
+	}
+	for bi := range batches {
+		for ri := range batches[bi].Results {
+			for vi := range batches[bi].Results[ri].Vulns {
+				v := batches[bi].Results[ri].Vulns[vi]
+				if v.isStub() {
+					if d, ok := fetched[v.ID]; ok {
+						batches[bi].Results[ri].Vulns[vi] = d
+					}
+				}
+			}
+		}
+	}
+}
+
+func parseOSVCVSS(v osvVuln, isKEV bool) float64 {
+	for _, s := range v.Severity {
+		score := strings.TrimSpace(s.Score)
+		if score == "" {
+			continue
+		}
+		if val, err := strconv.ParseFloat(score, 64); err == nil && val > 0 && val <= 10.0 {
+			return val
+		}
+	}
+	switch strings.ToUpper(strings.TrimSpace(v.DatabaseSpecific.Severity)) {
+	case "CRITICAL":
+		return 9.0
+	case "HIGH":
+		return 7.5
+	case "MODERATE", "MEDIUM":
+		return 5.5
+	case "LOW":
+		return 3.0
+	}
+	if isKEV {
+		return 9.0
+	}
+	return 0.0
+}
+
+// QueryOSVBatch queries OSV.dev querybatch in chunks of 500, enriches {id, modified} stubs
+// via bounded GET /v1/vulns/<id> calls, and annotates CISA KEV status.
+func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, kevSet map[string]struct{}) ([]core.VulnFinding, error) {
+	c.mu.RLock()
+	endpoint := c.osvURL
+	client := c.httpClient
+	c.mu.RUnlock()
+
+	if len(pkgs) == 0 {
+		return nil, nil
+	}
+
+	var batches []osvBatchResp
+	for start := 0; start < len(pkgs); start += osvBatchChunkSize {
+		end := start + osvBatchChunkSize
+		if end > len(pkgs) {
+			end = len(pkgs)
+		}
+		chunk := pkgs[start:end]
+		queries := make([]osvQueryItem, len(chunk))
+		for i, p := range chunk {
+			queries[i].Version = p.Version
+			queries[i].Package.Name = p.Name
+			queries[i].Package.Ecosystem = p.Ecosystem
+		}
+		bodyBytes, err := json.Marshal(map[string]any{"queries": queries})
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("OSV querybatch status %d", resp.StatusCode)
+		}
+		var parsed osvBatchResp
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		batches = append(batches, parsed)
+	}
+
+	// Real OSV.dev querybatch returns {id, modified} stubs; fetch full advisory details
+	// gracefully (leaving full mock querybatch responses untouched).
+	c.enrichOSVStubs(ctx, client, endpoint, batches)
 
 	now := time.Now().UTC()
 	var findings []core.VulnFinding
-	for i, res := range parsed.Results {
-		if i >= len(pkgs) {
-			break
-		}
-		p := pkgs[i]
-		for _, v := range res.Vulns {
-			cve := v.ID
-			isKEV := false
-			if _, ok := kevSet[strings.ToUpper(v.ID)]; ok {
-				isKEV = true
+	for bi, parsed := range batches {
+		baseIdx := bi * osvBatchChunkSize
+		for i, res := range parsed.Results {
+			pkgIdx := baseIdx + i
+			if pkgIdx >= len(pkgs) {
+				break
 			}
-			for _, a := range v.Aliases {
-				up := strings.ToUpper(a)
-				if strings.HasPrefix(up, "CVE-") {
-					cve = up
-				}
-				if _, ok := kevSet[up]; ok {
+			p := pkgs[pkgIdx]
+			for _, v := range res.Vulns {
+				cve := v.ID
+				isKEV := false
+				if _, ok := kevSet[strings.ToUpper(v.ID)]; ok {
 					isKEV = true
 				}
-			}
-			patchVer := ""
-			for _, aff := range v.Affected {
-				for _, r := range aff.Ranges {
-					for _, ev := range r.Events {
-						if ev.Fixed != "" {
-							patchVer = ev.Fixed
+				for _, a := range v.Aliases {
+					up := strings.ToUpper(a)
+					if strings.HasPrefix(up, "CVE-") {
+						cve = up
+					}
+					if _, ok := kevSet[up]; ok {
+						isKEV = true
+					}
+				}
+				patchVer := ""
+				for _, aff := range v.Affected {
+					for _, r := range aff.Ranges {
+						for _, ev := range r.Events {
+							if ev.Fixed != "" {
+								patchVer = ev.Fixed
+								break
+							}
+						}
+						if patchVer != "" {
 							break
 						}
 					}
@@ -598,39 +858,33 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 						break
 					}
 				}
-				if patchVer != "" {
-					break
+				summary := v.Summary
+				if summary == "" {
+					summary = v.Details
 				}
+				if len(summary) > 280 {
+					summary = summary[:280]
+				}
+				cvss := parseOSVCVSS(v, isKEV)
+				findings = append(findings, core.VulnFinding{
+					ID:             fmt.Sprintf("%s:%s:%s@%s", c.nodeID, cve, p.Name, p.Version),
+					NodeID:         c.nodeID,
+					CVE:            cve,
+					KEV:            isKEV,
+					CVSS:           cvss,
+					Pkg:            p.Name,
+					Version:        p.Version,
+					Ecosystem:      p.Ecosystem,
+					Service:        p.Service,
+					Exposed:        p.Exposed,
+					PatchAvailable: patchVer != "",
+					PatchVersion:   patchVer,
+					Summary:        summary,
+					Status:         core.VulnStatusOpen,
+					DetectedAt:     now,
+					UpdatedAt:      now,
+				})
 			}
-			summary := v.Summary
-			if summary == "" {
-				summary = v.Details
-			}
-			if len(summary) > 280 {
-				summary = summary[:280]
-			}
-			cvss := 0.0
-			if isKEV {
-				cvss = 9.0
-			}
-			findings = append(findings, core.VulnFinding{
-				ID:             fmt.Sprintf("%s:%s:%s", c.nodeID, cve, p.Name),
-				NodeID:         c.nodeID,
-				CVE:            cve,
-				KEV:            isKEV,
-				CVSS:           cvss,
-				Pkg:            p.Name,
-				Version:        p.Version,
-				Ecosystem:      p.Ecosystem,
-				Service:        p.Service,
-				Exposed:        p.Exposed,
-				PatchAvailable: patchVer != "",
-				PatchVersion:   patchVer,
-				Summary:        summary,
-				Status:         core.VulnStatusOpen,
-				DetectedAt:     now,
-				UpdatedAt:      now,
-			})
 		}
 	}
 	return findings, nil
@@ -639,11 +893,11 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 // CheckPackagePatch inspects whether apt/apk has an upgrade candidate for pkgName.
 func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	pkgName = strings.TrimSpace(pkgName)
-	if pkgName == "" {
-		return "", fmt.Errorf("empty package name")
+	if pkgName == "" || strings.HasPrefix(pkgName, "-") {
+		return "", fmt.Errorf("invalid package name %q", pkgName)
 	}
 	if _, err := exec.LookPath("apt-cache"); err == nil {
-		out, err := exec.CommandContext(ctx, "apt-cache", "policy", pkgName).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "apt-cache", "policy", "--", pkgName).CombinedOutput()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
 		}

@@ -239,10 +239,7 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	eb := bus.New()
@@ -406,10 +403,7 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	eb := bus.New()
@@ -637,5 +631,103 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 	}
 	if !foundLogTamper {
 		t.Fatal("expected CRITICAL: LOG_TAMPERING incident")
+	}
+}
+
+func TestCanonicalHelloBytesAndTOFUPinning(t *testing.T) {
+	base := HelloPayload{
+		NodeID:          "n|1",
+		NodeName:        "name",
+		PubKey:          "pk",
+		Nonce:           "nonce",
+		CloudProvider:   "hetzner",
+		CloudInstanceID: "123",
+		LastSeq:         10,
+	}
+	altDelim := base
+	altDelim.NodeID = "n"
+	altDelim.NodeName = "1|name"
+	if string(canonicalHelloBytes(base)) == string(canonicalHelloBytes(altDelim)) {
+		t.Fatal("canonicalHelloBytes collided on delimiter injection")
+	}
+	altProvider := base
+	altProvider.CloudProvider = "proxmox"
+	if string(canonicalHelloBytes(base)) == string(canonicalHelloBytes(altProvider)) {
+		t.Fatal("canonicalHelloBytes did not cover CloudProvider")
+	}
+	altInst := base
+	altInst.CloudInstanceID = "456"
+	if string(canonicalHelloBytes(base)) == string(canonicalHelloBytes(altInst)) {
+		t.Fatal("canonicalHelloBytes did not cover CloudInstanceID")
+	}
+	altSeq := base
+	altSeq.LastSeq = 11
+	if string(canonicalHelloBytes(base)) == string(canonicalHelloBytes(altSeq)) {
+		t.Fatal("canonicalHelloBytes did not cover LastSeq")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{Store: st, Bus: bus.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, err := srv.CreateJoinToken("tofu-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var pinnedFP string
+	var enrolledCount int
+
+	_, nodePriv, _ := GenerateKeyPair()
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:      ts.URL,
+		NodeID:      "tofu-node",
+		NodeName:    "tofu-node",
+		JoinToken:   tok,
+		PrivateKey:  nodePriv,
+		PinnedHubFP: "", // TOFU: empty on first connect
+		OnHubPinned: func(fp string) {
+			mu.Lock()
+			pinnedFP = fp
+			mu.Unlock()
+		},
+		OnEnrolled: func() {
+			mu.Lock()
+			enrolledCount++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cctx, ccancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = client.Run(cctx)
+	}()
+
+	waitForCondition(t, 3*time.Second, client.Connected, "tofu client connected")
+	ccancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if pinnedFP != srv.Fingerprint() {
+		t.Fatalf("OnHubPinned got %q, want %q", pinnedFP, srv.Fingerprint())
+	}
+	if enrolledCount != 1 {
+		t.Fatalf("OnEnrolled count = %d, want 1", enrolledCount)
 	}
 }

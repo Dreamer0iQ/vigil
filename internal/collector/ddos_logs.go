@@ -3,6 +3,7 @@ package collector
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -49,9 +50,10 @@ type DDOSLogsCollector struct {
 var _ core.Collector = (*DDOSLogsCollector)(nil)
 
 var (
-	reSSHFailed = regexp.MustCompile(`(?i)(?:Failed password|Invalid user|authentication failure).*?from\s+([0-9a-fA-F.:]+)`)
-	reAccessLog = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+)`)
-	reSeqIDPath = regexp.MustCompile(`/[a-zA-Z0-9_-]+/(\d+)(?:\b|/|\?)`)
+	reSSHFailed  = regexp.MustCompile(`(?i)(?:Failed password|Invalid user|authentication failure).*?from\s+([0-9a-fA-F.:]+)`)
+	reAccessLog  = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+)`)
+	reSeqIDPath  = regexp.MustCompile(`/[a-zA-Z0-9_-]+/(\d+)(?:\b|/|\?)`)
+	reSeqIDQuery = regexp.MustCompile(`(?i)[?&][a-zA-Z0-9_-]*id=(\d+)(?:\b|&|$)`)
 )
 
 // NewDDOSLogsCollector initializes a DDOSLogsCollector.
@@ -244,18 +246,47 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 	return signals, ownerLogins
 }
 
-// AnalyzeAccessLogLines detects sequential ID enumeration, ../ / %2e%2e traversal, and high 200 OK bytes_sent.
+func parseAccessLogLine(line string) (ip, uri, statusStr string, bytesSent int64, ok bool) {
+	if m := reAccessLog.FindStringSubmatch(line); len(m) >= 5 {
+		b, _ := strconv.ParseInt(m[4], 10, 64)
+		return m[1], m[2], m[3], b, true
+	}
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) > 2 && trimmed[0] == '{' {
+		var entry struct {
+			Request struct {
+				ClientIP string `json:"client_ip"`
+				RemoteIP string `json:"remote_ip"`
+				URI      string `json:"uri"`
+			} `json:"request"`
+			Status int   `json:"status"`
+			Size   int64 `json:"size"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &entry); err == nil && entry.Request.URI != "" {
+			addr := entry.Request.ClientIP
+			if addr == "" {
+				addr = entry.Request.RemoteIP
+			}
+			if addr != "" {
+				return addr, entry.Request.URI, strconv.Itoa(entry.Status), entry.Size, true
+			}
+		}
+	}
+	return "", "", "", 0, false
+}
+
+// AnalyzeAccessLogLines detects sequential ID enumeration (path or query param),
+// ../ / %2e%2e traversal, Caddy JSON access logs, and high 200 OK bytes_sent.
 func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time) []core.Signal {
 	traversalByIP := make(map[string]int)
 	bytes200ByIP := make(map[string]int64)
 	seqIDsByIP := make(map[string]map[int]struct{})
 
 	for _, line := range lines {
-		m := reAccessLog.FindStringSubmatch(line)
-		if len(m) < 5 {
+		ip, uri, statusStr, bytesSent, ok := parseAccessLogLine(line)
+		if !ok {
 			continue
 		}
-		ip, uri, statusStr, bytesStr := m[1], m[2], m[3], m[4]
 		if c.guard != nil && c.guard.IsOwnerIP(ip) {
 			continue
 		}
@@ -264,10 +295,15 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			traversalByIP[ip]++
 		}
 		if statusStr == "200" {
-			b, _ := strconv.ParseInt(bytesStr, 10, 64)
-			bytes200ByIP[ip] += b
+			bytes200ByIP[ip] += bytesSent
+			var idStr string
 			if sm := reSeqIDPath.FindStringSubmatch(uri); len(sm) >= 2 {
-				if id, err := strconv.Atoi(sm[1]); err == nil {
+				idStr = sm[1]
+			} else if qm := reSeqIDQuery.FindStringSubmatch(uri); len(qm) >= 2 {
+				idStr = qm[1]
+			}
+			if idStr != "" {
+				if id, err := strconv.Atoi(idStr); err == nil {
 					if seqIDsByIP[ip] == nil {
 						seqIDsByIP[ip] = make(map[int]struct{})
 					}

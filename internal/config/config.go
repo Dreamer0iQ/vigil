@@ -4,8 +4,11 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -27,16 +30,16 @@ var Presets = map[string]PresetDef{
 	"openrouter": {
 		BaseURL:             "https://openrouter.ai/api/v1",
 		Model:               "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:       0.10,
-		OutputCostPerM:      0.28,
-		CachedInputCostPerM: 0.02,
+		InputCostPerM:       0.15,
+		OutputCostPerM:      0.60,
+		CachedInputCostPerM: 0.003,
 	},
 	"deepseek": {
 		BaseURL:             "https://api.deepseek.com/v1",
 		Model:               "deepseek-flash",
-		InputCostPerM:       0.14,
-		OutputCostPerM:      0.28,
-		CachedInputCostPerM: 0.014,
+		InputCostPerM:       0.15,
+		OutputCostPerM:      0.60,
+		CachedInputCostPerM: 0.003,
 	},
 	"custom": {},
 }
@@ -46,6 +49,7 @@ type Config struct {
 	Role      core.Role       `yaml:"role" json:"role"`
 	NodeName  string          `yaml:"node_name" json:"node_name"`
 	DataDir   string          `yaml:"data_dir" json:"data_dir"`
+	Database  DatabaseConfig  `yaml:"database" json:"database"`
 	Provider  ProviderConfig  `yaml:"provider" json:"provider"`
 	Telegram  TelegramConfig  `yaml:"telegram" json:"telegram"`
 	Web       WebConfig       `yaml:"web" json:"web"`
@@ -53,6 +57,83 @@ type Config struct {
 	Security  SecurityConfig  `yaml:"security" json:"security"`
 	Cloud     CloudConfig     `yaml:"cloud" json:"cloud"`
 	Intervals IntervalsConfig `yaml:"intervals" json:"intervals"`
+}
+
+// DatabaseConfig configures PostgreSQL connectivity and pooling.
+type DatabaseConfig struct {
+	DSN      string `yaml:"dsn" json:"dsn"`
+	Host     string `yaml:"host" json:"host"`
+	Port     int    `yaml:"port" json:"port"`
+	User     string `yaml:"user" json:"user"`
+	Password string `yaml:"password" json:"password"`
+	Name     string `yaml:"name" json:"name"`
+	SSLMode  string `yaml:"sslmode" json:"sslmode"`
+	MaxConns int    `yaml:"max_conns" json:"max_conns"`
+}
+
+// EffectiveDSN returns DSN if set, otherwise builds a URL-escaped postgres:// DSN from individual fields.
+func (d DatabaseConfig) EffectiveDSN() string {
+	if raw := strings.TrimSpace(d.DSN); raw != "" {
+		return raw
+	}
+	host := d.Host
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := d.Port
+	if port <= 0 {
+		port = 5432
+	}
+	user := d.User
+	if user == "" {
+		user = "vigil"
+	}
+	name := d.Name
+	if name == "" {
+		name = "vigil"
+	}
+	sslmode := d.SSLMode
+	if sslmode == "" {
+		sslmode = "disable"
+	}
+	u := url.URL{
+		Scheme: "postgres",
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   "/" + strings.TrimPrefix(name, "/"),
+	}
+	if d.Password != "" {
+		u.User = url.UserPassword(user, d.Password)
+	} else {
+		u.User = url.User(user)
+	}
+	q := u.Query()
+	q.Set("sslmode", sslmode)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// RedactedDSN returns EffectiveDSN with any password replaced by "***".
+func (d DatabaseConfig) RedactedDSN() string {
+	raw := d.EffectiveDSN()
+	u, err := url.Parse(raw)
+	if err == nil && u.Scheme != "" {
+		if u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				const placeholder = "__VIGIL_REDACTED__"
+				u.User = url.UserPassword(u.User.Username(), placeholder)
+				return strings.Replace(u.String(), placeholder, "***", 1)
+			}
+		}
+		return u.String()
+	}
+	// Fallback masking for libpq key=value DSN strings.
+	parts := strings.Fields(raw)
+	for i, p := range parts {
+		if strings.HasPrefix(strings.ToLower(p), "password=") {
+			parts[i] = p[:len("password=")] + "***"
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // ProviderConfig configures primary and optional Tier-2 LLM providers and budget limits.
@@ -140,6 +221,14 @@ func DefaultConfig() *Config {
 		Role:     core.RoleSolo,
 		NodeName: hostname,
 		DataDir:  "/var/lib/vigil",
+		Database: DatabaseConfig{
+			Host:     "127.0.0.1",
+			Port:     5432,
+			User:     "vigil",
+			Name:     "vigil",
+			SSLMode:  "disable",
+			MaxConns: 10,
+		},
 		Provider: ProviderConfig{
 			Preset:         "openrouter",
 			DailyBudgetUSD: 2.0,
@@ -194,8 +283,13 @@ func (c *Config) ApplyPreset(preset string) error {
 	return nil
 }
 
-// ApplyEnvOverrides applies supported VIGIL_* environment variables onto the config.
+// ApplyEnvOverrides applies supported VIGIL_* (and DATABASE_URL) environment variables onto the config.
 func (c *Config) ApplyEnvOverrides() {
+	if v := os.Getenv("VIGIL_DATABASE_URL"); v != "" {
+		c.Database.DSN = v
+	} else if v := os.Getenv("DATABASE_URL"); v != "" {
+		c.Database.DSN = v
+	}
 	if v := os.Getenv("VIGIL_API_KEY"); v != "" {
 		c.Provider.APIKey = v
 	}

@@ -53,18 +53,24 @@ func TestSurvivalCollectorPSIMemLeakTrendAndStatus(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	sc.SetNowFunc(func() time.Time { return now })
 
-	// Sample 1: 500 MB avail
-	writeFiles("cpu 100 0 50 800 50 0 0 0 0 0\n", 512000, "some avg10=2.00 avg60=1.00 avg300=0.50 total=10\nfull avg10=0.00 avg60=0.00 total=0\n")
-	if _, err := sc.Collect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	// Sample 2 (+1 min): 400 MB avail -> leak ~100 MB/min
-	now = now.Add(time.Minute)
-	writeFiles("cpu 200 0 100 1000 100 0 0 0 0 0\n", 409600, "some avg10=45.00 avg60=20.00 avg300=5.00 total=100\nfull avg10=10.00 avg60=5.00 total=20\n")
-	sigs, err := sc.Collect(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	// Samples 1..4 (1 min apart): 500 -> 400 -> 300 -> 200 MB avail -> leak ~100 MB/min
+	avails := []int{512000, 409600, 307200, 204800}
+	var sigs []core.Signal
+	var err error
+	for i, availKB := range avails {
+		if i > 0 {
+			now = now.Add(time.Minute)
+		}
+		psiMem := "some avg10=2.00 avg60=1.00 avg300=0.50 total=10\nfull avg10=0.00 avg60=0.00 total=0\n"
+		if i == len(avails)-1 {
+			psiMem = "some avg10=45.00 avg60=20.00 avg300=5.00 total=100\nfull avg10=10.00 avg60=5.00 total=20\n"
+		}
+		cpuStat := fmt.Sprintf("cpu %d 0 %d %d %d 0 0 0 0 0\n", 100*(i+1), 50*(i+1), 800+200*i, 50*(i+1))
+		writeFiles(cpuStat, availKB, psiMem)
+		sigs, err = sc.Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	m := sc.Latest()
 	if m.PSI.CPU.SomeAvg10 != 12.5 || m.PSI.Mem.SomeAvg10 != 45.0 {
@@ -381,10 +387,7 @@ func TestServicesDeployQuietModeAndDDOSAccessLogs(t *testing.T) {
 
 func TestManagerDedupAndTrustRuleFiltering(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemoryStore()
 	defer st.Close()
 
 	eb := bus.New()
@@ -521,6 +524,132 @@ func TestVulnsCollectAggregatesSignals(t *testing.T) {
 	}
 	if sigs[2].Severity != core.SeverityWarn || sigs[2].ForceImmediate || sigs[2].RawData["count"] != 7 {
 		t.Fatalf("unexpected warn summary signal: %+v", sigs[2])
+	}
+}
+
+func TestCollectorHardeningOSVStubFanOutSOCKSSSRFCaddyAndOOMDelta(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. OSV.dev real querybatch {id, modified} stub + follow-up GET /v1/vulns/<id>.
+	var detailHits int
+	kevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"vulnerabilities": []map[string]string{{"cveID": "CVE-2026-9999"}}})
+	}))
+	defer kevSrv.Close()
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/querybatch" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					map[string]any{"vulns": []any{map[string]string{"id": "GHSA-test-1", "modified": "2026-12-01T00:00:00Z"}}},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/v1/vulns/GHSA-test-1" {
+			detailHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                "GHSA-test-1",
+				"aliases":           []string{"CVE-2026-9999"},
+				"summary":           "Enriched from /v1/vulns",
+				"database_specific": map[string]string{"severity": "CRITICAL"},
+				"affected": []any{
+					map[string]any{"ranges": []any{map[string]any{"events": []any{map[string]string{"fixed": "2.0.0"}}}}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer osvSrv.Close()
+
+	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+		svc, exp := correlatePackageExposure("php8.3-fpm", []core.PortExposure{{ProcessName: "php-fpm", Public: true}})
+		return []PackageRef{{Name: "php8.3-fpm", Version: "8.3.1", Ecosystem: "Ubuntu", Service: svc, Exposed: exp}}
+	})
+	if _, err := vc.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vs := vc.LatestVulns()
+	if detailHits != 1 || len(vs) != 1 || !vs[0].KEV || !vs[0].Exposed || vs[0].CVE != "CVE-2026-9999" || vs[0].PatchVersion != "2.0.0" {
+		t.Fatalf("unexpected OSV stub enrichment: hits=%d vulns=%+v", detailHits, vs)
+	}
+
+	// 2. DetectProxyFanOut must ignore inbound client sockets on PID's listening port.
+	var inboundConns []TCPConn
+	inboundConns = append(inboundConns, TCPConn{PID: 42, State: tcpStateListen, LocalPort: 443})
+	for i := 1; i <= 25; i++ {
+		inboundConns = append(inboundConns, TCPConn{PID: 42, State: tcpStateEstablished, LocalPort: 443, RemoteAddr: fmt.Sprintf("198.51.100.%d", i)})
+	}
+	if fo := DetectProxyFanOut(inboundConns, 20); len(fo) != 0 {
+		t.Fatalf("expected inbound web visitors excluded from proxy fan-out, got %+v", fo)
+	}
+
+	// 3. SOCKS5 loopback-SSRF (rep=0x05 refused -> SSRF true; rep=0x02 blocked -> SSRF false).
+	startSOCKS5 := func(rep byte) int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			greet := make([]byte, 3)
+			if _, err := io.ReadFull(c, greet); err != nil {
+				return
+			}
+			_, _ = c.Write([]byte{0x05, 0x00})
+			req := make([]byte, 10)
+			if _, err := io.ReadFull(c, req); err != nil {
+				return
+			}
+			_, _ = c.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		}()
+		_, ps, _ := net.SplitHostPort(ln.Addr().String())
+		p, _ := strconv.Atoi(ps)
+		return p
+	}
+	if open, ssrf, _ := CheckOpenProxy(ctx, "127.0.0.1", startSOCKS5(0x05)); !open || !ssrf {
+		t.Fatalf("expected SOCKS5 rep=0x05 flagged as SSRF, got open=%v ssrf=%v", open, ssrf)
+	}
+	if open, ssrf, _ := CheckOpenProxy(ctx, "127.0.0.1", startSOCKS5(0x02)); !open || ssrf {
+		t.Fatalf("expected SOCKS5 rep=0x02 blocked (ssrf=false), got open=%v ssrf=%v", open, ssrf)
+	}
+
+	// 4. Caddy JSON access log + query param ID enumeration.
+	dc := NewDDOSLogsCollector("n1", time.Minute, nil, nil, nil)
+	var jlines []string
+	for i := 1; i <= 18; i++ {
+		jlines = append(jlines, fmt.Sprintf(`{"request":{"remote_ip":"203.0.113.77","uri":"/api/item?id=%d"},"status":200,"size":512}`, i))
+	}
+	jsigs := dc.AnalyzeAccessLogLines(jlines, time.Now().UTC())
+	if len(jsigs) != 1 || !strings.Contains(jsigs[0].Fingerprint, "id_enum:") {
+		t.Fatalf("expected Caddy JSON query ID enumeration signal, got %+v", jsigs)
+	}
+
+	// 5. Survival OOM delta: baseline oom_kill=5 -> 0 recent, then 7 -> 2 recent (Critical).
+	procDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(procDir, "vmstat"), []byte("pswpin 0\npswpout 0\noom_kill 5\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procDir, "meminfo"), []byte("MemTotal: 1024000 kB\nMemAvailable: 900000 kB\n"), 0o644)
+	sc := NewSurvivalCollector("n1", 10*time.Second, nil)
+	sc.SetProcRoot(procDir)
+	sc.SetStatfsFunc(func(path string) (StatfsResult, error) {
+		return StatfsResult{TotalBytes: 100 << 30, FreeBytes: 80 << 30, AvailBytes: 80 << 30, InodesTotal: 1000, InodesFree: 900}, nil
+	})
+	_, _ = sc.Collect(ctx)
+	if sc.Latest().OOMKillsRecent != 0 || sc.Latest().Status != core.SurvivalOK {
+		t.Fatalf("expected baseline OOM delta=0 OK, got %+v", sc.Latest())
+	}
+	_ = os.WriteFile(filepath.Join(procDir, "vmstat"), []byte("pswpin 0\npswpout 0\noom_kill 7\n"), 0o644)
+	_, _ = sc.Collect(ctx)
+	if sc.Latest().OOMKillsRecent != 2 || sc.Latest().Status != core.SurvivalCritical {
+		t.Fatalf("expected OOM delta=2 Critical, got delta=%d status=%s", sc.Latest().OOMKillsRecent, sc.Latest().Status)
 	}
 }
 
