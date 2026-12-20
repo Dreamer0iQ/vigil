@@ -16,6 +16,9 @@
   --vigil-warn: #d97706;
   --vigil-crit: #dc2626;
   --vigil-info: #0070f3;
+  --vigil-primary-bg: #111111;
+  --vigil-primary-bg-hover: #27272a;
+  --vigil-primary-fg: #ffffff;
 }
 
 [data-mantine-color-scheme="dark"] {
@@ -34,6 +37,23 @@
   --vigil-warn: #f5a623;
   --vigil-crit: #ef4444;
   --vigil-info: #3b82f6;
+  --vigil-primary-bg: #ededed;
+  --vigil-primary-bg-hover: #d4d4d8;
+  --vigil-primary-fg: #0a0a0a;
+}
+
+.vigil-btn-primary {
+  background-color: var(--vigil-primary-bg) !important;
+  color: var(--vigil-primary-fg) !important;
+  border: 1px solid transparent !important;
+}
+
+.vigil-btn-primary:hover:not(:disabled):not([data-disabled]) {
+  background-color: var(--vigil-primary-bg-hover) !important;
+}
+
+.vigil-progress-primary .mantine-Progress-section {
+  background-color: var(--vigil-primary-bg);
 }
 
 html,

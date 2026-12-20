@@ -39,13 +39,21 @@ When neither `web.auth_token` in YAML nor `VIGIL_WEB_TOKEN` in the environment i
 
 Verify the exact fingerprint printed by the hub on startup or in **Nodes → Add Node**. If the hub key was intentionally rotated, update `hub.pinned_hub_fp` on the node and restart `vigil`. Never bypass fingerprint pinning in production.
 
-### Telegram bot ignores commands
+### Telegram bot ignores commands or language preference
 
-`telegram.allowed_chat_ids` is strictly fail-closed. Confirm your numeric chat ID is listed in `config.yaml` and that `VIGIL_TG_TOKEN` is loaded in the daemon environment.
+`telegram.allowed_chat_ids` is strictly fail-closed. Confirm your numeric chat ID is listed in `config.yaml` and that `VIGIL_TG_TOKEN` is loaded in the daemon environment. Set `telegram.lang: en` (default) or `ru` (or `VIGIL_LANG`) to control Telegram alert and command localization.
+
+### Planned node upgrade triggers a binary tamper alert
+
+When upgrading a remote `vigil` node binary, authorize the new binary hash on the hub with `vigil nodes re-pin <node-id>` (or **Nodes → Re-pin binary hash** in the Web UI) so the next authenticated handshake pins the upgraded binary cleanly.
 
 ### SSE live stream freezes behind Nginx
 
 Ensure `proxy_buffering off;` and `proxy_read_timeout 3600s;` are configured on `/api/stream` (and `Connection ""` with `proxy_http_version 1.1`). See [deployment.md](deployment.md).
+
+### Scraping Prometheus `/metrics` returns 401
+
+`GET /metrics` enforces the same bearer/cookie authentication as the REST API by default. Pass `Authorization: Bearer <token>` in your Prometheus `scrape_config`, or set `web.metrics_public: true` when listening strictly on loopback or a private Tailscale interface.
 
 ### Daily LLM budget exceeded
 

@@ -611,9 +611,10 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	}))
 	defer osvSrv.Close()
 
-	// 110 local packages BEFORE 1 exposed package at index 110.
-	pkgs := make([]PackageRef, 0, 111)
-	for i := 0; i < 110; i++ {
+	// maxVulnDetailFetch+10 local packages BEFORE 1 exposed package at the end.
+	localCount := maxVulnDetailFetch + 10
+	pkgs := make([]PackageRef, 0, localCount+1)
+	for i := 0; i < localCount; i++ {
 		pkgs = append(pkgs, PackageRef{Name: fmt.Sprintf("aaa-%03d", i), Version: "1.0.0", Ecosystem: "Ubuntu:22.04:LTS"})
 	}
 	pkgs = append(pkgs, PackageRef{Name: "exposed-pkg", Version: "1.0.0", Ecosystem: "Ubuntu:22.04:LTS", Exposed: true})
@@ -621,13 +622,15 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
 
-	// Include an unenriched ID in kevSet to confirm UBUNTU- prefix stripping works even when unenriched.
+	// Include a high-index ID in kevSet to confirm UBUNTU- prefix stripping & KEV prioritization.
+	kevIdx := localCount - 5 // 0-indexed
+	kevCVE := fmt.Sprintf("CVE-2026-%04d", kevIdx+1)
 	kevSet := map[string]struct{}{
-		"CVE-2026-0105": {},
+		kevCVE:          {},
 		"CVE-2026-9999": {},
 	}
 
-	// Poll 1: exposed-pkg MUST be fetched despite being at index 110 (>100 cap).
+	// Poll 1: exposed-pkg MUST be fetched despite being beyond the cap.
 	f1, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)
 	if err != nil {
 		t.Fatal(err)
@@ -638,12 +641,11 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	if detailHits.Load() != maxVulnDetailFetch {
 		t.Fatalf("expected %d detail fetches on poll 1, got %d", maxVulnDetailFetch, detailHits.Load())
 	}
-	// Check unenriched UBUNTU-CVE-2026-0105 still matched KEV!
-	if !f1[104].KEV || f1[104].CVE != "CVE-2026-0105" {
-		t.Fatalf("expected unenriched UBUNTU-CVE-2026-0105 to normalize & match KEV, got %+v", f1[104])
+	if !f1[kevIdx].KEV || f1[kevIdx].CVE != kevCVE {
+		t.Fatalf("expected UBUNTU-%s to normalize & match KEV, got %+v", kevCVE, f1[kevIdx])
 	}
 
-	// Poll 2 (same Modified): cached 100 entries must NOT consume budget; only remaining 11 uncached stubs fetched!
+	// Poll 2 (same Modified): cached entries must NOT consume budget; only remaining 11 uncached stubs fetched!
 	detailHits.Store(0)
 	if _, err := vc.QueryOSVBatch(ctx, pkgs, kevSet); err != nil {
 		t.Fatal(err)
@@ -658,8 +660,8 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exposedHits.Load() != 2 || !f3[110].PatchAvailable || f3[110].PatchVersion != "2.0.0" {
-		t.Fatalf("expected Modified change to invalidate cache and pick up patch 2.0.0, exposedHits=%d finding=%+v", exposedHits.Load(), f3[110])
+	if exposedHits.Load() != 2 || !f3[localCount].PatchAvailable || f3[localCount].PatchVersion != "2.0.0" {
+		t.Fatalf("expected Modified change to invalidate cache and pick up patch 2.0.0, exposedHits=%d finding=%+v", exposedHits.Load(), f3[localCount])
 	}
 }
 

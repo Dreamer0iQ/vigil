@@ -18,6 +18,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var ch <-chan core.BusEvent
+	var unsub func()
+	if s.deps.EventBus != nil {
+		ch, unsub = s.deps.EventBus.Subscribe(128)
+		defer unsub()
+	}
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -27,13 +34,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	_, _ = io.WriteString(w, "event: ready\ndata: {\"ok\":true}\n\n")
 	flusher.Flush()
-
-	var ch <-chan core.BusEvent
-	var unsub func()
-	if s.deps.EventBus != nil {
-		ch, unsub = s.deps.EventBus.Subscribe(128)
-		defer unsub()
-	}
 
 	interval := s.keepaliveEvery
 	if interval <= 0 {

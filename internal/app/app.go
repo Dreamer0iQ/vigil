@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -206,7 +207,13 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	var journalStore core.Store
 	if openStore && cfg.Role != core.RoleNode {
 		openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		pgStore, err := store.Open(openCtx, cfg.Database.EffectiveDSN(), int32(cfg.Database.MaxConns))
+		maxConns := cfg.Database.MaxConns
+		if maxConns < 0 {
+			maxConns = 0
+		} else if maxConns > math.MaxInt32 {
+			maxConns = math.MaxInt32
+		}
+		pgStore, err := store.Open(openCtx, cfg.Database.EffectiveDSN(), int32(maxConns))
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -238,6 +245,11 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
 	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
 	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
+	if st != nil {
+		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
+			bs.SetBaselineStore(st)
+		}
+	}
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
 	ddosLogs := collector.NewDDOSLogsCollector(nodeID, safeDuration(cfg.Intervals.DDOSec, 15*time.Second), guard, watchLogs, DefaultAccessLogs())
@@ -309,16 +321,24 @@ type App struct {
 	hubSrv        *hub.Server
 	hubHTTP       *http.Server
 	hubFP         string
+	hubTLSCert    string
+	hubTLSKey     string
 	signedEventCh chan core.SignedEvent
 
 	tgBot      *telegram.Bot
 	lazyNotif  *lazyNotifier
 	notifierFn func(ctx context.Context, inc *core.Incident)
 
-	workMu    sync.RWMutex
-	workUntil time.Time
+	workMu        sync.RWMutex
+	workUntil     time.Time
+	nodeWorkUntil map[string]time.Time
 
-	triage *triagePool
+	triage        *triagePool
+	triageTimeout time.Duration
+
+	vulnAssessMu   sync.Mutex
+	vulnAssessSeen map[string]string
+	vulnAssessWG   sync.WaitGroup
 }
 
 func (a *App) localNodeName() string {
@@ -390,6 +410,8 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}
 
+	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services)
+
 	var cfgSaveMu sync.Mutex
 	client, err := hub.NewNodeClient(hub.ClientConfig{
 		HubURL:          cfg.Hub.URL,
@@ -398,7 +420,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		JoinToken:       joinTok,
 		PrivateKey:      priv,
 		PinnedHubFP:     cfg.Hub.PinnedHubFP,
-		Tools:           sub.Registry,
+		Tools:           nodeCmdReg,
 		CloudProvider:   cfg.Cloud.Provider,
 		CloudInstanceID: cfg.Cloud.InstanceID,
 		Logger:          slog.Default(),
@@ -478,6 +500,14 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}()
 
+	if sender, ok := any(client).(telemetrySender); ok {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			telemetrySyncLoop(ctx, cfg.NodeName, sender, sub, 5*time.Second, 60*time.Second)
+		}()
+	}
+
 	<-ctx.Done()
 	slog.Info("shutting down node...")
 	wg.Wait()
@@ -533,14 +563,21 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		defer func() { _ = a.hubSrv.Close() }()
 	}
 
-	// Route remote-node ExecuteResolve actions through hubSrv.DispatchCommand so
-	// actions targeting enrolled nodes never execute locally on the hub.
+	// Route remote-node AI triage, hunt, vuln assessment, chat, and verified resolve
+	// through per-node remoteNodeRegistry engines backed by hubSrv.DispatchCommand.
+	var hubDisp remoteDispatcher
+	if a.hubSrv != nil {
+		hubDisp = a.hubSrv
+	}
 	a.routedEngine = &hubRoutingEngine{
 		inner:     a.engine,
+		router:    router,
+		baseTools: sub.Registry,
 		localNode: cfg.NodeName,
-		hub:       a.hubSrv,
+		hub:       hubDisp,
 		store:     sub.Store,
 		bus:       sub.Bus,
+		hasLLMKey: a.hasLLMKey,
 	}
 
 	a.tgBot = a.initTelegram(runCtx)
@@ -571,11 +608,17 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		Handler:           webSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	webTLSCert := strings.TrimSpace(cfg.Web.TLSCertPath)
+	webTLSKey := strings.TrimSpace(cfg.Web.TLSKeyPath)
+	webScheme := "http"
+	if webTLSCert != "" && webTLSKey != "" {
+		webScheme = "https"
+	}
 
 	if strings.TrimSpace(cfg.Web.AuthToken) == "" {
 		slog.Warn("web.auth_token unset; ephemeral token active for this session")
 	} else {
-		slog.Info("dashboard ready", "url", "http://"+webAddr, "config", cfgPath)
+		slog.Info("dashboard ready", "url", webScheme+"://"+webAddr, "config", cfgPath)
 	}
 	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
 		slog.Info("llm provider configured", "preset", cfg.Provider.Preset, "model", cfg.Provider.Model)
@@ -583,9 +626,10 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		slog.Info("llm provider unconfigured (deterministic Tier-0 mode)")
 	}
 
-	hubTLSCert := cfg.Hub.TLSCertPath
-	hubTLSKey := cfg.Hub.TLSKeyPath
+	hubTLSCert := a.hubTLSCert
+	hubTLSKey := a.hubTLSKey
 	digestHourUTC := cfg.Telegram.DigestHourUTC
+	retentionPolicy := cfg.Database.RetentionPolicy()
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -612,6 +656,11 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	go func() {
 		defer wg.Done()
 		deadmanSweepLoop(runCtx, sub.Journal)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		retentionLoop(runCtx, sub.Store, retentionPolicy, time.Minute, 24*time.Hour)
 	}()
 
 	if a.hubSrv != nil {
@@ -661,8 +710,14 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := webHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("web server: %w", err)
+		var serveErr error
+		if webTLSCert != "" && webTLSKey != "" {
+			serveErr = webHTTP.ListenAndServeTLS(webTLSCert, webTLSKey)
+		} else {
+			serveErr = webHTTP.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("web server: %w", serveErr)
 		}
 	}()
 
@@ -685,8 +740,13 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	if a.hubSrv != nil {
 		_ = a.hubSrv.Close()
 	}
-	a.engine.CancelAll()
+	if a.routedEngine != nil {
+		a.routedEngine.CancelAll()
+	} else {
+		a.engine.CancelAll()
+	}
 	a.triage.wait()
+	a.vulnAssessWG.Wait()
 	wg.Wait()
 	return runErr
 }

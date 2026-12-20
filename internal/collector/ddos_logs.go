@@ -2,12 +2,14 @@ package collector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -18,6 +20,24 @@ import (
 
 	"vigil/internal/core"
 )
+
+const (
+	defaultSlidingWindow     = 5 * time.Minute
+	defaultHTTPFailThreshold = 30
+	maxTrackedWindowIPs      = 4096
+	maxWindowEventsPerIP     = 512
+	maxJournalSeenLines      = 4096
+)
+
+type timedSeqID struct {
+	ts time.Time
+	id int
+}
+
+type timedBytes struct {
+	ts    time.Time
+	bytes int64
+}
 
 // OwnerLoginEvent is produced when an SSH login matches a configured owner fingerprint.
 type OwnerLoginEvent struct {
@@ -33,19 +53,30 @@ type SSHLogProcessor interface {
 }
 
 // DDOSLogsCollector detects SYN_RECV surges, SSH brute-force attacks, owner SSH logins,
-// and web access-log enumeration/traversal/exfiltration spikes.
+// and web access-log enumeration/traversal/exfiltration/auth-brute spikes across a 5-minute sliding window,
+// with automatic journald fallback when flat auth log files are absent.
 type DDOSLogsCollector struct {
-	mu               sync.Mutex
-	nodeID           string
-	interval         time.Duration
-	guard            core.PolicyGuard
-	procRoot         string
-	authLogPaths     []string
-	accessLogPaths   []string
-	synRecvThreshold int
-	sshFailThreshold int
-	onOwnerNewIP     func(ev OwnerLoginEvent)
-	fileOffsets      map[string]int64
+	mu                sync.Mutex
+	nodeID            string
+	interval          time.Duration
+	guard             core.PolicyGuard
+	procRoot          string
+	authLogPaths      []string
+	accessLogPaths    []string
+	synRecvThreshold  int
+	sshFailThreshold  int
+	httpFailThreshold int
+	slidingWindow     time.Duration
+	onOwnerNewIP      func(ev OwnerLoginEvent)
+	fileOffsets       map[string]int64
+
+	sshFailWindow    map[string][]time.Time
+	httpFailWindow   map[string][]time.Time
+	httpSeqWindow    map[string][]timedSeqID
+	httpBytesWindow  map[string][]timedBytes
+	journalCmdFn     func(ctx context.Context) ([]byte, error)
+	journalLastTS    time.Time
+	journalSeenLines map[string]time.Time
 }
 
 var _ core.Collector = (*DDOSLogsCollector)(nil)
@@ -69,15 +100,23 @@ func NewDDOSLogsCollector(nodeID string, interval time.Duration, guard core.Poli
 		accessLogs = []string{"/var/log/nginx/access.log", "/var/log/caddy/access.log"}
 	}
 	return &DDOSLogsCollector{
-		nodeID:           nodeID,
-		interval:         interval,
-		guard:            guard,
-		procRoot:         "/proc",
-		authLogPaths:     authLogs,
-		accessLogPaths:   accessLogs,
-		synRecvThreshold: 50,
-		sshFailThreshold: 10,
-		fileOffsets:      make(map[string]int64),
+		nodeID:            nodeID,
+		interval:          interval,
+		guard:             guard,
+		procRoot:          "/proc",
+		authLogPaths:      authLogs,
+		accessLogPaths:    accessLogs,
+		synRecvThreshold:  50,
+		sshFailThreshold:  10,
+		httpFailThreshold: defaultHTTPFailThreshold,
+		slidingWindow:     defaultSlidingWindow,
+		fileOffsets:       make(map[string]int64),
+		sshFailWindow:     make(map[string][]time.Time),
+		httpFailWindow:    make(map[string][]time.Time),
+		httpSeqWindow:     make(map[string][]timedSeqID),
+		httpBytesWindow:   make(map[string][]timedBytes),
+		journalCmdFn:      defaultJournaldSSHCommand,
+		journalSeenLines:  make(map[string]time.Time),
 	}
 }
 
@@ -88,15 +127,31 @@ func (c *DDOSLogsCollector) SetOwnerNewIPCallback(fn func(ev OwnerLoginEvent)) {
 	c.mu.Unlock()
 }
 
+// SetJournaldCommand overrides the journalctl invocation (for unit tests).
+func (c *DDOSLogsCollector) SetJournaldCommand(fn func(ctx context.Context) ([]byte, error)) {
+	c.mu.Lock()
+	c.journalCmdFn = fn
+	c.mu.Unlock()
+}
+
+// SetSlidingWindow configures the sliding window duration for SSH/HTTP brute-force and abuse tracking.
+func (c *DDOSLogsCollector) SetSlidingWindow(d time.Duration) {
+	c.mu.Lock()
+	if d <= 0 {
+		d = defaultSlidingWindow
+	}
+	c.slidingWindow = d
+	c.mu.Unlock()
+}
+
 // Name returns the collector identifier.
 func (c *DDOSLogsCollector) Name() string { return "ddos_logs" }
 
 // Interval returns the polling interval.
 func (c *DDOSLogsCollector) Interval() time.Duration { return c.interval }
 
-// Collect inspects /proc/net/tcp* SYN_RECV counts, auth logs, and access logs.
+// Collect inspects /proc/net/tcp* SYN_RECV counts, auth logs (or journald fallback), and access logs.
 func (c *DDOSLogsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
-	_ = ctx
 	now := time.Now().UTC()
 	var signals []core.Signal
 
@@ -105,25 +160,26 @@ func (c *DDOSLogsCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		signals = append(signals, *sig)
 	}
 
-	// 2. Auth logs: SSH brute-force + Owner SSH key detection
+	// 2. Auth logs: SSH brute-force + Owner SSH key detection (with journald fallback on systemd-only hosts)
+	authFileExists := false
 	for _, p := range c.authLogPaths {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		authFileExists = true
 		lines := c.readNewLines(p, 256*1024)
 		if len(lines) == 0 {
 			continue
 		}
-		brute, ownerLogins := c.AnalyzeSSHLogLines(lines, now)
-		signals = append(signals, brute...)
-		c.mu.Lock()
-		cb := c.onOwnerNewIP
-		c.mu.Unlock()
-		for _, ev := range ownerLogins {
-			if ev.IsNewIP && cb != nil {
-				cb(ev)
-			}
+		c.processSSHLines(lines, now, &signals)
+	}
+	if !authFileExists {
+		if jlines := c.readJournaldSSHLines(ctx, now); len(jlines) > 0 {
+			c.processSSHLines(jlines, now, &signals)
 		}
 	}
 
-	// 3. Access logs: enumeration, path traversal, high bytes_sent
+	// 3. Access logs: enumeration, path traversal, HTTP auth brute-force, high bytes_sent
 	for _, p := range c.accessLogPaths {
 		lines := c.readNewLines(p, 512*1024)
 		if len(lines) == 0 {
@@ -133,6 +189,168 @@ func (c *DDOSLogsCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 
 	return signals, nil
+}
+
+func (c *DDOSLogsCollector) processSSHLines(lines []string, now time.Time, signals *[]core.Signal) {
+	brute, ownerLogins := c.AnalyzeSSHLogLines(lines, now)
+	*signals = append(*signals, brute...)
+	c.mu.Lock()
+	cb := c.onOwnerNewIP
+	c.mu.Unlock()
+	for _, ev := range ownerLogins {
+		if ev.IsNewIP && cb != nil {
+			cb(ev)
+		}
+	}
+}
+
+func defaultJournaldSSHCommand(ctx context.Context) ([]byte, error) {
+	if _, err := exec.LookPath("journalctl"); err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, "journalctl", "-u", "ssh", "-u", "sshd", "--since", "-2m", "--no-pager", "-o", "short-iso").Output()
+}
+
+var journaldTimestampLayouts = []string{
+	"2006-01-02T15:04:05-0700",
+	time.RFC3339,
+	"2006-01-02T15:04:05.999999-0700",
+	time.RFC3339Nano,
+}
+
+func parseJournaldTimestamp(line string) (time.Time, bool) {
+	idx := strings.IndexAny(line, " \t")
+	if idx <= 0 {
+		return time.Time{}, false
+	}
+	tok := line[:idx]
+	for _, layout := range journaldTimestampLayouts {
+		if ts, err := time.Parse(layout, tok); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ParseJournaldSSHLines parses `journalctl -o short-iso` output and deduplicates lines
+// across overlapping `--since "-2m"` polls using a monotonic timestamp cursor and bounded line cache.
+func (c *DDOSLogsCollector) ParseJournaldSSHLines(raw []byte, now time.Time) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.journalSeenLines == nil {
+		c.journalSeenLines = make(map[string]time.Time)
+	}
+	window := c.slidingWindow
+	if window <= 0 {
+		window = defaultSlidingWindow
+	}
+	expireBefore := now.Add(-window)
+	if len(c.journalSeenLines) > maxJournalSeenLines/2 {
+		for k, seenAt := range c.journalSeenLines {
+			if seenAt.Before(expireBefore) {
+				delete(c.journalSeenLines, k)
+			}
+		}
+	}
+
+	var fresh []string
+	maxTS := c.journalLastTS
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 16*1024), 128*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "-- ") {
+			continue
+		}
+		ts, hasTS := parseJournaldTimestamp(line)
+		if hasTS && !c.journalLastTS.IsZero() && ts.Before(c.journalLastTS) {
+			continue
+		}
+		if _, dup := c.journalSeenLines[line]; dup {
+			continue
+		}
+		if len(c.journalSeenLines) >= maxJournalSeenLines {
+			for k, seenAt := range c.journalSeenLines {
+				if seenAt.Before(expireBefore) {
+					delete(c.journalSeenLines, k)
+				}
+			}
+			for len(c.journalSeenLines) >= maxJournalSeenLines {
+				for k := range c.journalSeenLines {
+					delete(c.journalSeenLines, k)
+					break
+				}
+			}
+		}
+		c.journalSeenLines[line] = now
+		if hasTS && ts.After(maxTS) {
+			maxTS = ts
+		}
+		fresh = append(fresh, line)
+	}
+	if maxTS.After(c.journalLastTS) {
+		c.journalLastTS = maxTS
+	}
+	return fresh
+}
+
+func (c *DDOSLogsCollector) readJournaldSSHLines(ctx context.Context, now time.Time) []string {
+	c.mu.Lock()
+	fn := c.journalCmdFn
+	c.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	out, err := fn(ctx)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return c.ParseJournaldSSHLines(out, now)
+}
+
+func pruneTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
+	keep := 0
+	for keep < len(ts) && ts[keep].Before(cutoff) {
+		keep++
+	}
+	if keep == 0 {
+		return ts
+	}
+	if keep >= len(ts) {
+		return ts[:0]
+	}
+	copy(ts, ts[keep:])
+	return ts[:len(ts)-keep]
+}
+
+func recordWindowTimestamp(m map[string][]time.Time, ip string, now, cutoff time.Time) int {
+	if _, exists := m[ip]; !exists && len(m) >= maxTrackedWindowIPs {
+		for k, v := range m {
+			pruned := pruneTimestamps(v, cutoff)
+			if len(pruned) == 0 {
+				delete(m, k)
+			} else {
+				m[k] = pruned
+			}
+		}
+		for len(m) >= maxTrackedWindowIPs {
+			for k := range m {
+				delete(m, k)
+				break
+			}
+		}
+	}
+	list := pruneTimestamps(m[ip], cutoff)
+	list = append(list, now)
+	if len(list) > maxWindowEventsPerIP {
+		list = list[len(list)-maxWindowEventsPerIP:]
+	}
+	m[ip] = list
+	return len(list)
 }
 
 func (c *DDOSLogsCollector) checkSYNFlood(now time.Time) *core.Signal {
@@ -194,9 +412,10 @@ func (c *DDOSLogsCollector) checkSYNFlood(now time.Time) *core.Signal {
 	}
 }
 
-// AnalyzeSSHLogLines counts SSH failures per IP (ignoring owner IPs) and extracts owner key logins.
+// AnalyzeSSHLogLines counts SSH failures per IP across a bounded 5-minute sliding window
+// (ignoring owner IPs) and extracts owner key logins.
 func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([]core.Signal, []OwnerLoginEvent) {
-	failCounts := make(map[string]int)
+	var failedIPs []string
 	var ownerLogins []OwnerLoginEvent
 
 	proc, hasProc := c.guard.(SSHLogProcessor)
@@ -223,16 +442,28 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 			if c.guard != nil && c.guard.IsOwnerIP(ip) {
 				continue
 			}
-			failCounts[ip]++
+			failedIPs = append(failedIPs, ip)
 		}
 	}
 
 	c.mu.Lock()
 	threshold := c.sshFailThreshold
+	window := c.slidingWindow
+	if window <= 0 {
+		window = defaultSlidingWindow
+	}
+	if c.sshFailWindow == nil {
+		c.sshFailWindow = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-window)
+	touched := make(map[string]int)
+	for _, ip := range failedIPs {
+		touched[ip] = recordWindowTimestamp(c.sshFailWindow, ip, now, cutoff)
+	}
 	c.mu.Unlock()
 
 	var signals []core.Signal
-	for ip, cnt := range failCounts {
+	for ip, cnt := range touched {
 		if cnt < threshold {
 			continue
 		}
@@ -246,8 +477,12 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 			Fingerprint: fmt.Sprintf("ssh_brute:%s:%s", c.nodeID, ip),
 			Title:       fmt.Sprintf("SSH brute-force from %s (%d failed attempts)", ip, cnt),
 			Severity:    sev,
-			RawData:     map[string]any{"ip": ip, "failures": cnt},
-			TS:          now,
+			RawData: map[string]any{
+				"ip":         ip,
+				"failures":   cnt,
+				"window_sec": int(window.Seconds()),
+			},
+			TS: now,
 		})
 	}
 	return signals, ownerLogins
@@ -283,11 +518,13 @@ func parseAccessLogLine(line string) (ip, uri, statusStr string, bytesSent int64
 }
 
 // AnalyzeAccessLogLines detects sequential ID enumeration (path or query param),
-// ../ / %2e%2e traversal, Caddy JSON access logs, and high 200 OK bytes_sent.
+// ../ / %2e%2e traversal, HTTP 401/403 auth brute-force, Caddy JSON access logs,
+// and high 200 OK bytes_sent across a bounded 5-minute sliding window.
 func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time) []core.Signal {
 	traversalByIP := make(map[string]int)
-	bytes200ByIP := make(map[string]int64)
-	seqIDsByIP := make(map[string]map[int]struct{})
+	batchBytes200ByIP := make(map[string]int64)
+	batchSeqIDsByIP := make(map[string][]int)
+	var httpFailIPs []string
 
 	for _, line := range lines {
 		ip, uri, statusStr, bytesSent, ok := parseAccessLogLine(line)
@@ -301,8 +538,11 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 		if strings.Contains(lowerURI, "../") || strings.Contains(lowerURI, "%2e%2e") {
 			traversalByIP[ip]++
 		}
+		if statusStr == "401" || statusStr == "403" {
+			httpFailIPs = append(httpFailIPs, ip)
+		}
 		if statusStr == "200" {
-			bytes200ByIP[ip] += bytesSent
+			batchBytes200ByIP[ip] += bytesSent
 			var idStr string
 			if sm := reSeqIDPath.FindStringSubmatch(uri); len(sm) >= 2 {
 				idStr = sm[1]
@@ -311,14 +551,97 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			}
 			if idStr != "" {
 				if id, err := strconv.Atoi(idStr); err == nil {
-					if seqIDsByIP[ip] == nil {
-						seqIDsByIP[ip] = make(map[int]struct{})
-					}
-					seqIDsByIP[ip][id] = struct{}{}
+					batchSeqIDsByIP[ip] = append(batchSeqIDsByIP[ip], id)
 				}
 			}
 		}
 	}
+
+	c.mu.Lock()
+	window := c.slidingWindow
+	if window <= 0 {
+		window = defaultSlidingWindow
+	}
+	httpFailThresh := c.httpFailThreshold
+	if httpFailThresh <= 0 {
+		httpFailThresh = defaultHTTPFailThreshold
+	}
+	if c.httpFailWindow == nil {
+		c.httpFailWindow = make(map[string][]time.Time)
+	}
+	if c.httpSeqWindow == nil {
+		c.httpSeqWindow = make(map[string][]timedSeqID)
+	}
+	if c.httpBytesWindow == nil {
+		c.httpBytesWindow = make(map[string][]timedBytes)
+	}
+	cutoff := now.Add(-window)
+
+	touchedHTTPFails := make(map[string]int)
+	for _, ip := range httpFailIPs {
+		touchedHTTPFails[ip] = recordWindowTimestamp(c.httpFailWindow, ip, now, cutoff)
+	}
+
+	bytes200ByIP := make(map[string]int64, len(batchBytes200ByIP))
+	for ip, deltaBytes := range batchBytes200ByIP {
+		if _, exists := c.httpBytesWindow[ip]; !exists && len(c.httpBytesWindow) >= maxTrackedWindowIPs {
+			for k := range c.httpBytesWindow {
+				delete(c.httpBytesWindow, k)
+				break
+			}
+		}
+		list := c.httpBytesWindow[ip]
+		keep := 0
+		for keep < len(list) && list[keep].ts.Before(cutoff) {
+			keep++
+		}
+		if keep > 0 {
+			list = append(list[:0], list[keep:]...)
+		}
+		if deltaBytes > 0 {
+			list = append(list, timedBytes{ts: now, bytes: deltaBytes})
+			if len(list) > maxWindowEventsPerIP {
+				list = list[len(list)-maxWindowEventsPerIP:]
+			}
+		}
+		c.httpBytesWindow[ip] = list
+		var total int64
+		for _, item := range list {
+			total += item.bytes
+		}
+		bytes200ByIP[ip] = total
+	}
+
+	seqIDsByIP := make(map[string]map[int]struct{}, len(batchSeqIDsByIP))
+	for ip, newIDs := range batchSeqIDsByIP {
+		if _, exists := c.httpSeqWindow[ip]; !exists && len(c.httpSeqWindow) >= maxTrackedWindowIPs {
+			for k := range c.httpSeqWindow {
+				delete(c.httpSeqWindow, k)
+				break
+			}
+		}
+		list := c.httpSeqWindow[ip]
+		keep := 0
+		for keep < len(list) && list[keep].ts.Before(cutoff) {
+			keep++
+		}
+		if keep > 0 {
+			list = append(list[:0], list[keep:]...)
+		}
+		for _, id := range newIDs {
+			list = append(list, timedSeqID{ts: now, id: id})
+		}
+		if len(list) > maxWindowEventsPerIP {
+			list = list[len(list)-maxWindowEventsPerIP:]
+		}
+		c.httpSeqWindow[ip] = list
+		distinct := make(map[int]struct{}, len(list))
+		for _, item := range list {
+			distinct[item.id] = struct{}{}
+		}
+		seqIDsByIP[ip] = distinct
+	}
+	c.mu.Unlock()
 
 	var signals []core.Signal
 	for ip, cnt := range traversalByIP {
@@ -330,6 +653,28 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			Severity:    core.SeverityHigh,
 			RawData:     map[string]any{"ip": ip, "hits": cnt},
 			TS:          now,
+		})
+	}
+	for ip, cnt := range touchedHTTPFails {
+		if cnt < httpFailThresh {
+			continue
+		}
+		sev := core.SeverityWarn
+		if cnt >= httpFailThresh*3 {
+			sev = core.SeverityHigh
+		}
+		signals = append(signals, core.Signal{
+			Source:      "ddos_logs",
+			NodeID:      c.nodeID,
+			Fingerprint: fmt.Sprintf("http_brute:%s:%s", c.nodeID, ip),
+			Title:       fmt.Sprintf("HTTP auth brute-force from %s (%d 401/403 responses)", ip, cnt),
+			Severity:    sev,
+			RawData: map[string]any{
+				"ip":         ip,
+				"failures":   cnt,
+				"window_sec": int(window.Seconds()),
+			},
+			TS: now,
 		})
 	}
 	for ip, ids := range seqIDsByIP {
@@ -346,14 +691,14 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 		}
 	}
 	for ip, totalBytes := range bytes200ByIP {
-		if totalBytes >= 100<<20 { // >= 100 MB in single polling window
+		if totalBytes >= 100<<20 { // >= 100 MB within 5-minute sliding window
 			signals = append(signals, core.Signal{
 				Source:      "ddos_logs",
 				NodeID:      c.nodeID,
 				Fingerprint: fmt.Sprintf("high_egress:%s:%s", c.nodeID, ip),
 				Title:       fmt.Sprintf("High 200 OK egress to %s (%.1f MB)", ip, float64(totalBytes)/(1<<20)),
 				Severity:    core.SeverityWarn,
-				RawData:     map[string]any{"ip": ip, "bytes_200": totalBytes},
+				RawData:     map[string]any{"ip": ip, "bytes_200": totalBytes, "window_sec": int(window.Seconds())},
 				TS:          now,
 			})
 		}

@@ -67,13 +67,20 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 
 		summary := fmt.Sprintf("Dead-Man's heartbeat timeout: node %s (%s) silent for %s",
 			node.Name, node.ID, now.Sub(node.LastHeartbeat).Round(time.Second))
-		s.emitCriticalIncident(ctx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary, map[string]any{
+		createdInc := s.saveCriticalIncidentLocked(ctx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary, map[string]any{
 			"node_id":        node.ID,
 			"last_heartbeat": node.LastHeartbeat,
 			"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
 			"last_events":    tail,
 		})
 
+		s.mu.Lock()
+		stale := s.conns[node.ID]
+		delete(s.conns, node.ID)
+		s.mu.Unlock()
+		lock.Unlock()
+
+		s.dispatchCriticalIncident(ctx, createdInc)
 		s.publishBus(core.BusEvent{
 			Type:   "node_offline",
 			NodeID: node.ID,
@@ -84,13 +91,6 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			},
 			TS: now,
 		})
-
-		s.mu.Lock()
-		stale := s.conns[node.ID]
-		delete(s.conns, node.ID)
-		s.mu.Unlock()
-		lock.Unlock()
-
 		if stale != nil {
 			stale.close(websocket.StatusGoingAway, "heartbeat timeout")
 		}

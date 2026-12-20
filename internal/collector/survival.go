@@ -264,7 +264,12 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		c.prevSwap = [2]uint64{pswpIn, pswpOut}
 		c.prevSwapT = now
 		if c.hasOOM && curOOM >= c.prevOOM {
-			m.OOMKillsRecent = int(curOOM - c.prevOOM)
+			delta := curOOM - c.prevOOM
+			if delta > math.MaxInt {
+				m.OOMKillsRecent = math.MaxInt
+			} else {
+				m.OOMKillsRecent = int(delta)
+			}
 		}
 		c.prevOOM = curOOM
 		c.hasOOM = true
@@ -814,6 +819,9 @@ func defaultStatfs(path string) (StatfsResult, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
 		return StatfsResult{}, err
+	}
+	if st.Bsize <= 0 {
+		return StatfsResult{}, nil
 	}
 	bsize := uint64(st.Bsize)
 	return StatfsResult{

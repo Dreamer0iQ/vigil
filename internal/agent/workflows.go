@@ -51,7 +51,14 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	userMsg := fmt.Sprintf("Incident ID: %s\nSource: %s\nInitial Severity: %s\nSanitized Evidence JSON:\n%s",
 		inc.ID, inc.Source, inc.Severity, string(sanitizedJSON))
 
-	respText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysTriage, hostPrefix, userMsg, false, nil, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:   inc.ID,
+		nodeID:       inc.NodeID,
+		phase:        core.PhaseTriage,
+		systemPrompt: sysTriage,
+		hostPrefix:   hostPrefix,
+		userPrompt:   userMsg,
+	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicTriage(inc)
@@ -67,7 +74,15 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
 			inc.ID, inc.Source, string(sanitizedJSON), mustMarshalJSON(verdict))
-		escText, escErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseTriage, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
+		escText, escErr := e.runLoop(runCtx, router, loopParams{
+			incidentID:   inc.ID,
+			nodeID:       inc.NodeID,
+			phase:        core.PhaseTriage,
+			systemPrompt: sysEscalate,
+			hostPrefix:   hostPrefix,
+			userPrompt:   escPrompt,
+			escalate:     true,
+		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
 				verdict = escVerdict
@@ -126,7 +141,14 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
-	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysThreatHunt, hostPrefix, userMsg, false, nil, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:   inc.ID,
+		nodeID:       nodeID,
+		phase:        core.PhaseHunt,
+		systemPrompt: sysThreatHunt,
+		hostPrefix:   hostPrefix,
+		userPrompt:   userMsg,
+	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
@@ -142,7 +164,15 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
 			nodeID, mustMarshalJSON(verdict))
-		escText, escErr := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseHunt, sysEscalate, hostPrefix, escPrompt, false, nil, true, &stepNum)
+		escText, escErr := e.runLoop(runCtx, router, loopParams{
+			incidentID:   inc.ID,
+			nodeID:       nodeID,
+			phase:        core.PhaseHunt,
+			systemPrompt: sysEscalate,
+			hostPrefix:   hostPrefix,
+			userPrompt:   escPrompt,
+			escalate:     true,
+		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
 				verdict = escVerdict
@@ -215,7 +245,14 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nSanitized Vulnerability Summary JSON:\n%s",
 		nodeID, len(vulns), string(sanitizedJSON))
 
-	respText, err := e.runLoop(runCtx, router, inc.ID, nodeID, core.PhaseVuln, sysVulnAssess, hostPrefix, userMsg, false, nil, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:   inc.ID,
+		nodeID:       nodeID,
+		phase:        core.PhaseVuln,
+		systemPrompt: sysVulnAssess,
+		hostPrefix:   hostPrefix,
+		userPrompt:   userMsg,
+	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicVulnFallback(inc, vulns)
@@ -235,7 +272,8 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 }
 
 // ExecuteResolve executes the user-approved action using action tools scoped to approvedAction
-// and then runs a mandatory read-only verification pass confirming recovery or containment.
+// and bound to incident entities, then runs a mandatory read-only verification pass confirming
+// recovery or containment.
 func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
 	if inc == nil {
 		return nil, errors.New("incident is nil")
@@ -280,12 +318,23 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	allowedActionTools := allowedActionToolsFor(approvedAction)
+	targetScope := buildActionTargetScope(inc, sanitized)
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
 	sanitizedJSON, _ := json.Marshal(sanitized)
-	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action.",
+	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action against verified incident targets.",
 		inc.ID, approvedAction, inc.Verdict, string(sanitizedJSON))
 
-	resolveText, err := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseResolve, sysResolve, hostPrefix, resolvePrompt, len(allowedActionTools) > 0, allowedActionTools, false, &stepNum)
+	resolveText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:     inc.ID,
+		nodeID:         inc.NodeID,
+		phase:          core.PhaseResolve,
+		systemPrompt:   sysResolve,
+		hostPrefix:     hostPrefix,
+		userPrompt:     resolvePrompt,
+		allowAction:    len(allowedActionTools) > 0,
+		allowedActions: allowedActionTools,
+		targetScope:    targetScope,
+	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			inc.Status = core.IncidentStatusOpen
@@ -301,7 +350,14 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools that the issue is resolved or contained.",
 		inc.ID, approvedAction, truncateString(resolveText, 4096))
 
-	verifyText, verifyErr := e.runLoop(runCtx, router, inc.ID, inc.NodeID, core.PhaseVerify, sysVerify, hostPrefix, verifyPrompt, false, nil, false, &stepNum)
+	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
+		incidentID:   inc.ID,
+		nodeID:       inc.NodeID,
+		phase:        core.PhaseVerify,
+		systemPrompt: sysVerify,
+		hostPrefix:   hostPrefix,
+		userPrompt:   verifyPrompt,
+	}, &stepNum)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
 			revertOpen()
@@ -339,7 +395,8 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	return inc, nil
 }
 
-// AskChat answers an operator question using read-only server tools.
+// AskChat answers an operator question using read-only server tools while maintaining
+// a bounded rolling per-node conversation history (last 6 exchanges, 30m TTL).
 func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
 	router := e.Router()
 	if router == nil {
@@ -360,14 +417,25 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	prior := e.chatHistoryMessages(nodeID)
 	incidentID := "chat:" + nodeID
-	respText, err := e.runLoop(runCtx, router, incidentID, nodeID, core.PhaseChat, sysChat, hostPrefix, redactedPrompt, false, nil, false, &stepNum)
+	respText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:    incidentID,
+		nodeID:        nodeID,
+		phase:         core.PhaseChat,
+		systemPrompt:  sysChat,
+		hostPrefix:    hostPrefix,
+		priorMessages: prior,
+		userPrompt:    redactedPrompt,
+		maxTokens:     chatMaxTokens,
+	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			return "[tier-0 fallback] Daily LLM budget exceeded; AI chat is paused until reset (UTC midnight).", nil
 		}
 		return "", err
 	}
+	e.appendChatExchange(nodeID, redactedPrompt, respText)
 	return respText, nil
 }
 

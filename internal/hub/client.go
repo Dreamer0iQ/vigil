@@ -23,18 +23,24 @@ import (
 )
 
 const (
-	defaultHeartbeatInterval = 20 * time.Second
-	defaultRingBufferSize    = 500
-	defaultInitialBackoff    = 500 * time.Millisecond
-	defaultMaxBackoff        = 30 * time.Second
-	maxWSMessageBytes        = 256 * 1024
-	commandMaxSkew           = 2 * time.Minute
-	maxSeenCommandIDs        = 1024
-	maxConcurrentCommands    = 8
+	defaultHeartbeatInterval      = 20 * time.Second
+	defaultRingBufferSize         = 2000
+	defaultInitialBackoff         = 500 * time.Millisecond
+	defaultMaxBackoff             = 30 * time.Second
+	defaultHealthySessionDuration = 30 * time.Second
+	maxWSMessageBytes             = 2 * 1024 * 1024
+	commandMaxSkew                = 2 * time.Minute
+	maxSeenCommandIDs             = 1024
+	maxConcurrentCommands         = 8
 )
 
-// ErrNotConnected is returned when an immediate send is attempted while disconnected from the hub.
-var ErrNotConnected = errors.New("node client not connected to hub")
+var (
+	// ErrNotConnected is returned when an immediate send is attempted while disconnected from the hub.
+	ErrNotConnected = errors.New("node client not connected to hub")
+	// ErrOfflineBufferFull is returned when the offline ring buffer is full of unsent events and
+	// accepting another event would overwrite an unacknowledged event and break hash-chain continuity.
+	ErrOfflineBufferFull = errors.New("offline event buffer full")
+)
 
 // ClientConfig configures an outbound-only NodeClient connecting to a vigil witness hub.
 type ClientConfig struct {
@@ -86,6 +92,17 @@ func (r *eventRing) push(ev core.SignedEvent) {
 	r.head = (r.head + 1) % r.cap
 }
 
+func (r *eventRing) isFull() bool {
+	return r.count >= r.cap
+}
+
+func (r *eventRing) oldestSeq() int64 {
+	if r.count == 0 {
+		return 0
+	}
+	return r.buf[r.head].Seq
+}
+
 func (r *eventRing) after(seq int64) []core.SignedEvent {
 	var out []core.SignedEvent
 	for i := 0; i < r.count; i++ {
@@ -110,19 +127,26 @@ type NodeClient struct {
 	wsURL   string
 	log     *slog.Logger
 
-	mu           sync.Mutex
-	joinToken    string
-	conn         *websocket.Conn
-	hubPubKey    ed25519.PublicKey
-	lastAck      HelloAckPayload
-	connected    bool
-	lastSeq      int64
-	lastHash     string
-	ring         *eventRing
-	seenCmds     map[string]struct{}
-	seenCmdOrder []string
-	cmdSem       chan struct{}
-	writeMu      sync.Mutex
+	// Lock ordering: eventMu -> mu, eventMu -> writeMu. Never acquire eventMu while holding mu or writeMu.
+	eventMu sync.Mutex
+
+	mu                     sync.Mutex
+	joinToken              string
+	conn                   *websocket.Conn
+	sessionNonce           string
+	hubPubKey              ed25519.PublicKey
+	lastAck                HelloAckPayload
+	connected              bool
+	lastSeq                int64
+	sentSeq                int64
+	lastHash               string
+	ring                   *eventRing
+	offlineDropped         uint64
+	healthySessionDuration time.Duration
+	seenCmds               map[string]struct{}
+	seenCmdOrder           []string
+	cmdSem                 chan struct{}
+	writeMu                sync.Mutex
 }
 
 // NewNodeClient creates a new outbound NodeClient.
@@ -179,16 +203,17 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 	}
 
 	return &NodeClient{
-		cfg:       cfg,
-		pubKey:    pub,
-		privKey:   priv,
-		wsURL:     wsURL,
-		log:       cfg.Logger,
-		joinToken: cfg.JoinToken,
-		lastHash:  GenesisHash,
-		ring:      newEventRing(cfg.BufferSize),
-		seenCmds:  make(map[string]struct{}),
-		cmdSem:    make(chan struct{}, maxConcurrentCommands),
+		cfg:                    cfg,
+		pubKey:                 pub,
+		privKey:                priv,
+		wsURL:                  wsURL,
+		log:                    cfg.Logger,
+		joinToken:              cfg.JoinToken,
+		lastHash:               GenesisHash,
+		ring:                   newEventRing(cfg.BufferSize),
+		healthySessionDuration: defaultHealthySessionDuration,
+		seenCmds:               make(map[string]struct{}),
+		cmdSem:                 make(chan struct{}, maxConcurrentCommands),
 	}, nil
 }
 
@@ -220,8 +245,15 @@ func (c *NodeClient) BufferedCount() int {
 	return c.ring.len()
 }
 
+// OfflineDroppedCount returns how many events were dropped while offline to preserve hash-chain continuity.
+func (c *NodeClient) OfflineDroppedCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.offlineDropped
+}
+
 // Run connects to the hub and automatically reconnects with exponential backoff + jitter
-// until ctx is canceled.
+// until ctx is canceled. Backoff resets after any healthy authenticated session.
 func (c *NodeClient) Run(ctx context.Context) error {
 	backoff := c.cfg.InitialBackoff
 	for {
@@ -229,9 +261,12 @@ func (c *NodeClient) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		err := c.runOnce(ctx)
+		healthy, err := c.runOnceSession(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if healthy {
+			backoff = c.cfg.InitialBackoff
 		}
 		if err != nil {
 			c.log.Warn("hub connection ended, reconnecting", "url", c.wsURL, "backoff", backoff, "err", err)
@@ -254,18 +289,32 @@ func (c *NodeClient) Run(ctx context.Context) error {
 }
 
 func (c *NodeClient) runOnce(ctx context.Context) error {
+	_, err := c.runOnceSession(ctx)
+	return err
+}
+
+func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr error) {
 	conn, _, err := websocket.Dial(ctx, c.wsURL, nil)
 	if err != nil {
-		return fmt.Errorf("dial hub %s: %w", c.wsURL, err)
+		return false, fmt.Errorf("dial hub %s: %w", c.wsURL, err)
 	}
 	conn.SetReadLimit(maxWSMessageBytes)
+	var authAt time.Time
 	defer func() {
 		c.mu.Lock()
 		if c.conn == conn {
 			c.conn = nil
+			c.sessionNonce = ""
 			c.connected = false
 		}
+		threshold := c.healthySessionDuration
 		c.mu.Unlock()
+		if threshold <= 0 {
+			threshold = defaultHealthySessionDuration
+		}
+		if !authAt.IsZero() && time.Since(authAt) >= threshold {
+			healthy = true
+		}
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
@@ -275,34 +324,34 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	err = wsjson.Read(chCtx, conn, &chEnv)
 	chCancel()
 	if err != nil {
-		return fmt.Errorf("read challenge: %w", err)
+		return false, fmt.Errorf("read challenge: %w", err)
 	}
 	if chEnv.Type != MsgChallenge {
-		return fmt.Errorf("expected challenge envelope, got %q", chEnv.Type)
+		return false, fmt.Errorf("expected challenge envelope, got %q", chEnv.Type)
 	}
 	var ch ChallengePayload
 	if err := json.Unmarshal(chEnv.Payload, &ch); err != nil {
-		return fmt.Errorf("decode challenge: %w", err)
+		return false, fmt.Errorf("decode challenge: %w", err)
 	}
 	if strings.TrimSpace(ch.Nonce) == "" {
-		return errors.New("hub challenge missing nonce")
+		return false, errors.New("hub challenge missing nonce")
 	}
 	hubPub, err := DecodePublicKey(ch.HubPubKey)
 	if err != nil {
-		return fmt.Errorf("decode hub pubkey: %w", err)
+		return false, fmt.Errorf("decode hub pubkey: %w", err)
 	}
 	hubFP := PubKeyFingerprint(hubPub)
 	c.mu.Lock()
 	pinnedFP := c.cfg.PinnedHubFP
 	c.mu.Unlock()
 	if pinnedFP != "" && hubFP != pinnedFP {
-		return fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", pinnedFP, hubFP)
+		return false, fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", pinnedFP, hubFP)
 	}
 
 	// Step 2: Send signed Hello with fresh client nonce so hub must prove key possession in HelloAck.
 	clientNonce, err := GenerateToken(32)
 	if err != nil {
-		return fmt.Errorf("generate client nonce: %w", err)
+		return false, fmt.Errorf("generate client nonce: %w", err)
 	}
 
 	c.mu.Lock()
@@ -327,13 +376,13 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	sig := SignBytes(c.privKey, canonicalHelloBytes(hello))
 	helloEnv, err := marshalEnvelope(MsgHello, "", c.cfg.NodeID, hello, sig)
 	if err != nil {
-		return err
+		return false, err
 	}
 	wHelloCtx, wHelloCancel := context.WithTimeout(ctx, 10*time.Second)
 	err = c.writeConn(wHelloCtx, conn, helloEnv)
 	wHelloCancel()
 	if err != nil {
-		return fmt.Errorf("send hello: %w", err)
+		return false, fmt.Errorf("send hello: %w", err)
 	}
 
 	// Step 3: Read and cryptographically verify hub-signed hello_ack before accepting or mutating state.
@@ -342,43 +391,44 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	err = wsjson.Read(ackCtx, conn, &ackEnv)
 	ackCancel()
 	if err != nil {
-		return fmt.Errorf("read hello_ack: %w", err)
+		return false, fmt.Errorf("read hello_ack: %w", err)
 	}
 	if ackEnv.Type == MsgError {
 		var ep ErrorPayload
 		_ = json.Unmarshal(ackEnv.Payload, &ep)
-		return fmt.Errorf("hub rejected hello: %s: %s", ep.Code, ep.Message)
+		return false, fmt.Errorf("hub rejected hello: %s: %s", ep.Code, ep.Message)
 	}
 	if ackEnv.Type != MsgHelloAck {
-		return fmt.Errorf("expected hello_ack, got %q", ackEnv.Type)
+		return false, fmt.Errorf("expected hello_ack, got %q", ackEnv.Type)
 	}
 	var ack HelloAckPayload
 	if err := json.Unmarshal(ackEnv.Payload, &ack); err != nil {
-		return fmt.Errorf("decode hello_ack: %w", err)
+		return false, fmt.Errorf("decode hello_ack: %w", err)
 	}
 	if !ack.Accepted {
-		return fmt.Errorf("hub rejected hello: %s", ack.Message)
+		return false, fmt.Errorf("hub rejected hello: %s", ack.Message)
 	}
 	if ack.NodeID != c.cfg.NodeID {
-		return fmt.Errorf("hello_ack node_id mismatch: got %q, want %q", ack.NodeID, c.cfg.NodeID)
+		return false, fmt.Errorf("hello_ack node_id mismatch: got %q, want %q", ack.NodeID, c.cfg.NodeID)
 	}
 	if ack.ClientNonce != clientNonce {
-		return errors.New("hello_ack client_nonce mismatch")
+		return false, errors.New("hello_ack client_nonce mismatch")
 	}
 	if ack.HubPubKey != ch.HubPubKey || (ack.HubPubKeyFP != "" && ack.HubPubKeyFP != hubFP) {
-		return errors.New("hello_ack hub key mismatch")
+		return false, errors.New("hello_ack hub key mismatch")
 	}
 	if err := VerifyBytes(hubPub, canonicalHelloAckBytes(ack), ackEnv.Signature); err != nil {
-		return fmt.Errorf("invalid hello_ack signature from hub: %w", err)
+		return false, fmt.Errorf("invalid hello_ack signature from hub: %w", err)
 	}
 
+	// Step 4: Hold eventMu across replay and transition to connected=true so live emits
+	// can NEVER race ahead of buffered replay events on the wire.
 	var onPinned func(string)
 	var onEnrolled func()
+	c.eventMu.Lock()
 	c.mu.Lock()
-	c.conn = conn
 	c.hubPubKey = hubPub
 	c.lastAck = ack
-	c.connected = true
 	// Persist TOFU pin on first successful authenticated handshake.
 	if c.cfg.PinnedHubFP == "" && hubFP != "" {
 		c.cfg.PinnedHubFP = hubFP
@@ -396,8 +446,42 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 			c.lastHash = ack.LastHash
 		}
 	}
+	if ack.LastSeq > c.sentSeq {
+		c.sentSeq = ack.LastSeq
+	}
 	toReplay := c.ring.after(ack.LastSeq)
 	c.mu.Unlock()
+
+	var replayErr error
+	var lastReplayedSeq int64
+	for _, ev := range toReplay {
+		msgType := MsgEvent
+		if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
+			msgType = MsgMayday
+		}
+		env, mErr := marshalEnvelope(msgType, fmt.Sprintf("%s-%d", ev.NodeID, ev.Seq), c.cfg.NodeID, ev, ev.Signature)
+		if mErr != nil {
+			continue
+		}
+		if wErr := c.writeConn(ctx, conn, env); wErr != nil {
+			replayErr = fmt.Errorf("replay event seq %d: %w", ev.Seq, wErr)
+			break
+		}
+		lastReplayedSeq = ev.Seq
+	}
+
+	if replayErr == nil {
+		c.mu.Lock()
+		c.conn = conn
+		c.sessionNonce = ch.Nonce
+		c.connected = true
+		if lastReplayedSeq > c.sentSeq {
+			c.sentSeq = lastReplayedSeq
+		}
+		c.mu.Unlock()
+		authAt = time.Now()
+	}
+	c.eventMu.Unlock()
 
 	if onPinned != nil {
 		onPinned(hubFP)
@@ -405,20 +489,8 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	if onEnrolled != nil {
 		onEnrolled()
 	}
-
-	// Step 4: Replay buffered signed events in strict ascending seq order.
-	for _, ev := range toReplay {
-		msgType := MsgEvent
-		if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
-			msgType = MsgMayday
-		}
-		env, err := marshalEnvelope(msgType, fmt.Sprintf("%s-%d", ev.NodeID, ev.Seq), c.cfg.NodeID, ev, ev.Signature)
-		if err != nil {
-			continue
-		}
-		if err := c.writeConn(ctx, conn, env); err != nil {
-			return fmt.Errorf("replay event seq %d: %w", ev.Seq, err)
-		}
+	if replayErr != nil {
+		return false, replayErr
 	}
 
 	// Step 5: Start periodic heartbeat sender bound to session nonce.
@@ -438,7 +510,7 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	for {
 		var env Envelope
 		if err := wsjson.Read(ctx, conn, &env); err != nil {
-			return err
+			return false, err
 		}
 		switch env.Type {
 		case MsgCommand:
@@ -449,7 +521,7 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 					c.handleCommand(ctx, conn, hubPub, ch.Nonce, e)
 				}(env)
 			case <-ctx.Done():
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 		case MsgError:
 			var ep ErrorPayload
@@ -503,6 +575,70 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, se
 	}
 }
 
+// SendTelemetry transmits a signed node_telemetry frame containing optional
+// services/ports snapshot, survival metrics, and vulnerability findings.
+func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) error {
+	c.mu.Lock()
+	conn := c.conn
+	connected := c.connected
+	sessionNonce := c.sessionNonce
+	c.mu.Unlock()
+
+	if !connected || conn == nil {
+		return ErrNotConnected
+	}
+
+	now := time.Now().UTC()
+	tp := TelemetryPayload{
+		NodeID:       c.cfg.NodeID,
+		SessionNonce: sessionNonce,
+		TS:           now,
+	}
+	if snap != nil {
+		sCopy := *snap
+		if sCopy.NodeID == "" {
+			sCopy.NodeID = c.cfg.NodeID
+		}
+		if sCopy.CollectedAt.IsZero() {
+			sCopy.CollectedAt = now
+		} else {
+			sCopy.CollectedAt = sCopy.CollectedAt.UTC()
+		}
+		tp.Snapshot = &sCopy
+	}
+	if metrics != nil {
+		mCopy := *metrics
+		if mCopy.NodeID == "" {
+			mCopy.NodeID = c.cfg.NodeID
+		}
+		if mCopy.Timestamp.IsZero() {
+			mCopy.Timestamp = now
+		} else {
+			mCopy.Timestamp = mCopy.Timestamp.UTC()
+		}
+		tp.Metrics = &mCopy
+	}
+	if len(vulns) > 0 {
+		vCopy := make([]core.VulnFinding, len(vulns))
+		copy(vCopy, vulns)
+		for i := range vCopy {
+			if vCopy[i].NodeID == "" {
+				vCopy[i].NodeID = c.cfg.NodeID
+			}
+		}
+		tp.Vulns = vCopy
+	}
+
+	sig := SignBytes(c.privKey, canonicalTelemetryBytes(tp))
+	env, err := marshalEnvelope(MsgNodeTelemetry, "", c.cfg.NodeID, tp, sig)
+	if err != nil {
+		return err
+	}
+	env.Nonce = sessionNonce
+	env.TS = now
+	return c.writeConn(ctx, conn, env)
+}
+
 // EnqueueEvent builds, hashes, signs, buffers, and (if connected) immediately transmits
 // an event in the node's append-only hash chain.
 func (c *NodeClient) EnqueueEvent(ctx context.Context, eventType string, payload any) (*core.SignedEvent, error) {
@@ -522,7 +658,24 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 		return nil, fmt.Errorf("marshal event payload: %w", err)
 	}
 
+	// Serialize seq assignment, signing, buffering, and live wire write under eventMu
+	// so concurrent emitters never transmit events out of seq order.
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+
 	c.mu.Lock()
+	if c.ring.isFull() && c.ring.oldestSeq() > c.sentSeq {
+		c.offlineDropped++
+		dropped := c.offlineDropped
+		capSize := c.ring.cap
+		c.mu.Unlock()
+		if dropped == 1 || dropped%100 == 0 {
+			c.log.Warn("offline event ring buffer full; dropping event to preserve hash-chain continuity",
+				"event_type", eventType, "cap", capSize, "dropped_total", dropped)
+		}
+		return nil, ErrOfflineBufferFull
+	}
+
 	nextSeq := c.lastSeq + 1
 	prevHash := c.lastHash
 	if prevHash == "" {
@@ -556,8 +709,22 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 		return &ev, err
 	}
 	if err := c.writeConn(ctx, conn, env); err != nil {
+		// Force clean reconnect + replay so no subsequent event skips this seq on the wire.
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+			c.sessionNonce = ""
+			c.connected = false
+		}
+		c.mu.Unlock()
+		_ = conn.Close(websocket.StatusInternalError, "event write failed")
 		return &ev, err
 	}
+	c.mu.Lock()
+	if ev.Seq > c.sentSeq {
+		c.sentSeq = ev.Seq
+	}
+	c.mu.Unlock()
 	return &ev, nil
 }
 
@@ -587,14 +754,14 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		return
 	}
 	if strings.TrimSpace(req.ID) == "" {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			OK:    false,
 			Error: "missing command id",
 		})
 		return
 	}
 	if req.NodeID != c.cfg.NodeID {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "command node_id mismatch",
@@ -602,7 +769,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		return
 	}
 	if sessionNonce != "" && env.Nonce != sessionNonce {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "command session nonce mismatch",
@@ -610,7 +777,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		return
 	}
 	if env.TS.IsZero() {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "missing command timestamp",
@@ -619,7 +786,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 	}
 	skew := time.Since(env.TS)
 	if skew < -commandMaxSkew || skew > commandMaxSkew {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "command timestamp expired or skewed",
@@ -627,7 +794,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		return
 	}
 	if err := VerifyBytes(hubPub, canonicalCommandBytes(req, env.Nonce, env.TS), env.Signature); err != nil {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "invalid hub command signature",
@@ -635,7 +802,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		return
 	}
 	if !c.recordSeenCommand(req.ID) {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "duplicate or replayed command id",
@@ -644,7 +811,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 	}
 
 	if c.cfg.Tools == nil {
-		c.sendCommandAck(ctx, conn, core.CommandResponse{
+		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
 			Error: "no tool registry configured on node",
@@ -698,14 +865,18 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 	if result.IsError {
 		resp.Error = result.Content
 	}
-	c.sendCommandAck(ctx, conn, resp)
+	c.sendCommandAck(ctx, conn, sessionNonce, resp)
 }
 
-func (c *NodeClient) sendCommandAck(ctx context.Context, conn *websocket.Conn, resp core.CommandResponse) {
-	env, err := marshalEnvelope(MsgCommandAck, resp.ID, c.cfg.NodeID, resp, "")
+func (c *NodeClient) sendCommandAck(ctx context.Context, conn *websocket.Conn, sessionNonce string, resp core.CommandResponse) {
+	ackTS := time.Now().UTC()
+	sig := SignBytes(c.privKey, canonicalCommandAckBytes(resp, sessionNonce, ackTS))
+	env, err := marshalEnvelope(MsgCommandAck, resp.ID, c.cfg.NodeID, resp, sig)
 	if err != nil {
 		return
 	}
+	env.Nonce = sessionNonce
+	env.TS = ackTS
 	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := c.writeConn(wctx, conn, env); err != nil {

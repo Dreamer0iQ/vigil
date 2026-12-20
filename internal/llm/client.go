@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +20,33 @@ import (
 
 	"vigil/internal/core"
 )
+
+type responseFormatContextKey struct{}
+
+// WithResponseFormat attaches an OpenAI-compatible response_format type (e.g. "json_object")
+// to ctx for Client.Chat requests. If a provider rejects response_format with HTTP 400/422,
+// Client.Chat automatically retries once without response_format.
+func WithResponseFormat(ctx context.Context, format string) context.Context {
+	format = strings.TrimSpace(format)
+	if format == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, responseFormatContextKey{}, format)
+}
+
+// WithJSONObjectFormat requests structured JSON object output (response_format: {"type":"json_object"})
+// on supporting providers, with automatic fallback if rejected.
+func WithJSONObjectFormat(ctx context.Context) context.Context {
+	return WithResponseFormat(ctx, "json_object")
+}
+
+func responseFormatFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(responseFormatContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
 
 const (
 	defaultTimeout     = 60 * time.Second
@@ -231,15 +259,20 @@ func CalculateCost(tokensIn, tokensOut, cachedTokens int, p Pricing) float64 {
 // --- OpenAI-compatible wire structs ---
 
 type chatCompletionReq struct {
-	Model       string           `json:"model"`
-	Messages    []wireMessage    `json:"messages"`
-	Tools       []wireTool       `json:"tools,omitempty"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
-	Temperature *float64         `json:"temperature,omitempty"`
-	Thinking    *thinkingControl `json:"thinking,omitempty"`
+	Model          string           `json:"model"`
+	Messages       []wireMessage    `json:"messages"`
+	Tools          []wireTool       `json:"tools,omitempty"`
+	MaxTokens      int              `json:"max_tokens,omitempty"`
+	Temperature    *float64         `json:"temperature,omitempty"`
+	Thinking       *thinkingControl `json:"thinking,omitempty"`
+	ResponseFormat *responseFormat  `json:"response_format,omitempty"`
 }
 
 type thinkingControl struct {
+	Type string `json:"type"`
+}
+
+type responseFormat struct {
 	Type string `json:"type"`
 }
 
@@ -332,7 +365,21 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 		return nil, errors.New("LLM model is empty")
 	}
 
-	wireReq := c.buildWireRequest(model, req)
+	wireReq := c.buildWireRequest(ctx, model, req)
+	resp, err := c.doChat(ctx, model, wireReq)
+	if err != nil && wireReq.ResponseFormat != nil {
+		var statusErr *HTTPStatusError
+		if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusBadRequest || statusErr.StatusCode == http.StatusUnprocessableEntity) {
+			slog.Debug("llm client: provider rejected response_format; retrying without it",
+				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+			wireReq.ResponseFormat = nil
+			return c.doChat(ctx, model, wireReq)
+		}
+	}
+	return resp, err
+}
+
+func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletionReq) (*core.LLMResponse, error) {
 	payload, err := json.Marshal(wireReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal LLM request: %w", err)
@@ -442,7 +489,7 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return err
 }
 
-func (c *Client) buildWireRequest(model string, req core.LLMRequest) chatCompletionReq {
+func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LLMRequest) chatCompletionReq {
 	msgs := make([]wireMessage, 0, len(req.Messages)+1)
 	if req.System != "" {
 		msgs = append(msgs, wireMessage{
@@ -483,12 +530,15 @@ func (c *Client) buildWireRequest(model string, req core.LLMRequest) chatComplet
 		Messages:  msgs,
 		MaxTokens: req.MaxTokens,
 	}
-	if req.Temperature >= 0 {
+	if req.Temperature >= 0 && !isReasoningModel(model) {
 		t := req.Temperature
 		wr.Temperature = &t
 	}
 	if req.DisableThinking && c.supportsThinkingControl() {
 		wr.Thinking = &thinkingControl{Type: "disabled"}
+	}
+	if rf := responseFormatFromContext(ctx); rf != "" {
+		wr.ResponseFormat = &responseFormat{Type: rf}
 	}
 	if len(req.Tools) > 0 {
 		wr.Tools = make([]wireTool, len(req.Tools))
@@ -559,7 +609,7 @@ func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMRes
 	}
 
 	costUSD := CalculateCost(tokensIn, tokensOut, cached, c.pricing)
-	if parsed.Usage.Cost != nil && *parsed.Usage.Cost >= 0 {
+	if parsed.Usage.Cost != nil && *parsed.Usage.Cost > 0 {
 		costUSD = *parsed.Usage.Cost
 	}
 
@@ -696,4 +746,36 @@ func detectProvider(baseURL string) string {
 	default:
 		return "custom"
 	}
+}
+
+// isReasoningModel reports whether model is a strict reasoning model that rejects
+// or ignores explicit temperature=0 parameters (e.g. o1, o3, o4, deepseek-reasoner, *-r1, *-thinking).
+func isReasoningModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	base := m
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	// Strip provider variant suffixes like ":free" when inspecting prefix, while preserving ":thinking".
+	if strings.Contains(base, "-thinking") || strings.HasSuffix(base, ":thinking") {
+		return true
+	}
+	if idx := strings.IndexByte(base, ':'); idx >= 0 {
+		base = base[:idx]
+	}
+	if base == "o1" || strings.HasPrefix(base, "o1-") ||
+		base == "o3" || strings.HasPrefix(base, "o3-") ||
+		base == "o4" || strings.HasPrefix(base, "o4-") {
+		return true
+	}
+	if strings.Contains(base, "deepseek-reasoner") || strings.HasSuffix(base, "-reasoner") {
+		return true
+	}
+	if base == "r1" || strings.HasSuffix(base, "-r1") || strings.Contains(base, "-r1-") {
+		return true
+	}
+	return false
 }

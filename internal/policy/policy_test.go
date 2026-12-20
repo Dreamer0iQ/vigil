@@ -388,3 +388,184 @@ func TestSecurityHardeningPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestJournalRemoteNodeStoreNilDeadmanAndUndo(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Simulate role: node where store == nil.
+	j := NewJournal(tmp, nil, 5)
+	j.SetUseSystemdRun(false)
+	j.SetDeadmanDuration(35 * time.Millisecond)
+	defer j.Close()
+
+	revertedCh := make(chan core.ActionRecord, 4)
+	j.RegisterReverter("firewall_action", func(_ context.Context, rec core.ActionRecord) error {
+		revertedCh <- rec
+		return nil
+	})
+
+	// 1. Unconfirmed network action MUST auto-revert via in-process dead-man timer even with store == nil!
+	rec1, err := j.RecordAndArm(ctx, "inc-node-1", "edge-1", "firewall_action", "203.0.113.10",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.10"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.10"},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm(1): %v", err)
+	}
+	// Verify disk file permissions are 0600 and full ActionRecord is persisted.
+	filePath := filepath.Join(j.SnapshotsDir(), rec1.ID+".json")
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatalf("stat action file: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("journal file perm = %o, want 0600", perm)
+	}
+
+	select {
+	case rev := <-revertedCh:
+		if rev.ID != rec1.ID || rev.ActionType != "firewall_action" || rev.Target != "203.0.113.10" {
+			t.Fatalf("unexpected auto-reverted record: %+v", rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for store==nil Dead-Man auto-revert")
+	}
+
+	// Status on disk must now be auto_reverted, so UndoAction rejects double-revert.
+	if _, err := j.UndoAction(ctx, rec1.ID); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected ErrActionNotUndoable after auto-revert, got %v", err)
+	}
+
+	// 2. Confirmed action MUST update disk status and MUST NOT auto-revert!
+	rec2, err := j.RecordAndArm(ctx, "inc-node-2", "edge-1", "firewall_action", "203.0.113.20",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.20"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.20"},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm(2): %v", err)
+	}
+	if err := j.ConfirmAction(ctx, rec2.ID); err != nil {
+		t.Fatalf("ConfirmAction(2): %v", err)
+	}
+	select {
+	case rev := <-revertedCh:
+		t.Fatalf("confirmed action %s was unexpectedly auto-reverted: %+v", rec2.ID, rev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. UndoAction round-trip from a brand-new Journal process (simulating `vigil undo <id>` on remote node).
+	rec3, err := j.RecordAndArm(ctx, "inc-node-3", "edge-1", "firewall_action", "203.0.113.30",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.30"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.30"},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm(3): %v", err)
+	}
+
+	cliJournal := NewJournal(tmp, nil, 5)
+	cliJournal.SetUseSystemdRun(false)
+	defer cliJournal.Close()
+	var cliReverted core.ActionRecord
+	cliJournal.RegisterReverter("firewall_action", func(_ context.Context, rec core.ActionRecord) error {
+		cliReverted = rec
+		return nil
+	})
+	undone, err := cliJournal.UndoAction(ctx, rec3.ID)
+	if err != nil {
+		t.Fatalf("CLI UndoAction(store==nil): %v", err)
+	}
+	if undone.Status != core.ActionStatusUndone || cliReverted.ActionType != "firewall_action" || cliReverted.Target != "203.0.113.30" {
+		t.Fatalf("unexpected CLI undo result: status=%s reverted=%+v", undone.Status, cliReverted)
+	}
+	if _, err := cliJournal.UndoAction(ctx, rec3.ID); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected double undo rejected on disk journal, got %v", err)
+	}
+
+	// 4. Startup RevertExpiredDeadman sweeps expired disk-only actions when store == nil.
+	baseNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	j4 := NewJournal(t.TempDir(), nil, 5)
+	j4.SetUseSystemdRun(false)
+	j4.SetDeadmanDuration(5 * time.Minute)
+	j4.SetNowFunc(func() time.Time { return baseNow })
+	defer j4.Close()
+
+	recExp, err := j4.RecordAndArm(ctx, "inc-exp", "edge-1", "firewall_action", "203.0.113.40",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.40"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.40"},
+		true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j4.Close() // simulate process crash before timer fired
+
+	j4Restart := NewJournal(j4.dataDir, nil, 5)
+	j4Restart.SetUseSystemdRun(false)
+	j4Restart.SetNowFunc(func() time.Time { return baseNow.Add(10 * time.Minute) })
+	defer j4Restart.Close()
+	var sweepTarget string
+	j4Restart.RegisterReverter("firewall_action", func(_ context.Context, rec core.ActionRecord) error {
+		sweepTarget = rec.Target
+		return nil
+	})
+	count, err := j4Restart.RevertExpiredDeadman(ctx)
+	if err != nil || count != 1 || sweepTarget != "203.0.113.40" {
+		t.Fatalf("RevertExpiredDeadman(store==nil) = (%d, %v, target=%q), want (1, nil, 203.0.113.40)", count, err, sweepTarget)
+	}
+	if _, err := j4Restart.UndoAction(ctx, recExp.ID); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("expected ErrActionNotUndoable after startup sweep, got %v", err)
+	}
+}
+
+func TestGuardProtectedSecurityAndContainerServices(t *testing.T) {
+	g := NewGuard(config.DefaultConfig())
+	for _, svc := range []string{
+		"ufw", "ufw.service",
+		"crowdsec", "crowdsec.service",
+		"fail2ban", "fail2ban.service",
+		"docker", "docker.service", "docker.socket",
+		"dockerd", "dockerd.service",
+		"containerd", "containerd.service",
+	} {
+		for _, op := range []string{"stop", "disable", "mask"} {
+			if err := g.CheckAction("systemd_action", svc, map[string]any{"op": op}); !errors.Is(err, ErrAntiLockout) {
+				t.Fatalf("expected %s on %s rejected with ErrAntiLockout, got %v", op, svc, err)
+			}
+		}
+	}
+}
+
+func TestRedactorBase64WithSlashesVsFilesystemPaths(t *testing.T) {
+	b64Secret1 := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	b64Secret2 := "AbCdEf12/GhIjKl34/MnOpQr56/StUvWx78+90zQ"
+	absPath := "/var/log/MyApp2026/Service_A1b2C3d4E5f6G7h8"
+	customAbsPath := "/custom/Path_A1b2/Sub_C3d4/File_E5f6G7h8I9j0"
+	relDotPath := "./rel/Path_A1b2/Sub_C3d4/File_E5f6G7h8I9j0"
+	relVarPath := "var/lib/MyApp2026/Cache_A1b2C3d4E5f6G7h8"
+
+	input := strings.Join([]string{
+		"key1 " + b64Secret1,
+		"key2 " + b64Secret2,
+		"path1 " + absPath,
+		"path2 " + customAbsPath,
+		"path3 " + relDotPath,
+		"path4 " + relVarPath,
+	}, "\n")
+
+	out, _ := Redact(input)
+
+	for _, sec := range []string{b64Secret1, b64Secret2} {
+		if strings.Contains(out, sec) {
+			t.Fatalf("base64 secret with slashes %q leaked in redacted output:\n%s", sec, out)
+		}
+	}
+	for _, p := range []string{absPath, customAbsPath, relDotPath, relVarPath} {
+		if !strings.Contains(out, p) {
+			t.Fatalf("legitimate filesystem path %q was falsely redacted:\n%s", p, out)
+		}
+	}
+}

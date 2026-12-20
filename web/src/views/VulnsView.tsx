@@ -390,6 +390,7 @@ export function VulnsView({
 
       {/* Main table */}
       <Paper p={0} style={{ overflow: "hidden" }}>
+        <Table.ScrollContainer minWidth={640}>
         {viewMode === "packages" ? (
           <Table>
             <Table.Thead>
@@ -877,6 +878,7 @@ export function VulnsView({
             </Table.Tbody>
           </Table>
         )}
+        </Table.ScrollContainer>
 
         {/* Clean pagination footer */}
         {totalItems > 0 && (

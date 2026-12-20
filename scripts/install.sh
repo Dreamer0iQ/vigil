@@ -6,7 +6,7 @@ INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 
-printf '▲ vigil installer\n'
+printf '◎ vigil installer\n'
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "${OS}" != "linux" ]; then
@@ -28,6 +28,14 @@ if ! command -v curl >/dev/null 2>&1; then
   printf '✕ curl is required\n' >&2
   exit 1
 fi
+
+run_priv() {
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
 
 TMPDIR="$(mktemp -d)"
 cleanup() { rm -rf "${TMPDIR}"; }
@@ -95,13 +103,52 @@ if [ "${DOWNLOADED}" -eq 0 ]; then
   printf '✓ built from source\n'
 fi
 
-if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-  sudo install -m 0755 "${TMPDIR}/vigil" "${BIN_PATH}"
-else
-  mkdir -p "${INSTALL_DIR}"
-  install -m 0755 "${TMPDIR}/vigil" "${BIN_PATH}"
+chmod 0755 "${TMPDIR}/vigil"
+if ! "${TMPDIR}/vigil" version >/dev/null 2>&1; then
+  printf '✕ staged binary failed self-check (vigil version); aborting install\n' >&2
+  exit 1
 fi
-printf '✓ installed %s\n' "${BIN_PATH}"
+
+BACKUP_PATH=""
+IS_UPGRADE=0
+if [ -f "${BIN_PATH}" ]; then
+  IS_UPGRADE=1
+  BACKUP_PATH="${TMPDIR}/vigil.prev"
+  cp -p "${BIN_PATH}" "${BACKUP_PATH}"
+  printf '● backed up existing %s for safe upgrade\n' "${BIN_PATH}"
+fi
+
+run_priv mkdir -p "${INSTALL_DIR}"
+run_priv install -m 0755 "${TMPDIR}/vigil" "${BIN_PATH}"
+
+if ! "${BIN_PATH}" version >/dev/null 2>&1; then
+  printf '✕ installed %s failed verification (vigil version)\n' "${BIN_PATH}" >&2
+  if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ]; then
+    run_priv install -m 0755 "${BACKUP_PATH}" "${BIN_PATH}"
+    printf '▲ rolled back %s to previous binary\n' "${BIN_PATH}" >&2
+  fi
+  exit 1
+fi
+
+VERSION_OUT="$("${BIN_PATH}" version 2>/dev/null || true)"
+printf '✓ installed %s (%s)\n' "${BIN_PATH}" "${VERSION_OUT}"
+if [ "${IS_UPGRADE}" -eq 1 ]; then
+  printf '● upgrade note: if this host is a remote node, run "vigil nodes re-pin <node-id>" on the hub before restarting\n'
+fi
+
+# Run vigil setup as root (via sudo when invoked unprivileged) so /etc/vigil/config.yaml
+# and /etc/systemd/system/vigil.service are installed cleanly.
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    printf '● elevating setup via sudo to write config and systemd unit\n'
+    if [ ! -t 0 ] && [ -r /dev/tty ]; then
+      exec sudo "${BIN_PATH}" setup "$@" </dev/tty
+    fi
+    exec sudo "${BIN_PATH}" setup "$@"
+  else
+    printf '▲ sudo not found; running setup unprivileged (systemd unit will be skipped)\n' >&2
+  fi
+fi
 
 if [ ! -t 0 ] && [ -r /dev/tty ]; then
   exec "${BIN_PATH}" setup "$@" </dev/tty

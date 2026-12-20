@@ -2,9 +2,19 @@ package hub
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1421,5 +1431,885 @@ func TestHubSecurityHardening(t *testing.T) {
 	pr, err := srv.ProbeNodeExternal(ctx, redirSrv.URL+"/start")
 	if err != nil || pr.StatusCode != http.StatusFound || secretHit {
 		t.Fatalf("ProbeNodeExternal followed redirect: pr=%+v err=%v secretHit=%v", pr, err, secretHit)
+	}
+}
+
+func TestConcurrentEmitAndReconnectReplayOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var tamperCount int
+	var tamperMu sync.Mutex
+	srv, err := NewServer(ServerConfig{
+		Store: st,
+		Bus:   bus.New(),
+		OnTamper: func(_ context.Context, _ core.NodeInfo, reason string) {
+			tamperMu.Lock()
+			tamperCount++
+			tamperMu.Unlock()
+			t.Errorf("unexpected OnTamper during concurrent emit/replay: %s", reason)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, err := srv.CreateJoinToken("race-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            ts.URL,
+		NodeID:            "race-node",
+		NodeName:          "race-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		HeartbeatInterval: time.Hour,
+		BufferSize:        40,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+		BinarySHA256:      strings.Repeat("9", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-buffer 40 offline events (fills capacity) and verify 41st returns ErrOfflineBufferFull
+	// without breaking hash chain continuity!
+	for i := 1; i <= 40; i++ {
+		if _, err := client.EnqueueEvent(ctx, "offline_pre", map[string]any{"i": i}); !errors.Is(err, ErrNotConnected) {
+			t.Fatalf("pre-buffer %d err = %v, want ErrNotConnected", i, err)
+		}
+	}
+	if _, err := client.EnqueueEvent(ctx, "offline_overflow", map[string]any{"i": 41}); !errors.Is(err, ErrOfflineBufferFull) {
+		t.Fatalf("overflow emit err = %v, want ErrOfflineBufferFull", err)
+	}
+	if client.OfflineDroppedCount() != 1 {
+		t.Fatalf("OfflineDroppedCount = %d, want 1", client.OfflineDroppedCount())
+	}
+
+	// Start client connection AND simultaneously fire 16 goroutines x 5 events = 80 concurrent emits
+	// right across handshake + replay window!
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+
+	var wg sync.WaitGroup
+	var acceptedConcurrent int64
+	var accMu sync.Mutex
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				ev, err := client.EnqueueEvent(ctx, "concurrent_emit", map[string]any{"g": gid, "j": j})
+				if ev != nil && (err == nil || errors.Is(err, ErrNotConnected)) {
+					accMu.Lock()
+					acceptedConcurrent++
+					accMu.Unlock()
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Wait until connected and emit 20 more live events concurrently.
+	waitForCondition(t, 5*time.Second, client.Connected, "client connected")
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				ev, err := client.EnqueueEvent(ctx, "live_emit", map[string]any{"g": gid, "j": j})
+				if err != nil || ev == nil {
+					t.Errorf("live emit (%d,%d) failed: %v", gid, j, err)
+					return
+				}
+				accMu.Lock()
+				acceptedConcurrent++
+				accMu.Unlock()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	wantTotal := int64(40) + acceptedConcurrent
+	waitForCondition(t, 5*time.Second, func() bool {
+		last, err := st.GetLastSignedEvent(ctx, "race-node")
+		return err == nil && last != nil && last.Seq == wantTotal
+	}, "all replayed and concurrent events persisted in order")
+
+	runCancel()
+	<-runDone
+
+	evs, err := st.ListSignedEvents(ctx, "race-node", 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(evs)) != wantTotal {
+		t.Fatalf("persisted events = %d, want %d", len(evs), wantTotal)
+	}
+	if n, err := VerifyChain(evs); err != nil || int64(n) != wantTotal {
+		t.Fatalf("VerifyChain failed at %d: %v", n, err)
+	}
+	node, err := st.GetNode(ctx, "race-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.Status != core.NodeStatusOnline {
+		t.Fatalf("node status = %q, want online (no LOG_TAMPERING)", node.Status)
+	}
+	tamperMu.Lock()
+	tc := tamperCount
+	tamperMu.Unlock()
+	if tc != 0 {
+		t.Fatalf("tamperCount = %d, want 0", tc)
+	}
+}
+
+func TestNodeClientBackoffResetsAfterHealthySession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hubPub, hubPriv, _ := GenerateKeyPair()
+	var mu sync.Mutex
+	attempts := 0
+	var healthyCloseAt time.Time
+	var postHealthyDialAt time.Time
+	doneCh := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		attempt := attempts
+		if attempt == 5 {
+			postHealthyDialAt = time.Now()
+		}
+		mu.Unlock()
+
+		if attempt <= 3 {
+			// Immediately reject to drive exponential backoff up.
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
+			Nonce:       fmt.Sprintf("nonce-%d", attempt),
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}, "")
+		_ = wsjson.Write(r.Context(), conn, chEnv)
+		var helloEnv Envelope
+		if err := wsjson.Read(r.Context(), conn, &helloEnv); err != nil {
+			return
+		}
+		var hello HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hello)
+		ackPayload := HelloAckPayload{
+			Accepted:    true,
+			NodeID:      hello.NodeID,
+			ClientNonce: hello.ClientNonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hello.NodeID, ackPayload, SignBytes(hubPriv, canonicalHelloAckBytes(ackPayload)))
+		_ = wsjson.Write(r.Context(), conn, ackEnv)
+
+		if attempt == 4 {
+			// Keep session healthy for > healthySessionDuration (40ms), then close.
+			time.Sleep(80 * time.Millisecond)
+			mu.Lock()
+			healthyCloseAt = time.Now()
+			mu.Unlock()
+			return
+		}
+		if attempt == 5 {
+			close(doneCh)
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	_, priv, _ := GenerateKeyPair()
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            srv.URL,
+		NodeID:            "backoff-node",
+		NodeName:          "backoff-node",
+		PrivateKey:        priv,
+		PinnedHubFP:       PubKeyFingerprint(hubPub),
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        800 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.healthySessionDuration = 40 * time.Millisecond
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-healthy reconnect")
+	}
+	runCancel()
+	<-runDone
+
+	mu.Lock()
+	reconnectDelay := postHealthyDialAt.Sub(healthyCloseAt)
+	mu.Unlock()
+	// After 3 failures backoff was >= 160ms; after healthy attempt #4 it must reset to ~20ms (well under 120ms).
+	if reconnectDelay > 120*time.Millisecond {
+		t.Fatalf("expected backoff reset after healthy session (<=120ms), got reconnect delay %v", reconnectDelay)
+	}
+}
+
+func TestSupersedeSessionPreservesNewPendingCommands(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{Store: st, Bus: bus.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	tok, _ := srv.CreateJoinToken("sup-node")
+	_, priv, _ := GenerateKeyPair()
+	bin := strings.Repeat("c", 64)
+
+	// Connect session A.
+	connA, _ := dialAndHello(t, ctx, wsURL, "sup-node", tok, priv, bin)
+	defer connA.CloseNow()
+
+	// Connect session B (supersedes session A for the same nodeID).
+	connB, nonceB := dialAndHello(t, ctx, wsURL, "sup-node", "", priv, bin)
+	defer connB.CloseNow()
+
+	// Register a pending command on session B and simultaneously force session A's close/unregister.
+	dispDone := make(chan struct {
+		resp *core.CommandResponse
+		err  error
+	}, 1)
+	go func() {
+		resp, err := srv.DispatchCommand(ctx, "sup-node", core.CommandRequest{
+			ID:         "cmd-sess-b",
+			Action:     "ping",
+			TimeoutSec: 5,
+		})
+		dispDone <- struct {
+			resp *core.CommandResponse
+			err  error
+		}{resp, err}
+	}()
+
+	// Read the command on session B.
+	var cmdEnv Envelope
+	if err := wsjson.Read(ctx, connB, &cmdEnv); err != nil {
+		t.Fatalf("read cmd on session B: %v", err)
+	}
+	// Ensure session A is completely closed and its unregisterSession runs while cmd-sess-b is in-flight.
+	_ = connA.Close(websocket.StatusNormalClosure, "bye")
+	time.Sleep(50 * time.Millisecond)
+
+	// Now reply with a properly signed command_ack on session B.
+	ackResp := core.CommandResponse{ID: "cmd-sess-b", OK: true, Output: "alive-on-b"}
+	ackTS := time.Now().UTC()
+	sig := SignBytes(priv, canonicalCommandAckBytes(ackResp, nonceB, ackTS))
+	ackEnv, _ := marshalEnvelope(MsgCommandAck, ackResp.ID, "sup-node", ackResp, sig)
+	ackEnv.Nonce = nonceB
+	ackEnv.TS = ackTS
+	if err := wsjson.Write(ctx, connB, ackEnv); err != nil {
+		t.Fatalf("write signed ack on session B: %v", err)
+	}
+
+	select {
+	case res := <-dispDone:
+		if res.err != nil {
+			t.Fatalf("session B command aborted by session A unregister: %v", res.err)
+		}
+		if res.resp == nil || !res.resp.OK || res.resp.Output != "alive-on-b" {
+			t.Fatalf("unexpected command response: %+v", res.resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for session B DispatchCommand")
+	}
+}
+
+func TestSignedCommandAckVerification(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{Store: st, Bus: bus.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	tok, _ := srv.CreateJoinToken("ack-node")
+	_, priv, _ := GenerateKeyPair()
+	_, wrongPriv, _ := GenerateKeyPair()
+	conn, nonce := dialAndHello(t, ctx, wsURL, "ack-node", tok, priv, strings.Repeat("d", 64))
+	defer conn.CloseNow()
+
+	dispDone := make(chan struct {
+		resp *core.CommandResponse
+		err  error
+	}, 1)
+	go func() {
+		resp, err := srv.DispatchCommand(ctx, "ack-node", core.CommandRequest{
+			ID:         "cmd-sig-check",
+			Action:     "get_survival",
+			TimeoutSec: 5,
+		})
+		dispDone <- struct {
+			resp *core.CommandResponse
+			err  error
+		}{resp, err}
+	}()
+
+	var cmdEnv Envelope
+	if err := wsjson.Read(ctx, conn, &cmdEnv); err != nil {
+		t.Fatalf("read command: %v", err)
+	}
+
+	fakeResp := core.CommandResponse{ID: "cmd-sig-check", OK: true, Output: "forged"}
+
+	// 1. Unsigned command_ack must be rejected.
+	unsignedEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, "")
+	unsignedEnv.Nonce = nonce
+	unsignedEnv.TS = time.Now().UTC()
+	_ = wsjson.Write(ctx, conn, unsignedEnv)
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected error for unsigned command_ack, got (%+v, %v)", errEnv, err)
+	}
+
+	// 2. Wrong-key signed command_ack must be rejected.
+	now := time.Now().UTC()
+	badSig := SignBytes(wrongPriv, canonicalCommandAckBytes(fakeResp, nonce, now))
+	badKeyEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, badSig)
+	badKeyEnv.Nonce = nonce
+	badKeyEnv.TS = now
+	_ = wsjson.Write(ctx, conn, badKeyEnv)
+	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected error for wrong-key command_ack, got (%+v, %v)", errEnv, err)
+	}
+
+	// 3. Wrong-nonce signed command_ack must be rejected.
+	badNonceSig := SignBytes(priv, canonicalCommandAckBytes(fakeResp, "wrong-nonce", now))
+	badNonceEnv, _ := marshalEnvelope(MsgCommandAck, fakeResp.ID, "ack-node", fakeResp, badNonceSig)
+	badNonceEnv.Nonce = "wrong-nonce"
+	badNonceEnv.TS = now
+	_ = wsjson.Write(ctx, conn, badNonceEnv)
+	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected error for wrong-nonce command_ack, got (%+v, %v)", errEnv, err)
+	}
+
+	// Pending command must still be waiting; now send valid signed ack.
+	goodResp := core.CommandResponse{ID: "cmd-sig-check", OK: true, Output: "verified-ok"}
+	goodTS := time.Now().UTC()
+	goodSig := SignBytes(priv, canonicalCommandAckBytes(goodResp, nonce, goodTS))
+	goodEnv, _ := marshalEnvelope(MsgCommandAck, goodResp.ID, "ack-node", goodResp, goodSig)
+	goodEnv.Nonce = nonce
+	goodEnv.TS = goodTS
+	if err := wsjson.Write(ctx, conn, goodEnv); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case res := <-dispDone:
+		if res.err != nil || res.resp == nil || res.resp.Output != "verified-ok" {
+			t.Fatalf("expected verified-ok response, got resp=%+v err=%v", res.resp, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for valid signed command_ack")
+	}
+}
+
+func TestCloudInstanceIDHijackRejectedOnReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{Store: st, Bus: bus.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	tok, _ := srv.CreateJoinToken("cloud-node")
+	pub, priv, _ := GenerateKeyPair()
+	bin := strings.Repeat("e", 64)
+
+	dialWithCloud := func(token, provider, instID string) *websocket.Conn {
+		conn, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		var chEnv Envelope
+		if err := wsjson.Read(ctx, conn, &chEnv); err != nil {
+			t.Fatalf("read challenge: %v", err)
+		}
+		var ch ChallengePayload
+		_ = json.Unmarshal(chEnv.Payload, &ch)
+		hello := HelloPayload{
+			JoinToken:       token,
+			NodeID:          "cloud-node",
+			NodeName:        "cloud-node",
+			PubKey:          EncodePublicKey(pub),
+			Nonce:           ch.Nonce,
+			ClientNonce:     "cn-1",
+			BinarySHA256:    bin,
+			CloudProvider:   provider,
+			CloudInstanceID: instID,
+		}
+		helloEnv, _ := marshalEnvelope(MsgHello, "", "cloud-node", hello, SignBytes(priv, canonicalHelloBytes(hello)))
+		if err := wsjson.Write(ctx, conn, helloEnv); err != nil {
+			t.Fatalf("write hello: %v", err)
+		}
+		var ackEnv Envelope
+		if err := wsjson.Read(ctx, conn, &ackEnv); err != nil || ackEnv.Type != MsgHelloAck {
+			t.Fatalf("read hello_ack: %+v %v", ackEnv, err)
+		}
+		return conn
+	}
+
+	// Enroll with pinned cloud identity.
+	c1 := dialWithCloud(tok, "hetzner", "11111")
+	_ = c1.Close(websocket.StatusNormalClosure, "")
+
+	// Reconnect attempting to hijack CloudProvider & CloudInstanceID to another server (e.g. the Hub).
+	c2 := dialWithCloud("", "proxmox", "pve1/qemu/999")
+	defer c2.CloseNow()
+
+	got, err := st.GetNode(ctx, "cloud-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CloudProvider != "hetzner" || got.CloudInstanceID != "11111" {
+		t.Fatalf("cloud identity was hijacked on reconnect: provider=%q instance_id=%q, want hetzner/11111",
+			got.CloudProvider, got.CloudInstanceID)
+	}
+}
+
+type lockCheckingNotifier struct {
+	srv      *Server
+	mu       sync.Mutex
+	lockFree bool
+	calls    int
+}
+
+func (n *lockCheckingNotifier) NotifyIncident(_ context.Context, inc *core.Incident) error {
+	lk := n.srv.getNodeLock(inc.NodeID)
+	acquired := lk.TryLock()
+	if acquired {
+		lk.Unlock()
+	}
+	n.mu.Lock()
+	n.calls++
+	if acquired {
+		n.lockFree = true
+	}
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *lockCheckingNotifier) NotifyText(_ context.Context, _ string) error { return nil }
+
+func TestNoExternalIOUnderNodeLocks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	notif := &lockCheckingNotifier{}
+	var srv *Server
+	var cbMu sync.Mutex
+	onTamperLockFree := false
+	onMaydayLockFree := false
+	onTelemLockFree := false
+
+	var err error
+	srv, err = NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		Notifier:         notif,
+		HeartbeatTimeout: 50 * time.Millisecond,
+		OnTamper: func(_ context.Context, node core.NodeInfo, _ string) {
+			lk := srv.getNodeLock(node.ID)
+			if lk.TryLock() {
+				lk.Unlock()
+				cbMu.Lock()
+				onTamperLockFree = true
+				cbMu.Unlock()
+			}
+		},
+		OnMayday: func(_ context.Context, node core.NodeInfo, _ core.SignedEvent) {
+			lk := srv.getNodeLock(node.ID)
+			if lk.TryLock() {
+				lk.Unlock()
+				cbMu.Lock()
+				onMaydayLockFree = true
+				cbMu.Unlock()
+			}
+		},
+		OnNodeTelemetry: func(_ context.Context, nodeID string, _ *core.NodeSnapshot, _ *core.SurvivalMetrics, _ []core.VulnFinding) {
+			lk := srv.getNodeLock(nodeID)
+			if lk.TryLock() {
+				lk.Unlock()
+				cbMu.Lock()
+				onTelemLockFree = true
+				cbMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notif.srv = srv
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, _ := srv.CreateJoinToken("lock-node")
+	_, priv, _ := GenerateKeyPair()
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            ts.URL,
+		NodeID:            "lock-node",
+		NodeName:          "lock-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		HeartbeatInterval: time.Hour,
+		BinarySHA256:      strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+	waitForCondition(t, 3*time.Second, client.Connected, "lock-node connected")
+
+	// 1. Trigger MAYDAY -> tests NotifyIncident + OnMayday run outside nodeLocks.
+	if err := client.SendMayday(ctx, "MAYDAY_TEST", map[string]any{"k": "v"}); err != nil {
+		t.Fatalf("SendMayday: %v", err)
+	}
+	// 2. Trigger Telemetry -> tests OnNodeTelemetry runs outside nodeLocks.
+	if err := client.SendTelemetry(ctx, &core.NodeSnapshot{NodeID: "lock-node"}, nil, nil); err != nil {
+		t.Fatalf("SendTelemetry: %v", err)
+	}
+	// 3. Trigger Heartbeat timeout -> tests CheckHeartbeats NotifyIncident runs outside nodeLocks.
+	waitForCondition(t, 3*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return onMaydayLockFree && onTelemLockFree
+	}, "mayday and telemetry callbacks invoked with nodeLock unlocked")
+
+	time.Sleep(80 * time.Millisecond)
+	srv.CheckHeartbeats(ctx, time.Now().UTC())
+
+	// 4. Trigger identity tamper -> tests OnTamper + NotifyIncident run outside nodeLocks.
+	srv.flagIdentityTampered(ctx, "lock-node", "synthetic tamper check")
+
+	runCancel()
+	<-runDone
+
+	notif.mu.Lock()
+	if notif.calls < 2 || !notif.lockFree {
+		notif.mu.Unlock()
+		t.Fatalf("NotifyIncident lock-free check failed: calls=%d lockFree=%v", notif.calls, notif.lockFree)
+	}
+	notif.mu.Unlock()
+	cbMu.Lock()
+	if !onTamperLockFree {
+		cbMu.Unlock()
+		t.Fatal("OnTamper was invoked while nodeLock was held")
+	}
+	cbMu.Unlock()
+}
+
+func TestSignedNodeTelemetryEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var cbMu sync.Mutex
+	var gotNodeID string
+	var gotSnap *core.NodeSnapshot
+	var gotMetrics *core.SurvivalMetrics
+	var gotVulns []core.VulnFinding
+
+	srv, err := NewServer(ServerConfig{
+		Store: st,
+		Bus:   bus.New(),
+		OnNodeTelemetry: func(_ context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) {
+			cbMu.Lock()
+			gotNodeID = nodeID
+			gotSnap = snap
+			gotMetrics = metrics
+			gotVulns = vulns
+			cbMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, _ := srv.CreateJoinToken("telem-node")
+	_, priv, _ := GenerateKeyPair()
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            ts.URL,
+		NodeID:            "telem-node",
+		NodeName:          "telem-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		HeartbeatInterval: time.Hour,
+		BinarySHA256:      strings.Repeat("7", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SendTelemetry while disconnected returns ErrNotConnected.
+	if err := client.SendTelemetry(ctx, &core.NodeSnapshot{}, nil, nil); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("disconnected SendTelemetry err = %v, want ErrNotConnected", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+	waitForCondition(t, 3*time.Second, client.Connected, "telem-node connected")
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	snap := &core.NodeSnapshot{
+		Services: []core.ServiceStatus{
+			{Name: "nginx", Kind: core.ServiceKindSystemd, State: "active", Active: true, Healthy: true},
+		},
+		Ports: []core.PortExposure{
+			{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, Public: true, ProcessName: "nginx"},
+		},
+		CollectedAt: now,
+	}
+	metrics := &core.SurvivalMetrics{
+		Timestamp: now,
+		CPUPct:    37.5,
+		Load1:     1.25,
+		DiskPct:   44.0,
+		Status:    core.SurvivalOK,
+	}
+	vulns := []core.VulnFinding{
+		{
+			ID:        "vuln-remote-1",
+			CVE:       "CVE-2026-0001",
+			CVSS:      8.8,
+			Pkg:       "openssl",
+			Version:   "3.0.1",
+			Ecosystem: "Debian",
+			Exposed:   true,
+			Status:    core.VulnStatusOpen,
+		},
+	}
+
+	if err := client.SendTelemetry(ctx, snap, metrics, vulns); err != nil {
+		t.Fatalf("SendTelemetry: %v", err)
+	}
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return gotNodeID == "telem-node"
+	}, "OnNodeTelemetry callback fired")
+
+	runCancel()
+	<-runDone
+
+	// Verify Store persistence across all three tables.
+	persistedSnap, err := st.GetNodeSnapshot(ctx, "telem-node")
+	if err != nil {
+		t.Fatalf("GetNodeSnapshot: %v", err)
+	}
+	if len(persistedSnap.Services) != 1 || persistedSnap.Services[0].Name != "nginx" || len(persistedSnap.Ports) != 1 || persistedSnap.Ports[0].Port != 443 {
+		t.Fatalf("unexpected persisted snapshot: %+v", persistedSnap)
+	}
+
+	persistedMetrics, err := st.ListMetrics(ctx, "telem-node", now.Add(-time.Minute), 10)
+	if err != nil || len(persistedMetrics) != 1 || persistedMetrics[0].CPUPct != 37.5 {
+		t.Fatalf("unexpected persisted metrics: %+v err=%v", persistedMetrics, err)
+	}
+
+	persistedVulns, err := st.ListVulns(ctx, "telem-node", "")
+	if err != nil || len(persistedVulns) != 1 || persistedVulns[0].CVE != "CVE-2026-0001" {
+		t.Fatalf("unexpected persisted vulns: %+v err=%v", persistedVulns, err)
+	}
+
+	cbMu.Lock()
+	if gotSnap == nil || gotMetrics == nil || len(gotVulns) != 1 {
+		cbMu.Unlock()
+		t.Fatalf("callback missing fields: snap=%v metrics=%v vulns=%d", gotSnap, gotMetrics, len(gotVulns))
+	}
+	cbMu.Unlock()
+
+	// Unsigned / tampered telemetry frame must be rejected and NOT persisted.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	rawConn, rawNonce := dialAndHello(t, ctx, wsURL, "telem-node", "", priv, strings.Repeat("7", 64))
+	defer rawConn.CloseNow()
+
+	badTP := TelemetryPayload{
+		NodeID:       "telem-node",
+		SessionNonce: rawNonce,
+		TS:           time.Now().UTC(),
+		Vulns:        []core.VulnFinding{{ID: "vuln-forged", CVE: "CVE-9999-9999", Status: core.VulnStatusOpen}},
+	}
+	badEnv, _ := marshalEnvelope(MsgNodeTelemetry, "", "telem-node", badTP, "bad-signature")
+	_ = wsjson.Write(ctx, rawConn, badEnv)
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, rawConn, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected error for forged telemetry, got (%+v, %v)", errEnv, err)
+	}
+	if _, err := st.GetVuln(ctx, "vuln-forged"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("forged telemetry vuln should not be persisted, got err=%v", err)
+	}
+}
+
+func TestEnsureSelfSignedTLS(t *testing.T) {
+	dir := t.TempDir()
+
+	certPath, keyPath, fp1, err := EnsureSelfSignedTLS(dir, []string{"hub.example.com:8443", "10.20.30.40"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedTLS: %v", err)
+	}
+	if !strings.HasPrefix(fp1, "SHA256:") || len(fp1) != len("SHA256:")+64 {
+		t.Fatalf("unexpected fingerprint format: %q", fp1)
+	}
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat key: %v", err)
+	}
+	if perm := keyInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("tls key perm = %o, want 0600", perm)
+	}
+
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Fatalf("expected ECDSA public key, got %T", leaf.PublicKey)
+	}
+	hasDNS := false
+	for _, d := range leaf.DNSNames {
+		if d == "hub.example.com" {
+			hasDNS = true
+		}
+	}
+	if !hasDNS {
+		t.Fatalf("expected hub.example.com in DNSNames, got %v", leaf.DNSNames)
+	}
+	hasIP := false
+	for _, ip := range leaf.IPAddresses {
+		if ip.String() == "10.20.30.40" {
+			hasIP = true
+		}
+	}
+	if !hasIP {
+		t.Fatalf("expected 10.20.30.40 in IPAddresses, got %v", leaf.IPAddresses)
+	}
+
+	// Second call must reuse the existing valid certificate (>30d left).
+	_, _, fp2, err := EnsureSelfSignedTLS(dir, []string{"hub.example.com"})
+	if err != nil {
+		t.Fatalf("second EnsureSelfSignedTLS: %v", err)
+	}
+	if fp2 != fp1 {
+		t.Fatalf("expected existing valid cert reused: fp1=%s fp2=%s", fp1, fp2)
+	}
+
+	// Replace with a cert expiring in 10 days (<30d threshold) -> must rotate.
+	expPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	expTmpl := x509.Certificate{
+		SerialNumber: big.NewInt(999),
+		Subject:      pkix.Name{CommonName: "expiring"},
+		NotBefore:    time.Now().UTC().Add(-time.Hour),
+		NotAfter:     time.Now().UTC().Add(10 * 24 * time.Hour),
+	}
+	expDER, err := x509.CreateCertificate(rand.Reader, &expTmpl, &expTmpl, &expPriv.PublicKey, expPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expKeyDER, _ := x509.MarshalPKCS8PrivateKey(expPriv)
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER}), 0o644)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: expKeyDER}), 0o600)
+
+	_, _, fp3, err := EnsureSelfSignedTLS(dir, []string{"hub.example.com"})
+	if err != nil {
+		t.Fatalf("third EnsureSelfSignedTLS: %v", err)
+	}
+	expSum := sha256.Sum256(expDER)
+	expFP := "SHA256:" + hex.EncodeToString(expSum[:])
+	if fp3 == expFP {
+		t.Fatalf("expected expiring (<30d) cert to be rotated, got same fp %s", fp3)
 	}
 }

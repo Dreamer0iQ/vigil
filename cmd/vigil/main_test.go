@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"vigil/internal/app"
+	"vigil/internal/core"
 )
 
 func buildOpenSSHED25519Line(t *testing.T, seed byte, options, comment string) (line, wantFP string) {
@@ -384,5 +387,239 @@ func TestRunNodesRePinAPI(t *testing.T) {
 	}
 	if calls != 2 || gotSHA != "" {
 		t.Fatalf("unexpected second call: calls=%d sha=%q", calls, gotSHA)
+	}
+}
+
+func TestStyleGlyphAndFormattingHelpers(t *testing.T) {
+	if glyphBrand != "◎" {
+		t.Fatalf("expected Sentinel Radar glyphBrand ◎, got %q", glyphBrand)
+	}
+
+	var buf bytes.Buffer
+	st := styler{color: true}
+	st.header(&buf, "test")
+	st.header(&buf, "")
+	st.ok(&buf, "ready %d", 1)
+	st.info(&buf, "note %s", "x")
+	st.warn(&buf, "caution")
+	st.fail(&buf, "error")
+	st.section(&buf, "Section")
+	out := buf.String()
+	if !strings.Contains(out, "◎") || !strings.Contains(out, "\x1b[32m") || !strings.Contains(out, "\x1b[31m") {
+		t.Fatalf("unexpected styled output: %q", out)
+	}
+
+	// Non-TTY buffer must disable colors.
+	plain := newStyler(&buf)
+	if plain.color {
+		t.Fatalf("expected color=false for bytes.Buffer")
+	}
+	if got := plain.wrap("31", "text"); got != "text" {
+		t.Fatalf("expected plain text, got %q", got)
+	}
+
+	// Verify humanBytes across units.
+	cases := []struct {
+		in   uint64
+		want string
+	}{
+		{512, "512B"},
+		{2048, "2K"},
+		{5 * 1024 * 1024, "5M"},
+		{2 * 1024 * 1024 * 1024, "2.0G"},
+		{3 * 1024 * 1024 * 1024 * 1024, "3.0T"},
+	}
+	for _, tc := range cases {
+		if got := humanBytes(tc.in); got != tc.want {
+			t.Errorf("humanBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify severityBadge & truncate.
+	for _, sev := range []string{"critical", "high", "warn", "info"} {
+		if b := severityBadge(plain, sev); !strings.Contains(b, strings.ToUpper(sev)) {
+			t.Errorf("severityBadge(%q) = %q", sev, b)
+		}
+	}
+	if got := truncate("hello world\nline2", 10); got != "hello w..." {
+		t.Errorf("truncate = %q, want %q", got, "hello w...")
+	}
+	if got := truncate("short", 20); got != "short" {
+		t.Errorf("truncate short = %q", got)
+	}
+}
+
+func TestShouldRunInteractiveAndSecretPrompt(t *testing.T) {
+	if shouldRunInteractive(false, false, map[string]bool{}) {
+		t.Fatal("non-TTY stdin must never be interactive")
+	}
+	if shouldRunInteractive(true, true, map[string]bool{}) {
+		t.Fatal("--non-interactive must disable interactive mode even on TTY")
+	}
+	if shouldRunInteractive(true, false, map[string]bool{"join": true}) {
+		t.Fatal("--join must auto-skip interactive prompts")
+	}
+	if shouldRunInteractive(true, false, map[string]bool{"hub": true}) {
+		t.Fatal("--hub must auto-skip interactive prompts")
+	}
+	if shouldRunInteractive(true, false, map[string]bool{"role": true, "db-url": true}) {
+		t.Fatal("--role + --db-url must auto-skip interactive prompts")
+	}
+	if !shouldRunInteractive(true, false, map[string]bool{}) {
+		t.Fatal("plain TTY run with no flags must be interactive")
+	}
+
+	var out bytes.Buffer
+	secret := promptSecret(bufio.NewReader(strings.NewReader("my-s3cr3t-pass\n")), &out, "PostgreSQL password", true)
+	if secret != "my-s3cr3t-pass" {
+		t.Fatalf("promptSecret got %q, want %q", secret, "my-s3cr3t-pass")
+	}
+	if !strings.Contains(out.String(), "*** (enter to keep)") {
+		t.Fatalf("expected existing-secret hint in prompt, got %q", out.String())
+	}
+
+	empty := promptSecret(bufio.NewReader(strings.NewReader("\n")), &out, "LLM API key", false)
+	if empty != "" {
+		t.Fatalf("expected empty secret on blank line, got %q", empty)
+	}
+
+	if got := promptDefault(bufio.NewReader(strings.NewReader("\n")), "Host", "127.0.0.1"); got != "127.0.0.1" {
+		t.Fatalf("promptDefault blank got %q", got)
+	}
+	if got := promptDefault(bufio.NewReader(strings.NewReader("10.0.0.2\n")), "Host", "127.0.0.1"); got != "10.0.0.2" {
+		t.Fatalf("promptDefault custom got %q", got)
+	}
+}
+
+func TestSetupNodeRoleAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "node.yaml")
+
+	// Node setup via --hub alias + --non-interactive + cloud flags.
+	if err := runSetup(cfgPath, []string{
+		"--hub", "https://hub.example.com:8443",
+		"--token", "join-secret-123",
+		"--hub-fp", "SHA256:abcdef",
+		"--node-name", "edge-de-1",
+		"--cloud-provider", "hetzner",
+		"--cloud-token", "hz-tok",
+		"--cloud-endpoint", "https://api.hetzner.cloud",
+		"--cloud-instance-id", "42",
+		"--cloud-webhook-url", "https://hooks.example.com/kill",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("node setup failed: %v", err)
+	}
+
+	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil || !exists {
+		t.Fatalf("load node config: exists=%v err=%v", exists, err)
+	}
+	if cfg.Role != core.RoleNode || cfg.Hub.URL != "https://hub.example.com:8443" || cfg.Hub.PinnedHubFP != "SHA256:abcdef" {
+		t.Fatalf("unexpected node hub config: %+v", cfg.Hub)
+	}
+	if cfg.Cloud.Provider != "hetzner" || cfg.Cloud.InstanceID != "42" {
+		t.Fatalf("unexpected cloud config: %+v", cfg.Cloud)
+	}
+	tokBytes, err := os.ReadFile(app.JoinTokenPath(cfg))
+	if err != nil || strings.TrimSpace(string(tokBytes)) != "join-secret-123" {
+		t.Fatalf("join token file mismatch: data=%q err=%v", string(tokBytes), err)
+	}
+
+	// Missing --join for node role must fail.
+	if err := runSetup(filepath.Join(tmp, "bad-node.yaml"), []string{"--role", "node", "--no-systemd"}); err == nil {
+		t.Fatal("expected error when node role lacks --join")
+	}
+	// Invalid role must fail.
+	if err := runSetup(filepath.Join(tmp, "bad-role.yaml"), []string{"--role", "wizard", "--no-systemd"}); err == nil {
+		t.Fatal("expected error for invalid role")
+	}
+	// Solo setup with provider, api-key, tg-token, tg-chat-id.
+	soloPath := filepath.Join(tmp, "solo.yaml")
+	if err := runSetup(soloPath, []string{
+		"--role", "solo",
+		"--provider", "deepseek",
+		"--base-url", "https://api.deepseek.com/v1",
+		"--model", "deepseek-flash",
+		"--api-key", "sk-test-key",
+		"--tg-token", "123:abc",
+		"--tg-chat-id", "999001",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("solo setup failed: %v", err)
+	}
+	soloCfg, _, err := app.LoadConfigOrDefault(soloPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if soloCfg.Provider.Preset != "deepseek" || soloCfg.Provider.APIKey != "sk-test-key" || len(soloCfg.Telegram.AllowedChatIDs) != 1 {
+		t.Fatalf("unexpected solo config: provider=%+v tg=%+v", soloCfg.Provider, soloCfg.Telegram)
+	}
+}
+
+func TestCLICommandsDispatchAndDiagnostics(t *testing.T) {
+	tmp := t.TempDir()
+	nodeCfg := filepath.Join(tmp, "node.yaml")
+	if err := runSetup(nodeCfg, []string{
+		"--join", "https://hub.example.com:8443",
+		"--node-name", "diag-node",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Main CLI dispatch smoke tests (offline-safe; no outbound OSV/LLM/PG network calls).
+	for _, args := range [][]string{
+		{},
+		{"version"},
+		{"--version"},
+		{"help"},
+		{"-h"},
+		{"-c", nodeCfg, "doctor"},
+		{"-c", nodeCfg, "status"},
+		{"-c", nodeCfg, "work", "15m"},
+	} {
+		if err := run(args); err != nil {
+			t.Errorf("run(%v) failed: %v", args, err)
+		}
+	}
+
+	// probeFanotify runs cleanly on Linux (returns nil or EPERM/ENOSYS).
+	_ = probeFanotify()
+
+	// Error paths for main/work/undo/nodes.
+	for _, args := range [][]string{
+		{"nonexistent-cmd"},
+		{"-c", nodeCfg, "work", "not-a-dur"},
+		{"-c", nodeCfg, "work", "-5m"},
+		{"-c", nodeCfg, "undo"},
+		{"-c", nodeCfg, "nodes"},
+		{"-c", nodeCfg, "nodes", "unknown-sub"},
+		{"-c", nodeCfg, "nodes", "re-pin"},
+		{"-c", nodeCfg, "nodes", "re-pin", "n1", "--sha256"},
+		{"-c", nodeCfg, "nodes", "re-pin", "n1", "--bad-flag"},
+		{"-c", nodeCfg, "nodes", "re-pin", "n1", "extra-arg"},
+		{"-c", nodeCfg, "nodes", "re-pin", "n1"}, // node role cannot re-pin
+	} {
+		if err := run(args); err == nil {
+			t.Errorf("expected error for run(%v), got nil", args)
+		}
+	}
+
+	// Unreachable daemon for runWork on solo role should return nil with guidance.
+	soloCfg := filepath.Join(tmp, "solo-work.yaml")
+	if err := runSetup(soloCfg, []string{
+		"--role", "solo",
+		"--web-listen", "127.0.0.1:1",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWork(soloCfg, []string{"10m"}); err != nil {
+		t.Fatalf("runWork unreachable daemon should return nil, got %v", err)
 	}
 }

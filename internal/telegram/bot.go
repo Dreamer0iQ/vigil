@@ -11,6 +11,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/llm"
 )
 
 const (
@@ -22,8 +23,15 @@ const (
 	defaultWorkerPoolSize      = 8
 	defaultWorkerQueueSize     = 64
 	defaultPriorityConcurrency = 4
+	maxTrackedEntries          = 2000
 	installScriptURL           = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
 )
+
+// BudgetStatusProvider provides live LLM provider status (e.g. *llm.Router) so
+// Telegram commands and digests reflect hot-reloaded daily budget changes.
+type BudgetStatusProvider interface {
+	Status(ctx context.Context) core.ProviderStatus
+}
 
 // Callbacks provides optional hooks keeping the telegram package decoupled from
 // collectors, policy enforcement, and cloud controllers.
@@ -49,6 +57,7 @@ type Options struct {
 	Client         *Client
 	Store          core.Store
 	Agent          core.AgentEngine
+	Router         BudgetStatusProvider
 	Hub            core.HubDispatcher
 	Bus            core.EventBus
 	Callbacks      Callbacks
@@ -64,9 +73,11 @@ type Options struct {
 // Bot implements core.Notifier and an interactive Telegram long-polling bot.
 type Bot struct {
 	cfg         config.TelegramConfig
+	lang        string
 	client      *Client
 	store       core.Store
 	agent       core.AgentEngine
+	router      BudgetStatusProvider
 	hub         core.HubDispatcher
 	bus         core.EventBus
 	callbacks   Callbacks
@@ -80,10 +91,12 @@ type Bot struct {
 
 	allowed map[int64]struct{}
 
-	mu       sync.Mutex
-	msgIDs   map[string]map[int64]int64 // incidentID -> chatID -> messageID
-	shortIDs map[string]string          // "#<hash>" -> full target ID
-	inFlight map[string]struct{}        // active callback dedup keys
+	mu           sync.Mutex
+	msgIDs       map[string]map[int64]int64 // incidentID -> chatID -> messageID
+	msgIDOrder   []string                   // FIFO insertion order for msgIDs eviction
+	shortIDs     map[string]string          // "#<hash>" -> full target ID
+	shortIDOrder []string                   // FIFO insertion order for shortIDs eviction
+	inFlight     map[string]struct{}        // active callback dedup keys
 }
 
 var _ core.Notifier = (*Bot)(nil)
@@ -118,9 +131,11 @@ func New(opts Options) *Bot {
 
 	return &Bot{
 		cfg:         opts.Config,
+		lang:        config.NormalizeLang(opts.Config.Lang),
 		client:      client,
 		store:       opts.Store,
 		agent:       opts.Agent,
+		router:      opts.Router,
 		hub:         opts.Hub,
 		bus:         opts.Bus,
 		callbacks:   opts.Callbacks,
@@ -136,6 +151,26 @@ func New(opts Options) *Bot {
 		shortIDs:    make(map[string]string),
 		inFlight:    make(map[string]struct{}),
 	}
+}
+
+// currentDailyBudget reads the live DailyBudgetUSD from Router.Status() when available,
+// falling back to the static Options.DailyBudget value.
+func (b *Bot) currentDailyBudget(ctx context.Context) float64 {
+	if b.router != nil {
+		if st := b.router.Status(ctx); st.DailyBudgetUSD > 0 {
+			return st.DailyBudgetUSD
+		}
+	}
+	if b.agent != nil {
+		if rp, ok := b.agent.(interface{ Router() *llm.Router }); ok {
+			if r := rp.Router(); r != nil {
+				if st := r.Status(ctx); st.DailyBudgetUSD > 0 {
+					return st.DailyBudgetUSD
+				}
+			}
+		}
+	}
+	return b.dailyBudget
 }
 
 // isAllowed enforces a fail-closed whitelist against configured AllowedChatIDs.
@@ -196,8 +231,8 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		}
 	}
 
-	text := FormatIncidentMessage(inc)
-	markup := buildIncidentKeyboardWith(inc, b.callbackData)
+	text := FormatIncidentMessageForLang(inc, b.lang)
+	markup := buildIncidentKeyboardWith(inc, b.lang, b.callbackData)
 
 	var firstErr error
 	var primaryMsgID int64
@@ -288,6 +323,12 @@ func (b *Bot) recordMessageID(incID string, chatID, msgID int64) {
 	defer b.mu.Unlock()
 	if _, ok := b.msgIDs[incID]; !ok {
 		b.msgIDs[incID] = make(map[int64]int64)
+		b.msgIDOrder = append(b.msgIDOrder, incID)
+		for len(b.msgIDs) > maxTrackedEntries && len(b.msgIDOrder) > 0 {
+			oldest := b.msgIDOrder[0]
+			b.msgIDOrder = b.msgIDOrder[1:]
+			delete(b.msgIDs, oldest)
+		}
 	}
 	b.msgIDs[incID][chatID] = msgID
 }
@@ -321,20 +362,21 @@ func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary stri
 	if len(b.allowed) == 0 {
 		return nil
 	}
+	ui := b.ui()
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
 		nodeID = b.nodeID
 	}
 	if strings.TrimSpace(title) == "" {
-		title = "TAMPER / MAYDAY ALERT"
+		title = ui.TamperDefaultTitle
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "🚨 <b>%s</b>\n", EscapeHTML(TruncateRunes(title, 200)))
-	fmt.Fprintf(&sb, "Node: %s", FormatCode(nodeID))
+	fmt.Fprintf(&sb, "%s: %s", EscapeHTML(ui.LabelNode), FormatCode(nodeID))
 	if strings.TrimSpace(summary) != "" {
 		fmt.Fprintf(&sb, "\n\n%s", EscapeHTML(TruncateRunes(summary, 1200)))
 	}
-	markup := buildTamperCloudKeyboardWith(nodeID, b.callbackData)
+	markup := buildTamperCloudKeyboardWith(nodeID, b.lang, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -358,14 +400,15 @@ func (b *Bot) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) e
 	if rec == nil || len(b.allowed) == 0 {
 		return nil
 	}
+	ui := b.ui()
 	var sb strings.Builder
-	sb.WriteString("⏱ <b>Подтвердите изменение (Dead-Man's Switch)</b>\n")
-	fmt.Fprintf(&sb, "Action: %s | Target: %s\n", FormatCode(rec.ActionType), FormatCode(rec.Target))
-	fmt.Fprintf(&sb, "ID: %s | Node: %s", FormatCode(rec.ID), FormatCode(rec.NodeID))
+	fmt.Fprintf(&sb, "⏱ <b>%s</b>\n", EscapeHTML(ui.DeadmanTitle))
+	fmt.Fprintf(&sb, "%s: %s | %s: %s\n", EscapeHTML(ui.DeadmanAction), FormatCode(rec.ActionType), EscapeHTML(ui.DeadmanTarget), FormatCode(rec.Target))
+	fmt.Fprintf(&sb, "%s: %s | %s: %s", EscapeHTML(ui.LabelID), FormatCode(rec.ID), EscapeHTML(ui.LabelNode), FormatCode(rec.NodeID))
 	if rec.DeadmanExpiresAt != nil {
-		fmt.Fprintf(&sb, "\nАвто-откат: %s UTC", EscapeHTML(rec.DeadmanExpiresAt.UTC().Format("15:04:05")))
+		fmt.Fprintf(&sb, "\n%s: %s UTC", EscapeHTML(ui.DeadmanAutoRevert), EscapeHTML(rec.DeadmanExpiresAt.UTC().Format("15:04:05")))
 	}
-	markup := buildDeadmanKeyboardWith(rec.ID, b.callbackData)
+	markup := buildDeadmanKeyboardWith(rec.ID, b.lang, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -386,14 +429,15 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 	if len(b.allowed) == 0 {
 		return nil
 	}
+	ui := b.ui()
 	var sb strings.Builder
-	sb.WriteString("🔑 <b>Новый SSH-вход владельца</b>\n")
-	fmt.Fprintf(&sb, "Node: %s | User: %s\n", FormatCode(nodeID), FormatCode(user))
+	fmt.Fprintf(&sb, "🔑 <b>%s</b>\n", EscapeHTML(ui.OwnerSSHTitle))
+	fmt.Fprintf(&sb, "%s: %s | %s: %s\n", EscapeHTML(ui.LabelNode), FormatCode(nodeID), EscapeHTML(ui.OwnerSSHUser), FormatCode(user))
 	fmt.Fprintf(&sb, "IP: %s", FormatCode(ip))
 	if fingerprint != "" {
-		fmt.Fprintf(&sb, "\nKey: %s", FormatCode(fingerprint))
+		fmt.Fprintf(&sb, "\n%s: %s", EscapeHTML(ui.OwnerSSHKey), FormatCode(fingerprint))
 	}
-	markup := buildOwnerSSHKeyboardWith(ip, b.callbackData)
+	markup := buildOwnerSSHKeyboardWith(ip, b.lang, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -504,7 +548,7 @@ func (b *Bot) Run(ctx context.Context) error {
 					wg.Add(1)
 					go func(cbID string) {
 						defer wg.Done()
-						b.answerCallback(ctx, cbID, "Очередь перегружена, повторите позже", true)
+						b.answerCallback(ctx, cbID, b.ui().QueueOverloaded, true)
 					}(upd.CallbackQuery.ID)
 				}
 			}

@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,6 +64,8 @@ type IntrusionCollector struct {
 	onMayday      MaydayCallback
 	autoFreeze    bool
 
+	baselineStore          core.Store
+	baselineLoaded         bool
 	persistenceHashes      map[string]string
 	persistenceInitialized bool
 	persistenceGlobs       []string
@@ -104,6 +108,15 @@ func NewIntrusionCollector(
 		journaldCheckFn:   defaultJournaldActive,
 		freezePIDFn:       defaultFreezePID,
 	}
+}
+
+// SetBaselineStore attaches an optional persistent Store for saving and reloading
+// persistence hash baselines ("persistence_hashes:" + nodeID) across daemon restarts.
+func (c *IntrusionCollector) SetBaselineStore(s core.Store) {
+	c.mu.Lock()
+	c.baselineStore = s
+	c.baselineLoaded = false
+	c.mu.Unlock()
 }
 
 // SetMaydayCallback configures the immediate callback invoked when a canary or /etc/vigil path is touched.
@@ -192,42 +205,97 @@ func (c *IntrusionCollector) Collect(ctx context.Context) ([]core.Signal, error)
 	return signals, nil
 }
 
-// AuditPersistence checks authorized_keys, cron, systemd timers, sudoers, UID=0 accounts,
-// and suspicious executables running from /tmp, /dev/shm, /memfd:, or (deleted) paths.
+// defaultPersistencePaths returns the built-in static paths and globs monitored by AuditPersistence.
+func defaultPersistencePaths() (staticPaths, globs []string) {
+	return []string{
+			"/etc/passwd",
+			"/etc/sudoers",
+			"/etc/crontab",
+			"/etc/ld.so.preload",
+			"/root/.ssh/authorized_keys",
+		}, []string{
+			"/home/*/.ssh/authorized_keys",
+			"/etc/cron.d/*",
+			"/var/spool/cron/crontabs/*",
+			"/etc/sudoers.d/*",
+			"/etc/systemd/system/*.timer",
+			"/etc/systemd/system/*.service",
+		}
+}
+
+func (c *IntrusionCollector) persistenceBaselineKey() string {
+	return "persistence_hashes:" + c.nodeID
+}
+
+// AuditPersistence checks authorized_keys, cron/crontabs, systemd services/timers, ld.so.preload,
+// sudoers, UID=0 accounts, and suspicious executables running from /tmp, /dev/shm, /memfd:, or (deleted) paths.
 func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 	var findings []AuditFinding
 	c.mu.Lock()
 	procRoot := c.procRoot
+	bStore := c.baselineStore
+	bLoaded := c.baselineLoaded
+	customGlobs := append([]string(nil), c.persistenceGlobs...)
+	c.mu.Unlock()
+
+	if bStore != nil && !bLoaded {
+		bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		b, err := bStore.GetBaseline(bctx, c.persistenceBaselineKey())
+		cancel()
+		c.mu.Lock()
+		if err == nil && b != nil && b.ValueJSON != "" {
+			var loaded map[string]string
+			if jerr := json.Unmarshal([]byte(b.ValueJSON), &loaded); jerr == nil && len(loaded) > 0 {
+				for k, v := range loaded {
+					if _, exists := c.persistenceHashes[k]; !exists {
+						c.persistenceHashes[k] = v
+					}
+				}
+				c.persistenceInitialized = true
+			}
+		}
+		c.baselineLoaded = true
+		c.mu.Unlock()
+	}
+
+	c.mu.Lock()
 	initialized := c.persistenceInitialized
 	prev := make(map[string]string, len(c.persistenceHashes))
 	for k, v := range c.persistenceHashes {
 		prev[k] = v
 	}
-	customGlobs := append([]string(nil), c.persistenceGlobs...)
 	c.mu.Unlock()
 
 	var watchFiles []string
+	seenPath := make(map[string]struct{})
+	addWatch := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seenPath[p]; dup {
+			return
+		}
+		seenPath[p] = struct{}{}
+		watchFiles = append(watchFiles, p)
+	}
 	if len(customGlobs) > 0 {
 		for _, g := range customGlobs {
 			if matches, err := filepath.Glob(g); err == nil {
-				watchFiles = append(watchFiles, matches...)
+				for _, m := range matches {
+					addWatch(m)
+				}
 			}
 		}
 	} else {
-		watchFiles = []string{
-			"/etc/passwd",
-			"/etc/sudoers",
-			"/etc/crontab",
-			"/root/.ssh/authorized_keys",
+		staticPaths, globs := defaultPersistencePaths()
+		for _, p := range staticPaths {
+			addWatch(p)
 		}
-		for _, g := range []string{
-			"/home/*/.ssh/authorized_keys",
-			"/etc/cron.d/*",
-			"/etc/sudoers.d/*",
-			"/etc/systemd/system/*.timer",
-		} {
+		for _, g := range globs {
 			if matches, err := filepath.Glob(g); err == nil {
-				watchFiles = append(watchFiles, matches...)
+				for _, m := range matches {
+					addWatch(m)
+				}
 			}
 		}
 	}
@@ -260,12 +328,31 @@ func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 		}
 	}
 
+	var snapshot map[string]string
+	changed := !initialized && len(updates) > 0
 	c.mu.Lock()
 	for k, v := range updates {
+		if c.persistenceHashes[k] != v {
+			changed = true
+		}
 		c.persistenceHashes[k] = v
 	}
 	c.persistenceInitialized = true
+	if bStore != nil && changed && len(c.persistenceHashes) > 0 {
+		snapshot = make(map[string]string, len(c.persistenceHashes))
+		for k, v := range c.persistenceHashes {
+			snapshot[k] = v
+		}
+	}
 	c.mu.Unlock()
+
+	if bStore != nil && len(snapshot) > 0 {
+		if encoded, err := json.Marshal(snapshot); err == nil {
+			bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = bStore.SetBaseline(bctx, c.persistenceBaselineKey(), string(encoded))
+			cancel()
+		}
+	}
 
 	// Check extra UID=0 users in /etc/passwd.
 	if data, err := os.ReadFile("/etc/passwd"); err == nil {
@@ -590,16 +677,20 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 		}
 
 		if size < prev.Size {
-			findings = append(findings, LogIntegrityFinding{
-				Path:      p,
-				Kind:      "truncated",
-				Detail:    fmt.Sprintf("log %s truncated (%d -> %d bytes) on same inode %d", p, prev.Size, size, inode),
-				PrevInode: prev.Inode,
-				CurrInode: inode,
-				PrevSize:  prev.Size,
-				CurrSize:  size,
-				Severity:  core.SeverityCritical,
-			})
+			// Handle logrotate copytruncate: if a freshly rotated sibling exists within 120s,
+			// treat the size reset as legitimate rotation rather than malicious truncation.
+			if !hasRotatedSiblingWithin(p, now, 120*time.Second) {
+				findings = append(findings, LogIntegrityFinding{
+					Path:      p,
+					Kind:      "truncated",
+					Detail:    fmt.Sprintf("log %s truncated (%d -> %d bytes) on same inode %d", p, prev.Size, size, inode),
+					PrevInode: prev.Inode,
+					CurrInode: inode,
+					PrevSize:  prev.Size,
+					CurrSize:  size,
+					Severity:  core.SeverityCritical,
+				})
+			}
 		}
 	}
 
@@ -616,12 +707,37 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 }
 
 func hasRecentRotatedSibling(path string, now time.Time) bool {
+	return hasRotatedSiblingWithin(path, now, 2*time.Hour)
+}
+
+func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration) bool {
+	today := now.Format("20060102")
 	yesterday := now.AddDate(0, 0, -1).Format("20060102")
-	for _, suf := range []string{".1", ".1.gz", ".0", "-" + now.Format("20060102"), "-" + yesterday} {
-		if fi, err := os.Stat(path + suf); err == nil {
-			if now.Sub(fi.ModTime()) < 2*time.Hour {
-				return true
-			}
+	candidates := []string{
+		path + ".1",
+		path + ".1.gz",
+		path + ".1.xz",
+		path + ".1.zst",
+		path + ".0",
+		path + "-" + today,
+		path + "-" + yesterday,
+	}
+	for _, pat := range []string{
+		path + "-" + today + "*",
+		path + "-" + yesterday + "*",
+	} {
+		if matches, err := filepath.Glob(pat); err == nil {
+			candidates = append(candidates, matches...)
+		}
+	}
+	for _, cand := range candidates {
+		fi, err := os.Stat(cand)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		age := now.Sub(fi.ModTime())
+		if age >= -time.Minute && age <= maxAge {
+			return true
 		}
 	}
 	return false
@@ -799,21 +915,124 @@ func isVigilConfigPath(p string) bool {
 	return clean == "/etc/vigil" || strings.HasPrefix(clean, "/etc/vigil/")
 }
 
-func sameFileIdentity(a, b string) bool {
+func isVigilConfigReadSafePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return clean == "/etc/vigil" || clean == "/etc/vigil/config.yaml"
+}
+
+func sameFileIdentityErr(a, b string) (bool, error) {
 	fiA, err := os.Stat(a)
 	if err != nil {
-		return false
+		return false, err
 	}
 	fiB, err := os.Stat(b)
 	if err != nil {
-		return false
+		return false, err
 	}
 	stA, okA := fiA.Sys().(*syscall.Stat_t)
 	stB, okB := fiB.Sys().(*syscall.Stat_t)
 	if !okA || !okB {
-		return false
+		return false, nil
 	}
-	return stA.Dev == stB.Dev && stA.Ino == stB.Ino
+	return stA.Dev == stB.Dev && stA.Ino == stB.Ino, nil
+}
+
+func sameFileIdentity(a, b string) bool {
+	ok, _ := sameFileIdentityErr(a, b)
+	return ok
+}
+
+// shouldIgnoreFanotifyEvent evaluates whether a fanotify event should be suppressed as a
+// self-access or short-lived self-CLI read-only race on /etc/vigil/config.yaml.
+// Modifications (fanModify), canary files outside /etc/vigil, and verified external PIDs are NEVER ignored.
+func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, evPID, selfPID int) (ignore bool, comm string) {
+	if evPID == selfPID {
+		return true, ""
+	}
+	comm = "unknown"
+	var commNotExist bool
+	if evPID > 0 {
+		data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm"))
+		if rerr == nil {
+			if s := strings.TrimSpace(string(data)); s != "" {
+				comm = s
+			}
+		} else if os.IsNotExist(rerr) {
+			commNotExist = true
+		}
+	}
+
+	if isVigilConfigPath(path) && mask&fanModify == 0 {
+		// Never emit spurious PID 0 (unknown) MAYDAYs on read-only opens of /etc/vigil.
+		if evPID <= 0 {
+			return true, comm
+		}
+		exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
+		same, exeErr := sameFileIdentityErr(selfExePath, exePath)
+		if same {
+			return true, comm
+		}
+		if exeErr != nil && os.IsNotExist(exeErr) {
+			// Short-lived process exited before /proc/<evPID>/exe could be inspected.
+			selfBase := filepath.Base(selfExePath)
+			if resolved, rerr := os.Readlink(selfExePath); rerr == nil && resolved != "" {
+				selfBase = filepath.Base(strings.TrimSuffix(resolved, " (deleted)"))
+			}
+			if comm != "" && comm != "unknown" {
+				if comm == selfBase || (len(selfBase) > 15 && comm == selfBase[:15]) {
+					return true, comm
+				}
+				// Verified external process name -> alert.
+				return false, comm
+			}
+			if commNotExist && isVigilConfigReadSafePath(path) {
+				// Short-lived process exited completely before attribution on read-only open of config.yaml.
+				return true, comm
+			}
+		}
+	}
+
+	return false, comm
+}
+
+type pollFD struct {
+	FD      int32
+	Events  int16
+	Revents int16
+}
+
+const pollIN = 0x0001
+
+// waitFDReadable blocks in Linux ppoll(2) for up to timeout waiting for fd to become readable,
+// avoiding busy-polling timers while keeping instant event wakeup and clean cancellation checks.
+func waitFDReadable(fd int, timeout time.Duration) (bool, error) {
+	if fd < 0 || fd > math.MaxInt32 {
+		return false, syscall.EBADF
+	}
+	pfd := pollFD{
+		FD:     int32(fd),
+		Events: pollIN,
+	}
+	ts := syscall.NsecToTimespec(timeout.Nanoseconds())
+	n, _, errno := syscall.Syscall6(
+		syscall.SYS_PPOLL,
+		uintptr(unsafe.Pointer(&pfd)),
+		1,
+		uintptr(unsafe.Pointer(&ts)),
+		0,
+		0,
+		0,
+	)
+	if errno != 0 {
+		if errno == syscall.EINTR {
+			return false, nil
+		}
+		return false, errno
+	}
+	return int(n) > 0 && (pfd.Revents&pollIN) != 0, nil
 }
 
 // StartCanaryWatcher watches configured canaryPaths and /etc/vigil using Linux fanotify
@@ -897,17 +1116,23 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	}
 
 	buf := make([]byte, 8192)
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+	const pollTimeout = 250 * time.Millisecond
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return true
-		case <-ticker.C:
+		}
+		ready, perr := waitFDReadable(fd, pollTimeout)
+		if ctx.Err() != nil {
+			return true
+		}
+		if perr != nil || !ready {
+			continue
+		}
+		for {
 			n, err := syscall.Read(fd, buf)
 			if err != nil || n < fanEventMetaSize {
-				continue
+				break
 			}
 			var offset int
 			for offset+fanEventMetaSize <= n {
@@ -927,22 +1152,11 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 				}
 				// Ignore vigil's own accesses (and read-only CLI opens from the exact same binary (dev, ino))
 				// so /etc/vigil never triggers self-inflicted MAYDAY storms.
-				if meta.Vers == fanMetadataVer && evPID != selfPID && path != "" {
-					if isVigilConfigPath(path) && meta.Mask&fanModify == 0 && evPID > 0 {
-						if sameFileIdentity("/proc/self/exe", filepath.Join(procRoot, strconv.Itoa(evPID), "exe")) {
-							offset += evLen
-							continue
-						}
+				if meta.Vers == fanMetadataVer && path != "" {
+					ignore, comm := shouldIgnoreFanotifyEvent(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID)
+					if !ignore {
+						_ = c.CheckCanaryEvent(path, evPID, comm)
 					}
-					comm := "unknown"
-					if evPID > 0 {
-						if data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm")); rerr == nil {
-							if s := strings.TrimSpace(string(data)); s != "" {
-								comm = s
-							}
-						}
-					}
-					_ = c.CheckCanaryEvent(path, evPID, comm)
 				}
 				offset += evLen
 			}
@@ -982,17 +1196,23 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 		syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO
 
 	buf := make([]byte, 4096)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
+	const pollTimeout = 250 * time.Millisecond
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return nil
-		case <-ticker.C:
+		}
+		ready, perr := waitFDReadable(fd, pollTimeout)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if perr != nil || !ready {
+			continue
+		}
+		for {
 			n, err := syscall.Read(fd, buf)
 			if err != nil || n <= 0 {
-				continue
+				break
 			}
 			var offset int
 			for offset+syscall.SizeofInotifyEvent <= n {
@@ -1055,8 +1275,16 @@ func tryCgroupFreeze(pid int) bool {
 	if strings.Contains(lower, "init.scope") || strings.Contains(lower, "ssh") || strings.Contains(lower, "vigil") {
 		return false
 	}
-	cgDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(rel, "/"))
-	procsData, err := os.ReadFile(filepath.Join(cgDir, "cgroup.procs"))
+	rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+	if rel == "" || strings.Contains(rel, "..") {
+		return false
+	}
+	root, err := os.OpenRoot("/sys/fs/cgroup")
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	procsData, err := root.ReadFile(filepath.Join(rel, "cgroup.procs"))
 	if err != nil {
 		return false
 	}
@@ -1064,7 +1292,7 @@ func tryCgroupFreeze(pid int) bool {
 	if len(procs) != 1 || procs[0] != strconv.Itoa(pid) {
 		return false
 	}
-	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.freeze"), []byte("1"), 0o600); err != nil {
+	if err := root.WriteFile(filepath.Join(rel, "cgroup.freeze"), []byte("1"), 0o600); err != nil {
 		return false
 	}
 	return true

@@ -67,6 +67,7 @@ type Server struct {
 
 	localPaused    atomic.Bool
 	keepaliveEvery time.Duration
+	loginLimiter   *loginRateLimiter
 
 	workMu    sync.RWMutex
 	workPhase core.DeployPhase
@@ -109,6 +110,7 @@ func New(deps Deps) *Server {
 		authToken:      token,
 		staticSub:      sub,
 		keepaliveEvery: defaultSSEKeepalive,
+		loginLimiter:   newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
 		workPhase:      core.DeployNormal,
 		stopCh:         make(chan struct{}),
 	}
@@ -136,6 +138,44 @@ func (s *Server) AuthToken() string {
 	return s.authToken
 }
 
+// TLSConfigured reports whether both Web TLS certificate and key paths are set.
+func (s *Server) TLSConfigured() (certPath, keyPath string, ok bool) {
+	cfg := s.snapshotConfig()
+	cert := strings.TrimSpace(cfg.Web.TLSCertPath)
+	key := strings.TrimSpace(cfg.Web.TLSKeyPath)
+	return cert, key, cert != "" && key != ""
+}
+
+// ListenAndServeWithTLS serves httpSrv using TLS when cfg.Web.TLSCertPath and
+// cfg.Web.TLSKeyPath are both configured, otherwise plain HTTP.
+func (s *Server) ListenAndServeWithTLS(httpSrv *http.Server) error {
+	if httpSrv == nil {
+		return fmt.Errorf("web: nil http.Server")
+	}
+	if httpSrv.Handler == nil {
+		httpSrv.Handler = s.Handler()
+	}
+	if cert, key, ok := s.TLSConfigured(); ok {
+		return httpSrv.ListenAndServeTLS(cert, key)
+	}
+	return httpSrv.ListenAndServe()
+}
+
+// ListenAndServe starts a hardened HTTP/HTTPS server bound to addr using
+// cfg.Web.TLSCertPath/TLSKeyPath when configured.
+func (s *Server) ListenAndServe(addr string) error {
+	if strings.TrimSpace(addr) == "" {
+		addr = s.snapshotConfig().Web.Listen
+	}
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return s.ListenAndServeWithTLS(httpSrv)
+}
+
 func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -143,6 +183,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
+
+	// Prometheus metrics endpoint (auth enforced unless web.metrics_public is true).
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	// Authenticated REST API routes.
 	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))

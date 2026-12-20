@@ -26,19 +26,21 @@ type RevertFunc func(ctx context.Context, rec core.ActionRecord) error
 
 // Journal manages reversible action snapshots, 24h Undo expiry, and Dead-Man's Switch timers.
 type Journal struct {
-	mu             sync.Mutex
-	dataDir        string
-	snapshotsDir   string
-	store          core.Store
-	deadmanMinutes int
-	configPath     string
-	useSystemdRun  bool
-	reverters      map[string]RevertFunc
-	timers         map[string]*time.Timer
-	nowFn          func() time.Time
+	mu              sync.Mutex
+	diskMu          sync.Mutex
+	dataDir         string
+	snapshotsDir    string
+	store           core.Store
+	deadmanMinutes  int
+	deadmanDuration time.Duration
+	configPath      string
+	useSystemdRun   bool
+	reverters       map[string]RevertFunc
+	timers          map[string]*time.Timer
+	nowFn           func() time.Time
 }
 
-// NewJournal creates a Journal saving snapshots under <dataDir>/snapshots/.
+// NewJournal creates a Journal saving full action journal records under <dataDir>/snapshots/.
 func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 	if deadmanMinutes <= 0 {
 		deadmanMinutes = 5
@@ -46,14 +48,15 @@ func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 	snapDir := filepath.Join(dataDir, "snapshots")
 	_ = os.MkdirAll(snapDir, 0o700)
 	return &Journal{
-		dataDir:        dataDir,
-		snapshotsDir:   snapDir,
-		store:          store,
-		deadmanMinutes: deadmanMinutes,
-		useSystemdRun:  true,
-		reverters:      make(map[string]RevertFunc),
-		timers:         make(map[string]*time.Timer),
-		nowFn:          time.Now,
+		dataDir:         dataDir,
+		snapshotsDir:    snapDir,
+		store:           store,
+		deadmanMinutes:  deadmanMinutes,
+		deadmanDuration: time.Duration(deadmanMinutes) * time.Minute,
+		useSystemdRun:   true,
+		reverters:       make(map[string]RevertFunc),
+		timers:          make(map[string]*time.Timer),
+		nowFn:           time.Now,
 	}
 }
 
@@ -71,6 +74,15 @@ func (j *Journal) SetUseSystemdRun(enabled bool) {
 	j.mu.Unlock()
 }
 
+// SetDeadmanDuration overrides the in-process dead-man timer wait duration (primarily for unit tests).
+func (j *Journal) SetDeadmanDuration(d time.Duration) {
+	j.mu.Lock()
+	if d > 0 {
+		j.deadmanDuration = d
+	}
+	j.mu.Unlock()
+}
+
 // SetNowFunc overrides the journal clock (for unit tests).
 func (j *Journal) SetNowFunc(fn func() time.Time) {
 	j.mu.Lock()
@@ -85,13 +97,14 @@ func (j *Journal) RegisterReverter(actionType string, fn RevertFunc) {
 	j.mu.Unlock()
 }
 
-// SnapshotsDir returns the directory where rollback snapshot files are persisted.
+// SnapshotsDir returns the directory where rollback journal JSON files are persisted.
 func (j *Journal) SnapshotsDir() string {
 	return j.snapshotsDir
 }
 
-// RecordAndArm saves a snapshot file under <dataDir>/snapshots/<id>.json, persists core.ActionRecord
-// with a 24h Undo window, and arms a Dead-Man's Switch timer if isNetworkAction is true.
+// RecordAndArm saves the full core.ActionRecord JSON (0600) under <dataDir>/snapshots/<id>.json,
+// persists it to store if available with a 24h Undo window, and arms a Dead-Man's Switch timer
+// if isNetworkAction is true.
 func (j *Journal) RecordAndArm(
 	ctx context.Context,
 	incidentID, nodeID, actionType, target string,
@@ -112,13 +125,12 @@ func (j *Journal) RecordAndArm(
 		snapBytes = []byte("{}")
 	}
 
-	snapPath := filepath.Join(j.snapshotsDir, id+".json")
-	if err := os.MkdirAll(j.snapshotsDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create snapshots dir: %w", err)
+	j.mu.Lock()
+	deadWait := j.deadmanDuration
+	if deadWait <= 0 {
+		deadWait = time.Duration(j.deadmanMinutes) * time.Minute
 	}
-	if err := os.WriteFile(snapPath, snapBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("write snapshot %s: %w", snapPath, err)
-	}
+	j.mu.Unlock()
 
 	rec := &core.ActionRecord{
 		ID:            id,
@@ -134,8 +146,12 @@ func (j *Journal) RecordAndArm(
 	}
 
 	if isNetworkAction {
-		deadExp := now.Add(time.Duration(j.deadmanMinutes) * time.Minute)
+		deadExp := now.Add(deadWait)
 		rec.DeadmanExpiresAt = &deadExp
+	}
+
+	if err := j.writeActionFile(rec); err != nil {
+		return nil, fmt.Errorf("write action journal %s: %w", id, err)
 	}
 
 	if j.store != nil {
@@ -145,7 +161,7 @@ func (j *Journal) RecordAndArm(
 	}
 
 	if isNetworkAction {
-		j.armDeadman(rec.ID, time.Duration(j.deadmanMinutes)*time.Minute)
+		j.armDeadman(rec.ID, deadWait)
 	}
 
 	return rec, nil
@@ -196,42 +212,54 @@ func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	if j.store == nil {
-		return
-	}
-	rec, err := j.store.GetAction(ctx, actionID)
+	rec, err := j.loadAction(ctx, actionID)
 	if err != nil || rec.Status != core.ActionStatusApplied {
 		return
 	}
 	if err := j.runReverter(ctx, *rec); err != nil {
-		_ = j.store.UpdateActionStatus(ctx, actionID, core.ActionStatusFailed)
+		_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
 		return
 	}
-	_ = j.store.UpdateActionStatus(ctx, actionID, core.ActionStatusAutoReverted)
+	_ = j.persistStatus(ctx, rec, core.ActionStatusAutoReverted)
 }
 
-// ConfirmAction disarms the Dead-Man's Switch timer and marks the action confirmed.
+// ConfirmAction disarms the Dead-Man's Switch timer and marks the action confirmed
+// in both store (if configured) and the local disk journal.
 func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
-	if j.store == nil {
-		return nil
-	}
-	rec, err := j.store.GetAction(ctx, id)
+
+	rec, err := j.loadAction(ctx, id)
 	if err != nil {
 		return err
 	}
 	if rec.Status == core.ActionStatusUndone || rec.Status == core.ActionStatusAutoReverted {
 		return fmt.Errorf("%w: status is %s", ErrActionNotUndoable, rec.Status)
 	}
-	return j.store.UpdateActionStatus(ctx, id, core.ActionStatusConfirmed)
+	return j.persistStatus(ctx, rec, core.ActionStatusConfirmed)
+}
+
+// MarkFailed disarms any Dead-Man's Switch timer and records the action as failed
+// in both store (if configured) and the local disk journal.
+func (j *Journal) MarkFailed(ctx context.Context, id string) error {
+	if !isSafeActionID(id) {
+		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
+	}
+	j.cancelTimer(id)
+	j.cancelSystemdUnit(id)
+
+	rec, err := j.loadAction(ctx, id)
+	if err != nil {
+		return err
+	}
+	return j.persistStatus(ctx, rec, core.ActionStatusFailed)
 }
 
 // UndoAction executes the registered rollback handler for action id (within UndoExpiresAt)
-// and updates its status to core.ActionStatusUndone.
+// and updates its status to core.ActionStatusUndone in store (if configured) and on disk.
 func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord, error) {
 	if !isSafeActionID(id) {
 		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
@@ -239,25 +267,9 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	j.cancelTimer(id)
 	j.cancelSystemdUnit(id)
 
-	var rec *core.ActionRecord
-	if j.store != nil {
-		var err error
-		rec, err = j.store.GetAction(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// Fallback to snapshot file if store is nil.
-		snapPath := filepath.Join(j.snapshotsDir, id+".json")
-		data, err := os.ReadFile(snapPath)
-		if err != nil {
-			return nil, core.ErrNotFound
-		}
-		rec = &core.ActionRecord{
-			ID:           id,
-			SnapshotJSON: string(data),
-			Status:       core.ActionStatusApplied,
-		}
+	rec, err := j.loadAction(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 
 	if rec.Status == core.ActionStatusUndone || rec.Status == core.ActionStatusAutoReverted {
@@ -268,40 +280,65 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	}
 
 	if err := j.runReverter(ctx, *rec); err != nil {
-		if j.store != nil {
-			_ = j.store.UpdateActionStatus(ctx, id, core.ActionStatusFailed)
-		}
+		_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
 		return rec, fmt.Errorf("undo %s failed: %w", id, err)
 	}
 
-	rec.Status = core.ActionStatusUndone
-	if j.store != nil {
-		if err := j.store.UpdateActionStatus(ctx, id, core.ActionStatusUndone); err != nil {
-			return rec, err
-		}
+	if err := j.persistStatus(ctx, rec, core.ActionStatusUndone); err != nil {
+		return rec, err
 	}
 	return rec, nil
 }
 
 // RevertExpiredDeadman sweeps persisted expired dead-man actions (useful on startup recovery).
+// Works with both PostgreSQL/MemoryStore and disk-only remote nodes (store == nil).
 func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
-	if j.store == nil {
-		return 0, nil
+	now := j.nowFn().UTC()
+	var expired []core.ActionRecord
+
+	if j.store != nil {
+		var err error
+		expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		entries, err := os.ReadDir(j.snapshotsDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, nil
+			}
+			return 0, err
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".json")
+			if !isSafeActionID(id) {
+				continue
+			}
+			rec, err := j.readActionFile(id)
+			if err != nil {
+				continue
+			}
+			if rec.Status == core.ActionStatusApplied && rec.DeadmanExpiresAt != nil && !now.Before(*rec.DeadmanExpiresAt) {
+				expired = append(expired, *rec)
+			}
+		}
 	}
-	expired, err := j.store.ListExpiredDeadmanActions(ctx, j.nowFn().UTC())
-	if err != nil {
-		return 0, err
-	}
+
 	reverted := 0
-	for _, rec := range expired {
+	for i := range expired {
+		rec := expired[i]
 		if rec.Status != core.ActionStatusApplied {
 			continue
 		}
 		if err := j.runReverter(ctx, rec); err != nil {
-			_ = j.store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+			_ = j.persistStatus(ctx, &rec, core.ActionStatusFailed)
 			continue
 		}
-		_ = j.store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusAutoReverted)
+		_ = j.persistStatus(ctx, &rec, core.ActionStatusAutoReverted)
 		reverted++
 	}
 	return reverted, nil
@@ -315,6 +352,114 @@ func (j *Journal) Close() {
 		delete(j.timers, id)
 	}
 	j.mu.Unlock()
+}
+
+func (j *Journal) loadAction(ctx context.Context, id string) (*core.ActionRecord, error) {
+	if j.store != nil {
+		rec, err := j.store.GetAction(ctx, id)
+		if err == nil {
+			return rec, nil
+		}
+		if !errors.Is(err, core.ErrNotFound) {
+			return nil, err
+		}
+		// Fallback to disk record if present (e.g. written while store was unavailable).
+		if diskRec, dErr := j.readActionFile(id); dErr == nil {
+			return diskRec, nil
+		}
+		return nil, err
+	}
+	return j.readActionFile(id)
+}
+
+func (j *Journal) persistStatus(ctx context.Context, rec *core.ActionRecord, status string) error {
+	rec.Status = status
+	diskErr := j.writeActionFile(rec)
+	if j.store != nil {
+		if err := j.store.UpdateActionStatus(ctx, rec.ID, status); err != nil {
+			return err
+		}
+		return nil
+	}
+	return diskErr
+}
+
+func (j *Journal) actionFilePath(id string) string {
+	return filepath.Join(j.snapshotsDir, id+".json")
+}
+
+func (j *Journal) writeActionFile(rec *core.ActionRecord) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	j.diskMu.Lock()
+	defer j.diskMu.Unlock()
+
+	if err := os.MkdirAll(j.snapshotsDir, 0o700); err != nil {
+		return fmt.Errorf("create snapshots dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(j.snapshotsDir, ".act-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, j.actionFilePath(rec.ID)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (j *Journal) readActionFile(id string) (*core.ActionRecord, error) {
+	j.diskMu.Lock()
+	data, err := os.ReadFile(j.actionFilePath(id))
+	j.diskMu.Unlock()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, core.ErrNotFound
+		}
+		return nil, err
+	}
+
+	var rec core.ActionRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, fmt.Errorf("decode action journal %s: %w", id, err)
+	}
+	// Backwards-compatibility fallback for legacy snapshot-only files lacking core.ActionRecord fields.
+	if rec.ID == "" && rec.ActionType == "" && rec.SnapshotJSON == "" {
+		rec.ID = id
+		rec.SnapshotJSON = string(data)
+		rec.Status = core.ActionStatusApplied
+	}
+	if rec.ID == "" {
+		rec.ID = id
+	}
+	if rec.Status == "" {
+		rec.Status = core.ActionStatusApplied
+	}
+	return &rec, nil
 }
 
 func (j *Journal) runReverter(ctx context.Context, rec core.ActionRecord) error {

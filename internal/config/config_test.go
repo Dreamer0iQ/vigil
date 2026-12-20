@@ -327,3 +327,146 @@ func TestSaveOmitsEnvSourcedSecrets(t *testing.T) {
 		t.Fatalf("untouched env secrets must stay omitted:\n%s", raw)
 	}
 }
+
+func TestNewConfigFieldsDefaultsAndEnvRedaction(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Database.RetentionMetricsDays != 14 ||
+		cfg.Database.RetentionStepsDays != 30 ||
+		cfg.Database.RetentionUsageDays != 90 ||
+		cfg.Database.RetentionIncidentsDays != 90 {
+		t.Fatalf("unexpected retention defaults: %+v", cfg.Database)
+	}
+	pol := cfg.Database.RetentionPolicy()
+	if pol.MetricsDays != 14 || pol.AgentStepsDays != 30 || pol.LLMUsageDays != 90 || pol.ResolvedIncidentsDays != 90 {
+		t.Fatalf("unexpected RetentionPolicy(): %+v", pol)
+	}
+	if cfg.Telegram.Lang != "en" {
+		t.Fatalf("expected default telegram lang en, got %q", cfg.Telegram.Lang)
+	}
+	if cfg.Hub.AutoTLS || cfg.Hub.AllowInsecureWS {
+		t.Fatalf("expected hub AutoTLS and AllowInsecureWS false by default: %+v", cfg.Hub)
+	}
+	if cfg.Web.TLSCertPath != "" || cfg.Web.TLSKeyPath != "" || cfg.Web.MetricsPublic {
+		t.Fatalf("unexpected web TLS/metrics defaults: %+v", cfg.Web)
+	}
+	if cfg.Cloud.FirewallScopedOverride || cfg.Cloud.WebhookSecret != "" {
+		t.Fatalf("unexpected cloud new field defaults: %+v", cfg.Cloud)
+	}
+	if cfg.Alerting.AlertWebhookURL != "" || cfg.Alerting.AlertWebhookSecret != "" {
+		t.Fatalf("unexpected alerting defaults: %+v", cfg.Alerting)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vigil.yaml")
+	seed := `
+database:
+  retention_metrics_days: 7
+  retention_steps_days: 15
+  retention_usage_days: 45
+  retention_incidents_days: 60
+provider:
+  preset: deepseek
+  tier2_input_cost_per_m: 1.25
+  tier2_output_cost_per_m: 5.0
+  tier2_cached_input_cost_per_m: 0.25
+  fallback_preset: openrouter
+hub:
+  auto_tls: true
+  allow_insecure_ws: true
+web:
+  tls_cert_path: /etc/vigil/web.crt
+  tls_key_path: /etc/vigil/web.key
+  metrics_public: true
+telegram:
+  lang: ru
+cloud:
+  firewall_scoped_override: true
+alerting:
+  alert_webhook_url: https://hooks.example.com/alert
+`
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatalf("write seed yaml: %v", err)
+	}
+
+	t.Setenv("VIGIL_FALLBACK_API_KEY", "env-fallback-secret")
+	t.Setenv("VIGIL_WEBHOOK_SECRET", "env-cloud-webhook-secret")
+	t.Setenv("VIGIL_ALERT_WEBHOOK_SECRET", "env-alert-webhook-secret")
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Database.RetentionMetricsDays != 7 || loaded.Database.RetentionStepsDays != 15 ||
+		loaded.Database.RetentionUsageDays != 45 || loaded.Database.RetentionIncidentsDays != 60 {
+		t.Fatalf("retention load mismatch: %+v", loaded.Database)
+	}
+	if loaded.Provider.Tier2InputCostPerM != 1.25 || loaded.Provider.Tier2OutputCostPerM != 5.0 ||
+		loaded.Provider.Tier2CachedInputCostPerM != 0.25 {
+		t.Fatalf("tier2 pricing mismatch: %+v", loaded.Provider)
+	}
+	if loaded.Provider.FallbackPreset != "openrouter" ||
+		loaded.Provider.FallbackBaseURL != Presets["openrouter"].BaseURL ||
+		loaded.Provider.FallbackModel != Presets["openrouter"].Model ||
+		loaded.Provider.FallbackAPIKey != "env-fallback-secret" {
+		t.Fatalf("fallback provider mismatch: %+v", loaded.Provider)
+	}
+	if !loaded.Hub.AutoTLS || !loaded.Hub.AllowInsecureWS {
+		t.Fatalf("hub flags mismatch: %+v", loaded.Hub)
+	}
+	if loaded.Web.TLSCertPath != "/etc/vigil/web.crt" || loaded.Web.TLSKeyPath != "/etc/vigil/web.key" || !loaded.Web.MetricsPublic {
+		t.Fatalf("web TLS/metrics mismatch: %+v", loaded.Web)
+	}
+	if loaded.Telegram.Lang != "ru" {
+		t.Fatalf("expected telegram lang ru, got %q", loaded.Telegram.Lang)
+	}
+	if !loaded.Cloud.FirewallScopedOverride || loaded.Cloud.WebhookSecret != "env-cloud-webhook-secret" {
+		t.Fatalf("cloud new fields mismatch: %+v", loaded.Cloud)
+	}
+	if loaded.Alerting.AlertWebhookURL != "https://hooks.example.com/alert" ||
+		loaded.Alerting.AlertWebhookSecret != "env-alert-webhook-secret" {
+		t.Fatalf("alerting mismatch: %+v", loaded.Alerting)
+	}
+
+	// Saving must NOT persist env-sourced secrets.
+	if err := loaded.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	raw := string(rawBytes)
+	for _, secret := range []string{
+		"env-fallback-secret",
+		"env-cloud-webhook-secret",
+		"env-alert-webhook-secret",
+	} {
+		if containsSubstr(raw, secret) {
+			t.Fatalf("Save leaked env secret %q:\n%s", secret, raw)
+		}
+	}
+
+	// VIGIL_LANG env override and invalid YAML lang fallback.
+	t.Setenv("VIGIL_LANG", "en")
+	loaded2, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load 2: %v", err)
+	}
+	if loaded2.Telegram.Lang != "en" {
+		t.Fatalf("expected VIGIL_LANG=en override, got %q", loaded2.Telegram.Lang)
+	}
+
+	// Invalid lang in YAML defaults safely to "en".
+	badLangPath := filepath.Join(dir, "badlang.yaml")
+	if err := os.WriteFile(badLangPath, []byte("telegram:\n  lang: fr\n"), 0o600); err != nil {
+		t.Fatalf("write badlang yaml: %v", err)
+	}
+	t.Setenv("VIGIL_LANG", "")
+	loaded3, err := Load(badLangPath)
+	if err != nil {
+		t.Fatalf("Load badlang: %v", err)
+	}
+	if loaded3.Telegram.Lang != "en" {
+		t.Fatalf("expected invalid lang to normalize to en, got %q", loaded3.Telegram.Lang)
+	}
+}

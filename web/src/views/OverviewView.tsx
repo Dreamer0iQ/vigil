@@ -147,8 +147,7 @@ export function OverviewView({
             </Button>
             <Button
               variant="filled"
-              color="gray.0"
-              c="dark.9"
+              className="vigil-btn-primary"
               leftSection={<ChatCircleText size={14} />}
               onClick={onAsk}
             >
@@ -293,49 +292,51 @@ export function OverviewView({
               ]}
             />
           </Group>
-          <Table>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>PID</Table.Th>
-                <Table.Th>Process</Table.Th>
-                <Table.Th>User</Table.Th>
-                <Table.Th style={{ textAlign: "right" }}>Usage</Table.Th>
-                <Table.Th>Tag</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {offenders.length === 0 ? (
+          <Table.ScrollContainer minWidth={640}>
+            <Table>
+              <Table.Thead>
                 <Table.Tr>
-                  <Table.Td colSpan={5}>
-                    <Text size="xs" c="dimmed" ta="center" py="sm">No samples recorded.</Text>
-                  </Table.Td>
+                  <Table.Th>PID</Table.Th>
+                  <Table.Th>Process</Table.Th>
+                  <Table.Th>User</Table.Th>
+                  <Table.Th style={{ textAlign: "right" }}>Usage</Table.Th>
+                  <Table.Th>Tag</Table.Th>
                 </Table.Tr>
-              ) : (
-                offenders.map((p) => (
-                  <Table.Tr key={`${offenderKind}-${p.pid}`}>
-                    <Table.Td className="mono num" c="dimmed">{p.pid}</Table.Td>
-                    <Table.Td>
-                      <Text size="xs" fw={500}>{p.name}</Text>
-                      <Text size="xs" c="dimmed" className="mono" lineClamp={1}>{p.cmdline || ""}</Text>
-                    </Table.Td>
-                    <Table.Td className="mono" c="dimmed">{p.user || "—"}</Table.Td>
-                    <Table.Td className="mono num" style={{ textAlign: "right" }}>
-                      {offenderKind === "mem"
-                        ? fmtBytes(p.rss_bytes)
-                        : offenderKind === "io"
-                        ? `${fmtBytes((p.read_bps || 0) + (p.write_bps || 0))}/s`
-                        : `${(Number(p.cpu_pct) || 0).toFixed(1)}%`}
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" c="dimmed" className="mono">
-                        {p.is_protected ? "protected" : p.is_interactive ? "ssh" : "—"}
-                      </Text>
+              </Table.Thead>
+              <Table.Tbody>
+                {offenders.length === 0 ? (
+                  <Table.Tr>
+                    <Table.Td colSpan={5}>
+                      <Text size="xs" c="dimmed" ta="center" py="sm">No samples recorded.</Text>
                     </Table.Td>
                   </Table.Tr>
-                ))
-              )}
-            </Table.Tbody>
-          </Table>
+                ) : (
+                  offenders.map((p) => (
+                    <Table.Tr key={`${offenderKind}-${p.pid}`}>
+                      <Table.Td className="mono num" c="dimmed">{p.pid}</Table.Td>
+                      <Table.Td>
+                        <Text size="xs" fw={500}>{p.name}</Text>
+                        <Text size="xs" c="dimmed" className="mono" lineClamp={1}>{p.cmdline || ""}</Text>
+                      </Table.Td>
+                      <Table.Td className="mono" c="dimmed">{p.user || "—"}</Table.Td>
+                      <Table.Td className="mono num" style={{ textAlign: "right" }}>
+                        {offenderKind === "mem"
+                          ? fmtBytes(p.rss_bytes)
+                          : offenderKind === "io"
+                          ? `${fmtBytes((p.read_bps || 0) + (p.write_bps || 0))}/s`
+                          : `${(Number(p.cpu_pct) || 0).toFixed(1)}%`}
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" c="dimmed" className="mono">
+                          {p.is_protected ? "protected" : p.is_interactive ? "ssh" : "—"}
+                        </Text>
+                      </Table.Td>
+                    </Table.Tr>
+                  ))
+                )}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         </Paper>
 
         <Paper p={0} style={{ overflow: "hidden" }}>
@@ -343,54 +344,56 @@ export function OverviewView({
             <Text size="sm" fw={600}>Listening Ports</Text>
             <Text size="xs" c="dimmed" className="mono num">{ports.length}</Text>
           </Group>
-          <Table>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Bind</Table.Th>
-                <Table.Th>Process / Service</Table.Th>
-                <Table.Th>Exposure</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {ports.length === 0 ? (
+          <Table.ScrollContainer minWidth={640}>
+            <Table>
+              <Table.Thead>
                 <Table.Tr>
-                  <Table.Td colSpan={3}>
-                    <Text size="xs" c="dimmed" ta="center" py="sm">No listening ports reported.</Text>
-                  </Table.Td>
+                  <Table.Th>Bind</Table.Th>
+                  <Table.Th>Process / Service</Table.Th>
+                  <Table.Th>Exposure</Table.Th>
                 </Table.Tr>
-              ) : (
-                ports.map((p, idx) => (
-                  <Table.Tr key={`${p.proto}-${p.local_addr}-${p.port}-${idx}`}>
-                    <Table.Td>
-                      <Text size="xs" className="mono num">{p.local_addr}:{p.port}</Text>
-                      <Text size="xs" c="dimmed" className="mono">{p.proto}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" fw={500}>{p.process_name || "—"}</Text>
-                      <Text size="xs" c="dimmed" className="mono">{p.service || ""}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={6} wrap="wrap">
-                        {p.public ? (
-                          <Group gap={5} wrap="nowrap">
-                            <span className="vigil-inline-dot" style={{ background: "var(--vigil-warn)" }} />
-                            <Text size="xs" fw={500} style={{ color: "var(--vigil-warn)" }}>Public</Text>
-                          </Group>
-                        ) : (
-                          <Text size="xs" c="dimmed">Local</Text>
-                        )}
-                        {p.is_proxy && (
-                          <Text size="xs" c="dimmed" className="mono">proxy ×{p.proxy_fan_out || 0}</Text>
-                        )}
-                        {p.open_proxy && <Badge variant="light" color="red">Open proxy</Badge>}
-                        {p.loopback_ssrf && <Badge variant="light" color="red">SSRF</Badge>}
-                      </Group>
+              </Table.Thead>
+              <Table.Tbody>
+                {ports.length === 0 ? (
+                  <Table.Tr>
+                    <Table.Td colSpan={3}>
+                      <Text size="xs" c="dimmed" ta="center" py="sm">No listening ports reported.</Text>
                     </Table.Td>
                   </Table.Tr>
-                ))
-              )}
-            </Table.Tbody>
-          </Table>
+                ) : (
+                  ports.map((p, idx) => (
+                    <Table.Tr key={`${p.proto}-${p.local_addr}-${p.port}-${idx}`}>
+                      <Table.Td>
+                        <Text size="xs" className="mono num">{p.local_addr}:{p.port}</Text>
+                        <Text size="xs" c="dimmed" className="mono">{p.proto}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" fw={500}>{p.process_name || "—"}</Text>
+                        <Text size="xs" c="dimmed" className="mono">{p.service || ""}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={6} wrap="wrap">
+                          {p.public ? (
+                            <Group gap={5} wrap="nowrap">
+                              <span className="vigil-inline-dot" style={{ background: "var(--vigil-warn)" }} />
+                              <Text size="xs" fw={500} style={{ color: "var(--vigil-warn)" }}>Public</Text>
+                            </Group>
+                          ) : (
+                            <Text size="xs" c="dimmed">Local</Text>
+                          )}
+                          {p.is_proxy && (
+                            <Text size="xs" c="dimmed" className="mono">proxy ×{p.proxy_fan_out || 0}</Text>
+                          )}
+                          {p.open_proxy && <Badge variant="light" color="red">Open proxy</Badge>}
+                          {p.loopback_ssrf && <Badge variant="light" color="red">SSRF</Badge>}
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  ))
+                )}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         </Paper>
       </SimpleGrid>
 
@@ -400,51 +403,53 @@ export function OverviewView({
           <Text size="sm" fw={600}>Services</Text>
           <Text size="xs" c="dimmed" className="mono num">{services.length}</Text>
         </Group>
-        <Table>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>Name</Table.Th>
-              <Table.Th>Kind</Table.Th>
-              <Table.Th>State</Table.Th>
-              <Table.Th>User</Table.Th>
-              <Table.Th>Working Dir / Image</Table.Th>
-              <Table.Th style={{ textAlign: "right" }}>Restarts</Table.Th>
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {services.length === 0 ? (
+        <Table.ScrollContainer minWidth={640}>
+          <Table>
+            <Table.Thead>
               <Table.Tr>
-                <Table.Td colSpan={6}>
-                  <Text size="xs" c="dimmed" ta="center" py="sm">No services reported.</Text>
-                </Table.Td>
+                <Table.Th>Name</Table.Th>
+                <Table.Th>Kind</Table.Th>
+                <Table.Th>State</Table.Th>
+                <Table.Th>User</Table.Th>
+                <Table.Th>Working Dir / Image</Table.Th>
+                <Table.Th style={{ textAlign: "right" }}>Restarts</Table.Th>
               </Table.Tr>
-            ) : (
-              services.map((s) => {
-                const dotCol =
-                  s.healthy && s.active
-                    ? "var(--vigil-ok)"
-                    : s.state === "restarting"
-                    ? "var(--vigil-warn)"
-                    : "var(--vigil-crit)";
-                return (
-                  <Table.Tr key={`${s.kind}-${s.name}`}>
-                    <Table.Td className="mono" fw={500}>{s.name}</Table.Td>
-                    <Table.Td className="mono" c="dimmed">{s.kind}</Table.Td>
-                    <Table.Td>
-                      <Group gap={6} wrap="nowrap">
-                        <span className="vigil-inline-dot" style={{ background: dotCol }} />
-                        <Text size="xs" c="dimmed">{s.state}</Text>
-                      </Group>
-                    </Table.Td>
-                    <Table.Td className="mono" c="dimmed">{s.user || "—"}</Table.Td>
-                    <Table.Td className="mono" c="dimmed">{s.working_dir || s.image || "—"}</Table.Td>
-                    <Table.Td className="mono num" style={{ textAlign: "right" }}>{s.restarts || 0}</Table.Td>
-                  </Table.Tr>
-                );
-              })
-            )}
-          </Table.Tbody>
-        </Table>
+            </Table.Thead>
+            <Table.Tbody>
+              {services.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={6}>
+                    <Text size="xs" c="dimmed" ta="center" py="sm">No services reported.</Text>
+                  </Table.Td>
+                </Table.Tr>
+              ) : (
+                services.map((s) => {
+                  const dotCol =
+                    s.healthy && s.active
+                      ? "var(--vigil-ok)"
+                      : s.state === "restarting"
+                      ? "var(--vigil-warn)"
+                      : "var(--vigil-crit)";
+                  return (
+                    <Table.Tr key={`${s.kind}-${s.name}`}>
+                      <Table.Td className="mono" fw={500}>{s.name}</Table.Td>
+                      <Table.Td className="mono" c="dimmed">{s.kind}</Table.Td>
+                      <Table.Td>
+                        <Group gap={6} wrap="nowrap">
+                          <span className="vigil-inline-dot" style={{ background: dotCol }} />
+                          <Text size="xs" c="dimmed">{s.state}</Text>
+                        </Group>
+                      </Table.Td>
+                      <Table.Td className="mono" c="dimmed">{s.user || "—"}</Table.Td>
+                      <Table.Td className="mono" c="dimmed">{s.working_dir || s.image || "—"}</Table.Td>
+                      <Table.Td className="mono num" style={{ textAlign: "right" }}>{s.restarts || 0}</Table.Td>
+                    </Table.Tr>
+                  );
+                })
+              )}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
       </Paper>
     </Stack>
   );

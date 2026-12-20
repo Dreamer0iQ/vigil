@@ -8,8 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,14 +27,53 @@ const (
 	defaultToolConcurrency    = 8
 	defaultMaxToolOutputBytes = 16384
 	maxSanitizeInputBytes     = 24576
+	defaultMaxTokens          = 2048
+	chatMaxTokens             = 4096
+	maxChatExchanges          = 6
+	chatHistoryTTL            = 30 * time.Minute
+	maxChatNodes              = 256
+	maxChatAnswerBytes        = 4096
 )
 
-// untrustedContentTools return raw attacker-controlled content (logs, HTTP bodies, arbitrary config)
-// and are excluded during action-capable phases to preserve dual-pass prompt-injection isolation.
+// untrustedContentTools return raw attacker-controlled content (logs, HTTP bodies,
+// arbitrary config snippets, or /proc/<pid>/cmdline argv).
+// They are excluded during action-capable phases (PhaseResolve) and wrapped inside
+// escaped <untrusted_tool_output> delimiters in read-only phases.
 var untrustedContentTools = map[string]struct{}{
 	"read_logs":           {},
 	"http_probe":          {},
 	"read_config_snippet": {},
+	"inspect_process":     {},
+}
+
+type chatTurn struct {
+	user      string
+	assistant string
+	ts        time.Time
+}
+
+type loopParams struct {
+	incidentID     string
+	nodeID         string
+	phase          string
+	systemPrompt   string
+	hostPrefix     string
+	priorMessages  []core.ChatMessage
+	userPrompt     string
+	allowAction    bool
+	allowedActions map[string]struct{}
+	targetScope    *actionTargetScope
+	escalate       bool
+	maxTokens      int
+}
+
+func isJSONVerdictPhase(phase string) bool {
+	switch phase {
+	case core.PhaseTriage, core.PhaseHunt, core.PhaseVuln, core.PhaseVerify:
+		return true
+	default:
+		return false
+	}
 }
 
 // ErrPaused is returned when a workflow is invoked while the agent kill switch is paused.
@@ -100,7 +140,7 @@ func WithMaxToolOutputBytes(n int) Option {
 
 // Engine implements core.AgentEngine with dual-pass prompt-injection defense,
 // prompt-cache-friendly prefixes, parallel tool calling, Tier 2 escalation,
-// graceful budget fallback, and an immediate kill switch.
+// graceful budget fallback, stateful multi-turn chat, and an immediate kill switch.
 type Engine struct {
 	routerMu sync.RWMutex
 	router   *llm.Router
@@ -109,6 +149,7 @@ type Engine struct {
 	store    core.Store
 	bus      core.EventBus
 	redactor *policy.Redactor
+	now      func() time.Time
 
 	maxTurns           int
 	toolConcurrency    int
@@ -119,6 +160,9 @@ type Engine struct {
 	activeMu sync.Mutex
 	nextRun  uint64
 	active   map[uint64]context.CancelFunc
+
+	chatMu      sync.Mutex
+	chatHistory map[string][]chatTurn
 }
 
 var _ core.AgentEngine = (*Engine)(nil)
@@ -131,10 +175,12 @@ func New(router *llm.Router, tools core.ToolRegistry, store core.Store, bus core
 		store:              store,
 		bus:                bus,
 		redactor:           policy.NewRedactor(),
+		now:                func() time.Time { return time.Now().UTC() },
 		maxTurns:           defaultMaxTurns,
 		toolConcurrency:    defaultToolConcurrency,
 		maxToolOutputBytes: defaultMaxToolOutputBytes,
 		active:             make(map[uint64]context.CancelFunc),
+		chatHistory:        make(map[string][]chatTurn),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -183,6 +229,110 @@ func (e *Engine) CancelAll() {
 	}
 }
 
+// ClearChatHistory removes stored /ask conversation history for nodeID (or all nodes if empty).
+func (e *Engine) ClearChatHistory(nodeID string) {
+	e.chatMu.Lock()
+	defer e.chatMu.Unlock()
+	if nodeID == "" {
+		clear(e.chatHistory)
+		return
+	}
+	delete(e.chatHistory, nodeID)
+}
+
+func (e *Engine) chatHistoryMessages(nodeID string) []core.ChatMessage {
+	now := e.now()
+	cutoff := now.Add(-chatHistoryTTL)
+
+	e.chatMu.Lock()
+	defer e.chatMu.Unlock()
+
+	turns := e.chatHistory[nodeID]
+	if len(turns) == 0 {
+		return nil
+	}
+	kept := turns[:0]
+	for _, t := range turns {
+		if t.ts.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(e.chatHistory, nodeID)
+		return nil
+	}
+	if len(kept) > maxChatExchanges {
+		kept = kept[len(kept)-maxChatExchanges:]
+	}
+	e.chatHistory[nodeID] = kept
+
+	msgs := make([]core.ChatMessage, 0, len(kept)*2)
+	for _, t := range kept {
+		msgs = append(msgs,
+			core.ChatMessage{Role: "user", Content: t.user},
+			core.ChatMessage{Role: "assistant", Content: t.assistant},
+		)
+	}
+	return msgs
+}
+
+func (e *Engine) appendChatExchange(nodeID, redactedUser, assistantResp string) {
+	if strings.TrimSpace(redactedUser) == "" || strings.TrimSpace(assistantResp) == "" {
+		return
+	}
+	now := e.now()
+	cutoff := now.Add(-chatHistoryTTL)
+
+	e.chatMu.Lock()
+	defer e.chatMu.Unlock()
+
+	if e.chatHistory == nil {
+		e.chatHistory = make(map[string][]chatTurn)
+	}
+	// Evict stale nodes if map approaches cap.
+	if len(e.chatHistory) >= maxChatNodes {
+		for k, v := range e.chatHistory {
+			if len(v) == 0 || !v[len(v)-1].ts.After(cutoff) {
+				delete(e.chatHistory, k)
+			}
+		}
+		if len(e.chatHistory) >= maxChatNodes {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, v := range e.chatHistory {
+				ts := time.Time{}
+				if len(v) > 0 {
+					ts = v[len(v)-1].ts
+				}
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey != "" {
+				delete(e.chatHistory, oldestKey)
+			}
+		}
+	}
+
+	turns := e.chatHistory[nodeID]
+	kept := make([]chatTurn, 0, len(turns)+1)
+	for _, t := range turns {
+		if t.ts.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, chatTurn{
+		user:      truncateString(redactedUser, maxChatAnswerBytes),
+		assistant: truncateString(assistantResp, maxChatAnswerBytes),
+		ts:        now,
+	})
+	if len(kept) > maxChatExchanges {
+		kept = kept[len(kept)-maxChatExchanges:]
+	}
+	e.chatHistory[nodeID] = kept
+}
+
 func (e *Engine) beginRun(ctx context.Context) (context.Context, func(), error) {
 	if e.paused.Load() {
 		return nil, nil, ErrPaused
@@ -212,13 +362,10 @@ func (e *Engine) beginRun(ctx context.Context) (context.Context, func(), error) 
 func (e *Engine) runLoop(
 	ctx context.Context,
 	router *llm.Router,
-	incidentID, nodeID, phase, systemPrompt, hostPrefix, userPrompt string,
-	allowAction bool,
-	allowedActions map[string]struct{},
-	escalate bool,
+	p loopParams,
 	stepNum *int,
 ) (string, error) {
-	excludeUntrusted := allowAction || phase == core.PhaseResolve
+	excludeUntrusted := p.allowAction || p.phase == core.PhaseResolve
 	var toolSpecs []core.ToolSpec
 	if e.tools != nil {
 		for _, sp := range e.tools.List(core.ToolModeReadOnly) {
@@ -229,9 +376,9 @@ func (e *Engine) runLoop(
 			}
 			toolSpecs = append(toolSpecs, sp)
 		}
-		if allowAction && len(allowedActions) > 0 {
+		if p.allowAction && len(p.allowedActions) > 0 {
 			for _, sp := range e.tools.List(core.ToolModeAction) {
-				if _, ok := allowedActions[sp.Name]; ok {
+				if _, ok := p.allowedActions[sp.Name]; ok {
 					toolSpecs = append(toolSpecs, sp)
 				}
 			}
@@ -239,47 +386,67 @@ func (e *Engine) runLoop(
 		sort.Slice(toolSpecs, func(i, j int) bool { return toolSpecs[i].Name < toolSpecs[j].Name })
 	}
 
-	// Prompt-cache-friendly order: pinned system prompt -> stable host/trust prefix -> dynamic user prompt.
-	messages := make([]core.ChatMessage, 0, 4)
-	if hostPrefix != "" {
-		messages = append(messages, core.ChatMessage{
-			Role:    "user",
-			Content: hostPrefix,
-		})
+	// Prompt-cache-friendly order without consecutive user messages:
+	// combine stable system prompt + stable host/trust prefix in System, keep Tools identical across turns.
+	fullSystem := p.systemPrompt
+	if strings.TrimSpace(p.hostPrefix) != "" {
+		fullSystem = p.systemPrompt + "\n\n" + p.hostPrefix
 	}
+
+	messages := make([]core.ChatMessage, 0, len(p.priorMessages)+4)
+	messages = append(messages, p.priorMessages...)
 	messages = append(messages, core.ChatMessage{
 		Role:    "user",
-		Content: userPrompt,
+		Content: p.userPrompt,
 	})
+
+	maxTokens := p.maxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
+	jsonPhase := isJSONVerdictPhase(p.phase)
 
 	for turn := 0; turn < e.maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 
-		// Omit tools on the final turn so the model synthesizes a final answer
-		// instead of issuing tool calls whose outputs it will never observe.
-		turnTools := toolSpecs
 		isFinalTurn := turn == e.maxTurns-1
-		if isFinalTurn {
-			turnTools = nil
+		// Keep Tools identical on the final turn to preserve KV prompt prefix cache.
+		// After prior tool outputs (last role == "tool"), append a crisp final-turn directive
+		// without ever emitting consecutive user messages.
+		if isFinalTurn && len(toolSpecs) > 0 && len(messages) > 0 && messages[len(messages)-1].Role != "user" {
+			directive := "Final turn reached. Do NOT call any more tools. Provide your concise final response now."
+			if jsonPhase {
+				directive = "Final turn reached. Do NOT call any more tools. Emit ONLY the required raw JSON object now."
+			}
+			messages = append(messages, core.ChatMessage{
+				Role:    "user",
+				Content: directive,
+			})
+		}
+
+		reqCtx := ctx
+		if jsonPhase && (isFinalTurn || len(toolSpecs) == 0) {
+			reqCtx = llm.WithJSONObjectFormat(ctx)
 		}
 
 		start := time.Now()
-		resp, err := router.Complete(ctx, core.LLMRequest{
-			System:   systemPrompt,
-			Messages: messages,
-			Tools:    turnTools,
-		}, phase, escalate)
+		resp, err := router.Complete(reqCtx, core.LLMRequest{
+			System:    fullSystem,
+			Messages:  messages,
+			Tools:     toolSpecs,
+			MaxTokens: maxTokens,
+		}, p.phase, p.escalate)
 		dur := time.Since(start).Milliseconds()
 		if err != nil {
 			return "", err
 		}
 
-		e.recordStep(ctx, nodeID, &core.AgentStep{
-			IncidentID:   incidentID,
+		e.recordStep(ctx, p.nodeID, &core.AgentStep{
+			IncidentID:   p.incidentID,
 			StepNum:      nextStep(stepNum),
-			Phase:        phase,
+			Phase:        p.phase,
 			ToolOutput:   truncateString(resp.Content, e.maxToolOutputBytes),
 			Reasoning:    resp.ReasoningContent,
 			TokensIn:     resp.TokensIn,
@@ -293,7 +460,7 @@ func (e *Engine) runLoop(
 			return resp.Content, nil
 		}
 		if isFinalTurn {
-			// Do not execute tools on the final turn or return mid-loop tool narration as a verdict.
+			// Reject attempted tool calls cleanly on the final turn without executing them.
 			break
 		}
 
@@ -305,32 +472,47 @@ func (e *Engine) runLoop(
 			ToolCalls:        resp.ToolCalls,
 		})
 
-		results := e.executeToolsParallel(ctx, resp.ToolCalls, allowAction, excludeUntrusted, allowedActions)
+		results := e.executeToolsParallel(ctx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope)
 		for i, res := range results {
 			call := resp.ToolCalls[i]
 			out := truncateString(res.Content, e.maxToolOutputBytes)
-			e.recordStep(ctx, nodeID, &core.AgentStep{
-				IncidentID: incidentID,
+			e.recordStep(ctx, p.nodeID, &core.AgentStep{
+				IncidentID: p.incidentID,
 				StepNum:    nextStep(stepNum),
-				Phase:      phase,
+				Phase:      p.phase,
 				ToolName:   call.Name,
 				ToolArgs:   truncateString(call.Arguments, 4096),
 				ToolOutput: out,
 				DurationMS: res.DurationMS,
 			})
+			msgContent := out
+			if excludeUntrusted {
+				// Strip raw /proc/<pid>/cmdline fields from host metric outputs in PhaseResolve.
+				msgContent = stripCmdlineFromJSON(msgContent)
+			} else if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
+				// Wrap attacker-controlled tool outputs with breakout escaping in read-only phases.
+				msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
+			}
 			messages = append(messages, core.ChatMessage{
 				Role:       "tool",
 				ToolCallID: call.ID,
 				Name:       call.Name,
-				Content:    out,
+				Content:    msgContent,
 			})
 		}
 	}
 
-	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, phase)
+	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, p.phase)
 }
 
-func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall, allowAction, excludeUntrusted bool, allowedActions map[string]struct{}) []core.ToolResult {
+func (e *Engine) executeToolsParallel(
+	ctx context.Context,
+	incidentID string,
+	calls []core.ToolCall,
+	allowAction, excludeUntrusted bool,
+	allowedActions map[string]struct{},
+	targetScope *actionTargetScope,
+) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
 		for i, c := range calls {
@@ -370,16 +552,29 @@ func (e *Engine) executeToolsParallel(ctx context.Context, calls []core.ToolCall
 				}
 			}
 			callAllow := allowAction
-			if callAllow && len(allowedActions) > 0 {
+			if callAllow {
 				if t, ok := e.tools.Get(c.Name); ok && t.Spec().Mode == core.ToolModeAction {
-					if _, permitted := allowedActions[c.Name]; !permitted {
-						results[i] = core.ToolResult{
-							CallID:  c.ID,
-							Name:    c.Name,
-							Content: fmt.Sprintf("error: action tool %q is not permitted for the approved action scope", c.Name),
-							IsError: true,
+					if len(allowedActions) > 0 {
+						if _, permitted := allowedActions[c.Name]; !permitted {
+							results[i] = core.ToolResult{
+								CallID:  c.ID,
+								Name:    c.Name,
+								Content: fmt.Sprintf("error: action tool %q is not permitted for the approved action scope", c.Name),
+								IsError: true,
+							}
+							return nil
 						}
-						return nil
+					}
+					if targetScope != nil {
+						if err := targetScope.verifyActionCall(gctx, e.store, incidentID, c); err != nil {
+							results[i] = core.ToolResult{
+								CallID:  c.ID,
+								Name:    c.Name,
+								Content: err.Error(),
+								IsError: true,
+							}
+							return nil
+						}
 					}
 				}
 			}
@@ -437,7 +632,7 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 	}
 	if e.store != nil {
 		if err := e.store.SaveIncident(ctx, inc); err != nil {
-			log.Printf("agent: save incident %s failed: %v", inc.ID, err)
+			slog.Warn("agent: save incident failed", "incident_id", inc.ID, "err", err)
 		}
 	}
 	if e.bus != nil {

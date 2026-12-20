@@ -39,6 +39,9 @@ func parsePoolConfig(dsn string, maxConns int32) (*pgxpool.Config, error) {
 	if cfg.MinConns > cfg.MaxConns {
 		cfg.MinConns = cfg.MaxConns
 	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.HealthCheckPeriod = time.Minute
 	return cfg, nil
 }
 

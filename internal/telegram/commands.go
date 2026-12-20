@@ -37,9 +37,10 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 	}
 	argStr := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
 
+	ui := b.ui()
 	switch cmd {
 	case "/start", "/help":
-		b.replyHTML(ctx, chatID, formatHelpText())
+		b.replyHTML(ctx, chatID, formatHelpText(b.lang))
 	case "/status":
 		b.cmdStatus(ctx, chatID)
 	case "/scan":
@@ -66,58 +67,60 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 		b.cmdCost(ctx, chatID)
 	case "/ask":
 		if argStr == "" {
-			b.replyHTML(ctx, chatID, "Использование: "+FormatCode("/ask <вопрос>"))
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.AskArgPlaceholder))
 			return
 		}
 		b.handleAsk(ctx, chatID, argStr)
 	case "/stop":
 		b.cmdStop(ctx, chatID)
 	default:
-		b.replyHTML(ctx, chatID, "Неизвестная команда "+FormatCode(cmd)+". Список: /help")
+		b.replyHTML(ctx, chatID, fmt.Sprintf(ui.UnknownCmdFmt, FormatCode(cmd)))
 	}
 }
 
 func (b *Bot) cmdStatus(ctx context.Context, chatID int64) {
 	m := b.fetchSurvival(ctx)
 	if m == nil {
-		b.replyHTML(ctx, chatID, "Метрики пока недоступны.")
+		b.replyHTML(ctx, chatID, EscapeHTML(b.ui().StatusNoMetrics))
 		return
 	}
-	b.replyHTML(ctx, chatID, formatSurvivalMetrics(m))
+	b.replyHTML(ctx, chatID, formatSurvivalMetrics(m, b.lang))
 }
 
 func (b *Bot) cmdScan(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.callbacks.OnScan == nil {
-		b.replyHTML(ctx, chatID, "Обработчик сканирования не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ScanNotWired))
 		return
 	}
 	res, err := b.callbacks.OnScan(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка сканирования: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ScanErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if res == "" {
-		res = "Детерминированное сканирование завершено."
+		res = ui.ScanDefaultDone
 	}
-	b.replyHTML(ctx, chatID, "🔎 <b>Scan:</b> "+EscapeHTML(res))
+	b.replyHTML(ctx, chatID, fmt.Sprintf("🔎 <b>%s:</b> %s", EscapeHTML(ui.ScanHeader), EscapeHTML(res)))
 }
 
 func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.agent == nil {
-		b.replyHTML(ctx, chatID, "AI-агент не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
 		return
 	}
 	inc, err := b.agent.RunThreatHunt(ctx, b.nodeID)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка threat hunt: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if inc == nil {
-		b.replyHTML(ctx, chatID, "✅ Threat hunt завершён: подозрительной активности не найдено.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntClean))
 		return
 	}
-	text := FormatIncidentMessage(inc)
-	markup := buildIncidentKeyboardWith(inc, b.callbackData)
+	text := FormatIncidentMessageForLang(inc, b.lang)
+	markup := buildIncidentKeyboardWith(inc, b.lang, b.callbackData)
 	msg, err := b.client.SendMessage(ctx, SendMessageRequest{
 		ChatID:                chatID,
 		Text:                  text,
@@ -143,86 +146,91 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
 }
 
 func (b *Bot) cmdVulns(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.store == nil {
-		b.replyHTML(ctx, chatID, "Хранилище недоступно.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.StoreUnavailable))
 		return
 	}
 	vulns, err := b.store.ListVulns(ctx, "", "")
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка чтения уязвимостей: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.VulnsErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	b.replyHTML(ctx, chatID, formatVulnsSummary(vulns))
+	b.replyHTML(ctx, chatID, formatVulnsSummary(vulns, b.lang))
 }
 
 func (b *Bot) cmdPorts(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.callbacks.OnGetPorts == nil {
-		b.replyHTML(ctx, chatID, "Коллектор портов не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.PortsNotWired))
 		return
 	}
 	ports, err := b.callbacks.OnGetPorts(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка получения портов: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.PortsErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	b.replyHTML(ctx, chatID, formatPortsSummary(ports))
+	b.replyHTML(ctx, chatID, formatPortsSummary(ports, b.lang))
 }
 
 func (b *Bot) cmdServices(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.callbacks.OnGetServices == nil {
-		b.replyHTML(ctx, chatID, "Коллектор сервисов не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ServicesNotWired))
 		return
 	}
 	services, err := b.callbacks.OnGetServices(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка получения сервисов: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ServicesErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	b.replyHTML(ctx, chatID, formatServicesSummary(services))
+	b.replyHTML(ctx, chatID, formatServicesSummary(services, b.lang))
 }
 
 func (b *Bot) cmdDeployWindow(ctx context.Context, chatID int64, mode, durArg string, fallback time.Duration) {
+	ui := b.ui()
 	if b.callbacks.OnDeployWindow == nil {
-		b.replyHTML(ctx, chatID, "Режим окна обслуживания не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowNotWired))
 		return
 	}
 	dur := fallback
 	if durArg != "" {
 		parsed, err := time.ParseDuration(strings.Fields(durArg)[0])
 		if err != nil || parsed <= 0 {
-			b.replyHTML(ctx, chatID, "Некорректная длительность. Пример: "+FormatCode("/"+mode+" 45m"))
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowBadDuration)+FormatCode("/"+mode+" 45m"))
 			return
 		}
 		dur = parsed
 	}
 	if err := b.callbacks.OnDeployWindow(ctx, mode, dur); err != nil {
-		b.replyHTML(ctx, chatID, "Не удалось включить окно: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	label := "Deploy Quiet Mode"
+	label := ui.WindowDeployLabel
 	if mode == "work" {
-		label = "Work Window"
+		label = ui.WindowWorkLabel
 	}
-	b.replyHTML(ctx, chatID, fmt.Sprintf("🛠 <b>%s</b> активирован на %s.", label, FormatCode(dur.String())))
+	b.replyHTML(ctx, chatID, fmt.Sprintf(ui.WindowActivatedFmt, EscapeHTML(label), FormatCode(dur.String())))
 }
 
 func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
+	ui := b.ui()
 	name = strings.TrimSpace(name)
 	if name == "" {
-		b.replyHTML(ctx, chatID, "Использование: "+FormatCode("/addnode <name>"))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.AddNodeArgPlaceholder))
 		return
 	}
 	if b.hub == nil {
-		b.replyHTML(ctx, chatID, "Режим Hub не активен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.HubNotActive))
 		return
 	}
 	if b.hubURL == "" {
-		b.replyHTML(ctx, chatID, "URL хаба не настроен (укажите <code>hub.url</code> в конфиге), чтобы сформировать рабочую команду подключения ноды.")
+		b.replyHTML(ctx, chatID, ui.HubURLUnset)
 		return
 	}
 	tok, err := b.hub.CreateJoinToken(name)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка создания токена: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AddNodeTokenErrPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	cmd := fmt.Sprintf("curl -fsSL %s | sh -s -- --join %s --token %s --node-name %s",
@@ -234,8 +242,7 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 	if b.hubFP != "" {
 		cmd += " --hub-fp " + shellSafeArg(b.hubFP)
 	}
-	msg := fmt.Sprintf("🧩 <b>Подключение ноды %s</b>\nВыполните на сервере:\n%s",
-		FormatCode(name), FormatPre(cmd))
+	msg := fmt.Sprintf(ui.AddNodeHeaderFmt, FormatCode(name), FormatPre(cmd))
 	b.replyHTML(ctx, chatID, msg)
 }
 
@@ -256,90 +263,96 @@ func shellSafeArg(s string) string {
 }
 
 func (b *Bot) cmdUndo(ctx context.Context, chatID int64, actionID string) {
+	ui := b.ui()
 	actionID = strings.TrimSpace(actionID)
 	if actionID == "" {
-		b.replyHTML(ctx, chatID, "Использование: "+FormatCode("/undo <actionID>"))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.UndoArgPlaceholder))
 		return
 	}
 	if b.callbacks.OnUndo == nil {
-		b.replyHTML(ctx, chatID, "Обработчик отката не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UndoNotWired))
 		return
 	}
 	res, err := b.callbacks.OnUndo(ctx, actionID)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка отката: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UndoErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if res == "" {
-		res = "Действие отменено."
+		res = ui.UndoDefaultDone
 	}
-	b.replyHTML(ctx, chatID, fmt.Sprintf("↩️ <b>Undo %s:</b> %s", FormatCode(actionID), EscapeHTML(res)))
+	b.replyHTML(ctx, chatID, fmt.Sprintf("↩️ <b>%s %s:</b> %s", EscapeHTML(ui.UndoHeader), FormatCode(actionID), EscapeHTML(res)))
 }
 
 func (b *Bot) cmdUnban(ctx context.Context, chatID int64, ip string) {
+	ui := b.ui()
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
-		b.replyHTML(ctx, chatID, "Использование: "+FormatCode("/unban <ip>"))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.UnbanArgPlaceholder))
 		return
 	}
 	if b.callbacks.OnUnban == nil {
-		b.replyHTML(ctx, chatID, "Обработчик разбана не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UnbanNotWired))
 		return
 	}
 	res, err := b.callbacks.OnUnban(ctx, ip)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка разбана: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UnbanErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if res == "" {
-		res = "IP разблокирован."
+		res = ui.UnbanDefaultDone
 	}
-	b.replyHTML(ctx, chatID, fmt.Sprintf("🟢 <b>Unban %s:</b> %s", FormatCode(ip), EscapeHTML(res)))
+	b.replyHTML(ctx, chatID, fmt.Sprintf("🟢 <b>%s %s:</b> %s", EscapeHTML(ui.UnbanHeader), FormatCode(ip), EscapeHTML(res)))
 }
 
 func (b *Bot) cmdCost(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.store == nil {
-		b.replyHTML(ctx, chatID, "Хранилище недоступно.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.StoreUnavailable))
 		return
 	}
 	today := b.now().UTC().Format("2006-01-02")
 	spend, err := b.store.GetDailySpend(ctx, today)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка чтения расходов: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.CostErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if spend == nil {
 		spend = &core.DailySpend{Date: today}
 	}
 	pct := cacheHitPct(spend)
-	msg := fmt.Sprintf("💰 <b>LLM Spend (%s UTC)</b>\nРасход: <b>$%.4f</b> / $%.2f\nВызовов: %d\nТокены: in=%d, cached=%d (<b>%.1f%%</b>), out=%d",
-		EscapeHTML(today), spend.TotalUSD, b.dailyBudget, spend.Calls,
+	budget := b.currentDailyBudget(ctx)
+	msg := fmt.Sprintf(ui.CostCardFmt,
+		EscapeHTML(today), spend.TotalUSD, budget, spend.Calls,
 		spend.TokensIn, spend.CachedTokens, pct, spend.TokensOut)
 	b.replyHTML(ctx, chatID, msg)
 }
 
 func (b *Bot) cmdStop(ctx context.Context, chatID int64) {
+	ui := b.ui()
 	if b.agent == nil {
-		b.replyHTML(ctx, chatID, "AI-агент не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
 		return
 	}
 	b.agent.SetPaused(true)
 	b.agent.CancelAll()
-	b.replyHTML(ctx, chatID, "🛑 Все задачи агента остановлены, агент поставлен на паузу.")
+	b.replyHTML(ctx, chatID, EscapeHTML(ui.StopConfirmed))
 }
 
 func (b *Bot) handleAsk(ctx context.Context, chatID int64, prompt string) {
+	ui := b.ui()
 	if b.agent == nil {
-		b.replyHTML(ctx, chatID, "AI-агент не подключен.")
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
 		return
 	}
 	answer, err := b.agent.AskChat(ctx, b.nodeID, prompt)
 	if err != nil {
-		b.replyHTML(ctx, chatID, "Ошибка AI-ответа: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AskErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if strings.TrimSpace(answer) == "" {
-		answer = "(пустой ответ)"
+		answer = ui.AskEmptyAnswer
 	}
 	b.replyHTML(ctx, chatID, EscapeHTML(answer))
 }

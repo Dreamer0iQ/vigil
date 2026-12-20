@@ -29,9 +29,11 @@ const (
 	defaultCISAKEVURL    = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 	maxInventoryPackages = 3000
 	osvBatchChunkSize    = 500
-	maxVulnDetailFetch   = 100
-	maxVulnCacheEntries  = 500
+	maxVulnDetailFetch   = 250
+	maxVulnCacheEntries  = 1000
 	vulnDetailConc       = 6
+	maxProcMapsBytes     = 2 << 20
+	maxOSVBatchPages     = 5
 )
 
 var reAPKPackage = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
@@ -562,13 +564,299 @@ func parseAPKInfoOutput(out []byte, alpineEco string, ports []core.PortExposure,
 	}
 }
 
-// CollectInventory gathers dpkg/apk packages and Go buildinfo from listening service binaries.
+// detectRPMEcosystem inspects an os-release file and returns the OSV.dev ecosystem string
+// for RPM-based distributions (Red Hat, Rocky Linux, AlmaLinux, Fedora, Amazon Linux, etc.).
+func detectRPMEcosystem(osReleasePath string) string {
+	if osReleasePath == "" {
+		return "Red Hat"
+	}
+	data, err := os.ReadFile(osReleasePath)
+	if err != nil {
+		return "Red Hat"
+	}
+	var id, idLike, verID string
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "ID":
+			id = strings.ToLower(v)
+		case "ID_LIKE":
+			idLike = strings.ToLower(v)
+		case "VERSION_ID":
+			verID = v
+		}
+	}
+	major := strings.SplitN(verID, ".", 2)[0]
+	switch {
+	case id == "rhel" || id == "centos":
+		return "Red Hat"
+	case id == "rocky":
+		if major != "" {
+			return "Rocky Linux:" + major
+		}
+		return "Rocky Linux"
+	case id == "almalinux" || id == "alma":
+		if major != "" {
+			return "AlmaLinux:" + major
+		}
+		return "AlmaLinux"
+	case id == "fedora":
+		return "Fedora"
+	case id == "amzn":
+		if major != "" {
+			return "Amazon Linux:" + major
+		}
+		return "Amazon Linux"
+	case id == "ol":
+		if major != "" {
+			return "Oracle Linux:" + major
+		}
+		return "Oracle Linux"
+	case strings.HasPrefix(id, "opensuse"):
+		return "openSUSE"
+	case id == "sles" || id == "sled":
+		return "SUSE"
+	}
+	switch {
+	case strings.Contains(idLike, "rhel") || strings.Contains(idLike, "centos"):
+		return "Red Hat"
+	case strings.Contains(idLike, "fedora"):
+		return "Fedora"
+	case strings.Contains(idLike, "suse"):
+		return "SUSE"
+	default:
+		return "Red Hat"
+	}
+}
+
+// extractRPMSourceName derives the source package name from an RPM SOURCERPM field
+// (e.g., "openssl-3.0.7-27.el9.src.rpm" -> "openssl").
+func extractRPMSourceName(srcRPM, verRel string) string {
+	s := strings.TrimSpace(srcRPM)
+	if s == "" || s == "(none)" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, ".src.rpm")
+	s = strings.TrimSuffix(s, ".nosrc.rpm")
+	if verRel != "" && strings.HasSuffix(s, "-"+verRel) {
+		return strings.TrimSuffix(s, "-"+verRel)
+	}
+	// Fallback: strip the trailing -<version>-<release> components.
+	if i := strings.LastIndexByte(s, '-'); i > 0 {
+		if j := strings.LastIndexByte(s[:i], '-'); j > 0 {
+			return s[:j]
+		}
+	}
+	return s
+}
+
+// parseRPMQueryOutput parses tab-separated output from:
+// rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n'
+func parseRPMQueryOutput(out []byte, rpmEco string, ports []core.PortExposure, add func(PackageRef)) {
+	if rpmEco == "" {
+		rpmEco = "Red Hat"
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	count := 0
+	for scanner.Scan() && count < maxInventoryPackages {
+		parts := strings.Split(scanner.Text(), "\t")
+		if len(parts) < 2 {
+			continue
+		}
+		binName := strings.TrimSpace(parts[0])
+		verRel := strings.TrimSpace(parts[1])
+		if binName == "" || verRel == "" || binName == "gpg-pubkey" {
+			continue
+		}
+		var srcName string
+		if len(parts) >= 3 {
+			srcName = extractRPMSourceName(parts[2], verRel)
+		}
+		svc, exposed := correlatePackageExposure(binName, ports)
+		if !exposed && srcName != "" && srcName != binName {
+			if s2, e2 := correlatePackageExposure(srcName, ports); e2 {
+				svc, exposed = s2, true
+			}
+		}
+		add(PackageRef{Name: binName, Version: verRel, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
+		count++
+	}
+}
+
+// mapSharedLibToPackages maps a loaded shared library basename (e.g. "libssl.so.3")
+// to canonical package names across Debian/Ubuntu, RPM, and Alpine ecosystems.
+func mapSharedLibToPackages(soBase string) []string {
+	lower := strings.ToLower(strings.TrimSpace(soBase))
+	if !strings.Contains(lower, ".so") {
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(lower, "libssl.so"):
+		return []string{"openssl", "libssl"}
+	case strings.HasPrefix(lower, "libcrypto.so"):
+		return []string{"openssl", "libcrypto"}
+	case strings.HasPrefix(lower, "libc.so"):
+		return []string{"glibc", "libc"}
+	case strings.HasPrefix(lower, "ld-musl"):
+		return []string{"musl"}
+	case strings.HasPrefix(lower, "libcurl.so") || strings.HasPrefix(lower, "libcurl-"):
+		return []string{"curl", "libcurl"}
+	case strings.HasPrefix(lower, "libssh2.so"):
+		return []string{"libssh2", "openssh", "libssh"}
+	case strings.HasPrefix(lower, "libssh"):
+		return []string{"openssh", "libssh"}
+	case strings.HasPrefix(lower, "libpq.so"):
+		return []string{"postgresql", "libpq"}
+	case strings.HasPrefix(lower, "libxml2.so"):
+		return []string{"libxml2"}
+	case strings.HasPrefix(lower, "libexpat.so"):
+		return []string{"expat", "libexpat"}
+	case strings.HasPrefix(lower, "libz.so"):
+		return []string{"zlib"}
+	case strings.HasPrefix(lower, "libnghttp2.so"):
+		return []string{"nghttp2", "libnghttp2"}
+	case strings.HasPrefix(lower, "libpcre2"):
+		return []string{"pcre2", "libpcre2"}
+	case strings.HasPrefix(lower, "libgnutls.so"):
+		return []string{"gnutls28", "gnutls"}
+	case strings.HasPrefix(lower, "libsystemd.so"):
+		return []string{"systemd"}
+	default:
+		return nil
+	}
+}
+
+// parseProcMapsLibraries extracts unique mapped library package names from a /proc/<pid>/maps stream.
+func parseProcMapsLibraries(r io.Reader) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	scanner := bufio.NewScanner(io.LimitReader(r, maxProcMapsBytes))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.Contains(line, ".so") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		path := strings.Join(fields[5:], " ")
+		path = strings.TrimSuffix(path, " (deleted)")
+		if !strings.HasPrefix(path, "/") {
+			continue
+		}
+		base := filepath.Base(path)
+		for _, pkg := range mapSharedLibToPackages(base) {
+			if _, ok := seen[pkg]; !ok {
+				seen[pkg] = struct{}{}
+				out = append(out, pkg)
+			}
+		}
+	}
+	return out
+}
+
+// collectExposedLibraries inspects /proc/<pid>/maps for every public-listening PID
+// and returns a map of exposed library package name -> listening service name.
+func collectExposedLibraries(procRoot string, ports []core.PortExposure) map[string]string {
+	if len(ports) == 0 {
+		return nil
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	exposed := make(map[string]string)
+	seenPID := make(map[int]struct{})
+	for _, pe := range ports {
+		if !pe.Public || pe.PID <= 0 {
+			continue
+		}
+		if _, done := seenPID[pe.PID]; done {
+			continue
+		}
+		seenPID[pe.PID] = struct{}{}
+		f, err := os.Open(filepath.Join(procRoot, strconv.Itoa(pe.PID), "maps"))
+		if err != nil {
+			continue
+		}
+		libs := parseProcMapsLibraries(f)
+		_ = f.Close()
+		svc := pe.ProcessName
+		for _, pkg := range libs {
+			if prev, exists := exposed[pkg]; !exists || (prev == "" && svc != "") {
+				exposed[pkg] = svc
+			}
+		}
+	}
+	return exposed
+}
+
+// matchExposedLibrary checks whether pkgName matches a shared library package loaded by a public listener.
+func matchExposedLibrary(pkgName string, exposedLibs map[string]string) (service string, exposed bool) {
+	if len(exposedLibs) == 0 {
+		return "", false
+	}
+	lowerPkg := strings.ToLower(strings.TrimSpace(pkgName))
+	if lowerPkg == "" {
+		return "", false
+	}
+	if svc, ok := exposedLibs[lowerPkg]; ok {
+		return svc, true
+	}
+	for libPkg, svc := range exposedLibs {
+		if len(libPkg) < 3 {
+			continue
+		}
+		if strings.HasPrefix(lowerPkg, libPkg) && len(lowerPkg) > len(libPkg) {
+			next := lowerPkg[len(libPkg)]
+			if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+				return svc, true
+			}
+		}
+	}
+	return "", false
+}
+
+// CollectInventory gathers dpkg/apk/rpm packages, loaded shared libraries from public listeners,
+// and Go buildinfo from listening service binaries.
 func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
+	c.mu.RLock()
+	portsFn := c.portsFn
+	osReleasePath := c.osReleasePath
+	procRoot := c.procRoot
+	c.mu.RUnlock()
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+
+	var ports []core.PortExposure
+	if portsFn != nil {
+		ports = portsFn()
+	}
+	exposedLibs := collectExposedLibraries(procRoot, ports)
+
 	var pkgs []PackageRef
 	seenIdx := make(map[string]int)
 	add := func(p PackageRef) {
 		if p.Name == "" || p.Version == "" {
 			return
+		}
+		if !p.Exposed && len(exposedLibs) > 0 {
+			if svc, ok := matchExposedLibrary(p.Name, exposedLibs); ok {
+				p.Exposed = true
+				if p.Service == "" {
+					p.Service = svc
+				}
+			}
 		}
 		key := p.Ecosystem + ":" + p.Name + "@" + p.Version
 		if idx, ok := seenIdx[key]; ok {
@@ -586,34 +874,22 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		pkgs = append(pkgs, p)
 	}
 
-	// 1. Go debug/buildinfo from listening PIDs & collect listening service names for exposure correlation.
-	c.mu.RLock()
-	portsFn := c.portsFn
-	osReleasePath := c.osReleasePath
-	procRoot := c.procRoot
-	c.mu.RUnlock()
-	if procRoot == "" {
-		procRoot = "/proc"
-	}
-	var ports []core.PortExposure
-	if portsFn != nil {
-		ports = portsFn()
-		for _, pe := range ports {
-			if pe.PID <= 0 {
-				continue
-			}
-			// Open /proc/<pid>/exe directly so replaced/deleted running binaries still reflect the live ELF.
-			exePath := filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe")
-			refs, err := InspectGoBinary(exePath)
-			if err != nil {
-				continue
-			}
-			for _, r := range refs {
-				r.Service = pe.ProcessName
-				r.Exposed = pe.Public
-				r.BinaryAge = pe.BinaryAgeDays
-				add(r)
-			}
+	// 1. Go debug/buildinfo from listening PIDs.
+	for _, pe := range ports {
+		if pe.PID <= 0 {
+			continue
+		}
+		// Open /proc/<pid>/exe directly so replaced/deleted running binaries still reflect the live ELF.
+		exePath := filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe")
+		refs, err := InspectGoBinary(exePath)
+		if err != nil {
+			continue
+		}
+		for _, r := range refs {
+			r.Service = pe.ProcessName
+			r.Exposed = pe.Public
+			r.BinaryAge = pe.BinaryAgeDays
+			add(r)
 		}
 	}
 
@@ -632,6 +908,15 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		out, err := exec.CommandContext(ctx, "apk", "info", "-v").Output()
 		if err == nil {
 			parseAPKInfoOutput(out, alpineEco, ports, add)
+		}
+	}
+
+	// 4. RPM-based distros (RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux, SUSE) if rpm is present.
+	if _, err := exec.LookPath("rpm"); err == nil {
+		rpmEco := detectRPMEcosystem(osReleasePath)
+		out, err := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
+		if err == nil {
+			parseRPMQueryOutput(out, rpmEco, ports, add)
 		}
 	}
 
@@ -797,8 +1082,9 @@ func (c *VulnsCollector) FetchCISAKEV(ctx context.Context) (map[string]struct{},
 }
 
 type osvQueryItem struct {
-	Version string `json:"version"`
-	Package struct {
+	Version   string `json:"version"`
+	PageToken string `json:"page_token,omitempty"`
+	Package   struct {
 		Name      string `json:"name"`
 		Ecosystem string `json:"ecosystem"`
 	} `json:"package"`
@@ -862,10 +1148,66 @@ func (v osvVuln) isStub() bool {
 		v.EcosystemSpecific.Severity == "" && v.EcosystemSpecific.UbuntuPriority == ""
 }
 
+type osvBatchResult struct {
+	Vulns         []osvVuln `json:"vulns"`
+	NextPageToken string    `json:"next_page_token,omitempty"`
+}
+
 type osvBatchResp struct {
-	Results []struct {
-		Vulns []osvVuln `json:"vulns"`
-	} `json:"results"`
+	Results []osvBatchResult `json:"results"`
+}
+
+var highValuePkgPrefixes = []string{
+	"linux",
+	"openssl",
+	"openssh",
+	"glibc",
+	"nginx",
+	"caddy",
+	"php",
+	"postgresql",
+	"redis",
+	"docker",
+	"stdlib",
+}
+
+func isHighValuePackage(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, p := range highValuePkgPrefixes {
+		if lower == p {
+			return true
+		}
+		if strings.HasPrefix(lower, p) && len(lower) > len(p) {
+			next := lower[len(p)]
+			if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stubMatchesKEV(v osvVuln, kevSet map[string]struct{}) bool {
+	if len(kevSet) == 0 {
+		return false
+	}
+	if norm := normalizeCVEID(v.ID); norm != "" {
+		if _, ok := kevSet[norm]; ok {
+			return true
+		}
+	}
+	if _, ok := kevSet[strings.ToUpper(strings.TrimSpace(v.ID))]; ok {
+		return true
+	}
+	for _, a := range v.Aliases {
+		if _, ok := kevSet[normalizeCVEID(a)]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func deriveOSVVulnBaseURL(batchURL string) string {
@@ -944,7 +1286,7 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 	return detail, true
 }
 
-func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp) {
+func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp, kevSet map[string]struct{}) {
 	// Pass 1: hydrate fresh cache hits in-place BEFORE counting toward maxVulnDetailFetch.
 	c.mu.RLock()
 	for bi := range batches {
@@ -963,48 +1305,60 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 	c.mu.RUnlock()
 
 	// Pass 2: collect remaining uncached/stale stubs up to maxVulnDetailFetch,
-	// prioritizing Exposed packages first so internet-facing vulns are never starved.
+	// prioritizing: (0) KEV+Exposed, (1) KEV, (2) Exposed, (3) High-value system/runtime packages, (4) Rest.
 	type stubReq struct {
 		id       string
 		modified string
 	}
-	seen := make(map[string]struct{})
-	var todo []stubReq
-	for _, exposedOnly := range []bool{true, false} {
-		for bi, b := range batches {
-			baseIdx := bi * osvBatchChunkSize
-			for ri, res := range b.Results {
-				pkgIdx := baseIdx + ri
-				exposed := pkgIdx < len(pkgs) && pkgs[pkgIdx].Exposed
-				if exposedOnly && !exposed {
+	const numTiers = 5
+	tiers := make([][]stubReq, numTiers)
+	bestTier := make(map[string]int)
+	modifiedByID := make(map[string]string)
+
+	for bi, b := range batches {
+		baseIdx := bi * osvBatchChunkSize
+		for ri, res := range b.Results {
+			pkgIdx := baseIdx + ri
+			exposed := pkgIdx < len(pkgs) && pkgs[pkgIdx].Exposed
+			highVal := pkgIdx < len(pkgs) && isHighValuePackage(pkgs[pkgIdx].Name)
+			for _, v := range res.Vulns {
+				if v.ID == "" || !v.isStub() {
 					continue
 				}
-				if !exposedOnly && exposed {
-					continue
+				isKEV := stubMatchesKEV(v, kevSet)
+				tier := 4
+				switch {
+				case isKEV && exposed:
+					tier = 0
+				case isKEV:
+					tier = 1
+				case exposed:
+					tier = 2
+				case highVal:
+					tier = 3
 				}
-				for _, v := range res.Vulns {
-					if v.ID == "" || !v.isStub() {
-						continue
-					}
-					if _, ok := seen[v.ID]; ok {
-						continue
-					}
-					seen[v.ID] = struct{}{}
-					todo = append(todo, stubReq{id: v.ID, modified: v.Modified})
-					if len(todo) >= maxVulnDetailFetch {
-						break
-					}
-				}
-				if len(todo) >= maxVulnDetailFetch {
-					break
+				if prev, ok := bestTier[v.ID]; !ok || tier < prev {
+					bestTier[v.ID] = tier
+					modifiedByID[v.ID] = v.Modified
+					tiers[tier] = append(tiers[tier], stubReq{id: v.ID, modified: v.Modified})
 				}
 			}
+		}
+	}
+
+	seen := make(map[string]struct{}, maxVulnDetailFetch)
+	var todo []stubReq
+	for t := 0; t < numTiers && len(todo) < maxVulnDetailFetch; t++ {
+		for _, item := range tiers[t] {
+			if _, ok := seen[item.id]; ok {
+				continue
+			}
+			seen[item.id] = struct{}{}
+			item.modified = modifiedByID[item.id]
+			todo = append(todo, item)
 			if len(todo) >= maxVulnDetailFetch {
 				break
 			}
-		}
-		if len(todo) >= maxVulnDetailFetch {
-			break
 		}
 	}
 	if len(todo) == 0 {
@@ -1189,6 +1543,139 @@ func parseCVSS3Vector(vec string) float64 {
 	return cvss31Roundup(raw)
 }
 
+// parseCVSS4Vector extracts a fallback Base Score estimate from a CVSS:4.0/... vector string
+// when no CVSS v3.x or numeric score is available. Returns 0 for invalid or zero-impact vectors.
+func parseCVSS4Vector(vec string) float64 {
+	vec = strings.TrimSpace(vec)
+	if !strings.HasPrefix(vec, "CVSS:4.0/") {
+		return 0.0
+	}
+	rest := strings.TrimPrefix(vec, "CVSS:4.0/")
+	metrics := make(map[string]string, 12)
+	for _, part := range strings.Split(rest, "/") {
+		k, v, ok := strings.Cut(part, ":")
+		if !ok || k == "" || v == "" {
+			return 0.0
+		}
+		metrics[k] = v
+	}
+
+	var av float64
+	switch metrics["AV"] {
+	case "N":
+		av = 0.85
+	case "A":
+		av = 0.62
+	case "L":
+		av = 0.55
+	case "P":
+		av = 0.20
+	default:
+		return 0.0
+	}
+
+	var ac float64
+	switch metrics["AC"] {
+	case "L":
+		ac = 0.77
+	case "H":
+		ac = 0.44
+	default:
+		return 0.0
+	}
+
+	// Attack Requirements (AT): Present lowers exploitability.
+	atFactor := 1.0
+	switch metrics["AT"] {
+	case "N":
+		atFactor = 1.0
+	case "P":
+		atFactor = 0.78
+	default:
+		return 0.0
+	}
+
+	subsequentImpact := func(val string) (float64, bool) {
+		switch val {
+		case "H":
+			return 0.56, true
+		case "L":
+			return 0.22, true
+		case "N":
+			return 0.0, true
+		default:
+			return 0.0, false
+		}
+	}
+	vc, okVC := subsequentImpact(metrics["VC"])
+	vi, okVI := subsequentImpact(metrics["VI"])
+	va, okVA := subsequentImpact(metrics["VA"])
+	sc, okSC := subsequentImpact(metrics["SC"])
+	si, okSI := subsequentImpact(metrics["SI"])
+	sa, okSA := subsequentImpact(metrics["SA"])
+	if !okVC || !okVI || !okVA || !okSC || !okSI || !okSA {
+		return 0.0
+	}
+	if vc == 0 && vi == 0 && va == 0 && sc == 0 && si == 0 && sa == 0 {
+		return 0.0
+	}
+
+	scopeChanged := sc > 0 || si > 0 || sa > 0
+	var pr float64
+	switch metrics["PR"] {
+	case "N":
+		pr = 0.85
+	case "L":
+		if scopeChanged {
+			pr = 0.68
+		} else {
+			pr = 0.62
+		}
+	case "H":
+		if scopeChanged {
+			pr = 0.50
+		} else {
+			pr = 0.27
+		}
+	default:
+		return 0.0
+	}
+
+	var ui float64
+	switch metrics["UI"] {
+	case "N":
+		ui = 0.85
+	case "P":
+		ui = 0.68
+	case "A":
+		ui = 0.58
+	default:
+		return 0.0
+	}
+
+	c := math.Max(vc, sc)
+	i := math.Max(vi, si)
+	a := math.Max(va, sa)
+	iss := 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+	var impact float64
+	if !scopeChanged {
+		impact = 6.42 * iss
+	} else {
+		impact = 7.52*(iss-0.029) - 3.25*math.Pow(iss-0.02, 15)
+	}
+	if impact <= 0 {
+		return 0.0
+	}
+	exploitability := 8.22 * av * ac * atFactor * pr * ui
+	var raw float64
+	if !scopeChanged {
+		raw = math.Min(impact+exploitability, 10.0)
+	} else {
+		raw = math.Min(1.08*(impact+exploitability), 10.0)
+	}
+	return cvss31Roundup(raw)
+}
+
 func parseQualitativeSeverity(label string) float64 {
 	switch strings.ToLower(strings.TrimSpace(label)) {
 	case "critical":
@@ -1212,6 +1699,7 @@ func parseOSVCVSS(v osvVuln, isKEV bool) float64 {
 
 func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
 	bestCVSS := 0.0
+	bestCVSS4 := 0.0
 	for _, s := range v.Severity {
 		score := strings.TrimSpace(s.Score)
 		if score == "" {
@@ -1223,6 +1711,12 @@ func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
 			}
 			continue
 		}
+		if strings.HasPrefix(score, "CVSS:4.0/") {
+			if val := parseCVSS4Vector(score); val > bestCVSS4 {
+				bestCVSS4 = val
+			}
+			continue
+		}
 		if val, err := strconv.ParseFloat(score, 64); err == nil && val > 0 && val <= 10.0 {
 			if val > bestCVSS {
 				bestCVSS = val
@@ -1231,6 +1725,9 @@ func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
 	}
 	if bestCVSS > 0 {
 		return bestCVSS
+	}
+	if bestCVSS4 > 0 {
+		return bestCVSS4
 	}
 
 	for _, s := range v.Severity {
@@ -1537,8 +2034,36 @@ func normalizeCVEID(raw string) string {
 	return up
 }
 
-// QueryOSVBatch queries OSV.dev querybatch in chunks of 500, enriches {id, modified} stubs
-// via bounded GET /v1/vulns/<id> calls, and annotates CISA KEV status.
+func postOSVBatch(ctx context.Context, client *http.Client, endpoint string, queries []osvQueryItem) (osvBatchResp, error) {
+	bodyBytes, err := json.Marshal(map[string]any{"queries": queries})
+	if err != nil {
+		return osvBatchResp{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return osvBatchResp{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return osvBatchResp{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return osvBatchResp{}, fmt.Errorf("OSV querybatch status %d", resp.StatusCode)
+	}
+	var parsed osvBatchResp
+	decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
+	_ = resp.Body.Close()
+	if decErr != nil {
+		return osvBatchResp{}, decErr
+	}
+	return parsed, nil
+}
+
+// QueryOSVBatch queries OSV.dev querybatch in chunks of 500, follows next_page_token pagination,
+// enriches {id, modified} stubs via bounded GET /v1/vulns/<id> calls, and annotates CISA KEV status.
 func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, kevSet map[string]struct{}) ([]core.VulnFinding, error) {
 	c.mu.RLock()
 	endpoint := c.osvURL
@@ -1562,36 +2087,72 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 			queries[i].Package.Name = p.Name
 			queries[i].Package.Ecosystem = p.Ecosystem
 		}
-		bodyBytes, err := json.Marshal(map[string]any{"queries": queries})
+		parsed, err := postOSVBatch(ctx, client, endpoint, queries)
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
 
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
+		// Follow per-query next_page_token pagination (bounded by maxOSVBatchPages).
+		seenIDs := make([]map[string]struct{}, len(parsed.Results))
+		for i := range parsed.Results {
+			if len(parsed.Results[i].Vulns) > 0 {
+				m := make(map[string]struct{}, len(parsed.Results[i].Vulns))
+				for _, v := range parsed.Results[i].Vulns {
+					if v.ID != "" {
+						m[v.ID] = struct{}{}
+					}
+				}
+				seenIDs[i] = m
+			}
 		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("OSV querybatch status %d", resp.StatusCode)
+		for page := 1; page < maxOSVBatchPages; page++ {
+			var nextIndices []int
+			var nextQueries []osvQueryItem
+			for i := 0; i < len(parsed.Results) && i < len(chunk); i++ {
+				tok := strings.TrimSpace(parsed.Results[i].NextPageToken)
+				if tok == "" {
+					continue
+				}
+				q := queries[i]
+				q.PageToken = tok
+				nextIndices = append(nextIndices, i)
+				nextQueries = append(nextQueries, q)
+			}
+			if len(nextQueries) == 0 {
+				break
+			}
+			nextResp, err := postOSVBatch(ctx, client, endpoint, nextQueries)
+			if err != nil {
+				break // keep already-fetched pages on transient pagination error
+			}
+			for j, origIdx := range nextIndices {
+				if j >= len(nextResp.Results) {
+					parsed.Results[origIdx].NextPageToken = ""
+					continue
+				}
+				sub := nextResp.Results[j]
+				if seenIDs[origIdx] == nil {
+					seenIDs[origIdx] = make(map[string]struct{}, len(sub.Vulns))
+				}
+				for _, v := range sub.Vulns {
+					if v.ID != "" {
+						if _, dup := seenIDs[origIdx][v.ID]; dup {
+							continue
+						}
+						seenIDs[origIdx][v.ID] = struct{}{}
+					}
+					parsed.Results[origIdx].Vulns = append(parsed.Results[origIdx].Vulns, v)
+				}
+				parsed.Results[origIdx].NextPageToken = sub.NextPageToken
+			}
 		}
-		var parsed osvBatchResp
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
-		_ = resp.Body.Close()
-		if decErr != nil {
-			return nil, decErr
-		}
+
 		batches = append(batches, parsed)
 	}
 
 	// Real OSV.dev querybatch returns {id, modified} stubs; fetch full advisory details
 	// gracefully (leaving full mock querybatch responses untouched).
-	c.enrichOSVStubs(ctx, client, endpoint, pkgs, batches)
+	c.enrichOSVStubs(ctx, client, endpoint, pkgs, batches, kevSet)
 
 	now := time.Now().UTC()
 	var findings []core.VulnFinding
@@ -1673,7 +2234,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 	return findings, nil
 }
 
-// CheckPackagePatch inspects whether apt/apk has an upgrade candidate for pkgName.
+// CheckPackagePatch inspects whether apt/apk/dnf/yum has an upgrade candidate for pkgName.
 func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	pkgName = strings.TrimSpace(pkgName)
 	if pkgName == "" || strings.HasPrefix(pkgName, "-") {
@@ -1691,7 +2252,15 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 			return strings.TrimSpace(string(out)), nil
 		}
 	}
-	return "no supported package manager (apt-cache/apk) available", nil
+	for _, bin := range []string{"dnf", "yum"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			out, _ := exec.CommandContext(ctx, bin, "list", "--showduplicates", "--", pkgName).CombinedOutput()
+			if len(out) > 0 {
+				return strings.TrimSpace(string(out)), nil
+			}
+		}
+	}
+	return "no supported package manager (apt-cache/apk/dnf/yum) available", nil
 }
 
 func (c *VulnsCollector) saveCache(findings []core.VulnFinding) {

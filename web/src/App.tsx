@@ -19,6 +19,8 @@ import {
 } from "@mantine/core";
 import {
   Bug,
+  Check,
+  Copy,
   GearSix,
   Graph,
   HardDrives,
@@ -41,17 +43,56 @@ import { NodesView } from "./views/NodesView";
 import { ProvidersView } from "./views/ProvidersView";
 import { AuditView } from "./views/AuditView";
 
+const VALID_TABS = new Set(["overview", "graph", "incidents", "vulns", "nodes", "settings"]);
+
+function parseUrlHash(rawHash: string): { tab: string; nodeId: string | null } {
+  const cleaned = rawHash.replace(/^#\/?/, "").trim();
+  if (!cleaned) {
+    return { tab: "overview", nodeId: null };
+  }
+  const slashIdx = cleaned.indexOf("/");
+  if (slashIdx > 0) {
+    const head = cleaned.slice(0, slashIdx).toLowerCase();
+    const rest = cleaned.slice(slashIdx + 1).trim();
+    if (head === "graph" && rest) {
+      try {
+        return { tab: "graph", nodeId: decodeURIComponent(rest) };
+      } catch {
+        return { tab: "graph", nodeId: rest };
+      }
+    }
+    if (VALID_TABS.has(head)) {
+      return { tab: head, nodeId: null };
+    }
+    return { tab: "overview", nodeId: null };
+  }
+  const lower = cleaned.toLowerCase();
+  if (VALID_TABS.has(lower)) {
+    return { tab: lower, nodeId: null };
+  }
+  return { tab: "overview", nodeId: null };
+}
+
+function buildUrlHash(tab: string, nodeId: string | null): string {
+  const safeTab = VALID_TABS.has(tab) ? tab : "overview";
+  if (safeTab === "graph" && nodeId) {
+    return `#graph/${encodeURIComponent(nodeId)}`;
+  }
+  return `#${safeTab}`;
+}
+
 function formatTabCount(n: number): string {
   if (n > 99) return "99+";
   return String(n);
 }
 
 export function App() {
+  const initialRoute = useMemo(() => parseUrlHash(window.location.hash), []);
   const { colorScheme, toggleColorScheme } = useMantineColorScheme();
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [loginToken, setLoginToken] = useState("");
   const [loginError, setLoginError] = useState("");
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState(initialRoute.tab);
   const [settingsTab, setSettingsTab] = useState<"providers" | "audit" | "trace">("providers");
   const [toastMsg, setToastMsg] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
 
@@ -61,7 +102,7 @@ export function App() {
   const [services, setServices] = useState<any[]>([]);
 
   const [graphOverview, setGraphOverview] = useState<any>(null);
-  const [selectedGraphNode, setSelectedGraphNode] = useState<string | null>(null);
+  const [selectedGraphNode, setSelectedGraphNode] = useState<string | null>(initialRoute.nodeId);
   const [graphDetail, setGraphDetail] = useState<any>(null);
 
   const [incidents, setIncidents] = useState<any[]>([]);
@@ -96,6 +137,7 @@ export function App() {
   const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [newNodeName, setNewNodeName] = useState("");
   const [newNodeCmd, setNewNodeCmd] = useState("");
+  const [copiedNodeCmd, setCopiedNodeCmd] = useState(false);
 
   const [addTrustOpen, setAddTrustOpen] = useState(false);
   const [trustScope, setTrustScope] = useState("port");
@@ -413,10 +455,48 @@ export function App() {
     }
   };
 
+  const navigateRoute = useCallback((nextTab: string, nextNodeId?: string | null) => {
+    const safeTab = VALID_TABS.has(nextTab) ? nextTab : "overview";
+    const resolvedNodeId = safeTab === "graph" ? (nextNodeId !== undefined ? nextNodeId : null) : null;
+    setTab(safeTab);
+    if (safeTab === "graph") {
+      if (nextNodeId !== undefined) {
+        setSelectedGraphNode(resolvedNodeId);
+        setGraphDetail(null);
+      }
+    }
+    const targetHash = buildUrlHash(safeTab, safeTab === "graph" ? (nextNodeId !== undefined ? nextNodeId : selectedGraphNode) : null);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  }, [selectedGraphNode]);
+
+  useEffect(() => {
+    if (!window.location.hash) {
+      window.history.replaceState(null, "", buildUrlHash(tab, selectedGraphNode));
+    }
+    const onHashChange = () => {
+      const parsed = parseUrlHash(window.location.hash);
+      setTab(parsed.tab);
+      setSelectedGraphNode((prev) => {
+        if (prev !== parsed.nodeId) {
+          setGraphDetail(null);
+        }
+        return parsed.nodeId;
+      });
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSelectGraphNode = async (id: string | null) => {
     setSelectedGraphNode(id);
     setGraphDetail(null);
-    await loadGraph(id);
+    const targetHash = buildUrlHash("graph", id);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
   };
 
   if (authed === null) {
@@ -453,7 +533,7 @@ export function App() {
                 error={loginError || undefined}
                 classNames={{ input: "mono" }}
               />
-              <Button type="submit" fullWidth variant="filled" color="gray.0" c="dark.9">
+              <Button type="submit" fullWidth variant="filled" className="vigil-btn-primary">
                 Sign in
               </Button>
             </Stack>
@@ -509,7 +589,7 @@ export function App() {
       </header>
 
       {/* 6 clean top-level tabs */}
-      <Tabs value={tab} onChange={(v) => setTab(v || "overview")}>
+      <Tabs value={tab} onChange={(v) => navigateRoute(v || "overview")}>
         <div className="vigil-tabbar">
           <Container size="xl">
             <Tabs.List>
@@ -596,9 +676,9 @@ export function App() {
                 setAskAnswer("");
                 setAskOpen(true);
               }}
-              onOpenGraph={() => setTab("graph")}
-              onOpenIncidents={() => setTab("incidents")}
-              onOpenVulns={() => setTab("vulns")}
+              onOpenGraph={() => navigateRoute("graph")}
+              onOpenIncidents={() => navigateRoute("incidents")}
+              onOpenVulns={() => navigateRoute("vulns")}
             />
           </Tabs.Panel>
 
@@ -610,7 +690,7 @@ export function App() {
               onSelectNode={handleSelectGraphNode}
               onRefresh={() => loadGraph()}
               onOpenIncident={(id) => {
-                setTab("incidents");
+                navigateRoute("incidents");
                 openIncident(id);
               }}
               onUndoAction={async (id) => {
@@ -702,6 +782,7 @@ export function App() {
               onAddNode={() => {
                 setNewNodeName("");
                 setNewNodeCmd("");
+                setCopiedNodeCmd(false);
                 setAddNodeOpen(true);
               }}
               onRepinNode={(nodeId) => {
@@ -729,8 +810,7 @@ export function App() {
                 });
               }}
               onOpenInGraph={(nodeId) => {
-                setTab("graph");
-                handleSelectGraphNode(nodeId);
+                navigateRoute("graph", nodeId);
               }}
               onAddTrust={() => {
                 setTrustMatch("");
@@ -843,8 +923,7 @@ export function App() {
           <Group justify="flex-end">
             <Button
               variant="filled"
-              color="gray.0"
-              c="dark.9"
+              className="vigil-btn-primary"
               loading={askLoading}
               onClick={async () => {
                 if (!askPrompt.trim()) return;
@@ -866,7 +945,14 @@ export function App() {
       </Modal>
 
       {/* Add Node Modal */}
-      <Modal opened={addNodeOpen} onClose={() => setAddNodeOpen(false)} title="Enroll Remote Node">
+      <Modal
+        opened={addNodeOpen}
+        onClose={() => {
+          setAddNodeOpen(false);
+          setCopiedNodeCmd(false);
+        }}
+        title="Enroll Remote Node"
+      >
         <Stack gap="sm">
           <TextInput
             label="Node Name"
@@ -877,20 +963,50 @@ export function App() {
           />
           {newNodeCmd && (
             <>
-              <Text size="xs" c="dimmed">Run on the remote server (15m one-time token):</Text>
+              <Group justify="space-between" align="center">
+                <Text size="xs" c="dimmed">Run on the remote server (15m one-time token):</Text>
+                <Button
+                  size="xs"
+                  variant="default"
+                  leftSection={copiedNodeCmd ? <Check size={13} /> : <Copy size={13} />}
+                  onClick={async () => {
+                    try {
+                      if (navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(newNodeCmd);
+                      } else {
+                        const ta = document.createElement("textarea");
+                        ta.value = newNodeCmd;
+                        ta.style.position = "fixed";
+                        ta.style.opacity = "0";
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand("copy");
+                        document.body.removeChild(ta);
+                      }
+                      setCopiedNodeCmd(true);
+                      toast("Join command copied", "ok");
+                      setTimeout(() => setCopiedNodeCmd(false), 2000);
+                    } catch {
+                      toast("Failed to copy join command", "err");
+                    }
+                  }}
+                >
+                  {copiedNodeCmd ? "Copied" : "Copy"}
+                </Button>
+              </Group>
               <Code block>{newNodeCmd}</Code>
             </>
           )}
           <Group justify="flex-end">
             <Button
               variant="filled"
-              color="gray.0"
-              c="dark.9"
+              className="vigil-btn-primary"
               onClick={async () => {
                 if (!newNodeName.trim()) return;
                 try {
                   const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });
                   setNewNodeCmd(res.command || "");
+                  setCopiedNodeCmd(false);
                 } catch (err) {
                   handleApiError(err, "Failed to generate join token");
                 }
@@ -911,8 +1027,7 @@ export function App() {
           <Group justify="flex-end">
             <Button
               variant="filled"
-              color="gray.0"
-              c="dark.9"
+              className="vigil-btn-primary"
               onClick={async () => {
                 if (!trustMatch.trim()) return;
                 try {
@@ -942,8 +1057,8 @@ export function App() {
             <Button variant="default" onClick={() => setConfirmState(null)}>Cancel</Button>
             <Button
               variant="filled"
-              color={confirmState?.danger === false ? "gray.0" : "red"}
-              c={confirmState?.danger === false ? "dark.9" : undefined}
+              color={confirmState?.danger === false ? undefined : "red"}
+              className={confirmState?.danger === false ? "vigil-btn-primary" : undefined}
               onClick={async () => {
                 const fn = confirmState?.onConfirm;
                 setConfirmState(null);

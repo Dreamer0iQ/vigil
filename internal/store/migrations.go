@@ -8,7 +8,7 @@ import (
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion           = 2
+	latestSchemaVersion     int   = 3
 )
 
 type schemaMigration struct {
@@ -222,6 +222,33 @@ var schemaMigrations = []schemaMigration{
 			`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open_fp
 			ON incidents(node_id, fingerprint)
 			WHERE fingerprint <> '' AND status IN ('open', 'resolving')`,
+		},
+	},
+	{
+		version: 3,
+		stmts: []string{
+			// Block TRUNCATE on event_chain in addition to UPDATE/DELETE so witness
+			// audit logs remain strictly append-only at the database layer.
+			`DROP TRIGGER IF EXISTS trg_event_chain_no_truncate ON event_chain`,
+			`CREATE TRIGGER trg_event_chain_no_truncate
+				BEFORE TRUNCATE ON event_chain
+				FOR EACH STATEMENT
+				EXECUTE FUNCTION vigil_prevent_event_chain_mutation()`,
+
+			// Persist remote node services and listening ports snapshots for fleet visibility.
+			`CREATE TABLE IF NOT EXISTS node_snapshots (
+				node_id TEXT PRIMARY KEY,
+				services_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+				ports_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+				collected_at TIMESTAMPTZ NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL
+			)`,
+
+			// Retention pruning indexes.
+			`CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics_history(ts)`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_steps_ts ON agent_steps(created_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_llm_usage_day ON llm_usage(created_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_incidents_status_updated ON incidents(status, updated_at)`,
 		},
 	},
 }

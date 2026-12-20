@@ -14,8 +14,9 @@ import (
 
 	"vigil/internal/agent"
 	"vigil/internal/cloud"
+	"vigil/internal/collector"
 	"vigil/internal/core"
-	"vigil/internal/hub"
+	"vigil/internal/llm"
 	"vigil/internal/telegram"
 )
 
@@ -43,7 +44,12 @@ func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRec
 		d.mu.RUnlock()
 		if fn != nil {
 			cp := *rec
-			go fn(context.Background(), &cp)
+			notifyCtx := context.WithoutCancel(ctx)
+			go func() {
+				dCtx, cancel := context.WithTimeout(notifyCtx, 15*time.Second)
+				defer cancel()
+				fn(dCtx, &cp)
+			}()
 		}
 	}
 	return nil
@@ -92,39 +98,491 @@ func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, sum
 	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
 }
 
-// hubRoutingEngine ensures ExecuteResolve targeting a remote node on the hub
-// dispatches signed commands to that node via hub.Server.DispatchCommand rather
-// than mutating the hub host locally.
+// remoteDispatcher abstracts Hub->Node signed command dispatch (satisfied by *hub.Server).
+type remoteDispatcher interface {
+	DispatchCommand(ctx context.Context, nodeID string, req core.CommandRequest) (*core.CommandResponse, error)
+}
+
+// remoteNodeRegistry implements core.ToolRegistry for a remote node by exposing
+// the same tool catalog as base while dispatching every tool execution to nodeID
+// via signed Hub->Node CommandRequest{Action: "run_tool"}.
+type remoteNodeRegistry struct {
+	base       core.ToolRegistry
+	nodeID     string
+	dispatcher remoteDispatcher
+}
+
+var _ core.ToolRegistry = (*remoteNodeRegistry)(nil)
+
+func newRemoteNodeRegistry(base core.ToolRegistry, nodeID string, dispatcher remoteDispatcher) *remoteNodeRegistry {
+	return &remoteNodeRegistry{
+		base:       base,
+		nodeID:     nodeID,
+		dispatcher: dispatcher,
+	}
+}
+
+func (r *remoteNodeRegistry) Register(core.Tool) {}
+
+func (r *remoteNodeRegistry) Get(name string) (core.Tool, bool) {
+	if r.base == nil {
+		return nil, false
+	}
+	t, ok := r.base.Get(name)
+	if !ok {
+		return nil, false
+	}
+	return &remoteProxyTool{spec: t.Spec(), reg: r}, true
+}
+
+func (r *remoteNodeRegistry) List(mode core.ToolMode) []core.ToolSpec {
+	if r.base == nil {
+		return nil
+	}
+	return r.base.List(mode)
+}
+
+func (r *remoteNodeRegistry) ListAll() []core.ToolSpec {
+	if r.base == nil {
+		return nil
+	}
+	return r.base.ListAll()
+}
+
+func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+	start := time.Now()
+	if r.base == nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: tool registry unavailable for remote node %q", r.nodeID),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	t, ok := r.base.Get(call.Name)
+	if !ok {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: unknown tool %q", call.Name),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	spec := t.Spec()
+	if spec.Mode == core.ToolModeAction && !allowAction {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: action tool %q denied in read-only mode", call.Name),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	if r.dispatcher == nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: hub dispatcher unavailable for remote node %q", r.nodeID),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	argsMap := map[string]any{}
+	rawArgs := strings.TrimSpace(call.Arguments)
+	if rawArgs != "" && rawArgs != "null" {
+		if err := json.Unmarshal([]byte(rawArgs), &argsMap); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: invalid JSON arguments: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+	}
+
+	cmdID := newIncidentID()
+	req := core.CommandRequest{
+		ID:     cmdID,
+		NodeID: r.nodeID,
+		Action: "run_tool",
+		Params: map[string]any{
+			"tool":         call.Name,
+			"args":         argsMap,
+			"allow_action": allowAction && spec.Mode == core.ToolModeAction,
+		},
+	}
+	resp, err := r.dispatcher.DispatchCommand(ctx, r.nodeID, req)
+	if err != nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: remote tool %s on node %s failed: %v", call.Name, r.nodeID, err),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	if resp == nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: empty response for remote tool %s on node %s", call.Name, r.nodeID),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	if !resp.OK {
+		msg := firstNonEmpty(resp.Error, resp.Output)
+		if msg == "" {
+			msg = "remote execution failed"
+		}
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    msg,
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	return core.ToolResult{
+		CallID:     call.ID,
+		Name:       call.Name,
+		Content:    resp.Output,
+		IsError:    false,
+		DurationMS: time.Since(start).Milliseconds(),
+	}
+}
+
+type remoteProxyTool struct {
+	spec core.ToolSpec
+	reg  *remoteNodeRegistry
+}
+
+func (p *remoteProxyTool) Spec() core.ToolSpec { return p.spec }
+
+func (p *remoteProxyTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	res := p.reg.Execute(ctx, core.ToolCall{
+		ID:        newIncidentID(),
+		Name:      p.spec.Name,
+		Arguments: string(args),
+	}, p.spec.Mode == core.ToolModeAction)
+	if res.IsError {
+		return res.Content, errors.New(res.Content)
+	}
+	return res.Content, nil
+}
+
+// nodeCommandRegistry wraps a node's ToolRegistry for hub.NodeClient so signed Hub
+// commands support "run_tool" (routing through inner.Execute with PolicyGuard+Redactor)
+// and "work" (remote deploy/quiet window control) alongside legacy direct tool names.
+type nodeCommandRegistry struct {
+	inner    core.ToolRegistry
+	services *collector.ServicesCollector
+}
+
+var _ core.ToolRegistry = (*nodeCommandRegistry)(nil)
+
+func newNodeCommandRegistry(inner core.ToolRegistry, services *collector.ServicesCollector) *nodeCommandRegistry {
+	return &nodeCommandRegistry{
+		inner:    inner,
+		services: services,
+	}
+}
+
+func (r *nodeCommandRegistry) Register(t core.Tool) {
+	if r.inner != nil {
+		r.inner.Register(t)
+	}
+}
+
+func (r *nodeCommandRegistry) Get(name string) (core.Tool, bool) {
+	switch name {
+	case "run_tool":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "run_tool",
+			Description: "Hub-dispatched typed tool execution wrapper",
+			Mode:        core.ToolModeAction,
+		}}, true
+	case "work":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "work",
+			Description: "Hub-dispatched deploy/work quiet window control",
+			Mode:        core.ToolModeAction,
+		}}, true
+	}
+	if r.inner == nil {
+		return nil, false
+	}
+	return r.inner.Get(name)
+}
+
+func (r *nodeCommandRegistry) List(mode core.ToolMode) []core.ToolSpec {
+	if r.inner == nil {
+		return nil
+	}
+	return r.inner.List(mode)
+}
+
+func (r *nodeCommandRegistry) ListAll() []core.ToolSpec {
+	if r.inner == nil {
+		return nil
+	}
+	return r.inner.ListAll()
+}
+
+type runToolRequest struct {
+	Tool        string          `json:"tool"`
+	Args        json.RawMessage `json:"args"`
+	AllowAction bool            `json:"allow_action"`
+}
+
+type workCommandRequest struct {
+	Mode        string `json:"mode"`
+	DurationSec int    `json:"duration_sec"`
+	Minutes     int    `json:"minutes"`
+}
+
+func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+	start := time.Now()
+	switch call.Name {
+	case "run_tool":
+		if r.inner == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: node tool registry not configured",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		var req runToolRequest
+		if err := json.Unmarshal([]byte(call.Arguments), &req); err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: invalid run_tool arguments: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		toolName := strings.TrimSpace(req.Tool)
+		if toolName == "" || toolName == "run_tool" || toolName == "work" {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: invalid run_tool target %q", toolName),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		argsStr := strings.TrimSpace(string(req.Args))
+		if argsStr == "" || argsStr == "null" {
+			argsStr = "{}"
+		}
+		// Fail closed: action mode requires BOTH outer hub allowance and explicit inner allow_action=true.
+		effectiveAllow := allowAction && req.AllowAction
+		return r.inner.Execute(ctx, core.ToolCall{
+			ID:        call.ID,
+			Name:      toolName,
+			Arguments: argsStr,
+		}, effectiveAllow)
+
+	case "work":
+		var req workCommandRequest
+		if strings.TrimSpace(call.Arguments) != "" {
+			if err := json.Unmarshal([]byte(call.Arguments), &req); err != nil {
+				return core.ToolResult{
+					CallID:     call.ID,
+					Name:       call.Name,
+					Content:    fmt.Sprintf("error: invalid work arguments: %v", err),
+					IsError:    true,
+					DurationMS: time.Since(start).Milliseconds(),
+				}
+			}
+		}
+		mode := strings.ToLower(strings.TrimSpace(req.Mode))
+		if r.services == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: services collector unavailable on node",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		if mode == "clear" || mode == "normal" {
+			r.services.ClearDeployWindow()
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    mustMarshalJSON(map[string]any{"phase": string(r.services.Phase()), "cleared": true}),
+				IsError:    false,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		dur := time.Duration(req.DurationSec) * time.Second
+		if dur <= 0 && req.Minutes > 0 {
+			dur = time.Duration(req.Minutes) * time.Minute
+		}
+		if dur <= 0 {
+			dur = 30 * time.Minute
+		}
+		r.services.SetDeployWindow(dur, "hub remote work window")
+		return core.ToolResult{
+			CallID: call.ID,
+			Name:   call.Name,
+			Content: mustMarshalJSON(map[string]any{
+				"phase":        string(r.services.Phase()),
+				"duration_sec": int(dur.Seconds()),
+			}),
+			IsError:    false,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	if r.inner == nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: unknown tool %q", call.Name),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	return r.inner.Execute(ctx, call, allowAction)
+}
+
+type nodeControlTool struct {
+	spec core.ToolSpec
+}
+
+func (t *nodeControlTool) Spec() core.ToolSpec { return t.spec }
+func (t *nodeControlTool) Execute(context.Context, json.RawMessage) (string, error) {
+	return "", errors.New("control tool must be invoked through nodeCommandRegistry.Execute")
+}
+
+// hubRoutingEngine routes AI workflows (TriageIncident, RunThreatHunt, AssessVulns,
+// AskChat, and ExecuteResolve) targeting remote nodes through a per-node agent.Engine
+// backed by remoteNodeRegistry so all inspection and remediation tools run on the
+// target node rather than on the hub host.
 type hubRoutingEngine struct {
 	inner     core.AgentEngine
+	router    *llm.Router
+	baseTools core.ToolRegistry
 	localNode string
-	hub       *hub.Server
+	hub       remoteDispatcher
 	store     core.Store
 	bus       core.EventBus
+	hasLLMKey func() bool
+
+	mu            sync.Mutex
+	remoteEngines map[string]*agent.Engine
+}
+
+func (e *hubRoutingEngine) isRemote(nodeID string) bool {
+	return e.hub != nil && nodeID != "" && nodeID != e.localNode
+}
+
+func (e *hubRoutingEngine) llmConfigured(ctx context.Context) bool {
+	if e.hasLLMKey != nil {
+		return e.hasLLMKey()
+	}
+	return e.router != nil && e.router.Status(ctx).HasAPIKey
+}
+
+func (e *hubRoutingEngine) engineForNode(nodeID string) core.AgentEngine {
+	if !e.isRemote(nodeID) || e.router == nil || e.baseTools == nil {
+		return e.inner
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.remoteEngines == nil {
+		e.remoteEngines = make(map[string]*agent.Engine)
+	}
+	if eng, ok := e.remoteEngines[nodeID]; ok {
+		return eng
+	}
+	remReg := newRemoteNodeRegistry(e.baseTools, nodeID, e.hub)
+	eng := agent.New(e.router, remReg, e.store, e.bus)
+	if e.inner != nil && e.inner.IsPaused() {
+		eng.SetPaused(true)
+	}
+	e.remoteEngines[nodeID] = eng
+	return eng
 }
 
 func (e *hubRoutingEngine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.Incident, error) {
+	if inc != nil && e.isRemote(inc.NodeID) {
+		return e.engineForNode(inc.NodeID).TriageIncident(ctx, inc)
+	}
 	return e.inner.TriageIncident(ctx, inc)
 }
+
 func (e *hubRoutingEngine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
-	return e.inner.RunThreatHunt(ctx, nodeID)
+	return e.engineForNode(nodeID).RunThreatHunt(ctx, nodeID)
 }
+
 func (e *hubRoutingEngine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
-	return e.inner.AssessVulns(ctx, nodeID, vulns)
+	return e.engineForNode(nodeID).AssessVulns(ctx, nodeID, vulns)
 }
+
 func (e *hubRoutingEngine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
-	return e.inner.AskChat(ctx, nodeID, prompt)
+	return e.engineForNode(nodeID).AskChat(ctx, nodeID, prompt)
 }
-func (e *hubRoutingEngine) CancelAll()            { e.inner.CancelAll() }
-func (e *hubRoutingEngine) SetPaused(paused bool) { e.inner.SetPaused(paused) }
-func (e *hubRoutingEngine) IsPaused() bool        { return e.inner.IsPaused() }
+
+func (e *hubRoutingEngine) CancelAll() {
+	if e.inner != nil {
+		e.inner.CancelAll()
+	}
+	e.mu.Lock()
+	engines := make([]*agent.Engine, 0, len(e.remoteEngines))
+	for _, eng := range e.remoteEngines {
+		engines = append(engines, eng)
+	}
+	e.mu.Unlock()
+	for _, eng := range engines {
+		eng.CancelAll()
+	}
+}
+
+func (e *hubRoutingEngine) SetPaused(paused bool) {
+	if e.inner != nil {
+		e.inner.SetPaused(paused)
+	}
+	e.mu.Lock()
+	engines := make([]*agent.Engine, 0, len(e.remoteEngines))
+	for _, eng := range e.remoteEngines {
+		engines = append(engines, eng)
+	}
+	e.mu.Unlock()
+	for _, eng := range engines {
+		eng.SetPaused(paused)
+	}
+}
+
+func (e *hubRoutingEngine) IsPaused() bool {
+	if e.inner == nil {
+		return false
+	}
+	return e.inner.IsPaused()
+}
 
 func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
-	if e.hub == nil || inc == nil || inc.NodeID == "" || inc.NodeID == e.localNode {
+	if inc == nil || !e.isRemote(inc.NodeID) {
 		return e.inner.ExecuteResolve(ctx, inc, approvedAction)
 	}
 	if e.IsPaused() {
 		return inc, agent.ErrPaused
+	}
+
+	// Route through the full agent.Engine PhaseResolve + PhaseVerify loop with remoteNodeRegistry
+	// whenever an LLM provider is configured. Fall back to deterministic direct action dispatch
+	// only when operating in Tier-0 (no LLM API key configured).
+	if e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
+		return e.engineForNode(inc.NodeID).ExecuteResolve(ctx, inc, approvedAction)
 	}
 
 	req, nextStatus, err := BuildRemoteActionRequest(inc, approvedAction)
@@ -243,10 +701,15 @@ func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
 	if prov != "" && prov != "none" && prov != "noop" {
 		a.cfgMu.RLock()
 		nodeCloudCfg := a.cfg.Cloud
+		localName := a.cfg.NodeName
 		a.cfgMu.RUnlock()
 		nodeCloudCfg.Provider = prov
-		if strings.TrimSpace(node.CloudInstanceID) != "" {
-			nodeCloudCfg.InstanceID = strings.TrimSpace(node.CloudInstanceID)
+		// Security invariant: NEVER copy node-reported CloudInstanceID into nodeCloudCfg.InstanceID
+		// (which would bypass Hetzner shared-firewall scoping), and keep FirewallScopedOverride
+		// strictly sourced from hub config. For remote nodes, clear hub InstanceID so a remote
+		// node without a pinned ID cannot fall back to targeting the hub host itself.
+		if node.ID != "" && node.ID != localName {
+			nodeCloudCfg.InstanceID = ""
 		}
 		return cloud.New(nodeCloudCfg)
 	}

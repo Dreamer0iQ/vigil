@@ -11,9 +11,10 @@ import (
 
 // SendDailyDigest compiles and sends the daily summary (open incidents, vulns, LLM spend, disk trend).
 func (b *Bot) SendDailyDigest(ctx context.Context) error {
+	ui := b.ui()
 	var sb strings.Builder
 	now := b.now().UTC()
-	fmt.Fprintf(&sb, "📊 <b>Vigil Daily Digest</b> (%s UTC)\n", EscapeHTML(now.Format("2006-01-02")))
+	fmt.Fprintf(&sb, "📊 <b>%s</b> (%s UTC)\n", EscapeHTML(ui.DigestTitle), EscapeHTML(now.Format("2006-01-02")))
 
 	if b.store != nil {
 		if incs, err := b.store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusOpen, Limit: 200}); err == nil {
@@ -26,7 +27,8 @@ func (b *Bot) SendDailyDigest(ctx context.Context) error {
 					high++
 				}
 			}
-			fmt.Fprintf(&sb, "\n<b>Инциденты (open):</b> %d (critical: %d, high: %d)\n", len(incs), crit, high)
+			fmt.Fprintf(&sb, "\n<b>%s:</b> %d %s\n",
+				EscapeHTML(ui.DigestIncidentsOpen), len(incs), fmt.Sprintf(ui.DigestCritHighFmt, crit, high))
 		}
 
 		if vulns, err := b.store.ListVulns(ctx, "", ""); err == nil {
@@ -46,25 +48,30 @@ func (b *Bot) SendDailyDigest(ctx context.Context) error {
 					quar++
 				}
 			}
-			fmt.Fprintf(&sb, "<b>Уязвимости:</b> open=%d (exposed: %d, local: %d, KEV: %d), quarantined=%d\n",
-				openExp+openLoc, openExp, openLoc, kev, quar)
+			fmt.Fprintf(&sb, "<b>%s:</b> %s\n",
+				EscapeHTML(ui.DigestVulns),
+				fmt.Sprintf(ui.DigestVulnsFmt, openExp+openLoc, openExp, openLoc, kev, quar))
 		}
 
 		if spend, err := b.store.GetDailySpend(ctx, now.Format("2006-01-02")); err == nil && spend != nil {
-			fmt.Fprintf(&sb, "<b>LLM расходы:</b> $%.4f / $%.2f (cache hit: %.1f%%, calls: %d)\n",
-				spend.TotalUSD, b.dailyBudget, cacheHitPct(spend), spend.Calls)
+			budget := b.currentDailyBudget(ctx)
+			fmt.Fprintf(&sb, "<b>%s:</b> %s\n",
+				EscapeHTML(ui.DigestLLMSpend),
+				fmt.Sprintf(ui.DigestLLMSpendFmt, spend.TotalUSD, budget, cacheHitPct(spend), spend.Calls))
 		}
 	}
 
 	if m := b.fetchSurvival(ctx); m != nil {
-		fmt.Fprintf(&sb, "<b>Диск:</b> %.1f%% (free %.1f GB", m.DiskPct, bytesToGB(m.DiskFreeBytes))
+		fmt.Fprintf(&sb, "<b>%s:</b> %.1f%% (%s",
+			EscapeHTML(ui.DigestDisk), m.DiskPct, fmt.Sprintf(ui.DigestFreeGBFmt, bytesToGB(m.DiskFreeBytes)))
 		if m.DiskETAFullDays > 0 {
-			fmt.Fprintf(&sb, ", ETA full: %.1f дн", m.DiskETAFullDays)
+			fmt.Fprintf(&sb, ui.DigestETAFullFmt, m.DiskETAFullDays)
 		}
 		sb.WriteString(")\n")
-		fmt.Fprintf(&sb, "<b>RAM avail:</b> %.1f / %.1f GB", bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
+		fmt.Fprintf(&sb, "<b>%s:</b> %.1f / %.1f GB",
+			EscapeHTML(ui.DigestRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
 		if m.MemLeakMBPerMin > 0 {
-			fmt.Fprintf(&sb, " (leak +%.1f MB/min)", m.MemLeakMBPerMin)
+			fmt.Fprintf(&sb, ui.DigestRAMLeakFmt, m.MemLeakMBPerMin)
 		}
 		sb.WriteByte('\n')
 	}
@@ -72,16 +79,23 @@ func (b *Bot) SendDailyDigest(ctx context.Context) error {
 	return b.NotifyText(ctx, sb.String())
 }
 
-// BuildIncidentKeyboard creates context-appropriate inline buttons for an incident.
+// BuildIncidentKeyboard creates context-appropriate inline buttons for an incident in English.
 // Every callback_data value is guaranteed <= 64 bytes.
 func BuildIncidentKeyboard(inc *core.Incident) *InlineKeyboardMarkup {
-	return buildIncidentKeyboardWith(inc, callbackData)
+	return BuildIncidentKeyboardForLang(inc, "en")
 }
 
-func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+// BuildIncidentKeyboardForLang creates context-appropriate inline buttons for an incident
+// localized to lang ("en" or "ru").
+func BuildIncidentKeyboardForLang(inc *core.Incident, lang string) *InlineKeyboardMarkup {
+	return buildIncidentKeyboardWith(inc, lang, callbackData)
+}
+
+func buildIncidentKeyboardWith(inc *core.Incident, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	if inc == nil {
 		return nil
 	}
+	ui := uiForLang(lang)
 	var rows [][]InlineKeyboardButton
 
 	isClosed := inc.Status == core.IncidentStatusResolved ||
@@ -93,7 +107,7 @@ func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) s
 		var primary []InlineKeyboardButton
 		if inc.CanResolve || inc.RecommendedAction == core.ActionResolve {
 			primary = append(primary, InlineKeyboardButton{
-				Text:         "🛠 Resolve",
+				Text:         ui.BtnResolve,
 				CallbackData: cbFn("resolve", inc.ID),
 			})
 		}
@@ -101,19 +115,19 @@ func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) s
 			inc.Verdict == core.VerdictAttack ||
 			inc.Verdict == core.VerdictCompromise {
 			primary = append(primary, InlineKeyboardButton{
-				Text:         "🔒 Contain",
+				Text:         ui.BtnContain,
 				CallbackData: cbFn("contain", inc.ID),
 			})
 		}
 		if inc.RecommendedAction == core.ActionDisableService {
 			primary = append(primary, InlineKeyboardButton{
-				Text:         "⛔ Disable",
+				Text:         ui.BtnDisable,
 				CallbackData: cbFn("disable", inc.ID),
 			})
 		}
 		if inc.RecommendedAction == core.ActionFreeze {
 			primary = append(primary, InlineKeyboardButton{
-				Text:         "🧊 Freeze",
+				Text:         ui.BtnFreeze,
 				CallbackData: cbFn("freeze", inc.ID),
 			})
 		}
@@ -129,19 +143,19 @@ func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) s
 				nodeID = "local"
 			}
 			rows = append(rows, []InlineKeyboardButton{
-				{Text: "🔌 Cloud Lock", CallbackData: cbFn("cloudlock", nodeID)},
-				{Text: "❄️ Snap+Off", CallbackData: cbFn("cloudoff", nodeID)},
+				{Text: ui.BtnCloudLock, CallbackData: cbFn("cloudlock", nodeID)},
+				{Text: ui.BtnSnapOff, CallbackData: cbFn("cloudoff", nodeID)},
 			})
 		}
 	}
 
 	secondary := []InlineKeyboardButton{
-		{Text: "🔍 Inspect", CallbackData: cbFn("inspect", inc.ID)},
+		{Text: ui.BtnInspect, CallbackData: cbFn("inspect", inc.ID)},
 	}
 	if !isClosed {
 		secondary = append(secondary,
-			InlineKeyboardButton{Text: "✅ Trust 30d", CallbackData: cbFn("trust", inc.ID)},
-			InlineKeyboardButton{Text: "🔇 Mute 24h", CallbackData: cbFn("mute", inc.ID)},
+			InlineKeyboardButton{Text: ui.BtnTrust30d, CallbackData: cbFn("trust", inc.ID)},
+			InlineKeyboardButton{Text: ui.BtnMute24h, CallbackData: cbFn("mute", inc.ID)},
 		)
 	}
 	rows = append(rows, secondary)
@@ -149,70 +163,97 @@ func buildIncidentKeyboardWith(inc *core.Incident, cbFn func(verb, arg string) s
 	return &InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-// BuildDeadmanKeyboard creates confirmation and undo buttons for a Dead-Man's Switch action.
+// BuildDeadmanKeyboard creates confirmation and undo buttons for a Dead-Man's Switch action in English.
 func BuildDeadmanKeyboard(actionID string) *InlineKeyboardMarkup {
-	return buildDeadmanKeyboardWith(actionID, callbackData)
+	return BuildDeadmanKeyboardForLang(actionID, "en")
 }
 
-func buildDeadmanKeyboardWith(actionID string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+// BuildDeadmanKeyboardForLang creates localized Dead-Man's Switch confirmation and undo buttons.
+func BuildDeadmanKeyboardForLang(actionID, lang string) *InlineKeyboardMarkup {
+	return buildDeadmanKeyboardWith(actionID, lang, callbackData)
+}
+
+func buildDeadmanKeyboardWith(actionID, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+	ui := uiForLang(lang)
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: "✅ Keep Change", CallbackData: cbFn("keep", actionID)},
-				{Text: "↩️ Undo 24h", CallbackData: cbFn("undo", actionID)},
+				{Text: ui.BtnKeepChange, CallbackData: cbFn("keep", actionID)},
+				{Text: ui.BtnUndo24h, CallbackData: cbFn("undo", actionID)},
 			},
 		},
 	}
 }
 
-// BuildTamperCloudKeyboard creates out-of-band cloud kill-switch buttons for tamper/MAYDAY alerts.
+// BuildTamperCloudKeyboard creates out-of-band cloud kill-switch buttons for tamper/MAYDAY alerts in English.
 func BuildTamperCloudKeyboard(nodeID string) *InlineKeyboardMarkup {
-	return buildTamperCloudKeyboardWith(nodeID, callbackData)
+	return BuildTamperCloudKeyboardForLang(nodeID, "en")
 }
 
-func buildTamperCloudKeyboardWith(nodeID string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+// BuildTamperCloudKeyboardForLang creates localized out-of-band cloud kill-switch buttons.
+func BuildTamperCloudKeyboardForLang(nodeID, lang string) *InlineKeyboardMarkup {
+	return buildTamperCloudKeyboardWith(nodeID, lang, callbackData)
+}
+
+func buildTamperCloudKeyboardWith(nodeID, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+	ui := uiForLang(lang)
 	if strings.TrimSpace(nodeID) == "" {
 		nodeID = "local"
 	}
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: "🔌 Cloud Lock", CallbackData: cbFn("cloudlock", nodeID)},
-				{Text: "❄️ Snap+Off", CallbackData: cbFn("cloudoff", nodeID)},
+				{Text: ui.BtnCloudLock, CallbackData: cbFn("cloudlock", nodeID)},
+				{Text: ui.BtnSnapOff, CallbackData: cbFn("cloudoff", nodeID)},
 			},
 		},
 	}
 }
 
-// BuildOwnerSSHKeyboard creates the panic button for an SSH login from an unfamiliar IP.
+// BuildOwnerSSHKeyboard creates the panic button for an SSH login from an unfamiliar IP in English.
 func BuildOwnerSSHKeyboard(ip string) *InlineKeyboardMarkup {
-	return buildOwnerSSHKeyboardWith(ip, callbackData)
+	return BuildOwnerSSHKeyboardForLang(ip, "en")
 }
 
-func buildOwnerSSHKeyboardWith(ip string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+// BuildOwnerSSHKeyboardForLang creates the localized panic button for an owner SSH login alert.
+func BuildOwnerSSHKeyboardForLang(ip, lang string) *InlineKeyboardMarkup {
+	return buildOwnerSSHKeyboardWith(ip, lang, callbackData)
+}
+
+func buildOwnerSSHKeyboardWith(ip, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+	ui := uiForLang(lang)
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: "🚨 Это не я!", CallbackData: cbFn("notme", ip)},
+				{Text: ui.BtnNotMe, CallbackData: cbFn("notme", ip)},
 			},
 		},
 	}
 }
 
-// FormatIncidentMessage renders an HTML-safe alert card for an incident.
+// FormatIncidentMessage renders an HTML-safe alert card for an incident in English.
 func FormatIncidentMessage(inc *core.Incident) string {
+	return FormatIncidentMessageForLang(inc, "en")
+}
+
+// FormatIncidentMessageForLang renders an HTML-safe alert card for an incident in lang ("en" or "ru").
+func FormatIncidentMessageForLang(inc *core.Incident, lang string) string {
+	ui := uiForLang(lang)
 	var sb strings.Builder
 	badge := severityBadge(inc.Severity)
 	fmt.Fprintf(&sb, "%s <b>%s</b>\n", badge, EscapeHTML(TruncateRunes(inc.Title, 200)))
-	fmt.Fprintf(&sb, "ID: %s | Node: %s | Source: %s\n",
-		FormatCode(inc.ID), FormatCode(inc.NodeID), FormatCode(inc.Source))
-	fmt.Fprintf(&sb, "Severity: <b>%s</b> | Status: %s",
-		EscapeHTML(string(inc.Severity)), FormatCode(inc.Status))
+	fmt.Fprintf(&sb, "%s: %s | %s: %s | %s: %s\n",
+		EscapeHTML(ui.LabelID), FormatCode(inc.ID),
+		EscapeHTML(ui.LabelNode), FormatCode(inc.NodeID),
+		EscapeHTML(ui.LabelSource), FormatCode(inc.Source))
+	fmt.Fprintf(&sb, "%s: <b>%s</b> | %s: %s",
+		EscapeHTML(ui.LabelSeverity), EscapeHTML(string(inc.Severity)),
+		EscapeHTML(ui.LabelStatus), FormatCode(inc.Status))
 	if inc.Verdict != "" {
-		fmt.Fprintf(&sb, " | Verdict: %s", FormatCode(string(inc.Verdict)))
+		fmt.Fprintf(&sb, " | %s: %s", EscapeHTML(ui.LabelVerdict), FormatCode(string(inc.Verdict)))
 	}
 	if inc.RiskLevel != "" {
-		fmt.Fprintf(&sb, " | Risk: %s", EscapeHTML(inc.RiskLevel))
+		fmt.Fprintf(&sb, " | %s: %s", EscapeHTML(ui.LabelRisk), EscapeHTML(inc.RiskLevel))
 	}
 	sb.WriteByte('\n')
 
@@ -220,10 +261,10 @@ func FormatIncidentMessage(inc *core.Incident) string {
 		fmt.Fprintf(&sb, "\n%s\n", EscapeHTML(TruncateRunes(inc.Summary, 1000)))
 	}
 	if inc.ProposedPlan != "" {
-		fmt.Fprintf(&sb, "\n<b>План:</b> %s\n", EscapeHTML(TruncateRunes(inc.ProposedPlan, 600)))
+		fmt.Fprintf(&sb, "\n<b>%s:</b> %s\n", EscapeHTML(ui.LabelPlan), EscapeHTML(TruncateRunes(inc.ProposedPlan, 600)))
 	}
 	if inc.Evidence != "" {
-		fmt.Fprintf(&sb, "\n<b>Доказательства:</b>\n%s", FormatPre(TruncateRunes(inc.Evidence, 800)))
+		fmt.Fprintf(&sb, "\n<b>%s:</b>\n%s", EscapeHTML(ui.LabelEvidence), FormatPre(TruncateRunes(inc.Evidence, 800)))
 	}
 	return sb.String()
 }
@@ -241,27 +282,12 @@ func severityBadge(sev core.Severity) string {
 	}
 }
 
-func formatHelpText() string {
-	return strings.Join([]string{
-		"<b>Vigil — команды управления</b>",
-		"/status — метрики выживания (PSI, CPU, RAM, диск, Top Offenders)",
-		"/scan — немедленное детерминированное сканирование",
-		"/hunt — запустить AI Threat Hunt",
-		"/vulns — сводка CVE и KEV (exposed vs local)",
-		"/ports — публичные порты и предупреждения proxy/SSRF",
-		"/services — статус systemd/docker сервисов",
-		"/deploy [dur] — Deploy Quiet Mode (по умолчанию 30m)",
-		"/work [dur] — Work Window (по умолчанию 2h)",
-		"/addnode &lt;name&gt; — получить команду подключения ноды",
-		"/undo &lt;actionID&gt; — откатить действие",
-		"/unban &lt;ip&gt; — разблокировать IP",
-		"/cost — расходы LLM за сегодня и % cache hit",
-		"/ask &lt;question&gt; — вопрос AI-агенту (или просто напишите текст)",
-		"/stop — остановить задачи и поставить агента на паузу",
-	}, "\n")
+func formatHelpText(lang string) string {
+	return uiForLang(lang).helpText()
 }
 
-func formatSurvivalMetrics(m *core.SurvivalMetrics) string {
+func formatSurvivalMetrics(m *core.SurvivalMetrics, lang string) string {
+	ui := uiForLang(lang)
 	var sb strings.Builder
 	badge := "🟢"
 	switch m.Status {
@@ -270,7 +296,7 @@ func formatSurvivalMetrics(m *core.SurvivalMetrics) string {
 	case core.SurvivalPressure:
 		badge = "🟡"
 	}
-	fmt.Fprintf(&sb, "%s <b>Host Status: %s</b> (%s)\n",
+	fmt.Fprintf(&sb, ui.StatusHostHeaderFmt,
 		badge, EscapeHTML(string(m.Status)), FormatCode(m.NodeID))
 	fmt.Fprintf(&sb, "PSI avg10: CPU=%.1f/%.1f%% | Mem=%.1f/%.1f%% | IO=%.1f/%.1f%%\n",
 		m.PSI.CPU.SomeAvg10, m.PSI.CPU.FullAvg10,
@@ -278,7 +304,7 @@ func formatSurvivalMetrics(m *core.SurvivalMetrics) string {
 		m.PSI.IO.SomeAvg10, m.PSI.IO.FullAvg10)
 	fmt.Fprintf(&sb, "CPU: %.1f%% | Load: %.2f/%.2f/%.2f (nproc=%d) | Steal: %.1f%% | IOwait: %.1f%%\n",
 		m.CPUPct, m.Load1, m.Load5, m.Load15, m.NProc, m.StealPct, m.IOWaitPct)
-	fmt.Fprintf(&sb, "RAM avail: %.1f / %.1f GB", bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
+	fmt.Fprintf(&sb, "%s: %.1f / %.1f GB", EscapeHTML(ui.StatusRAMAvail), bytesToGB(m.MemAvailBytes), bytesToGB(m.MemTotalBytes))
 	if m.MemLeakMBPerMin > 0 {
 		fmt.Fprintf(&sb, " (leak +%.1f MB/min", m.MemLeakMBPerMin)
 		if m.ETAOMMMin > 0 {
@@ -287,21 +313,22 @@ func formatSurvivalMetrics(m *core.SurvivalMetrics) string {
 		sb.WriteByte(')')
 	}
 	sb.WriteByte('\n')
-	fmt.Fprintf(&sb, "Disk: %.1f%% (free %.1f GB", m.DiskPct, bytesToGB(m.DiskFreeBytes))
+	fmt.Fprintf(&sb, "%s: %.1f%% (%s",
+		EscapeHTML(ui.StatusDisk), m.DiskPct, fmt.Sprintf(ui.DigestFreeGBFmt, bytesToGB(m.DiskFreeBytes)))
 	if m.DiskETAFullDays > 0 {
 		fmt.Fprintf(&sb, ", ETA %.1fd", m.DiskETAFullDays)
 	}
 	fmt.Fprintf(&sb, ") | Inodes: %.1f%%\n", m.InodesPct)
-	fmt.Fprintf(&sb, "Conntrack: %d / %d | Files: %d / %d\n",
-		m.ConntrackCount, m.ConntrackMax, m.FileNR, m.FileMax)
+	fmt.Fprintf(&sb, "Conntrack: %d / %d | %s: %d / %d\n",
+		m.ConntrackCount, m.ConntrackMax, EscapeHTML(ui.StatusFiles), m.FileNR, m.FileMax)
 
-	appendTopOffenders(&sb, "Top CPU", m.TopCPU, func(p core.ProcessUsage) string {
+	appendTopOffenders(&sb, ui.StatusTopCPU, m.TopCPU, func(p core.ProcessUsage) string {
 		return fmt.Sprintf("%.1f%%", p.CPUPct)
 	})
-	appendTopOffenders(&sb, "Top Mem", m.TopMem, func(p core.ProcessUsage) string {
+	appendTopOffenders(&sb, ui.StatusTopMem, m.TopMem, func(p core.ProcessUsage) string {
 		return fmt.Sprintf("%.0fMB", float64(p.RSSBytes)/(1024*1024))
 	})
-	appendTopOffenders(&sb, "Top IO", m.TopIO, func(p core.ProcessUsage) string {
+	appendTopOffenders(&sb, ui.StatusTopIO, m.TopIO, func(p core.ProcessUsage) string {
 		return fmt.Sprintf("R:%d/W:%d B/s", p.ReadBps, p.WriteBps)
 	})
 	return sb.String()
@@ -322,7 +349,8 @@ func appendTopOffenders(sb *strings.Builder, label string, list []core.ProcessUs
 	}
 }
 
-func formatVulnsSummary(vulns []core.VulnFinding) string {
+func formatVulnsSummary(vulns []core.VulnFinding, lang string) string {
+	ui := uiForLang(lang)
 	var openExp, openLoc, quarExp, quarLoc, kevOpen int
 	var top []core.VulnFinding
 	for _, v := range vulns {
@@ -356,22 +384,20 @@ func formatVulnsSummary(vulns []core.VulnFinding) string {
 	})
 
 	var sb strings.Builder
-	sb.WriteString("🛡 <b>Уязвимости (CVE / KEV)</b>\n")
-	fmt.Fprintf(&sb, "Open: <b>%d</b> (exposed: %d, local: %d, KEV: %d)\n",
-		openExp+openLoc, openExp, openLoc, kevOpen)
-	fmt.Fprintf(&sb, "Quarantined: <b>%d</b> (exposed: %d, local: %d)\n",
-		quarExp+quarLoc, quarExp, quarLoc)
+	sb.WriteString(ui.VulnsHeader)
+	fmt.Fprintf(&sb, ui.VulnsOpenFmt, openExp+openLoc, openExp, openLoc, kevOpen)
+	fmt.Fprintf(&sb, ui.VulnsQuarFmt, quarExp+quarLoc, quarExp, quarLoc)
 	if len(top) > 0 {
-		sb.WriteString("\n<b>Приоритетные:</b>\n")
+		fmt.Fprintf(&sb, "\n<b>%s:</b>\n", EscapeHTML(ui.VulnsPriority))
 		limit := len(top)
 		if limit > 8 {
 			limit = 8
 		}
 		for i := 0; i < limit; i++ {
 			v := top[i]
-			scope := "local"
+			scope := ui.VulnsScopeLocal
 			if v.Exposed {
-				scope = "EXPOSED"
+				scope = ui.VulnsScopeExpose
 			}
 			kev := ""
 			if v.KEV {
@@ -385,10 +411,11 @@ func formatVulnsSummary(vulns []core.VulnFinding) string {
 	return sb.String()
 }
 
-func formatPortsSummary(ports []core.PortExposure) string {
+func formatPortsSummary(ports []core.PortExposure, lang string) string {
+	ui := uiForLang(lang)
 	const maxPorts = 25
 	var sb strings.Builder
-	sb.WriteString("🌐 <b>Публичные порты</b>\n")
+	sb.WriteString(ui.PortsHeader)
 	count := 0
 	shown := 0
 	for _, p := range ports {
@@ -400,9 +427,9 @@ func formatPortsSummary(ports []core.PortExposure) string {
 			continue
 		}
 		shown++
-		scope := "local"
+		scope := ui.PortsScopeLocal
 		if p.Public {
-			scope = "PUBLIC"
+			scope = ui.PortsScopePublic
 		}
 		fmt.Fprintf(&sb, "• %s %s/%d %s (%s)", scope, EscapeHTML(p.Proto), p.Port,
 			FormatCode(p.ProcessName), EscapeHTML(p.LocalAddr))
@@ -413,28 +440,27 @@ func formatPortsSummary(ports []core.PortExposure) string {
 		if p.LoopbackSSRF {
 			flags = append(flags, "⚠️LOOPBACK_SSRF")
 		}
-		for _, w := range p.Warnings {
-			flags = append(flags, w)
-		}
+		flags = append(flags, p.Warnings...)
 		if len(flags) > 0 {
 			fmt.Fprintf(&sb, " — %s", EscapeHTML(TruncateRunes(strings.Join(flags, ", "), 160)))
 		}
 		sb.WriteByte('\n')
 	}
 	if count == 0 {
-		sb.WriteString("Публичных портов и предупреждений proxy/SSRF нет.")
+		sb.WriteString(ui.PortsNone)
 	} else if count > shown {
-		fmt.Fprintf(&sb, "… и ещё %d", count-shown)
+		sb.WriteString(ui.andMore(count - shown))
 	}
 	return sb.String()
 }
 
-func formatServicesSummary(services []core.ServiceStatus) string {
+func formatServicesSummary(services []core.ServiceStatus, lang string) string {
+	ui := uiForLang(lang)
 	if len(services) == 0 {
-		return "Сервисы не обнаружены."
+		return ui.ServicesNone
 	}
 	var sb strings.Builder
-	sb.WriteString("⚙️ <b>Сервисы</b>\n")
+	sb.WriteString(ui.ServicesHeader)
 	limit := len(services)
 	if limit > 30 {
 		limit = 30
@@ -447,7 +473,7 @@ func formatServicesSummary(services []core.ServiceStatus) string {
 		}
 		fmt.Fprintf(&sb, "%s %s [%s] %s", icon, FormatCode(s.Name), EscapeHTML(s.Kind), EscapeHTML(s.State))
 		if s.Restarts > 0 {
-			fmt.Fprintf(&sb, " (restarts: %d)", s.Restarts)
+			fmt.Fprintf(&sb, " (%s: %d)", EscapeHTML(ui.ServicesRestarts), s.Restarts)
 		}
 		if s.Privileged {
 			sb.WriteString(" ⚠️priv")
@@ -458,7 +484,7 @@ func formatServicesSummary(services []core.ServiceStatus) string {
 		sb.WriteByte('\n')
 	}
 	if len(services) > limit {
-		fmt.Fprintf(&sb, "… и ещё %d", len(services)-limit)
+		sb.WriteString(ui.andMore(len(services) - limit))
 	}
 	return sb.String()
 }

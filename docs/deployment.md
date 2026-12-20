@@ -28,9 +28,13 @@ database:
   name: vigil
   sslmode: require # use verify-full for remote databases
   max_conns: 10
+  retention_metrics_days: 14
+  retention_steps_days: 30
+  retention_usage_days: 90
+  retention_incidents_days: 90
 ```
 
-Schema migrations and the append-only `trg_event_chain_append_only` trigger run automatically and idempotently on startup (`internal/store/`).
+Schema migrations, periodic retention pruning, and the append-only `trg_event_chain_append_only` trigger run automatically and idempotently on startup (`internal/store/`). `event_chain` rows are never pruned by retention so witness integrity remains intact.
 
 ### Automated Backups
 
@@ -47,9 +51,13 @@ pg_restore --clean --if-exists --dbname="$VIGIL_DATABASE_URL" /var/backups/vigil
 
 Retention tip: copy encrypted backups off-host (e.g., object storage or secondary VPS) so witness history survives host loss. Note that `event_chain` rejects `UPDATE`/`DELETE` via trigger; use `TRUNCATE` only during full restore or test resets.
 
-## 2. TLS Reverse Proxy
+## 2. Native TLS, Auto-TLS & Reverse Proxy
 
-By default, the Web UI listens on `127.0.0.1:9090` and the Hub WebSocket server listens on `:8443` (`/ws`, `/health`). Terminate public TLS with Caddy or Nginx.
+- **Hub Auto-TLS (`hub.auto_tls: true`)** — Generates and persists a local TLS certificate automatically for the Hub WebSocket listener (`:8443`). Nodes verify the pinned Ed25519 hub identity (`hub.pinned_hub_fp`) in addition to TLS transport. Plaintext WebSocket requires explicitly setting `hub.allow_insecure_ws: true` (e.g., behind a local TLS reverse proxy or Tailscale).
+- **Native Web UI TLS** — Set `web.tls_cert_path` and `web.tls_key_path` in `/etc/vigil/config.yaml` to serve the Web UI and `/metrics` over HTTPS directly without a separate proxy.
+- **Prometheus `/metrics`** — Scrape `GET /metrics` with `Authorization: Bearer <VIGIL_WEB_TOKEN>` (default, fail-closed), or set `web.metrics_public: true` only when `web.listen` is bound to loopback/private mesh.
+
+By default, the Web UI listens on `127.0.0.1:9090` and the Hub WebSocket server listens on `:8443` (`/ws`, `/health`). Terminate public TLS with Caddy or Nginx if not using native TLS.
 
 ### Caddy
 

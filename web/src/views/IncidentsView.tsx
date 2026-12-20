@@ -192,166 +192,168 @@ export function IncidentsView({
       </Group>
 
       <Paper p={0} style={{ overflow: "hidden" }}>
-        <Table>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th w={104}>Severity</Table.Th>
-              <Table.Th>Incident</Table.Th>
-              <Table.Th w={128}>Node</Table.Th>
-              <Table.Th w={116}>Verdict</Table.Th>
-              {showStatusCol && <Table.Th w={106}>Status</Table.Th>}
-              <Table.Th w={94} style={{ textAlign: "right" }}>Updated</Table.Th>
-              <Table.Th w={44} style={{ textAlign: "right" }} />
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {pagedRows.length === 0 ? (
+        <Table.ScrollContainer minWidth={640}>
+          <Table>
+            <Table.Thead>
               <Table.Tr>
-                <Table.Td colSpan={showStatusCol ? 7 : 6}>
-                  <Text size="xs" c="dimmed" ta="center" py="xl">
-                    No matching incidents.
-                  </Text>
-                </Table.Td>
+                <Table.Th w={104}>Severity</Table.Th>
+                <Table.Th>Incident</Table.Th>
+                <Table.Th w={128}>Node</Table.Th>
+                <Table.Th w={116}>Verdict</Table.Th>
+                {showStatusCol && <Table.Th w={106}>Status</Table.Th>}
+                <Table.Th w={94} style={{ textAlign: "right" }}>Updated</Table.Th>
+                <Table.Th w={44} style={{ textAlign: "right" }} />
               </Table.Tr>
-            ) : (
-              pagedRows.map(({ key, latest: row, count }) => {
-                const vColor = verdictTextColor(row.verdict);
-                return (
-                  <Table.Tr
-                    key={key}
-                    style={{ cursor: "pointer" }}
-                    onClick={() => onOpenIncident(row.id)}
-                  >
-                    <Table.Td>
-                      <Group gap={6} wrap="nowrap">
-                        <span
-                          className="vigil-inline-dot"
-                          style={{ background: severityDotColor(row.severity) }}
-                        />
-                        <Text
-                          size="xs"
-                          fw={row.severity === "critical" || row.severity === "high" ? 500 : 400}
-                          style={{
-                            color:
-                              row.severity === "critical"
-                                ? "var(--vigil-crit)"
-                                : row.severity === "high"
-                                ? "var(--vigil-warn)"
-                                : "var(--vigil-muted)",
-                          }}
-                        >
-                          {row.severity || "info"}
-                        </Text>
-                      </Group>
-                    </Table.Td>
-
-                    <Table.Td>
-                      <Group gap={8} wrap="nowrap">
-                        <Text size="sm" fw={500} truncate>
-                          {row.title}
-                        </Text>
-                        {count > 1 && (
-                          <span className="vigil-count-chip" title={`${count} matching incidents collapsed`}>
-                            ×{count}
-                          </span>
-                        )}
-                      </Group>
-                      <Text size="xs" c="dimmed" className="mono" truncate>
-                        {row.source || "detector"}
-                        {row.recommended_action && row.recommended_action !== "none"
-                          ? ` · ${row.recommended_action}`
-                          : ""}
-                      </Text>
-                    </Table.Td>
-
-                    <Table.Td>
-                      <Text size="xs" className="mono" c="dimmed" truncate>
-                        {row.node_id || "local"}
-                      </Text>
-                    </Table.Td>
-
-                    <Table.Td>
-                      <Text
-                        size="xs"
-                        fw={vColor ? 500 : 400}
-                        c={vColor ? undefined : "dimmed"}
-                        style={vColor ? { color: vColor } : undefined}
-                      >
-                        {row.verdict || "pending"}
-                      </Text>
-                    </Table.Td>
-
-                    {showStatusCol && (
+            </Table.Thead>
+            <Table.Tbody>
+              {pagedRows.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={showStatusCol ? 7 : 6}>
+                    <Text size="xs" c="dimmed" ta="center" py="xl">
+                      No matching incidents.
+                    </Text>
+                  </Table.Td>
+                </Table.Tr>
+              ) : (
+                pagedRows.map(({ key, latest: row, count }) => {
+                  const vColor = verdictTextColor(row.verdict);
+                  return (
+                    <Table.Tr
+                      key={key}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => onOpenIncident(row.id)}
+                    >
                       <Table.Td>
                         <Group gap={6} wrap="nowrap">
                           <span
                             className="vigil-inline-dot"
-                            style={{ background: statusDotColor(row.status) }}
+                            style={{ background: severityDotColor(row.severity) }}
                           />
-                          <Text size="xs" c="dimmed">
-                            {row.status || "open"}
+                          <Text
+                            size="xs"
+                            fw={row.severity === "critical" || row.severity === "high" ? 500 : 400}
+                            style={{
+                              color:
+                                row.severity === "critical"
+                                  ? "var(--vigil-crit)"
+                                  : row.severity === "high"
+                                  ? "var(--vigil-warn)"
+                                  : "var(--vigil-muted)",
+                            }}
+                          >
+                            {row.severity || "info"}
                           </Text>
                         </Group>
                       </Table.Td>
-                    )}
 
-                    <Table.Td className="mono num" c="dimmed" style={{ textAlign: "right" }}>
-                      <Text size="xs" c="dimmed" className="mono num">
-                        {fmtAgo(row.updated_at || row.created_at)}
-                      </Text>
-                    </Table.Td>
+                      <Table.Td>
+                        <Group gap={8} wrap="nowrap">
+                          <Text size="sm" fw={500} truncate>
+                            {row.title}
+                          </Text>
+                          {count > 1 && (
+                            <span className="vigil-count-chip" title={`${count} matching incidents collapsed`}>
+                              ×{count}
+                            </span>
+                          )}
+                        </Group>
+                        <Text size="xs" c="dimmed" className="mono" truncate>
+                          {row.source || "detector"}
+                          {row.recommended_action && row.recommended_action !== "none"
+                            ? ` · ${row.recommended_action}`
+                            : ""}
+                        </Text>
+                      </Table.Td>
 
-                    <Table.Td
-                      style={{ textAlign: "right" }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Menu position="bottom-end" width={175}>
-                        <Menu.Target>
-                          <ActionIcon variant="subtle" color="gray" size="sm" aria-label="Incident actions">
-                            <DotsThree size={16} weight="bold" />
-                          </ActionIcon>
-                        </Menu.Target>
-                        <Menu.Dropdown>
-                          <Menu.Item
-                            leftSection={<Eye size={14} />}
-                            onClick={() => onOpenIncident(row.id)}
-                          >
-                            Inspect details
-                          </Menu.Item>
-                          <Menu.Divider />
-                          <Menu.Item
-                            leftSection={<Wrench size={14} />}
-                            onClick={() => onAction("resolve", row)}
-                          >
-                            Resolve
-                          </Menu.Item>
-                          <Menu.Item
-                            leftSection={<Shield size={14} />}
-                            onClick={() => onAction("contain", row)}
-                          >
-                            Contain
-                          </Menu.Item>
-                          <Menu.Item
-                            leftSection={<Check size={14} />}
-                            onClick={() => onAction("trust", row)}
-                          >
-                            Trust 30d
-                          </Menu.Item>
-                          <Menu.Item
-                            leftSection={<SpeakerSlash size={14} />}
-                            onClick={() => onAction("mute", row)}
-                          >
-                            Mute 24h
-                          </Menu.Item>
-                        </Menu.Dropdown>
-                      </Menu>
-                    </Table.Td>
-                  </Table.Tr>
-                );
-              })
-            )}
-          </Table.Tbody>
-        </Table>
+                      <Table.Td>
+                        <Text size="xs" className="mono" c="dimmed" truncate>
+                          {row.node_id || "local"}
+                        </Text>
+                      </Table.Td>
+
+                      <Table.Td>
+                        <Text
+                          size="xs"
+                          fw={vColor ? 500 : 400}
+                          c={vColor ? undefined : "dimmed"}
+                          style={vColor ? { color: vColor } : undefined}
+                        >
+                          {row.verdict || "pending"}
+                        </Text>
+                      </Table.Td>
+
+                      {showStatusCol && (
+                        <Table.Td>
+                          <Group gap={6} wrap="nowrap">
+                            <span
+                              className="vigil-inline-dot"
+                              style={{ background: statusDotColor(row.status) }}
+                            />
+                            <Text size="xs" c="dimmed">
+                              {row.status || "open"}
+                            </Text>
+                          </Group>
+                        </Table.Td>
+                      )}
+
+                      <Table.Td className="mono num" c="dimmed" style={{ textAlign: "right" }}>
+                        <Text size="xs" c="dimmed" className="mono num">
+                          {fmtAgo(row.updated_at || row.created_at)}
+                        </Text>
+                      </Table.Td>
+
+                      <Table.Td
+                        style={{ textAlign: "right" }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Menu position="bottom-end" width={175}>
+                          <Menu.Target>
+                            <ActionIcon variant="subtle" color="gray" size="sm" aria-label="Incident actions">
+                              <DotsThree size={16} weight="bold" />
+                            </ActionIcon>
+                          </Menu.Target>
+                          <Menu.Dropdown>
+                            <Menu.Item
+                              leftSection={<Eye size={14} />}
+                              onClick={() => onOpenIncident(row.id)}
+                            >
+                              Inspect details
+                            </Menu.Item>
+                            <Menu.Divider />
+                            <Menu.Item
+                              leftSection={<Wrench size={14} />}
+                              onClick={() => onAction("resolve", row)}
+                            >
+                              Resolve
+                            </Menu.Item>
+                            <Menu.Item
+                              leftSection={<Shield size={14} />}
+                              onClick={() => onAction("contain", row)}
+                            >
+                              Contain
+                            </Menu.Item>
+                            <Menu.Item
+                              leftSection={<Check size={14} />}
+                              onClick={() => onAction("trust", row)}
+                            >
+                              Trust 30d
+                            </Menu.Item>
+                            <Menu.Item
+                              leftSection={<SpeakerSlash size={14} />}
+                              onClick={() => onAction("mute", row)}
+                            >
+                              Mute 24h
+                            </Menu.Item>
+                          </Menu.Dropdown>
+                        </Menu>
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })
+              )}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
 
         {groupedRows.length > 0 && (
           <Group
@@ -434,8 +436,7 @@ export function IncidentsView({
               <Group gap="xs">
                 <Button
                   variant="filled"
-                  color="gray.0"
-                  c="dark.9"
+                  className="vigil-btn-primary"
                   leftSection={<Wrench size={14} />}
                   onClick={() => onAction("resolve", inc)}
                 >
