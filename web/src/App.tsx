@@ -139,14 +139,35 @@ export function App() {
     [toast]
   );
 
+  const authedRef = useRef<boolean | null>(authed);
+  authedRef.current = authed;
+  const skipNextOverviewEffectRef = useRef(false);
+  const prevAuthedRef = useRef<boolean | null>(null);
+
   const loadOverview = useCallback(async () => {
+    const isAuthed = authedRef.current === true;
     try {
-      const [ov, hist, ps, sv] = await Promise.all([
-        api("/api/overview"),
-        api("/api/metrics/history?limit=48"),
-        api("/api/ports"),
-        api("/api/services"),
-      ]);
+      let ov: any;
+      let hist: any;
+      let ps: any;
+      let sv: any;
+      if (isAuthed) {
+        [ov, hist, ps, sv] = await Promise.all([
+          api("/api/overview"),
+          api("/api/metrics/history?limit=48"),
+          api("/api/ports"),
+          api("/api/services"),
+        ]);
+      } else {
+        // Probe session with a single request so unauthenticated page loads
+        // never fire 4 parallel 401s against the shared login rate limiter.
+        ov = await api("/api/overview");
+        [hist, ps, sv] = await Promise.all([
+          api("/api/metrics/history?limit=48"),
+          api("/api/ports"),
+          api("/api/services"),
+        ]);
+      }
       setOverview(ov);
       setPaused(Boolean(ov?.paused));
       setHistory(Array.isArray(hist) ? hist : []);
@@ -154,19 +175,22 @@ export function App() {
       setServices(Array.isArray(sv) ? sv : []);
       setOverviewLoading(false);
       setBootError(null);
-      setAuthed(true);
+      if (!isAuthed) {
+        skipNextOverviewEffectRef.current = true;
+        setAuthed(true);
+      }
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 401) {
         setBootError(null);
         setAuthed(false);
-      } else if (authed) {
+      } else if (isAuthed) {
         setOverviewLoading(false);
         handleApiError(err, "Failed to load overview");
       } else {
         setBootError(err?.message || "Unable to connect to vigil backend");
       }
     }
-  }, [authed, handleApiError]);
+  }, [handleApiError]);
 
   const loadGraphOverview = useCallback(async () => {
     try {
@@ -312,8 +336,17 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const prevAuthed = prevAuthedRef.current;
+    prevAuthedRef.current = authed;
     if (!authed) return;
-    if (tab === "overview") loadOverview();
+    const skipOverview = skipNextOverviewEffectRef.current;
+    skipNextOverviewEffectRef.current = false;
+    const justAuthed = prevAuthed !== true;
+    if (tab === "overview") {
+      if (!skipOverview) loadOverview();
+    } else if (justAuthed && !skipOverview) {
+      loadOverview();
+    }
     if (tab === "graph") loadGraphOverview();
     if (tab === "incidents") loadIncidents();
     if (tab === "vulns") loadVulns();
@@ -424,8 +457,8 @@ export function App() {
       await api("/api/login", { method: "POST", body: { token: loginToken.trim() } });
       setLoginToken("");
       setOverviewLoading(true);
+      setBootError(null);
       setAuthed(true);
-      await loadOverview();
     } catch (err: any) {
       setLoginError(err.message || "Invalid token");
     }
@@ -435,6 +468,7 @@ export function App() {
     try { await api("/api/logout", { method: "POST" }); } catch {}
     setOverview(null);
     setOverviewLoading(true);
+    skipNextOverviewEffectRef.current = false;
     setAuthed(false);
   };
 

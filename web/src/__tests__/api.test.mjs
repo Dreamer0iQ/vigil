@@ -306,3 +306,46 @@ test("Round-9 UI polish: bootError recovery, node_updated SSE, incident guards, 
   assert.match(providersSrc, /type="button"/, "ProvidersView Test Connection button must use type=\"button\"");
 });
 
+test("Round-10 fixes: single-request unauthenticated boot probe, no handleLogin double-fetch, and TraceView Nodes filter", () => {
+  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const traceSrc = fs.readFileSync(path.join(webDir, "src/views/TraceView.tsx"), "utf8");
+
+  // 1a. Unauthenticated loadOverview must probe ONLY /api/overview before fetching history/ports/services.
+  const loadOverviewMatch = appSrc.match(/const loadOverview = useCallback\(async \(\) => \{[\s\S]*?\n  \}, \[[^\]]*\]\);/);
+  assert.ok(loadOverviewMatch, "loadOverview callback must exist in App.tsx");
+  const loadOverviewBody = loadOverviewMatch[0];
+  assert.match(
+    loadOverviewBody,
+    /ov = await api\("\/api\/overview"\);\s*\[hist, ps, sv\] = await Promise\.all\(\[\s*api\("\/api\/metrics\/history\?limit=48"\),\s*api\("\/api\/ports"\),\s*api\("\/api\/services"\),\s*\]\);/,
+    "unauthenticated loadOverview must await api('/api/overview') alone before requesting metrics/ports/services"
+  );
+  assert.match(
+    loadOverviewBody,
+    /skipNextOverviewEffectRef\.current = true;/,
+    "authenticated initial boot must suppress duplicate immediate overview reload in tab effect"
+  );
+
+  // 1b. handleLogin must rely on setAuthed(true) transition instead of also calling loadOverview() directly.
+  const handleLoginMatch = appSrc.match(/const handleLogin = async[\s\S]*?\n  \};/);
+  assert.ok(handleLoginMatch, "handleLogin handler must exist in App.tsx");
+  const handleLoginBody = handleLoginMatch[0];
+  assert.match(handleLoginBody, /setAuthed\(true\);/, "handleLogin must setAuthed(true)");
+  assert.equal(
+    handleLoginBody.includes("loadOverview("),
+    false,
+    "handleLogin must NOT call loadOverview() directly alongside setAuthed(true) (avoids 8-request double-fetch)"
+  );
+
+  // 2. TraceView Nodes filter (filter === "heartbeat") must include node_updated and node_repinned.
+  const nodesFilterMatch = traceSrc.match(/if \(filter === "heartbeat"\)[\s\S]*?return t === filter;/);
+  assert.ok(nodesFilterMatch, "TraceView must define heartbeat/Nodes filter branch");
+  const nodesFilterBlock = nodesFilterMatch[0];
+  for (const evType of ["heartbeat", "node_online", "node_offline", "node_updated", "node_repinned"]) {
+    assert.ok(
+      nodesFilterBlock.includes(`"${evType}"`),
+      `TraceView Nodes filter must include "${evType}"`
+    );
+  }
+});
+
+
