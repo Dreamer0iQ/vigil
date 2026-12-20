@@ -1104,24 +1104,36 @@ func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, err
 	if isDeniedEvidencePath(resolved) {
 		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
 	}
-	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := openRegularNoFollow(resolved)
 	if err != nil {
 		return "", nil, err
 	}
 	defer f.Close()
 
-	fi, err := f.Stat()
-	if err != nil {
-		return "", nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("policy: refusing to read non-regular file %q (mode %s)", rawPath, fi.Mode())
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
 	if err != nil {
 		return "", nil, err
 	}
 	return resolved, data, nil
+}
+
+// openRegularNoFollow opens path read-only without following symlinks and without blocking on
+// FIFOs/devices, then verifies via fstat that the opened fd refers to a regular file.
+func openRegularNoFollow(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("policy: refusing to read non-regular file %q (mode %s)", path, fi.Mode())
+	}
+	return f, nil
 }
 
 func isDeniedEvidencePath(p string) bool {

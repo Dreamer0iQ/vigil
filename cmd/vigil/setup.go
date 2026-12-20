@@ -50,13 +50,14 @@ func runSetup(cfgPath string, args []string) error {
 	dbName := fs.String("db-name", "", "PostgreSQL database name (default vigil)")
 	dbSSLMode := fs.String("db-sslmode", "", "PostgreSQL sslmode (default disable)")
 
-	provider := fs.String("provider", "", "LLM preset: openrouter, deepseek, or custom")
+	provider := fs.String("provider", "", "LLM preset: openrouter, deepseek, opencode, ollama, vllm, lmstudio, local, or custom")
 	baseURL := fs.String("base-url", "", "LLM OpenAI-compatible base URL")
 	model := fs.String("model", "", "LLM model identifier")
 	apiKey := fs.String("api-key", "", "LLM API key")
 
 	tgToken := fs.String("tg-token", "", "Telegram bot token")
 	tgChatID := fs.Int64("tg-chat-id", 0, "Authorized Telegram chat ID")
+	tgLang := fs.String("tg-lang", "", "Telegram bot language: en or ru")
 
 	webListen := fs.String("web-listen", "", "Web dashboard listen address (default 127.0.0.1:9090)")
 	webToken := fs.String("web-token", "", "Web dashboard auth token (auto-generated if omitted)")
@@ -277,12 +278,15 @@ func runSetup(cfgPath string, args []string) error {
 		}
 
 		// LLM provider setup.
+		if *baseURL != "" {
+			cfg.Provider.BaseURL = strings.TrimSpace(*baseURL)
+		}
 		if *provider != "" {
 			if err := cfg.ApplyPreset(*provider); err != nil {
 				return err
 			}
 		} else if interactive && !exists {
-			choice := promptDefault(reader, "LLM provider preset (openrouter / deepseek / custom)", cfg.Provider.Preset)
+			choice := promptDefault(reader, "LLM provider preset (openrouter / deepseek / opencode / ollama / vllm / lmstudio / local / custom)", cfg.Provider.Preset)
 			if err := cfg.ApplyPreset(choice); err != nil {
 				return err
 			}
@@ -310,6 +314,13 @@ func runSetup(cfgPath string, args []string) error {
 			if t != "" {
 				cfg.Telegram.BotToken = t
 			}
+		}
+		if strings.TrimSpace(*tgLang) != "" {
+			lang := strings.ToLower(strings.TrimSpace(*tgLang))
+			if lang != "en" && lang != "ru" {
+				return fmt.Errorf("invalid --tg-lang %q (expected en or ru)", *tgLang)
+			}
+			cfg.Telegram.Lang = lang
 		}
 
 		if *tgChatID != 0 {

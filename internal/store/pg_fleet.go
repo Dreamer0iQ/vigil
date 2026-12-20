@@ -401,6 +401,41 @@ func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*co
 	return &snap, nil
 }
 
+// ListLatestNodeSnapshots loads the latest services/ports snapshot for every node
+// in a single query, eliminating N+1 GetNodeSnapshot lookups.
+func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string]core.NodeSnapshot, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT node_id, services_json, ports_json, collected_at
+		FROM node_snapshots
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]core.NodeSnapshot)
+	for rows.Next() {
+		var snap core.NodeSnapshot
+		var servicesRaw, portsRaw []byte
+		if err := rows.Scan(&snap.NodeID, &servicesRaw, &portsRaw, &snap.CollectedAt); err != nil {
+			return nil, err
+		}
+		if len(servicesRaw) > 0 {
+			if err := json.Unmarshal(servicesRaw, &snap.Services); err != nil {
+				return nil, fmt.Errorf("unmarshal node snapshot services for %s: %w", snap.NodeID, err)
+			}
+		}
+		if len(portsRaw) > 0 {
+			if err := json.Unmarshal(portsRaw, &snap.Ports); err != nil {
+				return nil, fmt.Errorf("unmarshal node snapshot ports for %s: %w", snap.NodeID, err)
+			}
+		}
+		snap.CollectedAt = utcTime(snap.CollectedAt)
+		out[snap.NodeID] = snap
+	}
+	return out, rows.Err()
+}
+
 // --- Retention / pruning ---
 
 const (

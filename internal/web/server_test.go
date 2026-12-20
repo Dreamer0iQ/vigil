@@ -200,8 +200,8 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 			}
 		},
 		ScanFn: func(context.Context) error { return nil },
-		VulnScanFn: func(context.Context) ([]core.VulnFinding, error) {
-			return []core.VulnFinding{
+		VulnScanFn: func(scanCtx context.Context) ([]core.VulnFinding, error) {
+			findings := []core.VulnFinding{
 				{
 					ID:             "v-1",
 					NodeID:         "edge-1",
@@ -219,7 +219,9 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 					DetectedAt:     time.Now().UTC(),
 					UpdatedAt:      time.Now().UTC(),
 				},
-			}, nil
+			}
+			_ = st.UpsertVulnsBatch(scanCtx, findings)
+			return findings, nil
 		},
 		RedactorFn: func(s string) string {
 			return strings.ReplaceAll(s, "TOPSECRET", "[REDACTED_CUSTOM]")

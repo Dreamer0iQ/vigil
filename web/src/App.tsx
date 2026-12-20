@@ -33,7 +33,7 @@ import {
   StopCircle,
   Sun,
 } from "@phosphor-icons/react";
-import { api, ApiError, SSE_EVENTS } from "./api";
+import { api, ApiError, humanizeActionLabel, SSE_EVENTS } from "./api";
 import { buildUrlHash, formatTabCount, parseUrlHash, SettingsSubTab, VALID_TABS } from "./routes";
 import { SentinelLogo } from "./components/SentinelLogo";
 import { OverviewView } from "./views/OverviewView";
@@ -420,15 +420,16 @@ export function App() {
   };
 
   const handleIncidentAction = async (action: string, inc: any) => {
+    const actionLabel = humanizeActionLabel(action);
     if (action === "firewall_lock" || action === "snap_off") {
       const nodeId = inc.node_id || overview?.node_name || "local";
       setConfirmState({
         title: action === "snap_off" ? "Snapshot + Power Off" : "Cloud Firewall Lock",
-        body: `Execute ${action} on node ${nodeId} via out-of-band cloud controller?`,
+        body: `Execute ${actionLabel} on node ${nodeId} via out-of-band cloud controller?`,
         danger: true,
         onConfirm: async () => {
           await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
-          toast(`${action} sent to ${nodeId}`, "ok");
+          toast(`${actionLabel} sent to ${nodeId}`, "ok");
         },
       });
       return;
@@ -445,13 +446,13 @@ export function App() {
         toast("Incident muted for 24h", "ok");
       } else {
         await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, { method: "POST", body: { action } });
-        toast(`Executed ${action}`, "ok");
+        toast(`Executed ${actionLabel}`, "ok");
       }
       await Promise.all([loadIncidents(), loadOverview()]);
       if (drawerOpen) await openIncident(inc.id);
       if (tab === "graph") await loadGraph();
     } catch (err) {
-      handleApiError(err, `Action ${action} failed`);
+      handleApiError(err, `${actionLabel} failed`);
     }
   };
 
@@ -553,7 +554,7 @@ export function App() {
                   <SentinelLogo size={26} />
                   <Text size="lg" fw={600} style={{ letterSpacing: "-0.02em" }}>vigil</Text>
                 </Group>
-                <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme">
+                <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme" aria-label="Toggle theme">
                   {colorScheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
                 </ActionIcon>
               </Group>
@@ -612,10 +613,10 @@ export function App() {
               >
                 {paused ? "Resume" : "Pause"}
               </Button>
-              <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme">
+              <ActionIcon variant="subtle" color="gray" size="md" onClick={toggleColorScheme} title="Toggle theme" aria-label="Toggle theme">
                 {colorScheme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
               </ActionIcon>
-              <ActionIcon variant="subtle" color="gray" size="md" onClick={handleLogout} title="Sign out">
+              <ActionIcon variant="subtle" color="gray" size="md" onClick={handleLogout} title="Sign out" aria-label="Sign out">
                 <SignOut size={15} />
               </ActionIcon>
             </Group>
@@ -852,13 +853,14 @@ export function App() {
                 });
               }}
               onCloudAction={(nodeId, action) => {
+                const actionLabel = humanizeActionLabel(action);
                 setConfirmState({
                   title: action === "snap_off" ? "Snapshot + Power Off" : "Cloud Firewall Lock",
-                  body: `Execute ${action} on node ${nodeId} via out-of-band cloud API?`,
+                  body: `Execute ${actionLabel} on node ${nodeId} via out-of-band cloud API?`,
                   danger: true,
                   onConfirm: async () => {
                     await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
-                    toast(`${action} dispatched to ${nodeId}`, "ok");
+                    toast(`${actionLabel} dispatched to ${nodeId}`, "ok");
                   },
                 });
               }}
@@ -1141,6 +1143,8 @@ export function App() {
       {/* Subtle Toast */}
       {toastMsg && (
         <Paper
+          role="status"
+          aria-live="polite"
           p="xs"
           px="sm"
           style={{

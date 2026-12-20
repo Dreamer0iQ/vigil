@@ -149,10 +149,10 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 	// 1. Immutable collector-originated structured metadata ONLY.
 	//    Strictly exclude Pass-2-authored inc.Summary/inc.ProposedPlan, raw inc.Title,
 	//    and free-text inc.Evidence so second-order prompt injection cannot smuggle targets.
+	//    Also intentionally exclude inc.NodeID from s.services/s.entities so a host named
+	//    after a service (e.g. VPS "nginx") cannot allowlist systemd_action/docker_action
+	//    on an unrelated incident.
 	if inc != nil {
-		if node := strings.ToLower(strings.TrimSpace(inc.NodeID)); node != "" {
-			s.entities[node] = struct{}{}
-		}
 		s.extractFingerprintTargets(inc.Fingerprint)
 		s.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 	}

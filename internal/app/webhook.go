@@ -45,6 +45,9 @@ func isBlockedWebhookIP(addr netip.Addr) bool {
 		return true
 	}
 	addr = addr.Unmap()
+	if addr.IsUnspecified() {
+		return true
+	}
 	for _, pfx := range blockedWebhookPrefixes {
 		if pfx.Contains(addr) {
 			return true
@@ -59,7 +62,7 @@ func newSafeWebhookHTTPClient() *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		IdleConnTimeout:       60 * time.Second,

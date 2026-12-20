@@ -598,6 +598,7 @@ type Store interface {
 	// Node snapshots
 	SaveNodeSnapshot(ctx context.Context, snap *NodeSnapshot) error
 	GetNodeSnapshot(ctx context.Context, nodeID string) (*NodeSnapshot, error)
+	ListLatestNodeSnapshots(ctx context.Context) (map[string]NodeSnapshot, error)
 
 	// Append-only signed event chain
 	AppendSignedEvent(ctx context.Context, ev *SignedEvent) error

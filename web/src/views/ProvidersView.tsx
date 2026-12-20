@@ -8,7 +8,7 @@ import {
   Paper,
   PasswordInput,
   Progress,
-  SegmentedControl,
+  Select,
   SimpleGrid,
   Skeleton,
   Stack,
@@ -18,6 +18,22 @@ import {
 } from "@mantine/core";
 import { FloppyDisk, PlugsConnected } from "@phosphor-icons/react";
 import { fmtNum, fmtUSD } from "../api";
+
+const PRIMARY_PRESET_OPTIONS = [
+  { label: "OpenRouter", value: "openrouter" },
+  { label: "DeepSeek", value: "deepseek" },
+  { label: "OpenCode", value: "opencode" },
+  { label: "Ollama (Local)", value: "ollama" },
+  { label: "vLLM (Local)", value: "vllm" },
+  { label: "LM Studio (Local)", value: "lmstudio" },
+  { label: "Local OpenAI", value: "local" },
+  { label: "Custom", value: "custom" },
+];
+
+const FALLBACK_PRESET_OPTIONS = [
+  { label: "Disabled", value: "" },
+  ...PRIMARY_PRESET_OPTIONS,
+];
 
 interface ProvidersViewProps {
   provider: any;
@@ -68,7 +84,8 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
   const cap = Number(provider?.daily_budget_usd) || 0;
   const pct = cap > 0 ? Math.min(100, (spend / cap) * 100) : 0;
 
-  const handlePreset = (next: string) => {
+  const handlePreset = (next: string | null) => {
+    if (!next) return;
     setPreset(next);
     const p = provider?.presets?.[next];
     if (p && next !== "custom") {
@@ -77,16 +94,17 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
     }
   };
 
-  const handleFallbackPreset = (next: string) => {
-    setFallbackPreset(next);
-    if (!next) {
+  const handleFallbackPreset = (next: string | null) => {
+    const val = next || "";
+    setFallbackPreset(val);
+    if (!val) {
       setFallbackBaseURL("");
       setFallbackModel("");
       setFallbackAPIKey("");
       return;
     }
-    const p = provider?.presets?.[next];
-    if (p && next !== "custom") {
+    const p = provider?.presets?.[val];
+    if (p && val !== "custom") {
       setFallbackBaseURL(p.base_url || "");
       setFallbackModel(p.model || "");
     }
@@ -195,14 +213,13 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         <Stack gap="md">
           <Group justify="space-between" wrap="wrap">
             <Text size="sm" fw={600}>Provider Configuration</Text>
-            <SegmentedControl
+            <Select
+              aria-label="Primary provider preset"
               value={preset}
               onChange={handlePreset}
-              data={[
-                { label: "OpenRouter", value: "openrouter" },
-                { label: "DeepSeek", value: "deepseek" },
-                { label: "Custom", value: "custom" },
-              ]}
+              data={PRIMARY_PRESET_OPTIONS}
+              allowDeselect={false}
+              w={220}
             />
           </Group>
 
@@ -300,15 +317,13 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
                   Used automatically when the primary LLM endpoint is unavailable or rate-limited.
                 </Text>
               </div>
-              <SegmentedControl
+              <Select
+                aria-label="Fallback provider preset"
                 value={fallbackPreset}
                 onChange={handleFallbackPreset}
-                data={[
-                  { label: "Disabled", value: "" },
-                  { label: "OpenRouter", value: "openrouter" },
-                  { label: "DeepSeek", value: "deepseek" },
-                  { label: "Custom", value: "custom" },
-                ]}
+                data={FALLBACK_PRESET_OPTIONS}
+                allowDeselect={false}
+                w={220}
               />
             </Group>
             {fallbackPreset && (

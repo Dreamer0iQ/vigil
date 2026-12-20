@@ -1100,6 +1100,17 @@ func (m *MemoryStore) GetNodeSnapshot(_ context.Context, nodeID string) (*core.N
 	return &cp, nil
 }
 
+// ListLatestNodeSnapshots returns cloned latest services/ports snapshots for all nodes.
+func (m *MemoryStore) ListLatestNodeSnapshots(_ context.Context) (map[string]core.NodeSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]core.NodeSnapshot, len(m.snapshots))
+	for nodeID, snap := range m.snapshots {
+		out[nodeID] = cloneNodeSnapshot(snap)
+	}
+	return out, nil
+}
+
 // --- Retention / pruning ---
 
 func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {

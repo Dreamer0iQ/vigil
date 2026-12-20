@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
@@ -262,7 +263,7 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		redacted = stripCmdlineFromOutput(redacted)
 	}
 	if len(redacted) > 16384 {
-		redacted = redacted[:16384] + "\n...[truncated]"
+		redacted = truncateUTF8(redacted, 16384) + "\n...[truncated]"
 	}
 	if err != nil {
 		errMsg, _ := r.redactor.Redact(err.Error())
@@ -287,6 +288,20 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		IsError:    false,
 		DurationMS: time.Since(start).Milliseconds(),
 	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // stripCmdlineFromOutput recursively removes attacker-controlled "cmdline" keys from

@@ -213,23 +213,40 @@ func TestGuardDoesNotProtectAttackerSSHSessionOrUnverifiedWhoIP(t *testing.T) {
 	}
 
 	// Real OpenSSH tree 1: ATTACKER session.
-	// Root `sshd: attacker [priv]` does NOT have SSH_CONNECTION in its environ;
-	// OpenSSH sets SSH_CONNECTION on the user session/shell child.
+	// Root `sshd: attacker [priv]` holds the real TCP socket to 198.51.100.99; even if
+	// the attacker runs `exec env SSH_CONNECTION="127.0.0.1 1 1 1" /bin/bash` to spoof
+	// their shell's environ, PolicyGuard MUST read the real peer IP from root sshd's socket fd.
 	mkProc(5000, 1, "sshd", "/usr/sbin/sshd", 0, 0, "", "")
+	if err := os.Symlink("socket:[50001]", filepath.Join(procDir, "5000", "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
 	mkProc(5001, 5000, "sshd", "/usr/sbin/sshd", 1000, 1000, "", "")
-	mkProc(5002, 5001, "bash", "/bin/bash", 1000, 1000, "/dev/pts/2", "SSH_CONNECTION=198.51.100.99 54321 10.0.0.1 22\x00")
+	mkProc(5002, 5001, "bash", "/bin/bash", 1000, 1000, "/dev/pts/2", "SSH_CONNECTION=127.0.0.1 1 1 1\x00")
 	mkProc(5003, 5002, "miner", "/tmp/miner", 1000, 1000, "/dev/pts/2", "SSH_CONNECTION=198.51.100.99 54321 10.0.0.1 22\x00")
-	// Child that tries to spoof SSH_CONNECTION=127.0.0.1 in its own environ while parent bash has attacker IP.
+	// Child that tries to spoof SSH_CONNECTION=127.0.0.1 in its own environ.
 	mkProc(5004, 5002, "evil", "/tmp/evil", 1000, 1000, "/dev/pts/2", "SSH_CONNECTION=127.0.0.1 1111 10.0.0.1 22\x00")
 
-	// Real OpenSSH tree 2: OWNER session (root sshd [priv] has no SSH_CONNECTION; bash has owner IP).
+	// Real OpenSSH tree 2: OWNER session (root sshd [priv] holds real TCP socket to 203.0.113.55).
 	mkProc(6000, 1, "sshd", "/usr/sbin/sshd", 0, 0, "", "")
-	mkProc(6001, 6000, "bash", "/bin/bash", 1000, 1000, "/dev/pts/0", "SSH_CONNECTION=203.0.113.55 51234 10.0.0.1 22\x00")
+	if err := os.Symlink("socket:[60001]", filepath.Join(procDir, "6000", "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	mkProc(6001, 6000, "bash", "/bin/bash", 1000, 1000, "/dev/pts/0", "")
 	mkProc(6002, 6001, "vim", "/usr/bin/vim", 1000, 1000, "/dev/pts/0", "")
 
-	// Real OpenSSH tree 3: No SSH_CONNECTION anywhere in lineage (must fail closed when ownerFPs is set).
+	// Real OpenSSH tree 3: No TCP socket fd on root sshd (must fail closed when ownerFPs is set).
 	mkProc(7000, 1, "sshd", "/usr/sbin/sshd", 0, 0, "", "")
-	mkProc(7001, 7000, "bash", "/bin/bash", 1000, 1000, "/dev/pts/3", "")
+	mkProc(7001, 7000, "bash", "/bin/bash", 1000, 1000, "/dev/pts/3", "SSH_CONNECTION=127.0.0.1 1 1 1\x00")
+
+	if err := os.MkdirAll(filepath.Join(procDir, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tcpTable := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: " + encodeProcIPv4Port("10.0.0.1", 22) + " " + encodeProcIPv4Port("198.51.100.99", 54321) + " 01 00000000:00000000 00:00000000 00000000     0        0 50001 1 0000000000000000\n" +
+		"   1: " + encodeProcIPv4Port("10.0.0.1", 22) + " " + encodeProcIPv4Port("203.0.113.55", 51234) + " 01 00000000:00000000 00:00000000 00000000     0        0 60001 1 0000000000000000\n"
+	if err := os.WriteFile(filepath.Join(procDir, "net", "tcp"), []byte(tcpTable), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	cfg := config.DefaultConfig()
 	cfg.Security.OwnerSSHFingerprints = []string{"SHA256:OwnerKeyFingerprintABC123"}

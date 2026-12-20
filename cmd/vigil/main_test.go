@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -569,10 +570,25 @@ func TestSetupNodeRoleAndValidation(t *testing.T) {
 }
 
 func TestCLICommandsDispatchAndDiagnostics(t *testing.T) {
+	hubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local hub stub: %v", err)
+	}
+	defer hubLn.Close()
+	go func() {
+		for {
+			c, aErr := hubLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
 	tmp := t.TempDir()
 	nodeCfg := filepath.Join(tmp, "node.yaml")
 	if err := runSetup(nodeCfg, []string{
-		"--join", "https://hub.example.com:8443",
+		"--join", "wss://" + hubLn.Addr().String(),
 		"--node-name", "diag-node",
 		"--non-interactive",
 		"--no-systemd",

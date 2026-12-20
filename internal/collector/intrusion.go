@@ -1555,9 +1555,11 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	}
 	slog.Info("canary watcher active", "backend", "fanotify", "paths", marked)
 
-	// Run auxiliary tamper/evasion-only inotify watcher (IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF)
-	// alongside fanotify so deletions and watch-target evictions on /etc/vigil, key directories,
-	// and canary paths are caught without false MAYDAYs from vigil's own atomic config/TLS writes.
+	// Run auxiliary tamper/evasion inotify watcher (IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF,
+	// IN_MOVED_FROM, IN_MOVED_TO, IN_ATTRIB) alongside fanotify so deletions, renames/atomic swaps,
+	// permission/metadata tampering (chmod/chown), and watch-target evictions on /etc/vigil, key
+	// directories, and canary paths are caught. Vigil's own atomic config.Save() and Auto-TLS
+	// rotations suppress expected target/temp-file events via SuppressSelfWrite.
 	var auxWG sync.WaitGroup
 	auxWG.Add(1)
 	go func() {
@@ -1675,14 +1677,20 @@ func (c *IntrusionCollector) isSelfWriteSuppressed(path string, now time.Time) b
 		delete(c.selfWriteUntil, clean)
 	}
 	base := filepath.Base(clean)
-	if !isAtomicTempFileName(base) {
-		return false
-	}
+	isTemp := isAtomicTempFileName(base)
 	lowerBase := strings.ToLower(base)
 	dir := filepath.Dir(clean)
 	for target, exp := range c.selfWriteUntil {
 		if now.After(exp) {
 			delete(c.selfWriteUntil, target)
+			continue
+		}
+		// Match both exact paths and directory-scoped suppressions (e.g. <DataDir>/tls
+		// during Auto-TLS startup/rotation); file targets never match sibling files.
+		if pathWithinDir(clean, target) {
+			return true
+		}
+		if !isTemp {
 			continue
 		}
 		if strings.HasPrefix(clean, target+".tmp") {
@@ -1781,14 +1789,17 @@ func (c *IntrusionCollector) isBenignAtomicTempPath(p string) bool {
 const (
 	inotifyWriteOrMetaMask = syscall.IN_MODIFY | syscall.IN_ATTRIB | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
 		syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO
-	inotifyAuxTamperMask = syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF
+	inotifyAuxTamperMask = syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
+		syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO | syscall.IN_ATTRIB
 )
 
 func inotifyWatchMask(metadataOnly bool) uint32 {
 	if metadataOnly {
-		// When fanotify is active (providing kernel PID-attributed OPEN/MODIFY), restrict
-		// auxiliary inotify to genuine tamper/evasion events so vigil's own atomic config.Save()
-		// and Auto-TLS rotations never trigger self-inflicted MAYDAY alerts.
+		// When fanotify is active (providing kernel PID-attributed OPEN/MODIFY), auxiliary
+		// inotify watches for deletions, renames/atomic swaps (IN_MOVED_FROM/IN_MOVED_TO),
+		// permission/metadata changes (IN_ATTRIB), and watch-target evictions that fanotify
+		// does not report. Vigil's own atomic config.Save() and Auto-TLS rotations suppress
+		// expected events via SuppressSelfWrite.
 		return inotifyAuxTamperMask
 	}
 	return syscall.IN_MODIFY | syscall.IN_OPEN | inotifyWriteOrMetaMask
@@ -1798,12 +1809,15 @@ func (c *IntrusionCollector) shouldIgnoreInotifyEvent(full string, mask uint32, 
 	if full == "" {
 		return true
 	}
+	// 1. Suppress vigil's own atomic config.Save() / Auto-TLS rotation target & temp paths.
 	if c.isSelfWriteSuppressed(full, now) {
 		return true
 	}
 	if metadataOnly && mask&inotifyAuxTamperMask == 0 {
 		return true
 	}
+	// 2. Ignore benign .tmp creation/metadata/cleanup strictly on config or public *.crt temp
+	// files (never keys/*, *.key, *.pem, or final targets like config.yaml / tls.crt).
 	if c.isBenignAtomicTempPath(full) {
 		return true
 	}

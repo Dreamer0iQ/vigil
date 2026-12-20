@@ -41,6 +41,7 @@ const (
 	maxSeenCommandIDs             = 1024
 	maxConcurrentCommands         = 8
 	maxPriorityMaydayQueue        = 256
+	defaultChainFlushInterval     = 250 * time.Millisecond
 )
 
 type pendingMayday struct {
@@ -226,8 +227,14 @@ type NodeClient struct {
 	cmdSem                 chan struct{}
 	writeMu                sync.Mutex
 
-	chainStateMu sync.Mutex
-	persistedSeq int64
+	chainStateMu       sync.Mutex
+	chainWriteMu       sync.Mutex
+	persistedSeq       int64
+	pendingChainSeq    int64
+	pendingChainHash   string
+	chainFlushInterval time.Duration
+	chainDirtyCh       chan struct{}
+	chainWriteFn       func(path string, data []byte, perm os.FileMode) error
 }
 
 // NewNodeClient creates a new outbound NodeClient.
@@ -348,7 +355,16 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		seenCmds:               make(map[string]struct{}),
 		cmdSem:                 make(chan struct{}, maxConcurrentCommands),
 		persistedSeq:           initSeq,
+		chainFlushInterval:     defaultChainFlushInterval,
+		chainDirtyCh:           make(chan struct{}, 1),
+		chainWriteFn:           writeFileAtomic,
 	}, nil
+}
+
+// Close flushes any pending coalesced chain_state.json update synchronously to disk.
+func (c *NodeClient) Close() error {
+	c.flushChainState()
+	return nil
 }
 
 // PublicKey returns the node's Ed25519 public key.
@@ -779,6 +795,23 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		return false, fmt.Errorf("invalid hello_ack signature from hub: %w", err)
 	}
 
+	// Start a single-slot coalescing background flusher for chain_state.json so EventAck
+	// handling on the WS reader goroutine never blocks on temp+fsync+rename, while still
+	// flushing cleanly on disconnect or shutdown.
+	if c.chainStatePath != "" {
+		flushCtx, flushCancel := context.WithCancel(context.Background())
+		flushDone := make(chan struct{})
+		go func() {
+			defer close(flushDone)
+			c.chainStateFlushLoop(flushCtx)
+		}()
+		defer func() {
+			flushCancel()
+			<-flushDone
+			c.flushChainState()
+		}()
+	}
+
 	// Start the single inbound frame reader before replay so hub-signed MsgEventAck frames
 	// are drained concurrently during large replays without filling TCP buffers.
 	readErrCh := make(chan error, 1)
@@ -890,7 +923,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	c.eventMu.Unlock()
 
 	if persistSeq > 0 && persistHash != "" {
-		c.persistChainState(persistSeq, persistHash)
+		c.scheduleChainStatePersist(persistSeq, persistHash)
 	}
 
 	replayErr := c.replayUnacked(ctx, conn, ch.Nonce, ack.LastSeq, ack.LastHash)
@@ -1238,14 +1271,75 @@ func loadPersistedChainState(path, nodeID string, log *slog.Logger) (persistedCh
 	return st, true
 }
 
-func (c *NodeClient) persistChainState(seq int64, hash string) {
+// scheduleChainStatePersist records the highest acked (seq, hash) in memory and signals
+// the single-slot coalescing background flusher without doing any disk I/O on the WS reader.
+func (c *NodeClient) scheduleChainStatePersist(seq int64, hash string) {
 	if c.chainStatePath == "" || seq <= 0 || strings.TrimSpace(hash) == "" {
 		return
 	}
 	c.chainStateMu.Lock()
-	defer c.chainStateMu.Unlock()
-	if seq <= c.persistedSeq {
+	if seq <= c.persistedSeq || seq <= c.pendingChainSeq {
+		c.chainStateMu.Unlock()
 		return
+	}
+	c.pendingChainSeq = seq
+	c.pendingChainHash = hash
+	dirtyCh := c.chainDirtyCh
+	c.chainStateMu.Unlock()
+
+	if dirtyCh != nil {
+		select {
+		case dirtyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *NodeClient) chainStateFlushLoop(ctx context.Context) {
+	interval := c.chainFlushInterval
+	if interval <= 0 {
+		interval = defaultChainFlushInterval
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.chainDirtyCh:
+		}
+
+		// Coalesce bursts of EventAcks into a single atomic temp+fsync+rename per interval.
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		c.flushChainState()
+	}
+}
+
+// flushChainState writes the latest pending chain_state.json atomically if it advances persistedSeq.
+// Safe to call concurrently from the background flusher and Close()/session teardown.
+func (c *NodeClient) flushChainState() {
+	if c.chainStatePath == "" {
+		return
+	}
+	c.chainWriteMu.Lock()
+	defer c.chainWriteMu.Unlock()
+
+	c.chainStateMu.Lock()
+	seq := c.pendingChainSeq
+	hash := c.pendingChainHash
+	already := c.persistedSeq
+	writeFn := c.chainWriteFn
+	c.chainStateMu.Unlock()
+
+	if seq <= 0 || strings.TrimSpace(hash) == "" || seq <= already {
+		return
+	}
+	if writeFn == nil {
+		writeFn = writeFileAtomic
 	}
 	data, err := json.Marshal(persistedChainState{
 		NodeID:   c.cfg.NodeID,
@@ -1255,11 +1349,15 @@ func (c *NodeClient) persistChainState(seq int64, hash string) {
 	if err != nil {
 		return
 	}
-	if err := writeFileAtomic(c.chainStatePath, append(data, '\n'), 0o600); err != nil {
+	if err := writeFn(c.chainStatePath, append(data, '\n'), 0o600); err != nil {
 		c.log.Warn("failed to persist node chain state", "path", c.chainStatePath, "seq", seq, "err", err)
 		return
 	}
-	c.persistedSeq = seq
+	c.chainStateMu.Lock()
+	if seq > c.persistedSeq {
+		c.persistedSeq = seq
+	}
+	c.chainStateMu.Unlock()
 }
 
 func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
@@ -1319,7 +1417,7 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 	c.mu.Unlock()
 
 	if persistSeq > 0 && persistHash != "" {
-		c.persistChainState(persistSeq, persistHash)
+		c.scheduleChainStatePersist(persistSeq, persistHash)
 	}
 }
 

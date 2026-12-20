@@ -48,8 +48,9 @@ import {
   ReactFlow,
   useReactFlow,
 } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import { SentinelLogo } from "../components/SentinelLogo";
-import { fmtAgo, fmtTimeShort, fmtUptime, humanizeActionLabel, sevColor } from "../api";
+import { fmtAgo, fmtTimeShort, fmtUptime, handleKeyboardActivate, humanizeActionLabel, sevColor } from "../api";
 
 interface GraphViewProps {
   overview: any;
@@ -427,6 +428,10 @@ const ChildNodeCard = memo(({ data }: NodeProps) => {
   return (
     <div
       className="vigil-flow-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`Inspect node ${n.name} (${n.status || "online"})`}
+      onKeyDown={(e) => handleKeyboardActivate(e, d.onActivate)}
       data-danger={isBad ? "true" : undefined}
       data-selected={d.selected ? "true" : undefined}
       style={{
@@ -481,6 +486,10 @@ const HostAnchorCard = memo(({ data }: NodeProps) => {
   return (
     <div
       className="vigil-flow-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`Inspect host ${n.name || "node"}`}
+      onKeyDown={(e) => handleKeyboardActivate(e, d.onActivate)}
       data-danger={isBad ? "true" : undefined}
       data-selected={d.selected ? "true" : undefined}
       style={{ width: 204, padding: "12px 14px", cursor: "pointer", position: "relative" }}
@@ -532,6 +541,10 @@ const ServiceNodeCard = memo(({ data }: NodeProps) => {
   return (
     <div
       className="vigil-flow-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`Inspect service ${sv.name}`}
+      onKeyDown={(e) => handleKeyboardActivate(e, d.onActivate)}
       data-selected={d.selected ? "true" : undefined}
       style={{
         width: 256,
@@ -595,6 +608,10 @@ const OutcomeNodeCard = memo(({ data }: NodeProps) => {
   return (
     <div
       className="vigil-flow-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`Inspect ${d.title}`}
+      onKeyDown={(e) => handleKeyboardActivate(e, d.onActivate)}
       data-selected={d.selected ? "true" : undefined}
       style={{
         width: 304,
@@ -644,6 +661,10 @@ const SummaryCard = memo(({ data }: NodeProps) => {
   return (
     <div
       className="vigil-flow-card"
+      role="button"
+      tabIndex={0}
+      aria-label={`Inspect ${d.label}`}
+      onKeyDown={(e) => handleKeyboardActivate(e, d.onActivate)}
       data-selected={d.selected ? "true" : undefined}
       style={{
         width: 256,
@@ -788,7 +809,16 @@ export function GraphView({
           id: n.id,
           type: "childNode",
           position: { x: 420, y: idx * (cardH + gapY) },
-          data: { node: n, selected, dimmed: false, palette },
+          data: {
+            node: n,
+            selected,
+            dimmed: false,
+            palette,
+            onActivate: () => {
+              setInspected({ kind: "node", data: n });
+              onSelectNode(n.id);
+            },
+          },
         });
 
         outEdges.push({
@@ -997,6 +1027,7 @@ export function GraphView({
           selected: inspected?.kind === "service" && inspected.data.id === sv.id,
           dimmed: svcDimmed,
           palette,
+          onActivate: () => setInspected({ kind: "service", data: sv, outcomes }),
         },
       });
 
@@ -1054,6 +1085,7 @@ export function GraphView({
             selected: focusGroupId === grp.id,
             dimmed: outDimmed,
             palette,
+            onActivate: () => setInspected({ kind: "outcome_group", group: grp }),
           },
         });
 
@@ -1099,6 +1131,7 @@ export function GraphView({
           selected: inspected?.kind === "quiet_summary",
           dimmed,
           palette,
+          onActivate: () => setInspected({ kind: "quiet_summary", services: collapsedQuiet }),
         },
       });
       outEdges.push({
@@ -1130,6 +1163,7 @@ export function GraphView({
         hasServices: visibleBands.length > 0 || collapsedQuiet.length > 0,
         selected: inspected?.kind === "node",
         palette,
+        onActivate: () => setInspected({ kind: "node", data: nodeDetail.node }),
       },
     });
 
@@ -1150,6 +1184,7 @@ export function GraphView({
     labelBgFill,
     labelBgBorder,
     mutedLabelFill,
+    onSelectNode,
   ]);
 
   const handleNodeClick = (_: any, node: Node) => {
@@ -1247,7 +1282,7 @@ export function GraphView({
                 )}
               </Group>
             )}
-            <ActionIcon variant="subtle" color="gray" size="md" onClick={onRefresh} title="Refresh graph">
+            <ActionIcon variant="subtle" color="gray" size="md" onClick={onRefresh} title="Refresh graph" aria-label="Refresh graph">
               <ArrowsClockwise size={15} />
             </ActionIcon>
           </Group>
@@ -1315,6 +1350,7 @@ export function GraphView({
               minZoom={0.45}
               maxZoom={1.4}
               nodesConnectable={false}
+              nodesFocusable={false}
               edgesFocusable={false}
               onlyRenderVisibleElements
               proOptions={{ hideAttribution: true }}
@@ -1544,7 +1580,8 @@ export function GraphView({
                     </Badge>
                   </Group>
                   <Text size="xs" c="dimmed" className="mono num">
-                    {single.data.kind} · target={single.data.target || "—"} · recommended={single.data.recommended_action || "manual"} ·{" "}
+                    {single.data.kind} · target={single.data.target || "—"} · recommended=
+                    {single.data.recommended_action ? humanizeActionLabel(single.data.recommended_action) : "manual"} ·{" "}
                     {fmtAgo(single.data.timestamp)}
                   </Text>
                 </Stack>
