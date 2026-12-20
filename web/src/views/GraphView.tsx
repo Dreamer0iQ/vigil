@@ -49,6 +49,7 @@ import {
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import "./graph.css";
 import { SentinelLogo } from "../components/SentinelLogo";
 import { fmtAgo, fmtTimeShort, fmtUptime, handleKeyboardActivate, humanizeActionLabel, sevColor } from "../api";
 
@@ -97,7 +98,7 @@ const TONE_HEX_DARK = {
   teal: "#14b8a6",
   crit: "#ff4545",
   warn: "#f5a623",
-  muted: "#52525b",
+  muted: "#71717a",
 } as const;
 
 const TONE_HEX_LIGHT = {
@@ -1228,6 +1229,8 @@ export function GraphView({
             )}
             <Breadcrumbs separator="/">
               <Anchor
+                component="button"
+                type="button"
                 size="sm"
                 fw={selectedNodeId ? 400 : 600}
                 c={selectedNodeId ? "dimmed" : "var(--vigil-text)"}

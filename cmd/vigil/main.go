@@ -225,6 +225,7 @@ func printUsage(w *os.File) {
 		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
 		{"undo <id>", "Revert a journaled remediation action"},
 		{"nodes re-pin <id>", "Authorize planned binary upgrade for a hub node"},
+		{"nodes set-cloud <id>", "Bind Layer-4 cloud kill-switch provider & instance ID on the hub"},
 		{"healthcheck", "Role-aware liveness probe (API+DB for solo/hub; daemon+key for node)"},
 		{"version", "Print version, commit, and build date"},
 	}

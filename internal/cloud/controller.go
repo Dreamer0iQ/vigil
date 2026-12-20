@@ -123,6 +123,7 @@ func newSafeHTTPTransport(base *http.Transport) *http.Transport {
 	} else {
 		tr = &http.Transport{}
 	}
+	tr.Proxy = nil
 	tr.DialContext = safeEgressDialContext(&net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,

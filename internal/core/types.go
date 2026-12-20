@@ -553,6 +553,7 @@ type Store interface {
 	GetIncidentByFingerprint(ctx context.Context, nodeID, fingerprint string) (*Incident, error)
 	ListIncidents(ctx context.Context, filter IncidentFilter) ([]Incident, error)
 	CountIncidentsByStatus(ctx context.Context) (map[string]int, error)
+	CountOpenCriticalIncidents(ctx context.Context) (int, error)
 	UpdateIncidentStatus(ctx context.Context, id, status string) error
 	DeleteIncident(ctx context.Context, id string) error
 
@@ -593,6 +594,7 @@ type Store interface {
 	UpsertNode(ctx context.Context, node *NodeInfo) error
 	GetNode(ctx context.Context, id string) (*NodeInfo, error)
 	ListNodes(ctx context.Context) ([]NodeInfo, error)
+	SetNodeCloudBinding(ctx context.Context, nodeID, provider, instanceID string) error
 	DeleteNode(ctx context.Context, id string) error
 
 	// Node snapshots

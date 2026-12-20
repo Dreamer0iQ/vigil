@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -668,6 +669,9 @@ func (e *Engine) executeToolsParallel(
 							return nil
 						}
 					}
+					if incidentID != "" {
+						c.Arguments = injectIncidentIDArg(c.Arguments, incidentID)
+					}
 				}
 			}
 			res := e.tools.Execute(gctx, c, callAllow)
@@ -683,6 +687,33 @@ func (e *Engine) executeToolsParallel(
 	}
 	_ = g.Wait()
 	return results
+}
+
+func injectIncidentIDArg(rawArgs, incidentID string) string {
+	incidentID = strings.TrimSpace(incidentID)
+	if incidentID == "" {
+		return rawArgs
+	}
+	trimmed := strings.TrimSpace(rawArgs)
+	var obj map[string]any
+	if trimmed == "" {
+		obj = make(map[string]any, 1)
+	} else {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&obj); err != nil || obj == nil {
+			return rawArgs
+		}
+	}
+	if cur, ok := obj["incident_id"].(string); ok && strings.TrimSpace(cur) != "" {
+		return rawArgs
+	}
+	obj["incident_id"] = incidentID
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return rawArgs
+	}
+	return string(b)
 }
 
 // --- Persistence & event helpers ---

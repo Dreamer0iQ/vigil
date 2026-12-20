@@ -11,12 +11,35 @@ import (
 	"vigil/internal/core"
 )
 
+func (s *Server) tryAcquireSSESlot(limit int32) bool {
+	for {
+		cur := s.sseClients.Load()
+		if cur >= limit {
+			return false
+		}
+		if s.sseClients.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+
+	limit := s.maxSSEClients
+	if limit <= 0 {
+		limit = defaultMaxSSEClients
+	}
+	if !s.tryAcquireSSESlot(int32(limit)) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "too many concurrent SSE clients")
+		return
+	}
+	defer s.sseClients.Add(-1)
 
 	var ch <-chan core.BusEvent
 	var unsub func()

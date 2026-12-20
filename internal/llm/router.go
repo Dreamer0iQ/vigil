@@ -52,6 +52,7 @@ type Router struct {
 
 	budgetMu      sync.Mutex
 	budgetNotify  chan struct{}
+	budgetEpoch   uint64
 	reservedUSD   map[string]float64
 	inFlightCalls map[string]int
 }
@@ -636,10 +637,15 @@ func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUS
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Snapshot budgetEpoch before performing DB I/O so budgetMu is never held
+		// across network/DB calls, while still detecting any concurrent usage write
+		// or slot release that invalidated this GetDailySpend snapshot.
 		r.budgetMu.Lock()
+		epochBefore := r.budgetEpoch
+		r.budgetMu.Unlock()
+
 		spend, err := r.store.GetDailySpend(ctx, day)
 		if err != nil {
-			r.budgetMu.Unlock()
 			return fmt.Errorf("check daily LLM spend: %w", err)
 		}
 		spent := 0.0
@@ -647,8 +653,13 @@ func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUS
 			spent = spend.TotalUSD
 		}
 		if spent >= budgetUSD {
-			r.budgetMu.Unlock()
 			return ErrBudgetExceeded
+		}
+
+		r.budgetMu.Lock()
+		if r.budgetEpoch != epochBefore {
+			r.budgetMu.Unlock()
+			continue
 		}
 		inFlight := r.inFlightCalls[day]
 		reserved := r.reservedUSD[day]
@@ -680,14 +691,16 @@ func (r *Router) releaseBudget(day string, estUSD float64) {
 }
 
 func (r *Router) recordAndReleaseBudget(ctx context.Context, day string, estUSD float64, usage *core.LLMUsage, task, tier string) {
-	r.budgetMu.Lock()
-	defer r.budgetMu.Unlock()
+	// Persist usage before releasing the in-flight slot and without holding budgetMu
+	// across DB I/O; the reserved slot remains accounted for until releaseBudgetLocked.
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := r.store.RecordLLMUsage(recCtx, usage); err != nil {
 		slog.Warn("llm router: record usage failed", "task", task, "tier", tier, "err", err)
 	}
+	r.budgetMu.Lock()
 	r.releaseBudgetLocked(day, estUSD)
+	r.budgetMu.Unlock()
 }
 
 func (r *Router) releaseBudgetLocked(day string, estUSD float64) {
@@ -702,6 +715,7 @@ func (r *Router) releaseBudgetLocked(day string, estUSD float64) {
 		}
 		r.reservedUSD[day] = rem
 	}
+	r.budgetEpoch++
 	close(r.budgetNotify)
 	r.budgetNotify = make(chan struct{})
 }

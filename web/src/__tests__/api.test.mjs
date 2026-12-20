@@ -189,8 +189,14 @@ test("OverviewView, IncidentsView, VulnsView, GraphView have keyboard a11y, App 
 
   assert.match(appSrc, /lazy\(\s*\(\)\s*=>\s*import\("\.\/views\/GraphView"\)\s*\)/);
   assert.match(appSrc, /<Suspense\b/);
-  assert.match(appSrc, /role="status"/, "App toast must declare role=\"status\"");
-  assert.match(appSrc, /aria-live="polite"/, "App toast must declare aria-live=\"polite\"");
+  assert.match(appSrc, /role=\{toastMsg\.kind === "err" \? "alert" : "status"\}/, "App error toasts must declare role=\"alert\" and status toasts role=\"status\"");
+  assert.match(appSrc, /aria-live=\{toastMsg\.kind === "err" \? "assertive" : "polite"\}/, "App error toasts must declare aria-live=\"assertive\" and status toasts aria-live=\"polite\"");
+  assert.match(appSrc, /aria-label="Dismiss notification"/, "App toast must have a dismiss button");
+  assert.equal((appSrc.match(/<form\b/g) || []).length >= 4, true, "Login, Ask, Add Node, and Add Trust Rule modals must use <form onSubmit>");
+  assert.match(graphSrc, /component="button"\s+type="button"/, "GraphView breadcrumb Anchor must use component=\"button\" type=\"button\"");
+  assert.equal(graphSrc.includes('muted: "#71717a"'), true, "GraphView TONE_HEX_DARK.muted must be >= 3.0:1 (#71717a)");
+  const stylesSrc = fs.readFileSync(path.join(webDir, "src/styles.css"), "utf8");
+  assert.equal(stylesSrc.includes(".vigil-flow-card:focus-visible"), true, "styles.css must define .vigil-flow-card:focus-visible outline");
   assert.equal(mainSrc.includes("@xyflow/react"), false, "main.tsx must not eagerly import @xyflow/react CSS or JS");
   assert.equal(graphSrc.includes("@xyflow/react/dist/style.css"), true, "GraphView.tsx must import @xyflow/react styles");
 
@@ -202,20 +208,25 @@ test("OverviewView, IncidentsView, VulnsView, GraphView have keyboard a11y, App 
   }
 });
 
-test("embedded static build artifacts exist, lazily split xyflow/GraphView chunks, and have zero CDNs", () => {
+test("embedded static build artifacts exist, lazily split xyflow/GraphView JS+CSS chunks, and have zero CDNs", () => {
   assert.ok(fs.existsSync(path.join(staticDir, "index.html")), "index.html missing");
   assert.ok(fs.existsSync(path.join(staticDir, "app.js")), "app.js missing");
   assert.ok(fs.existsSync(path.join(staticDir, "app.css")), "app.css missing");
 
   const files = fs.readdirSync(staticDir);
   const chunkFiles = files.filter((f) => f.startsWith("chunk-") && f.endsWith(".js"));
+  const cssChunkFiles = files.filter((f) => f.startsWith("chunk-") && f.endsWith(".css"));
   assert.ok(
     chunkFiles.some((f) => f.includes("GraphView")),
-    `expected lazy GraphView chunk in ${staticDir}, found: ${files.join(", ")}`
+    `expected lazy GraphView JS chunk in ${staticDir}, found: ${files.join(", ")}`
   );
   assert.ok(
     chunkFiles.some((f) => f.includes("xyflow")),
-    `expected split xyflow chunk in ${staticDir}, found: ${files.join(", ")}`
+    `expected split xyflow JS chunk in ${staticDir}, found: ${files.join(", ")}`
+  );
+  assert.ok(
+    cssChunkFiles.some((f) => f.includes("xyflow") || f.includes("GraphView")),
+    `expected lazy xyflow/GraphView CSS chunk in ${staticDir}, found: ${files.join(", ")}`
   );
 
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
@@ -225,7 +236,17 @@ test("embedded static build artifacts exist, lazily split xyflow/GraphView chunk
   assert.equal(
     html.includes("chunk-xyflow"),
     false,
-    "index.html must NOT preload chunk-xyflow.js eagerly"
+    "index.html must NOT preload chunk-xyflow.js or chunk-xyflow.css eagerly"
+  );
+  assert.equal(
+    html.includes("chunk-GraphView"),
+    false,
+    "index.html must NOT preload chunk-GraphView.js or chunk-GraphView.css eagerly"
+  );
+  assert.equal(
+    css.includes(".react-flow"),
+    false,
+    "internal/web/static/app.css must contain ZERO .react-flow rules (CSS must be lazily split)"
   );
   assert.equal(
     /(?:^|[;\n])\s*import\b[^;\n]*chunk-xyflow/m.test(appJs),
@@ -234,7 +255,10 @@ test("embedded static build artifacts exist, lazily split xyflow/GraphView chunk
   );
 
   assert.equal(/https?:\/\//i.test(html), false, "index.html must not contain external URLs");
-  assert.equal(/https?:\/\//i.test(css), false, "app.css must not contain external URLs");
+  for (const cssFile of files.filter((f) => f.endsWith(".css"))) {
+    const content = fs.readFileSync(path.join(staticDir, cssFile), "utf8");
+    assert.equal(/https?:\/\//i.test(content), false, `${cssFile} must not contain external URLs`);
+  }
 
   const cdnPattern = /unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com/i;
   for (const jsFile of files.filter((f) => f.endsWith(".js"))) {

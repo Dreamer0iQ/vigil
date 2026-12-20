@@ -15,43 +15,42 @@ import (
 
 const defaultIngestDBTimeout = 10 * time.Second
 
-func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) {
+func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) bool {
 	var hb HeartbeatPayload
 	if err := json.Unmarshal(env.Payload, &hb); err != nil {
 		s.sendError(ctx, sess, "bad_heartbeat", err.Error())
-		return
+		return false
 	}
 	if hb.NodeID != sess.nodeID {
 		s.sendError(ctx, sess, "node_id_mismatch", "heartbeat node_id does not match authenticated session")
-		return
+		return false
 	}
 	if sess.nonce != "" && hb.SessionNonce != sess.nonce {
 		s.sendError(ctx, sess, "bad_heartbeat_nonce", "heartbeat session nonce mismatch")
-		return
+		return false
 	}
 	now := time.Now().UTC()
 	if hb.TS.IsZero() {
 		s.sendError(ctx, sess, "bad_heartbeat_ts", "heartbeat timestamp is required")
-		return
+		return false
 	}
 	skew := now.Sub(hb.TS)
 	if skew < -heartbeatMaxSkew || skew > heartbeatMaxSkew {
 		s.sendError(ctx, sess, "stale_heartbeat", "heartbeat timestamp outside allowed skew window")
-		return
+		return false
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalHeartbeatBytes(hb), env.Signature); err != nil {
 		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-		s.flagIdentityTampered(dbCtx, sess.nodeID, fmt.Sprintf("invalid heartbeat signature from %s: %v", sess.nodeID, err))
+		s.flagIdentityTamperedSession(dbCtx, sess.nodeID, fmt.Sprintf("invalid heartbeat signature from %s: %v", sess.nodeID, err), sess, "invalid heartbeat signature")
 		dbCancel()
-		s.sendError(ctx, sess, "node_identity_tampered", "invalid heartbeat signature")
-		return
+		return true
 	}
 
 	sess.hbMu.Lock()
 	if !sess.lastHeartbeatTS.IsZero() && !hb.TS.After(sess.lastHeartbeatTS) {
 		sess.hbMu.Unlock()
 		s.sendError(ctx, sess, "replayed_heartbeat", "heartbeat timestamp must be strictly monotonic")
-		return
+		return false
 	}
 	sess.lastHeartbeatTS = hb.TS
 	sess.hbMu.Unlock()
@@ -79,45 +78,58 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 	lock.Unlock()
 	dbCancel()
 
+	var evicted *nodeSession
+	if mismatch {
+		evicted = s.evictSession(sess.nodeID, sess)
+	}
 	s.dispatchCriticalIncident(ctx, createdInc)
 	if notifyTamper && s.cfg.OnTamper != nil {
 		s.cfg.OnTamper(ctx, node, tamperReason)
 	}
+	if mismatch {
+		s.sendError(ctx, sess, "binary_tampered", tamperReason)
+		if evicted != nil {
+			evicted.close(websocket.StatusPolicyViolation, "binary_tampered")
+		} else {
+			sess.close(websocket.StatusPolicyViolation, "binary_tampered")
+		}
+		return true
+	}
+	return false
 }
 
-func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env Envelope) {
+func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env Envelope) bool {
 	var tp TelemetryPayload
 	if err := json.Unmarshal(env.Payload, &tp); err != nil {
 		s.sendError(ctx, sess, "bad_telemetry", err.Error())
-		return
+		return false
 	}
 	if tp.NodeID == "" {
 		tp.NodeID = sess.nodeID
 	}
 	if tp.NodeID != sess.nodeID {
 		s.sendError(ctx, sess, "node_id_mismatch", "telemetry node_id does not match authenticated session")
-		return
+		return false
 	}
 	if sess.nonce != "" && tp.SessionNonce != sess.nonce {
 		s.sendError(ctx, sess, "bad_telemetry_nonce", "telemetry session nonce mismatch")
-		return
+		return false
 	}
 	now := time.Now().UTC()
 	if tp.TS.IsZero() {
 		s.sendError(ctx, sess, "bad_telemetry_ts", "telemetry timestamp is required")
-		return
+		return false
 	}
 	skew := now.Sub(tp.TS)
 	if skew < -heartbeatMaxSkew || skew > heartbeatMaxSkew {
 		s.sendError(ctx, sess, "stale_telemetry", "telemetry timestamp outside allowed skew window")
-		return
+		return false
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalTelemetryBytes(tp), env.Signature); err != nil {
 		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-		s.flagIdentityTampered(dbCtx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, err))
+		s.flagIdentityTamperedSession(dbCtx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, err), sess, "invalid telemetry signature")
 		dbCancel()
-		s.sendError(ctx, sess, "node_identity_tampered", "invalid telemetry signature")
-		return
+		return true
 	}
 
 	// Enforce session node_id ownership on all nested telemetry payloads.
@@ -169,6 +181,7 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 	if s.cfg.OnNodeTelemetry != nil {
 		s.cfg.OnNodeTelemetry(ctx, sess.nodeID, tp.Snapshot, tp.Metrics, tp.Vulns)
 	}
+	return false
 }
 
 func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env Envelope, isMayday bool) bool {
@@ -196,10 +209,16 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
 		dbCancel()
+		evicted := s.evictSession(sess.nodeID, sess)
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return false
+		if evicted != nil {
+			evicted.close(websocket.StatusPolicyViolation, "log_tampering")
+		} else {
+			sess.close(websocket.StatusPolicyViolation, "log_tampering")
+		}
+		return true
 	}
 
 	lastSeq, lastHash := node.LastSeq, node.LastHash
@@ -232,10 +251,16 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
 		dbCancel()
+		evicted := s.evictSession(sess.nodeID, sess)
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return false
+		if evicted != nil {
+			evicted.close(websocket.StatusPolicyViolation, "log_tampering")
+		} else {
+			sess.close(websocket.StatusPolicyViolation, "log_tampering")
+		}
+		return true
 	}
 	if lastSeq == 0 {
 		if ev.PrevHash != "" && ev.PrevHash != GenesisHash {
@@ -243,20 +268,32 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 			lock.Unlock()
 			dbCancel()
+			evicted := s.evictSession(sess.nodeID, sess)
 			s.dispatchCriticalIncident(ctx, createdInc)
 			s.notifyTamper(ctx, tamperedNode, reason)
 			s.sendError(ctx, sess, "log_tampering", reason)
-			return false
+			if evicted != nil {
+				evicted.close(websocket.StatusPolicyViolation, "log_tampering")
+			} else {
+				sess.close(websocket.StatusPolicyViolation, "log_tampering")
+			}
+			return true
 		}
 	} else if ev.PrevHash != lastHash {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: broken prev_hash at seq %d (expected %s, got %s)", sess.nodeID, ev.Seq, lastHash, ev.PrevHash)
 		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
 		dbCancel()
+		evicted := s.evictSession(sess.nodeID, sess)
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return false
+		if evicted != nil {
+			evicted.close(websocket.StatusPolicyViolation, "log_tampering")
+		} else {
+			sess.close(websocket.StatusPolicyViolation, "log_tampering")
+		}
+		return true
 	}
 
 	if s.cfg.Store != nil {

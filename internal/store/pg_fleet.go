@@ -96,6 +96,23 @@ func (s *PostgresStore) ListNodes(ctx context.Context) ([]core.NodeInfo, error) 
 	return out, rows.Err()
 }
 
+// SetNodeCloudBinding updates the Hub-operator-assigned cloud provider and instance ID
+// for an enrolled node. Returns core.ErrNotFound if nodeID does not exist.
+func (s *PostgresStore) SetNodeCloudBinding(ctx context.Context, nodeID, provider, instanceID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE nodes
+		SET cloud_provider = $1, cloud_instance_id = $2, updated_at = $3
+		WHERE id = $4
+	`, strings.ToLower(strings.TrimSpace(provider)), strings.TrimSpace(instanceID), time.Now().UTC(), nodeID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.ErrNotFound
+	}
+	return nil
+}
+
 func (s *PostgresStore) DeleteNode(ctx context.Context, id string) error {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM nodes WHERE id = $1`, id)
 	if err != nil {

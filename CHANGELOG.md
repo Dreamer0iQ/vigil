@@ -4,6 +4,26 @@ All notable changes to **vigil** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- `vigil migrate` subcommand executing advisory-locked transactional PostgreSQL 16 migrations (`SET LOCAL statement_timeout='0'`) for least-privilege `vigil_migrator`/`vigil_runtime` upgrades.
+- Operator-controlled Layer-4 cloud kill-switch binding via `vigil nodes set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>` and authenticated `POST`/`PUT /api/nodes/{id}/cloud` (hub ignores node-self-reported cloud IDs to prevent confused-deputy attacks).
+- Planned node binary upgrade workflow via `vigil nodes re-pin <node-id> [--sha256 <hex>]` and `POST /api/nodes/{id}/repin`, plus zero-MAYDAY `scripts/install.sh` upgrade checks with automatic rollback.
+- Hub Auto-TLS (`hub.auto_tls`) with 10-year Root CA, hot-reloading leaf certificates, and `--tls-fp` / `--hub-url` flags in `vigil setup` and enrollment commands (`/addnode`, Web UI).
+- Full English and Russian (`en` / `ru`) Telegram bot localization (`telegram.lang`, `--tg-lang`, `VIGIL_LANG`), covering commands, alerts, inline buttons, and callback toasts.
+- Keyless local LLM presets (`ollama`, `vllm`, `lmstudio`, `local`, and loopback `custom` endpoints) across `vigil setup`, `vigil hunt`, `vigil doctor`, `internal/llm`, and the Web UI.
+- Authenticated Prometheus `/metrics` endpoint (`web.metrics_public` opt-in for private scrape networks) with per-node status, vulnerability, incident, and daily LLM spend gauges.
+- Role-aware `vigil healthcheck` and distroless nonroot container image (`gcr.io/distroless/static-debian12:nonroot`) with multi-arch Trivy scan-what-you-ship, CycloneDX SBOM, and SLSA build provenance.
+
+### Changed
+
+- True lazy JS and CSS code splitting for `@xyflow/react` in the embedded Web UI (zero `.react-flow` rules in eager `app.css`), WCAG 2.1 AA contrast & keyboard/form accessibility improvements (`<form onSubmit>`, `.vigil-flow-card:focus-visible`, `role="alert"` dismissible error toasts).
+- SQL-level critical incident counting (`CountOpenCriticalIncidents`) in `/api/overview`, node-scoped `/api/graph/{id}` queries, and bounded concurrent SSE client connections (`429 Too Many Requests` when saturated).
+- PostgreSQL `event_chain` immutability extended with `trg_event_chain_no_truncate` (`BEFORE TRUNCATE`) alongside `trg_event_chain_append_only`.
+- Safe semver container tagging (`flavor: latest=auto`) so pre-release tags (`v0.2.0-rc1`) never overwrite `:latest`.
+
 ## [0.1.0] - 2026-12-20
 
 Initial public release of **vigil**.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1073,13 +1074,22 @@ var allowedEvidencePrefixes = []string{
 }
 
 func isAllowedEvidencePath(p string) bool {
+	_, _, ok := matchAllowedEvidenceRoot(p)
+	return ok
+}
+
+func matchAllowedEvidenceRoot(p string) (rootDir, relPath string, ok bool) {
 	clean := filepath.Clean(p)
 	for _, pfx := range allowedEvidencePrefixes {
 		if strings.HasPrefix(clean, pfx) {
-			return true
+			rel := strings.TrimPrefix(clean, pfx)
+			if rel == "" || rel == "." {
+				return "", "", false
+			}
+			return strings.TrimSuffix(pfx, "/"), rel, true
 		}
 	}
-	return false
+	return "", "", false
 }
 
 func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, error) {
@@ -1098,13 +1108,14 @@ func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, err
 		return "", nil, fmt.Errorf("resolve evidence path %q: %w", rawPath, err)
 	}
 	resolved = filepath.Clean(resolved)
-	if !isAllowedEvidencePath(resolved) {
+	rootDir, relPath, ok := matchAllowedEvidenceRoot(resolved)
+	if !ok {
 		return "", nil, fmt.Errorf("policy: resolved evidence path %q outside forensic allowlist", rawPath)
 	}
 	if isDeniedEvidencePath(resolved) {
 		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
 	}
-	f, err := openRegularNoFollow(resolved)
+	f, err := openRegularNoFollowInRoot(rootDir, relPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1115,6 +1126,51 @@ func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, err
 		return "", nil, err
 	}
 	return resolved, data, nil
+}
+
+// openRegularNoFollowInRoot opens relPath confined beneath rootDir using os.OpenRoot
+// (preventing intermediate directory symlink swaps from escaping rootDir), then opens the
+// final path component relative to the pinned parent directory fd with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC
+// and verifies via fstat that it is a regular file.
+func openRegularNoFollowInRoot(rootDir, relPath string) (*os.File, error) {
+	cleanRel := filepath.Clean(relPath)
+	if cleanRel == "" || cleanRel == "." || filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+		return nil, fmt.Errorf("policy: invalid relative path %q under root %q", relPath, rootDir)
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	parentRel := filepath.Dir(cleanRel)
+	base := filepath.Base(cleanRel)
+	parentDir, err := root.Open(parentRel)
+	if err != nil {
+		return nil, err
+	}
+	defer parentDir.Close()
+
+	fd, err := syscall.Openat(int(parentDir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	runtime.KeepAlive(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(rootDir, cleanRel))
+	if f == nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("policy: failed to wrap opened fd for %q", filepath.Join(rootDir, cleanRel))
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("policy: refusing to read non-regular file %q (mode %s)", filepath.Join(rootDir, cleanRel), fi.Mode())
+	}
+	return f, nil
 }
 
 // openRegularNoFollow opens path read-only without following symlinks and without blocking on

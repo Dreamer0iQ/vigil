@@ -923,15 +923,35 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 		return hbTS
 	}
 
-	// Send 5 repeated heartbeats with changed binary_sha256 (binV2).
-	for i := 1; i <= 5; i++ {
-		sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV2, int64(i*20), nextTS())
+	// First mid-session heartbeat with changed binary_sha256 (binV2) must immediately
+	// flag NodeStatusTampered, send binary_tampered, evict from s.conns, and close WS.
+	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV2, 20, nextTS())
+
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, conn, &errEnv); err != nil || errEnv.Type != MsgError {
+		t.Fatalf("expected binary_tampered error on mid-session mismatch, got (%+v, %v)", errEnv, err)
+	}
+	var ep ErrorPayload
+	_ = json.Unmarshal(errEnv.Payload, &ep)
+	if ep.Code != "binary_tampered" {
+		t.Fatalf("error code = %q, want binary_tampered", ep.Code)
 	}
 
 	waitForCondition(t, 3*time.Second, func() bool {
+		srv.mu.RLock()
+		_, connected := srv.conns["msk-node-1"]
+		srv.mu.RUnlock()
 		n, err := st.GetNode(ctx, "msk-node-1")
-		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 100
-	}, "5 mismatched heartbeats processed")
+		return err == nil && n.Status == core.NodeStatusTampered && !connected
+	}, "mid-session binary mismatch quarantined")
+
+	// Repeated reconnect attempts with the same changed hash (binV2) must be deduplicated:
+	// still ONLY 1 BINARY_SHA256_CHANGED incident row, 1 notifier call, 1 bus event, and 1 OnTamper call.
+	for i := 0; i < 4; i++ {
+		if err := doSingleHello(ctx, wsURL, "msk-node-1", "", priv, binV2); err == nil || !strings.Contains(err.Error(), "binary_tampered") {
+			t.Fatalf("expected binary_tampered rejection on repeated binV2 reconnect #%d, got %v", i+1, err)
+		}
+	}
 
 	// Must have ONLY 1 BINARY_SHA256_CHANGED incident row, 1 notifier call, 1 bus event, and 1 OnTamper call.
 	incs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1"})
@@ -965,13 +985,11 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 	// Sending a DIFFERENT changed hash (binV3) updates the same open incident in place
 	// (preserving ID & CreatedAt) and invokes OnTamper once more for the new distinct hash.
 	time.Sleep(10 * time.Millisecond)
-	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 120, nextTS())
-	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 140, nextTS())
-
-	waitForCondition(t, 3*time.Second, func() bool {
-		n, err := st.GetNode(ctx, "msk-node-1")
-		return err == nil && n.UptimeSec == 140
-	}, "binV3 heartbeats processed")
+	for i := 0; i < 2; i++ {
+		if err := doSingleHello(ctx, wsURL, "msk-node-1", "", priv, binV3); err == nil || !strings.Contains(err.Error(), "binary_tampered") {
+			t.Fatalf("expected binary_tampered rejection on binV3 reconnect #%d, got %v", i+1, err)
+		}
+	}
 
 	incs, err = st.ListIncidents(ctx, core.IncidentFilter{NodeID: "msk-node-1"})
 	if err != nil {
@@ -998,8 +1016,8 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 		t.Fatal("expected RePinNode to reject non-64-char hex hash")
 	}
 
-	// Re-pin with explicit hash binV3 while session is active:
-	// keeps Ed25519 pubkey, updates BinarySHA256, restores status to online, resolves open incident.
+	// Re-pin with explicit hash binV3 after quarantine:
+	// keeps Ed25519 pubkey, updates BinarySHA256, clears tampered to offline (no live session), resolves open incident.
 	repinned, err := srv.RePinNode(ctx, "msk-node-1", binV3)
 	if err != nil {
 		t.Fatalf("RePinNode(explicit): %v", err)
@@ -1010,8 +1028,8 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 	if repinned.BinarySHA256 != binV3 {
 		t.Fatalf("BinarySHA256 = %q, want %q", repinned.BinarySHA256, binV3)
 	}
-	if repinned.Status != core.NodeStatusOnline {
-		t.Fatalf("status after active-session re-pin = %q, want %q", repinned.Status, core.NodeStatusOnline)
+	if repinned.Status != core.NodeStatusOffline {
+		t.Fatalf("status after quarantined-node re-pin = %q, want %q", repinned.Status, core.NodeStatusOffline)
 	}
 	incAfter, err := st.GetIncident(ctx, origIncID)
 	if err != nil {
@@ -1021,9 +1039,11 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 		t.Fatalf("incident status after re-pin = %q, want %q", incAfter.Status, core.IncidentStatusResolved)
 	}
 
-	// Subsequent heartbeats with binV3 proceed cleanly with no new tamper/incident.
-	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 160, nextTS())
-	sendSignedHeartbeat(t, ctx, conn, "msk-node-1", nonce1, priv, binV3, 180, nextTS())
+	// Reconnect with binV3 after RePinNode succeeds and subsequent heartbeats proceed cleanly.
+	conn2, nonce2 := dialAndHello(t, ctx, wsURL, "msk-node-1", "", priv, binV3)
+	defer conn2.Close(websocket.StatusNormalClosure, "")
+	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV3, 160, nextTS())
+	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV3, 180, nextTS())
 	waitForCondition(t, 3*time.Second, func() bool {
 		n, err := st.GetNode(ctx, "msk-node-1")
 		return err == nil && n.UptimeSec == 180
@@ -1044,7 +1064,7 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 	}
 
 	// Disconnect and reconnect with a new unplanned hash binV4 (handshake + heartbeats dedup).
-	_ = conn.Close(websocket.StatusNormalClosure, "")
+	_ = conn2.Close(websocket.StatusNormalClosure, "")
 	waitForCondition(t, 3*time.Second, func() bool {
 		srv.mu.RLock()
 		_, connected := srv.conns["msk-node-1"]
@@ -1399,12 +1419,16 @@ func TestHubSecurityHardening(t *testing.T) {
 		t.Fatalf("expected online after DB-refreshed binary_sha256, got %q", alphaNode.Status)
 	}
 
-	// Omitting binary_sha256 (empty string) when pinned must trigger BINARY_SHA256_CHANGED.
+	// Omitting binary_sha256 (empty string) when pinned must trigger BINARY_SHA256_CHANGED
+	// and immediately quarantine/evict the active session from s.conns.
 	sendSignedHeartbeat(t, ctx, connA, "alpha", nonceA, alphaPriv, "", 30, ts1.Add(2*time.Second))
 	waitForCondition(t, 2*time.Second, func() bool {
+		srv.mu.RLock()
+		_, connected := srv.conns["alpha"]
+		srv.mu.RUnlock()
 		n, err := st.GetNode(ctx, "alpha")
-		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 30
-	}, "empty binary_sha256 flagged as tampered")
+		return err == nil && n.Status == core.NodeStatusTampered && n.UptimeSec == 30 && !connected
+	}, "empty binary_sha256 flagged as tampered and session quarantined")
 
 	// Add an open log_tampering incident AND mark binary_sha256 incident resolving:
 	// RePinNode must resolve binary_sha256 but keep status tampered because log_tampering is still open.
@@ -1435,8 +1459,11 @@ func TestHubSecurityHardening(t *testing.T) {
 		t.Fatalf("RePinNode did not resolve resolving binary_sha256 incident: status=%q", binIncAfter.Status)
 	}
 
-	// Dead-Man's CheckHeartbeats must still monitor a tampered node with an active session:
+	// Dead-Man's CheckHeartbeats must still monitor a tampered node if an active session is present:
 	// it must fire NODE_HEARTBEAT_TIMEOUT and close the session while keeping NodeStatusTampered sticky.
+	srv.mu.Lock()
+	srv.conns["alpha"] = &nodeSession{id: "stale-tampered", nodeID: "alpha"}
+	srv.mu.Unlock()
 	time.Sleep(150 * time.Millisecond)
 	srv.CheckHeartbeats(ctx, time.Now().UTC())
 	alphaAfterTimeout, _ := st.GetNode(ctx, "alpha")

@@ -87,6 +87,7 @@ type ClientConfig struct {
 	OnHubPinned       func(fingerprint string)
 	OnTLSCertPinned   func(fingerprint string)
 	OnEnrolled        func()
+	OnSelfWrite       func(path string)
 }
 
 // eventRing is a bounded thread-unsafe ring buffer holding signed events in ascending seq order.
@@ -299,8 +300,18 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 	}
 
 	var chainStatePath string
-	if strings.TrimSpace(cfg.KeyPath) != "" {
-		chainStatePath = filepath.Join(filepath.Dir(strings.TrimSpace(cfg.KeyPath)), "chain_state.json")
+	var legacyChainStatePath string
+	if kp := strings.TrimSpace(cfg.KeyPath); kp != "" {
+		keysDir := filepath.Dir(kp)
+		legacyChainStatePath = filepath.Join(keysDir, "chain_state.json")
+		parentDir := filepath.Dir(keysDir)
+		// Store chain_state.json in <DataDir>/chain_state.json (parent of keys/) so periodic
+		// EventAck flushes stay outside the inotify-watched keys/ directory.
+		if parentDir != "" && parentDir != keysDir {
+			chainStatePath = filepath.Join(parentDir, "chain_state.json")
+		} else {
+			chainStatePath = legacyChainStatePath
+		}
 	}
 
 	var tlsCertFP string
@@ -330,6 +341,13 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		if st, ok := loadPersistedChainState(chainStatePath, cfg.NodeID, cfg.Logger); ok {
 			initSeq = st.LastSeq
 			initHash = st.LastHash
+		} else if legacyChainStatePath != "" && legacyChainStatePath != chainStatePath {
+			if _, statErr := os.Stat(chainStatePath); errors.Is(statErr, os.ErrNotExist) {
+				if st, ok := loadPersistedChainState(legacyChainStatePath, cfg.NodeID, cfg.Logger); ok {
+					initSeq = st.LastSeq
+					initHash = st.LastHash
+				}
+			}
 		}
 	}
 
@@ -932,6 +950,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	}
 
 	if newlyPinnedTLSFP != "" && c.tlsCertFPPath != "" {
+		c.notifySelfWrite(c.tlsCertFPPath)
 		if wErr := writeFileAtomic(c.tlsCertFPPath, []byte(newlyPinnedTLSFP+"\n"), 0o600); wErr != nil {
 			c.log.Warn("failed to persist TOFU hub TLS fingerprint", "path", c.tlsCertFPPath, "err", wErr)
 		}
@@ -943,6 +962,9 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		onTLSPinned(newlyPinnedTLSFP)
 	}
 	if onEnrolled != nil {
+		if kp := strings.TrimSpace(c.cfg.KeyPath); kp != "" {
+			c.notifySelfWrite(filepath.Join(filepath.Dir(kp), "join.token"))
+		}
 		onEnrolled()
 	}
 	if replayErr != nil {
@@ -1319,6 +1341,12 @@ func (c *NodeClient) chainStateFlushLoop(ctx context.Context) {
 	}
 }
 
+func (c *NodeClient) notifySelfWrite(path string) {
+	if path != "" && c.cfg.OnSelfWrite != nil {
+		c.cfg.OnSelfWrite(path)
+	}
+}
+
 // flushChainState writes the latest pending chain_state.json atomically if it advances persistedSeq.
 // Safe to call concurrently from the background flusher and Close()/session teardown.
 func (c *NodeClient) flushChainState() {
@@ -1349,6 +1377,7 @@ func (c *NodeClient) flushChainState() {
 	if err != nil {
 		return
 	}
+	c.notifySelfWrite(c.chainStatePath)
 	if err := writeFn(c.chainStatePath, append(data, '\n'), 0o600); err != nil {
 		c.log.Warn("failed to persist node chain state", "path", c.chainStatePath, "seq", seq, "err", err)
 		return

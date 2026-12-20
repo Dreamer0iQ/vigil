@@ -2119,3 +2119,409 @@ func TestRouterLocalTier2AndLoopbackFallbackZeroPricing(t *testing.T) {
 		t.Fatalf("daily spend after local Tier-2 + loopback fallback = %v, want 0", spend.TotalUSD)
 	}
 }
+
+func TestClientCacheControl400And422FallbackMemoization(t *testing.T) {
+	hasCacheControlOrArrayContent := func(body map[string]any) bool {
+		if msgs, ok := body["messages"].([]any); ok {
+			for _, raw := range msgs {
+				mm, _ := raw.(map[string]any)
+				if _, isArray := mm["content"].([]any); isArray {
+					return true
+				}
+			}
+		}
+		if tools, ok := body["tools"].([]any); ok {
+			for _, raw := range tools {
+				tm, _ := raw.(map[string]any)
+				if _, hasCC := tm["cache_control"]; hasCC {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	multiTurnClaudeReq := core.LLMRequest{
+		System: "You are a security triage assistant.",
+		Messages: []core.ChatMessage{
+			{Role: "user", Content: "check host"},
+			{Role: "assistant", ToolCalls: []core.ToolCall{{ID: "t1", Name: "list_ports", Arguments: "{}"}}},
+			{Role: "tool", ToolCallID: "t1", Name: "list_ports", Content: `{"ports":[22,80]}`},
+		},
+		Tools: []core.ToolSpec{
+			{Name: "list_ports", Description: "List open ports"},
+		},
+		MaxTokens: 128,
+	}
+
+	t.Run("400_custom_gateway_strips_cache_control_and_memoizes", func(t *testing.T) {
+		var attempts atomic.Int32
+		var sawCC []bool
+		var mu sync.Mutex
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			cc := hasCacheControlOrArrayContent(body)
+			mu.Lock()
+			sawCC = append(sawCC, cc)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if cc {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"unsupported field cache_control on tools/messages"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"anthropic/claude-3.7-sonnet","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":20,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{
+			Provider: "custom",
+			BaseURL:  srv.URL,
+			Model:    "anthropic/claude-3.7-sonnet",
+		}, WithMaxRetries(0))
+
+		// Call 1: attempt 1 sends cache_control -> 400 -> attempt 2 omits cache_control & uses string contents -> 200.
+		resp, err := c.Chat(context.Background(), multiTurnClaudeReq)
+		if err != nil {
+			t.Fatalf("first Chat failed: %v", err)
+		}
+		if resp.Content != "ok" {
+			t.Fatalf("content = %q, want ok", resp.Content)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("first call attempts = %d, want 2", attempts.Load())
+		}
+		if !c.cacheControlUnsupported.Load() {
+			t.Fatal("expected cacheControlUnsupported=true after 400 fallback")
+		}
+
+		// Call 2: memoized -> single HTTP roundtrip with zero cache_control.
+		attempts.Store(0)
+		mu.Lock()
+		sawCC = nil
+		mu.Unlock()
+		if _, err := c.Chat(context.Background(), multiTurnClaudeReq); err != nil {
+			t.Fatalf("second Chat failed: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1 (memoized)", attempts.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(sawCC) != 1 || sawCC[0] {
+			t.Fatalf("second call should not emit cache_control, sawCC=%v", sawCC)
+		}
+	})
+
+	t.Run("422_with_response_format_preserves_response_format", func(t *testing.T) {
+		var attempts atomic.Int32
+		var mu sync.Mutex
+		var sawRF []bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, hasRF := body["response_format"]
+			mu.Lock()
+			sawRF = append(sawRF, hasRF)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if hasCacheControlOrArrayContent(body) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid parameter: cache_control not supported"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"claude-3-5-sonnet","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":15,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{
+			Provider: "custom",
+			BaseURL:  srv.URL,
+			Model:    "claude-3-5-sonnet",
+		}, WithMaxRetries(0))
+
+		ctx := WithJSONObjectFormat(context.Background())
+		if _, err := c.Chat(ctx, multiTurnClaudeReq); err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("first call attempts = %d, want 2", attempts.Load())
+		}
+		if !c.cacheControlUnsupported.Load() {
+			t.Fatal("expected cacheControlUnsupported=true")
+		}
+		if c.responseFormatUnsupported.Load() {
+			t.Fatal("falsely memoized responseFormatUnsupported=true when only cache_control was rejected")
+		}
+		mu.Lock()
+		rfCopy := append([]bool(nil), sawRF...)
+		mu.Unlock()
+		if len(rfCopy) != 2 || !rfCopy[0] || !rfCopy[1] {
+			t.Fatalf("expected response_format preserved across cache_control fallback, got %v", rfCopy)
+		}
+
+		// Call 2: single roundtrip, response_format still present, cache_control omitted.
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, multiTurnClaudeReq); err != nil {
+			t.Fatalf("second Chat failed: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1", attempts.Load())
+		}
+	})
+
+	t.Run("opaque_400_rejecting_only_response_format_preserves_cache_control", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if _, hasRF := body["response_format"]; hasRF {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid request"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"claude-3-5-sonnet","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":15,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{
+			Provider: "custom",
+			BaseURL:  srv.URL,
+			Model:    "claude-3-5-sonnet",
+		}, WithMaxRetries(0))
+
+		ctx := WithJSONObjectFormat(context.Background())
+		if _, err := c.Chat(ctx, multiTurnClaudeReq); err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if c.cacheControlUnsupported.Load() {
+			t.Fatal("falsely memoized cacheControlUnsupported=true when only response_format was rejected")
+		}
+		if !c.responseFormatUnsupported.Load() {
+			t.Fatal("expected responseFormatUnsupported=true")
+		}
+	})
+
+	t.Run("400_both_cache_control_and_response_format_rejected_and_memoized", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if hasCacheControlOrArrayContent(body) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"cache_control unsupported"}}`))
+				return
+			}
+			if _, hasRF := body["response_format"]; hasRF {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"response_format unsupported"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"claude-3-5-sonnet","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":15,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{
+			Provider: "custom",
+			BaseURL:  srv.URL,
+			Model:    "claude-3-5-sonnet",
+		}, WithMaxRetries(0))
+
+		ctx := WithJSONObjectFormat(context.Background())
+		if _, err := c.Chat(ctx, multiTurnClaudeReq); err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if !c.cacheControlUnsupported.Load() || !c.responseFormatUnsupported.Load() {
+			t.Fatalf("expected both cacheControlUnsupported and responseFormatUnsupported memoized, got cc=%v rf=%v",
+				c.cacheControlUnsupported.Load(), c.responseFormatUnsupported.Load())
+		}
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, multiTurnClaudeReq); err != nil {
+			t.Fatalf("second Chat failed: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("second call attempts = %d, want 1", attempts.Load())
+		}
+	})
+}
+
+type blockingSpendStore struct {
+	core.Store
+	onGetDailySpend func(ctx context.Context, day string) (*core.DailySpend, error)
+}
+
+func (s *blockingSpendStore) GetDailySpend(ctx context.Context, day string) (*core.DailySpend, error) {
+	if s.onGetDailySpend != nil {
+		return s.onGetDailySpend(ctx, day)
+	}
+	return s.Store.GetDailySpend(ctx, day)
+}
+
+func TestRouterReserveBudgetDoesNotHoldBudgetMuAcrossDBIO(t *testing.T) {
+	t.Run("budgetMu_not_held_during_GetDailySpend_and_epoch_catches_stale_snapshot", func(t *testing.T) {
+		base := store.NewMemoryStore()
+		defer base.Close()
+
+		var getCalls atomic.Int32
+		enteredFirstGet := make(chan struct{})
+		releaseFirstGet := make(chan struct{})
+
+		st := &blockingSpendStore{
+			Store: base,
+			onGetDailySpend: func(ctx context.Context, day string) (*core.DailySpend, error) {
+				callNum := getCalls.Add(1)
+				// Snapshot spend BEFORE blocking so call 1 simulates a slow DB read returning stale $0.00.
+				spend, err := base.GetDailySpend(ctx, day)
+				if callNum == 1 {
+					close(enteredFirstGet)
+					<-releaseFirstGet
+				}
+				return spend, err
+			},
+		}
+
+		router := NewRouter(config.ProviderConfig{
+			Preset:         "custom",
+			BaseURL:        "https://api.example.com/v1",
+			APIKey:         "sk-test",
+			Model:          "m",
+			DailyBudgetUSD: 1.00,
+			InputCostPerM:  10.0,
+			OutputCostPerM: 10.0,
+		}, st, WithMaxRetries(0))
+
+		day := time.Now().UTC().Format("2006-01-02")
+
+		// Seed an in-flight call A reserving $0.60.
+		router.budgetMu.Lock()
+		router.inFlightCalls[day] = 1
+		router.reservedUSD[day] = 0.60
+		router.budgetMu.Unlock()
+
+		// Goroutine B calls reserveBudget -> enters GetDailySpend and blocks.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- router.reserveBudget(context.Background(), day, 1.00, 0.60)
+		}()
+
+		select {
+		case <-enteredFirstGet:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserveBudget to enter GetDailySpend")
+		}
+
+		// Prove budgetMu is NOT held while GetDailySpend is executing: acquiring budgetMu
+		// and running recordAndReleaseBudget must complete immediately without deadlocking!
+		lockDone := make(chan struct{})
+		go func() {
+			router.recordAndReleaseBudget(context.Background(), day, 0.60, &core.LLMUsage{
+				ID:        "u_commit_over_cap",
+				Date:      day,
+				Provider:  "custom",
+				Model:     "m",
+				Tier:      "tier1",
+				CostUSD:   1.05,
+				Task:      "triage",
+				CreatedAt: time.Now().UTC(),
+			}, "triage", "tier1")
+			close(lockDone)
+		}()
+
+		select {
+		case <-lockDone:
+		case <-time.After(2 * time.Second):
+			close(releaseFirstGet)
+			t.Fatal("DEADLOCK: budgetMu was held across store.GetDailySpend DB I/O")
+		}
+
+		// Now unblock goroutine B's stale ($0.00) GetDailySpend return.
+		// Because budgetEpoch advanced during recordAndReleaseBudget, B MUST re-read
+		// GetDailySpend, observe $1.05 >= $1.00, and return ErrBudgetExceeded!
+		close(releaseFirstGet)
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrBudgetExceeded) {
+				t.Fatalf("reserveBudget err = %v, want ErrBudgetExceeded after concurrent spend commit", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserveBudget to finish")
+		}
+		if getCalls.Load() < 2 {
+			t.Fatalf("expected GetDailySpend re-read after epoch invalidation, calls = %d", getCalls.Load())
+		}
+	})
+
+	t.Run("concurrent_slow_db_race_stress", func(t *testing.T) {
+		base := store.NewMemoryStore()
+		defer base.Close()
+
+		st := &blockingSpendStore{
+			Store: base,
+			onGetDailySpend: func(ctx context.Context, day string) (*core.DailySpend, error) {
+				// Simulate 5ms DB network latency while budgetMu is unlocked.
+				time.Sleep(5 * time.Millisecond)
+				return base.GetDailySpend(ctx, day)
+			},
+		}
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			// 1000 tokens * $10/1M = $0.01 per call
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":500,"completion_tokens":500}}`))
+		}))
+		defer srv.Close()
+
+		router := NewRouter(config.ProviderConfig{
+			Preset:         "custom",
+			BaseURL:        srv.URL,
+			Model:          "m",
+			DailyBudgetUSD: 0.01,
+			InputCostPerM:  10.0,
+			OutputCostPerM: 10.0,
+		}, st, WithMaxRetries(0))
+
+		const workers = 12
+		var wg sync.WaitGroup
+		var succeeded, budgetErrs atomic.Int32
+		startCh := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				_, err := router.Complete(context.Background(), core.LLMRequest{
+					Messages: []core.ChatMessage{{Role: "user", Content: "race check"}},
+				}, "triage", false)
+				if err == nil {
+					succeeded.Add(1)
+				} else if errors.Is(err, ErrBudgetExceeded) {
+					budgetErrs.Add(1)
+				} else {
+					t.Errorf("unexpected error: %v", err)
+				}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+
+		if hits.Load() != 1 || succeeded.Load() != 1 {
+			t.Fatalf("expected exactly 1 call admitted under $0.01 budget with slow DB, got hits=%d succeeded=%d", hits.Load(), succeeded.Load())
+		}
+		if budgetErrs.Load() != workers-1 {
+			t.Fatalf("expected %d ErrBudgetExceeded, got %d", workers-1, budgetErrs.Load())
+		}
+	})
+}

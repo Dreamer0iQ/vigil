@@ -148,6 +148,7 @@ type Client struct {
 	reqSeq                     atomic.Uint64
 	disableThinkingUnsupported atomic.Bool
 	responseFormatUnsupported  atomic.Bool
+	cacheControlUnsupported    atomic.Bool
 }
 
 var _ core.LLMClient = (*Client)(nil)
@@ -394,6 +395,102 @@ func errorMentionsResponseFormat(msg string) bool {
 		strings.Contains(m, "structured")
 }
 
+func errorMentionsCacheControl(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "cache_control") ||
+		strings.Contains(m, "prompt_cache") ||
+		strings.Contains(m, "content must be a string") ||
+		strings.Contains(m, "expected string")
+}
+
+func (c *Client) retryThinkingAndRF(
+	ctx context.Context,
+	model string,
+	baseReq chatCompletionReq,
+	firstErr *HTTPStatusError,
+) (*core.LLMResponse, bool, bool, error) {
+	wireReq := baseReq
+	origThinking := wireReq.Thinking
+	origRF := wireReq.ResponseFormat
+	droppedThinking := false
+	droppedResponseFormat := false
+
+	var resp *core.LLMResponse
+	var err error = firstErr
+
+	switch {
+	case origThinking != nil && origRF != nil:
+		diagMsg := firstErr.diagnosticMessage()
+		firstMentionsRF := errorMentionsResponseFormat(diagMsg)
+		firstMentionsThink := errorMentionsThinking(diagMsg)
+		if firstMentionsRF && !firstMentionsThink {
+			slog.Debug("llm client: provider rejected response_format; retrying without it",
+				"provider", c.provider, "model", model, "status", firstErr.StatusCode)
+			wireReq.ResponseFormat = nil
+			droppedResponseFormat = true
+			resp, err = c.doChat(ctx, model, wireReq)
+			if err != nil {
+				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+					slog.Debug("llm client: provider also rejected thinking control; retrying without it",
+						"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+					wireReq.Thinking = nil
+					droppedThinking = true
+					resp, err = c.doChat(ctx, model, wireReq)
+				}
+			}
+		} else {
+			slog.Debug("llm client: provider rejected thinking control; retrying without it",
+				"provider", c.provider, "model", model, "status", firstErr.StatusCode)
+			wireReq.Thinking = nil
+			droppedThinking = true
+			resp, err = c.doChat(ctx, model, wireReq)
+			if err != nil {
+				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+					if !firstMentionsThink {
+						// Ambiguous error: restore thinking and probe dropping ONLY response_format
+						// so disableThinkingUnsupported is never falsely memoized.
+						slog.Debug("llm client: probing response_format removal while restoring thinking control",
+							"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+						wireReq.Thinking = origThinking
+						wireReq.ResponseFormat = nil
+						droppedThinking = false
+						droppedResponseFormat = true
+						resp, err = c.doChat(ctx, model, wireReq)
+						if err != nil {
+							if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
+								slog.Debug("llm client: provider rejected both thinking and response_format; retrying without both",
+									"provider", c.provider, "model", model, "status", statusErr3.StatusCode)
+								wireReq.Thinking = nil
+								droppedThinking = true
+								resp, err = c.doChat(ctx, model, wireReq)
+							}
+						}
+					} else {
+						slog.Debug("llm client: provider also rejected response_format; retrying without it",
+							"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+						wireReq.ResponseFormat = nil
+						droppedResponseFormat = true
+						resp, err = c.doChat(ctx, model, wireReq)
+					}
+				}
+			}
+		}
+	case origThinking != nil:
+		slog.Debug("llm client: provider rejected thinking control; retrying without it",
+			"provider", c.provider, "model", model, "status", firstErr.StatusCode)
+		wireReq.Thinking = nil
+		droppedThinking = true
+		resp, err = c.doChat(ctx, model, wireReq)
+	case origRF != nil:
+		slog.Debug("llm client: provider rejected response_format; retrying without it",
+			"provider", c.provider, "model", model, "status", firstErr.StatusCode)
+		wireReq.ResponseFormat = nil
+		droppedResponseFormat = true
+		resp, err = c.doChat(ctx, model, wireReq)
+	}
+	return resp, droppedThinking, droppedResponseFormat, err
+}
+
 // Chat executes an OpenAI-compatible chat completion request with bounded retries.
 func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMResponse, error) {
 	if c.baseURL == "" {
@@ -407,85 +504,98 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 		return nil, errors.New("LLM model is empty")
 	}
 
-	wireReq := c.buildWireRequest(ctx, model, req)
-	origThinking := wireReq.Thinking
-	origRF := wireReq.ResponseFormat
+	wireReq, usedCacheControl := c.buildWireRequestWithCache(ctx, model, req, !c.cacheControlUnsupported.Load())
 
 	resp, err := c.doChat(ctx, model, wireReq)
 	droppedThinking := false
 	droppedResponseFormat := false
+	droppedCacheControl := false
 
 	if err != nil {
 		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
+			hasOther := wireReq.Thinking != nil || wireReq.ResponseFormat != nil
 			switch {
-			case origThinking != nil && origRF != nil:
+			case !usedCacheControl:
+				if hasOther {
+					resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, wireReq, statusErr)
+				}
+			case !hasOther:
+				slog.Debug("llm client: provider rejected cache_control; retrying without it",
+					"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+				noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
+				droppedCacheControl = true
+				resp, err = c.doChat(ctx, model, noCacheReq)
+			default:
 				diagMsg := statusErr.diagnosticMessage()
-				firstMentionsRF := errorMentionsResponseFormat(diagMsg)
-				firstMentionsThink := errorMentionsThinking(diagMsg)
-				if firstMentionsRF && !firstMentionsThink {
-					slog.Debug("llm client: provider rejected response_format; retrying without it",
+				mentionsCC := errorMentionsCacheControl(diagMsg)
+				mentionsThink := errorMentionsThinking(diagMsg)
+				mentionsRF := errorMentionsResponseFormat(diagMsg)
+				mentionsOther := mentionsThink || mentionsRF
+
+				switch {
+				case mentionsCC && !mentionsOther:
+					slog.Debug("llm client: provider rejected cache_control; retrying without it",
 						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-					wireReq.ResponseFormat = nil
-					droppedResponseFormat = true
-					resp, err = c.doChat(ctx, model, wireReq)
+					noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
+					droppedCacheControl = true
+					resp, err = c.doChat(ctx, model, noCacheReq)
 					if err != nil {
 						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
-							slog.Debug("llm client: provider also rejected thinking control; retrying without it",
-								"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
-							wireReq.Thinking = nil
-							droppedThinking = true
-							resp, err = c.doChat(ctx, model, wireReq)
+							resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr2)
 						}
 					}
-				} else {
-					slog.Debug("llm client: provider rejected thinking control; retrying without it",
-						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-					wireReq.Thinking = nil
-					droppedThinking = true
-					resp, err = c.doChat(ctx, model, wireReq)
+				case mentionsOther:
+					resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, wireReq, statusErr)
 					if err != nil {
 						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
-							if !firstMentionsThink {
-								// Ambiguous error: restore thinking and probe dropping ONLY response_format
-								// so disableThinkingUnsupported is never falsely memoized.
-								slog.Debug("llm client: probing response_format removal while restoring thinking control",
-									"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
-								wireReq.Thinking = origThinking
-								wireReq.ResponseFormat = nil
-								droppedThinking = false
+							slog.Debug("llm client: provider also rejected cache_control; retrying without it",
+								"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
+							noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
+							droppedCacheControl = true
+							droppedThinking = false
+							droppedResponseFormat = false
+							if mentionsThink && noCacheReq.Thinking != nil {
+								noCacheReq.Thinking = nil
+								droppedThinking = true
+							}
+							if mentionsRF && noCacheReq.ResponseFormat != nil {
+								noCacheReq.ResponseFormat = nil
 								droppedResponseFormat = true
-								resp, err = c.doChat(ctx, model, wireReq)
-								if err != nil {
-									if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
-										slog.Debug("llm client: provider rejected both thinking and response_format; retrying without both",
-											"provider", c.provider, "model", model, "status", statusErr3.StatusCode)
-										wireReq.Thinking = nil
-										droppedThinking = true
-										resp, err = c.doChat(ctx, model, wireReq)
-									}
+							}
+							resp, err = c.doChat(ctx, model, noCacheReq)
+							if err != nil && (noCacheReq.Thinking != nil || noCacheReq.ResponseFormat != nil) {
+								if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
+									var dt2, drf2 bool
+									resp, dt2, drf2, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr3)
+									droppedThinking = droppedThinking || dt2
+									droppedResponseFormat = droppedResponseFormat || drf2
 								}
-							} else {
-								slog.Debug("llm client: provider also rejected response_format; retrying without it",
-									"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
-								wireReq.ResponseFormat = nil
-								droppedResponseFormat = true
-								resp, err = c.doChat(ctx, model, wireReq)
+							}
+						}
+					}
+				default:
+					// Opaque 400/422: probe dropping ONLY cache_control first while preserving
+					// thinking/response_format so unrelated flags are never falsely memoized.
+					slog.Debug("llm client: probing cache_control removal on ambiguous 400/422",
+						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
+					noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
+					droppedCacheControl = true
+					resp, err = c.doChat(ctx, model, noCacheReq)
+					if err != nil {
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+							// Restore cache_control and probe dropping thinking/response_format only.
+							droppedCacheControl = false
+							resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, wireReq, statusErr2)
+							if err != nil {
+								if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
+									// Provider rejected both cache_control and thinking/response_format.
+									droppedCacheControl = true
+									resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr3)
+								}
 							}
 						}
 					}
 				}
-			case origThinking != nil:
-				slog.Debug("llm client: provider rejected thinking control; retrying without it",
-					"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-				wireReq.Thinking = nil
-				droppedThinking = true
-				resp, err = c.doChat(ctx, model, wireReq)
-			case origRF != nil:
-				slog.Debug("llm client: provider rejected response_format; retrying without it",
-					"provider", c.provider, "model", model, "status", statusErr.StatusCode)
-				wireReq.ResponseFormat = nil
-				droppedResponseFormat = true
-				resp, err = c.doChat(ctx, model, wireReq)
 			}
 		}
 	}
@@ -495,6 +605,9 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 		}
 		if droppedResponseFormat {
 			c.responseFormatUnsupported.Store(true)
+		}
+		if droppedCacheControl {
+			c.cacheControlUnsupported.Store(true)
 		}
 	}
 	return resp, err
@@ -618,8 +731,9 @@ func isClaudeModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "claude")
 }
 
-func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LLMRequest) chatCompletionReq {
-	claude := isClaudeModel(model)
+func (c *Client) buildWireRequestWithCache(ctx context.Context, model string, req core.LLMRequest, allowCacheControl bool) (chatCompletionReq, bool) {
+	claude := allowCacheControl && isClaudeModel(model)
+	usedCacheControl := false
 	msgs := make([]wireMessage, 0, len(req.Messages)+1)
 	if req.System != "" {
 		var sysContent any = req.System
@@ -629,6 +743,7 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 				Text:         req.System,
 				CacheControl: &cacheControl{Type: "ephemeral"},
 			}}
+			usedCacheControl = true
 		}
 		msgs = append(msgs, wireMessage{
 			Role:    "system",
@@ -675,6 +790,7 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 					Text:         text,
 					CacheControl: &cacheControl{Type: "ephemeral"},
 				}}
+				usedCacheControl = true
 				break
 			}
 		}
@@ -715,9 +831,10 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 			// Pin cache_control on the last tool definition so system + tools prefix
 			// crosses Anthropic's minimum cacheable token threshold.
 			wr.Tools[len(wr.Tools)-1].CacheControl = &cacheControl{Type: "ephemeral"}
+			usedCacheControl = true
 		}
 	}
-	return wr
+	return wr, usedCacheControl
 }
 
 func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMResponse, error) {

@@ -66,46 +66,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	var dailySpendUSD, cacheHitPct float64
 	if s.deps.Store != nil {
 		if counts, err := s.deps.Store.CountIncidentsByStatus(ctx); err == nil {
-			openCount := counts[core.IncidentStatusOpen]
-			resolvingCount := counts[core.IncidentStatusResolving]
-			activeIncidents = openCount + resolvingCount
-			if openCount > 0 {
-				limit := openCount
-				if limit < 500 {
-					limit = 500
-				}
-				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusOpen, Limit: limit}); lErr == nil {
-					for _, inc := range incs {
-						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
-							criticalIncidents++
-						}
-					}
-				}
-			}
-			if resolvingCount > 0 {
-				limit := resolvingCount
-				if limit < 500 {
-					limit = 500
-				}
-				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusResolving, Limit: limit}); lErr == nil {
-					for _, inc := range incs {
-						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
-							criticalIncidents++
-						}
-					}
-				}
-			}
-		} else {
-			for _, st := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
-				if incs, lErr := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: st, Limit: 500}); lErr == nil {
-					for _, inc := range incs {
-						activeIncidents++
-						if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
-							criticalIncidents++
-						}
-					}
-				}
-			}
+			activeIncidents = counts[core.IncidentStatusOpen] + counts[core.IncidentStatusResolving]
+		}
+		if critCount, err := s.deps.Store.CountOpenCriticalIncidents(ctx); err == nil {
+			criticalIncidents = critCount
 		}
 		if vCounts, err := s.deps.Store.CountOpenVulnsBySeverity(ctx); err == nil {
 			openVulns = vCounts["open"]

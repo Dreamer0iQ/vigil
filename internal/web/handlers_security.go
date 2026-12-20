@@ -359,20 +359,132 @@ func (s *Server) cloudControllerForNode(node core.NodeInfo) core.CloudController
 	return s.deps.CloudController
 }
 
-func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
-	if s.deps.CloudController == nil && s.deps.CloudForNodeFn == nil {
-		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
+type nodeCloudRequest struct {
+	Action          string  `json:"action"`
+	Provider        *string `json:"provider"`
+	CloudProvider   *string `json:"cloud_provider"`
+	InstanceID      *string `json:"instance_id"`
+	CloudInstanceID *string `json:"cloud_instance_id"`
+}
+
+func (r nodeCloudRequest) hasBindingFields() bool {
+	return r.Provider != nil || r.CloudProvider != nil || r.InstanceID != nil || r.CloudInstanceID != nil
+}
+
+func (r nodeCloudRequest) resolvedBinding() (provider, instanceID string) {
+	if r.Provider != nil {
+		provider = *r.Provider
+	} else if r.CloudProvider != nil {
+		provider = *r.CloudProvider
+	}
+	if r.InstanceID != nil {
+		instanceID = *r.InstanceID
+	} else if r.CloudInstanceID != nil {
+		instanceID = *r.CloudInstanceID
+	}
+	return strings.ToLower(strings.TrimSpace(provider)), strings.TrimSpace(instanceID)
+}
+
+func isAllowedCloudProvider(provider string) bool {
+	switch provider {
+	case "", "hetzner", "proxmox", "webhook":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleSetNodeCloudBinding(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	var req nodeCloudRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	nodeID := r.PathValue("id")
-	var req struct {
-		Action string `json:"action"`
+	s.applyNodeCloudBinding(w, r, nodeID, req)
+}
+
+func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, nodeID string, req nodeCloudRequest) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
 	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		writeError(w, http.StatusBadRequest, "node id is required")
+		return
+	}
+	provider, instanceID := req.resolvedBinding()
+	if !isAllowedCloudProvider(provider) {
+		writeError(w, http.StatusBadRequest, "invalid cloud provider (expected hetzner, proxmox, or webhook)")
+		return
+	}
+	if provider == "" && instanceID != "" {
+		writeError(w, http.StatusBadRequest, "provider is required when instance_id is set")
+		return
+	}
+	if provider != "" && instanceID == "" {
+		writeError(w, http.StatusBadRequest, "instance_id is required when provider is set")
+		return
+	}
+
+	if err := s.deps.Store.SetNodeCloudBinding(r.Context(), nodeID, provider, instanceID); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	node := core.NodeInfo{
+		ID:              nodeID,
+		Name:            nodeID,
+		CloudProvider:   provider,
+		CloudInstanceID: instanceID,
+	}
+	if updated, err := s.deps.Store.GetNode(r.Context(), nodeID); err == nil && updated != nil {
+		node = *updated
+	}
+
+	params, _ := json.Marshal(map[string]any{
+		"cloud_provider":    provider,
+		"cloud_instance_id": instanceID,
+	})
+	_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+		ID:         newID("act"),
+		NodeID:     node.ID,
+		ActionType: "node_set_cloud",
+		Target:     node.Name,
+		ParamsJSON: string(params),
+		Status:     core.ActionStatusApplied,
+		CreatedAt:  time.Now().UTC(),
+	})
+
+	s.publish("node_updated", node.ID, "", node)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"node": node,
+	})
+}
+
+func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	var req nodeCloudRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" && req.hasBindingFields() {
+		s.applyNodeCloudBinding(w, r, nodeID, req)
+		return
+	}
+
+	if s.deps.CloudController == nil && s.deps.CloudForNodeFn == nil {
+		writeError(w, http.StatusNotImplemented, "cloud controller not configured")
+		return
+	}
 	if action == "" {
 		writeError(w, http.StatusBadRequest, "action is required")
 		return
