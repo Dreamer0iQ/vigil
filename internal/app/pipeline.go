@@ -144,6 +144,12 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 	if checkLocalDeploy && ShouldSuppressInDeployPhase(a.sub.Services.Phase(), sig) {
 		return
 	}
+	if sig.Source == "vulns" && a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.cfg.NodeName) {
+		for _, f := range a.sub.Vulns.LatestVulns() {
+			fc := f
+			_ = a.sub.Store.UpsertVuln(sCtx, &fc)
+		}
+	}
 	inc, isNew := upsertSignalIncident(sCtx, a.sub.Store, a.sub.Redactor, sig)
 	if inc == nil {
 		return
