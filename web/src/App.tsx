@@ -159,10 +159,13 @@ export function App() {
   const [vulnScanning, setVulnScanning] = useState(false);
 
   const [nodes, setNodes] = useState<any[]>([]);
+  const [nodesLoaded, setNodesLoaded] = useState(false);
   const [trustRules, setTrustRules] = useState<any[]>([]);
   const [provider, setProvider] = useState<any>(null);
+  const [providersLoaded, setProvidersLoaded] = useState(false);
   const [testingLLM, setTestingLLM] = useState(false);
   const [audit, setAudit] = useState<any[]>([]);
+  const [auditLoaded, setAuditLoaded] = useState(false);
   const [paused, setPaused] = useState(false);
 
   // Modals
@@ -279,6 +282,8 @@ export function App() {
       setTrustRules(Array.isArray(ts) ? ts : []);
     } catch (err) {
       handleApiError(err, "Failed to load nodes and trust rules");
+    } finally {
+      setNodesLoaded(true);
     }
   }, [handleApiError]);
 
@@ -287,6 +292,8 @@ export function App() {
       setProvider(await api("/api/providers"));
     } catch (err) {
       handleApiError(err, "Failed to load provider settings");
+    } finally {
+      setProvidersLoaded(true);
     }
   }, [handleApiError]);
 
@@ -296,6 +303,8 @@ export function App() {
       setAudit(Array.isArray(list) ? list : []);
     } catch (err) {
       handleApiError(err, "Failed to load audit log");
+    } finally {
+      setAuditLoaded(true);
     }
   }, [handleApiError]);
 
@@ -803,6 +812,7 @@ export function App() {
           <Tabs.Panel value="incidents">
             <IncidentsView
               incidents={incidents}
+              loading={!incidentsLoaded}
               filter={incidentFilter}
               onFilterChange={(f) => {
                 setIncidentFilter(f);
@@ -820,6 +830,7 @@ export function App() {
           <Tabs.Panel value="vulns">
             <VulnsView
               vulns={vulns}
+              loading={!vulnsLoaded}
               scanning={vulnScanning}
               onScan={async () => {
                 setVulnScanning(true);
@@ -874,6 +885,7 @@ export function App() {
             <NodesView
               nodes={nodes}
               trustRules={trustRules}
+              loading={!nodesLoaded}
               onAddNode={() => {
                 setNewNodeName("");
                 setNewNodeCmd("");
@@ -944,6 +956,7 @@ export function App() {
               {settingsTab === "providers" && (
                 <ProvidersView
                   provider={provider}
+                  loading={!providersLoaded}
                   testing={testingLLM}
                   onSave={async (payload) => {
                     try {
@@ -974,6 +987,7 @@ export function App() {
               {settingsTab === "audit" && (
                 <AuditView
                   actions={audit}
+                  loading={!auditLoaded}
                   onConfirm={async (id) => {
                     try {
                       await api(`/api/audit/${encodeURIComponent(id)}/confirm`, { method: "POST" });

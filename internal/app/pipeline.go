@@ -213,11 +213,8 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		handledByAssess := false
 		if a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
 			findings := a.sub.Vulns.LatestVulns()
-			for _, f := range findings {
-				fc := f
-				if err := a.sub.Store.UpsertVuln(sCtx, &fc); err != nil {
-					slog.Warn("upsert vuln failed", "vuln", fc.ID, "cve", fc.CVE, "err", err)
-				}
+			if err := upsertVulns(sCtx, a.sub.Store, findings); err != nil {
+				slog.Warn("upsert vulns failed", "count", len(findings), "err", err)
 			}
 			handledByAssess = a.maybeAssessVulns(sCtx, firstNonEmpty(sig.NodeID, a.localNodeName()), findings)
 		} else if sig.NodeID != "" && sig.NodeID != a.localNodeName() && a.sub.Store != nil {
@@ -250,6 +247,25 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		return
 	}
 	a.triage.enqueue(inc)
+}
+
+func upsertVulns(ctx context.Context, st core.Store, findings []core.VulnFinding) error {
+	if st == nil || len(findings) == 0 {
+		return nil
+	}
+	if batcher, ok := st.(interface {
+		UpsertVulnsBatch(context.Context, []core.VulnFinding) error
+	}); ok {
+		return batcher.UpsertVulnsBatch(ctx, findings)
+	}
+	var firstErr error
+	for i := range findings {
+		fc := findings[i]
+		if err := st.UpsertVuln(ctx, &fc); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redactor, sig core.Signal) (*core.Incident, bool) {
@@ -293,15 +309,13 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 // hub WS read loops when PostgreSQL slows down (honoring core.EventBus contract).
 type signedEventBus struct {
 	core.EventBus
-	ctx     context.Context
 	ch      chan core.SignedEvent
 	dropped atomic.Uint64
 }
 
-func newSignedEventBus(ctx context.Context, inner core.EventBus, ch chan core.SignedEvent) *signedEventBus {
+func newSignedEventBus(inner core.EventBus, ch chan core.SignedEvent) *signedEventBus {
 	return &signedEventBus{
 		EventBus: inner,
-		ctx:      ctx,
 		ch:       ch,
 	}
 }
@@ -387,32 +401,6 @@ func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, inges
 		case ev, ok := <-ch:
 			if !ok {
 				return
-			}
-			processSignedEvent(ctx, ev, ingest)
-		}
-	}
-}
-
-func signedEventLoop(ctx context.Context, eventBus core.EventBus, ingest func(context.Context, core.Signal, bool)) {
-	if eventBus == nil {
-		return
-	}
-	ch, unsub := eventBus.Subscribe(128)
-	defer unsub()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case busEv, ok := <-ch:
-			if !ok {
-				return
-			}
-			if busEv.Type != "signed_event" {
-				continue
-			}
-			ev, ok := extractSignedEvent(busEv.Payload)
-			if !ok {
-				continue
 			}
 			processSignedEvent(ctx, ev, ingest)
 		}
@@ -551,56 +539,6 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 		}
 	}()
 	return true
-}
-
-// handleNodeTelemetry persists remote node snapshots, survival metrics, and vulnerability
-// findings delivered from enrolled nodes, publishing updates and triggering AssessVulns.
-func (a *App) handleNodeTelemetry(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) {
-	if a.sub == nil || a.sub.Store == nil {
-		return
-	}
-	nodeID = strings.TrimSpace(nodeID)
-	if snap != nil {
-		cp := *snap
-		if cp.NodeID == "" {
-			cp.NodeID = nodeID
-		}
-		if cp.NodeID != "" {
-			if err := a.sub.Store.SaveNodeSnapshot(ctx, &cp); err != nil {
-				slog.Warn("save remote node snapshot failed", "node", cp.NodeID, "err", err)
-			}
-		}
-	}
-	if metrics != nil {
-		mc := *metrics
-		if mc.NodeID == "" {
-			mc.NodeID = nodeID
-		}
-		if err := a.sub.Store.SaveMetrics(ctx, &mc); err != nil {
-			slog.Warn("save remote node metrics failed", "node", mc.NodeID, "err", err)
-		}
-	}
-	if len(vulns) > 0 {
-		normalized := make([]core.VulnFinding, 0, len(vulns))
-		for _, v := range vulns {
-			vc := v
-			if vc.NodeID == "" {
-				vc.NodeID = nodeID
-			}
-			if err := a.sub.Store.UpsertVuln(ctx, &vc); err != nil {
-				slog.Warn("upsert remote vuln failed", "node", vc.NodeID, "cve", vc.CVE, "err", err)
-			}
-			normalized = append(normalized, vc)
-		}
-		a.maybeAssessVulns(ctx, nodeID, normalized)
-	}
-	if a.sub.Bus != nil && nodeID != "" {
-		a.sub.Bus.Publish(core.BusEvent{
-			Type:   "node_telemetry",
-			NodeID: nodeID,
-			TS:     time.Now().UTC(),
-		})
-	}
 }
 
 // retentionLoop prunes expired metrics, agent steps, LLM usage, and closed incidents

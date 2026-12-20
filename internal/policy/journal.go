@@ -37,9 +37,20 @@ type Journal struct {
 	deadmanDuration time.Duration
 	configPath      string
 	useSystemdRun   bool
+	localNodeID     string
+	onReverted      func(core.ActionRecord)
 	reverters       map[string]RevertFunc
 	timers          map[string]*time.Timer
 	nowFn           func() time.Time
+}
+
+const (
+	systemdRunTimeout    = 10 * time.Second
+	systemdCancelTimeout = 5 * time.Second
+)
+
+type nodeScopedDeadmanStore interface {
+	ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error)
 }
 
 // NewJournal creates a Journal saving full action journal records under <dataDir>/snapshots/.
@@ -60,6 +71,22 @@ func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 		timers:          make(map[string]*time.Timer),
 		nowFn:           time.Now,
 	}
+}
+
+// SetLocalNodeID scopes Dead-Man's Switch sweeps and auto-reverts to actions owned by nodeID
+// (or actions with an empty NodeID). On a Hub this prevents executing remote nodes' reverters locally.
+func (j *Journal) SetLocalNodeID(nodeID string) {
+	j.mu.Lock()
+	j.localNodeID = strings.TrimSpace(nodeID)
+	j.mu.Unlock()
+}
+
+// SetOnReverted registers a callback invoked (outside internal locks) after a local action is
+// auto-reverted by the Dead-Man's Switch.
+func (j *Journal) SetOnReverted(fn func(core.ActionRecord)) {
+	j.mu.Lock()
+	j.onReverted = fn
+	j.mu.Unlock()
 }
 
 // SetConfigPath sets the vigil config file path passed via --config to systemd-run dead-man undo timers.
@@ -206,8 +233,10 @@ func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 					args = append(args, "--config", cfgPath)
 				}
 				args = append(args, "undo", actionID)
-				cmd := exec.Command("systemd-run", args...)
+				cmdCtx, cancel := context.WithTimeout(context.Background(), systemdRunTimeout)
+				cmd := exec.CommandContext(cmdCtx, "systemd-run", args...)
 				_ = cmd.Run() // best-effort; still keep in-process timer as reliable fallback
+				cancel()
 			}
 		}
 	}
@@ -222,27 +251,45 @@ func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 	j.mu.Unlock()
 }
 
+func (j *Journal) isOwnedByLocalNode(actionNodeID, localNodeID string) bool {
+	if localNodeID == "" || actionNodeID == "" {
+		return true
+	}
+	return actionNodeID == localNodeID
+}
+
 func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
+	var revertedRec core.ActionRecord
+	var cb func(core.ActionRecord)
+	didRevert := false
+
 	actMu := j.getActionLock(actionID)
 	actMu.Lock()
-	defer actMu.Unlock()
 
 	j.mu.Lock()
 	delete(j.timers, actionID)
+	localNodeID := j.localNodeID
+	cb = j.onReverted
 	j.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	rec, err := j.loadAction(ctx, actionID)
-	if err != nil || rec.Status != core.ActionStatusApplied {
-		return
+	if err == nil && rec.Status == core.ActionStatusApplied && j.isOwnedByLocalNode(rec.NodeID, localNodeID) {
+		if rErr := j.runReverter(ctx, *rec); rErr != nil {
+			_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
+		} else {
+			_ = j.persistStatus(ctx, rec, core.ActionStatusAutoReverted)
+			revertedRec = *rec
+			didRevert = true
+		}
 	}
-	if err := j.runReverter(ctx, *rec); err != nil {
-		_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
-		return
+	actMu.Unlock()
+
+	if didRevert && cb != nil {
+		cb(revertedRec)
 	}
-	_ = j.persistStatus(ctx, rec, core.ActionStatusAutoReverted)
 }
 
 // ConfirmAction disarms the Dead-Man's Switch timer and marks the action confirmed
@@ -251,12 +298,14 @@ func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	// Cancel any external systemd timer outside striped actionLocks so slow systemctl never stalls locks.
+	j.cancelSystemdUnit(id)
+
 	actMu := j.getActionLock(id)
 	actMu.Lock()
 	defer actMu.Unlock()
 
 	j.cancelTimer(id)
-	j.cancelSystemdUnit(id)
 
 	rec, err := j.loadAction(ctx, id)
 	if err != nil {
@@ -274,12 +323,13 @@ func (j *Journal) MarkFailed(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	j.cancelSystemdUnit(id)
+
 	actMu := j.getActionLock(id)
 	actMu.Lock()
 	defer actMu.Unlock()
 
 	j.cancelTimer(id)
-	j.cancelSystemdUnit(id)
 
 	rec, err := j.loadAction(ctx, id)
 	if err != nil {
@@ -294,12 +344,13 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	if !isSafeActionID(id) {
 		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
+	j.cancelSystemdUnit(id)
+
 	actMu := j.getActionLock(id)
 	actMu.Lock()
 	defer actMu.Unlock()
 
 	j.cancelTimer(id)
-	j.cancelSystemdUnit(id)
 
 	rec, err := j.loadAction(ctx, id)
 	if err != nil {
@@ -324,15 +375,28 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	return rec, nil
 }
 
-// RevertExpiredDeadman sweeps persisted expired dead-man actions (useful on startup recovery).
+// RevertExpiredDeadman sweeps persisted expired dead-man actions owned by this node
+// (useful on startup recovery and periodic sweeps).
 // Works with both PostgreSQL/MemoryStore and disk-only remote nodes (store == nil).
 func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 	now := j.now()
-	var expired []core.ActionRecord
+	j.mu.Lock()
+	localNodeID := j.localNodeID
+	onReverted := j.onReverted
+	j.mu.Unlock()
 
+	var expired []core.ActionRecord
 	if j.store != nil {
 		var err error
-		expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
+		if localNodeID != "" {
+			if scoped, ok := j.store.(nodeScopedDeadmanStore); ok {
+				expired, err = scoped.ListExpiredDeadmanActionsForNode(ctx, localNodeID, now)
+			} else {
+				expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
+			}
+		} else {
+			expired, err = j.store.ListExpiredDeadmanActions(ctx, now)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -368,13 +432,24 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 		if !isSafeActionID(cand.ID) {
 			continue
 		}
+		// Strictly skip remote nodes' mirrored actions on the Hub.
+		if !j.isOwnedByLocalNode(cand.NodeID, localNodeID) {
+			continue
+		}
+
+		// Cancel any external systemd timer outside actionLocks.
+		j.cancelSystemdUnit(cand.ID)
+
 		actMu := j.getActionLock(cand.ID)
 		actMu.Lock()
 		j.cancelTimer(cand.ID)
-		j.cancelSystemdUnit(cand.ID)
 
 		fresh, err := j.loadAction(ctx, cand.ID)
 		if err != nil || fresh.Status != core.ActionStatusApplied {
+			actMu.Unlock()
+			continue
+		}
+		if !j.isOwnedByLocalNode(fresh.NodeID, localNodeID) {
 			actMu.Unlock()
 			continue
 		}
@@ -388,8 +463,13 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 			continue
 		}
 		_ = j.persistStatus(ctx, fresh, core.ActionStatusAutoReverted)
+		revertedRec := *fresh
 		actMu.Unlock()
+
 		reverted++
+		if onReverted != nil {
+			onReverted(revertedRec)
+		}
 	}
 	return reverted, nil
 }
@@ -540,7 +620,9 @@ func (j *Journal) cancelSystemdUnit(id string) {
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		unitName := "vigil-deadman-" + id + ".timer"
-		_ = exec.Command("systemctl", "stop", unitName).Run()
+		cmdCtx, cancel := context.WithTimeout(context.Background(), systemdCancelTimeout)
+		_ = exec.CommandContext(cmdCtx, "systemctl", "stop", unitName).Run()
+		cancel()
 	}
 }
 

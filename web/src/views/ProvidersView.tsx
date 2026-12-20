@@ -10,6 +10,7 @@ import {
   Progress,
   SegmentedControl,
   SimpleGrid,
+  Skeleton,
   Stack,
   Switch,
   Text,
@@ -20,12 +21,13 @@ import { fmtNum, fmtUSD } from "../api";
 
 interface ProvidersViewProps {
   provider: any;
+  loading?: boolean;
   onSave: (payload: any) => Promise<void>;
   onTest: () => Promise<void>;
   testing: boolean;
 }
 
-export function ProvidersView({ provider, onSave, onTest, testing }: ProvidersViewProps) {
+export function ProvidersView({ provider, loading = false, onSave, onTest, testing }: ProvidersViewProps) {
   const [preset, setPreset] = useState("openrouter");
   const [baseURL, setBaseURL] = useState("");
   const [model, setModel] = useState("");
@@ -129,6 +131,41 @@ export function ProvidersView({ provider, onSave, onTest, testing }: ProvidersVi
       setSaving(false);
     }
   };
+
+  if (loading && !provider) {
+    return (
+      <Stack gap="md">
+        <Paper p="md">
+          <Group justify="space-between" mb="xs">
+            <Stack gap={6}>
+              <Skeleton height={14} width={140} radius="xs" />
+              <Skeleton height={11} width={260} radius="xs" />
+            </Stack>
+            <Skeleton height={22} width={78} radius="xl" />
+          </Group>
+          <Skeleton height={8} width="100%" radius="sm" />
+        </Paper>
+        <Paper p="md">
+          <Stack gap="md">
+            <Group justify="space-between">
+              <Skeleton height={14} width={160} radius="xs" />
+              <Skeleton height={30} width={220} radius="sm" />
+            </Group>
+            <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
+              <Skeleton height={54} radius="sm" />
+              <Skeleton height={54} radius="sm" />
+              <Skeleton height={54} radius="sm" />
+              <Skeleton height={54} radius="sm" />
+            </SimpleGrid>
+            <Group justify="flex-end" gap="xs">
+              <Skeleton height={34} width={132} radius="sm" />
+              <Skeleton height={34} width={118} radius="sm" />
+            </Group>
+          </Stack>
+        </Paper>
+      </Stack>
+    );
+  }
 
   return (
     <Stack gap="md">

@@ -22,28 +22,52 @@ func TestParsePoolConfigTuning(t *testing.T) {
 	if cfg.MaxConnLifetime != 30*time.Minute {
 		t.Fatalf("MaxConnLifetime = %v, want 30m", cfg.MaxConnLifetime)
 	}
+	if cfg.MaxConnLifetimeJitter != 5*time.Minute {
+		t.Fatalf("MaxConnLifetimeJitter = %v, want 5m", cfg.MaxConnLifetimeJitter)
+	}
 	if cfg.MaxConnIdleTime != 5*time.Minute {
 		t.Fatalf("MaxConnIdleTime = %v, want 5m", cfg.MaxConnIdleTime)
 	}
 	if cfg.HealthCheckPeriod != time.Minute {
 		t.Fatalf("HealthCheckPeriod = %v, want 1m", cfg.HealthCheckPeriod)
 	}
+	if cfg.ConnConfig.ConnectTimeout != 10*time.Second {
+		t.Fatalf("ConnectTimeout = %v, want 10s", cfg.ConnConfig.ConnectTimeout)
+	}
+	if got := cfg.ConnConfig.RuntimeParams["statement_timeout"]; got != "15000" {
+		t.Fatalf("statement_timeout = %q, want 15000", got)
+	}
+
+	// Explicit statement_timeout and connect_timeout in DSN must be honored.
+	cfgCustom, err := parsePoolConfig("postgres://vigil:secret@127.0.0.1:5432/vigil?sslmode=disable&connect_timeout=3&statement_timeout=45000", 8)
+	if err != nil {
+		t.Fatalf("parsePoolConfig custom: %v", err)
+	}
+	if cfgCustom.ConnConfig.ConnectTimeout != 3*time.Second {
+		t.Fatalf("custom ConnectTimeout = %v, want 3s", cfgCustom.ConnConfig.ConnectTimeout)
+	}
+	if got := cfgCustom.ConnConfig.RuntimeParams["statement_timeout"]; got != "45000" {
+		t.Fatalf("custom statement_timeout = %q, want 45000", got)
+	}
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion < 3 {
-		t.Fatalf("latestSchemaVersion = %d, want >= 3", latestSchemaVersion)
+	if latestSchemaVersion < 4 {
+		t.Fatalf("latestSchemaVersion = %d, want >= 4", latestSchemaVersion)
 	}
-	var found bool
-	var joined string
+	var foundV3, foundV4 bool
+	var joinedV3, joinedV4 string
 	for _, m := range schemaMigrations {
 		if m.version == 3 {
-			found = true
-			joined = strings.Join(m.stmts, "\n")
-			break
+			foundV3 = true
+			joinedV3 = strings.Join(m.stmts, "\n")
+		}
+		if m.version == 4 {
+			foundV4 = true
+			joinedV4 = strings.Join(m.stmts, "\n")
 		}
 	}
-	if !found {
+	if !foundV3 {
 		t.Fatal("migration v3 missing from schemaMigrations")
 	}
 	for _, needle := range []string{
@@ -57,9 +81,15 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 		"idx_llm_usage_day",
 		"idx_incidents_status_updated",
 	} {
-		if !strings.Contains(joined, needle) {
+		if !strings.Contains(joinedV3, needle) {
 			t.Errorf("migration v3 missing %q", needle)
 		}
+	}
+	if !foundV4 {
+		t.Fatal("migration v4 missing from schemaMigrations")
+	}
+	if !strings.Contains(joinedV4, "idx_evidence_created_at") || !strings.Contains(joinedV4, "ON evidence (created_at)") {
+		t.Errorf("migration v4 missing idx_evidence_created_at on evidence(created_at): %s", joinedV4)
 	}
 }
 
@@ -387,5 +417,127 @@ func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
 	}
 	if !strings.Contains(pruneOrphanSnapshotsBatchSQL, "NOT EXISTS") || !strings.Contains(pruneOrphanSnapshotsBatchSQL, "'local'") {
 		t.Errorf("orphan snapshots prune SQL must check NOT EXISTS against nodes and preserve 'local': %s", pruneOrphanSnapshotsBatchSQL)
+	}
+}
+
+func TestMemoryStoreMultiBatchPrune(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	defer func() { _ = st.Close() }()
+
+	const expiredRows = 2500
+	const recentRows = 5
+	oldBase := time.Now().UTC().AddDate(0, 0, -45)
+	recentBase := time.Now().UTC().Add(-time.Hour)
+
+	for i := 0; i < expiredRows; i++ {
+		if err := st.SaveMetrics(ctx, &core.SurvivalMetrics{
+			NodeID:    "batch-prune-node",
+			Timestamp: oldBase.Add(time.Duration(i) * time.Millisecond),
+			Status:    core.SurvivalOK,
+		}); err != nil {
+			t.Fatalf("SaveMetrics expired %d: %v", i, err)
+		}
+	}
+	for i := 0; i < recentRows; i++ {
+		if err := st.SaveMetrics(ctx, &core.SurvivalMetrics{
+			NodeID:    "batch-prune-node",
+			Timestamp: recentBase.Add(time.Duration(i) * time.Second),
+			Status:    core.SurvivalOK,
+		}); err != nil {
+			t.Fatalf("SaveMetrics recent %d: %v", i, err)
+		}
+	}
+
+	stats, err := st.PruneOldData(ctx, core.RetentionPolicy{MetricsDays: 14})
+	if err != nil {
+		t.Fatalf("PruneOldData: %v", err)
+	}
+	if stats.Metrics != expiredRows {
+		t.Fatalf("PruneOldData pruned %d metrics, want %d", stats.Metrics, expiredRows)
+	}
+	remaining, err := st.ListMetrics(ctx, "batch-prune-node", time.Time{}, 20)
+	if err != nil || len(remaining) != recentRows {
+		t.Fatalf("expected %d recent metrics remaining, got %d (err=%v)", recentRows, len(remaining), err)
+	}
+}
+
+func TestPostgresStoreMultiBatchPrune(t *testing.T) {
+	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL multi-batch prune test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("Open postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	const expiredRows = 2500
+	const recentRows = 5
+	const nodeID = "pg-multibatch-node"
+
+	if _, err := st.pool.Exec(ctx, `DELETE FROM metrics_history WHERE node_id = $1`, nodeID); err != nil {
+		t.Fatalf("cleanup metrics_history: %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, `DELETE FROM evidence WHERE node_id = $1`, nodeID); err != nil {
+		t.Fatalf("cleanup evidence: %v", err)
+	}
+
+	// Bulk-insert 2,500 expired metrics (> 2x pruneBatchSize=1000) + 5 recent metrics.
+	oldTS := time.Now().UTC().AddDate(0, 0, -45)
+	recentTS := time.Now().UTC().Add(-time.Hour)
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO metrics_history (node_id, ts, status, cpu_pct, mem_avail_bytes, disk_pct, payload_json)
+		SELECT $1, $2::timestamptz + (g * interval '1 second'), 'ok', 10.0, 1024, 20.0, '{}'
+		FROM generate_series(1, $3) AS g
+	`, nodeID, oldTS, expiredRows); err != nil {
+		t.Fatalf("bulk insert expired metrics: %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO metrics_history (node_id, ts, status, cpu_pct, mem_avail_bytes, disk_pct, payload_json)
+		SELECT $1, $2::timestamptz + (g * interval '1 second'), 'ok', 15.0, 2048, 25.0, '{}'
+		FROM generate_series(1, $3) AS g
+	`, nodeID, recentTS, recentRows); err != nil {
+		t.Fatalf("bulk insert recent metrics: %v", err)
+	}
+	// Also seed 1,200 orphan evidence rows (>1 batch) to exercise idx_evidence_created_at + batched orphan pruning.
+	const orphanEvidenceRows = 1200
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO evidence (id, incident_id, node_id, kind, path, summary, created_at)
+		SELECT $1 || '-' || g::text, 'ghost-incident-' || g::text, $1, 'log', '', 'orphan', $2
+		FROM generate_series(1, $3) AS g
+	`, nodeID, oldTS, orphanEvidenceRows); err != nil {
+		t.Fatalf("bulk insert orphan evidence: %v", err)
+	}
+
+	stats, err := st.PruneOldData(ctx, core.RetentionPolicy{
+		MetricsDays:           14,
+		ResolvedIncidentsDays: 30,
+	})
+	if err != nil {
+		t.Fatalf("PruneOldData multi-batch: %v", err)
+	}
+	if stats.Metrics < expiredRows {
+		t.Fatalf("expected >= %d pruned metrics across batches, got %d", expiredRows, stats.Metrics)
+	}
+
+	var leftMetrics int
+	if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM metrics_history WHERE node_id = $1`, nodeID).Scan(&leftMetrics); err != nil {
+		t.Fatalf("count remaining metrics: %v", err)
+	}
+	if leftMetrics != recentRows {
+		t.Fatalf("remaining metrics for %s = %d, want %d", nodeID, leftMetrics, recentRows)
+	}
+
+	var leftEvidence int
+	if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM evidence WHERE node_id = $1`, nodeID).Scan(&leftEvidence); err != nil {
+		t.Fatalf("count remaining evidence: %v", err)
+	}
+	if leftEvidence != 0 {
+		t.Fatalf("remaining orphan evidence for %s = %d, want 0", nodeID, leftEvidence)
 	}
 }

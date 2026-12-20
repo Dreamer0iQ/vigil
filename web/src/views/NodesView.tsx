@@ -4,6 +4,7 @@ import {
   Group,
   Menu,
   Paper,
+  Skeleton,
   Stack,
   Table,
   Text,
@@ -22,6 +23,7 @@ import { fmtAgo, fmtRemaining } from "../api";
 interface NodesViewProps {
   nodes: any[];
   trustRules: any[];
+  loading?: boolean;
   onAddNode: () => void;
   onCloudAction: (nodeId: string, action: "firewall_lock" | "snap_off") => void;
   onRepinNode?: (nodeId: string) => void;
@@ -45,6 +47,7 @@ function nodeDotColor(status?: string): string {
 export function NodesView({
   nodes,
   trustRules,
+  loading = false,
   onAddNode,
   onCloudAction,
   onRepinNode,
@@ -58,7 +61,11 @@ export function NodesView({
         <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
           <Group gap="xs">
             <Text size="sm" fw={600}>Witness Nodes</Text>
-            <Text size="xs" c="dimmed" className="mono num">{nodes.length}</Text>
+            {loading ? (
+              <Skeleton height={14} width={22} radius="xs" />
+            ) : (
+              <Text size="xs" c="dimmed" className="mono num">{nodes.length}</Text>
+            )}
           </Group>
           <Button
             variant="default"
@@ -81,7 +88,23 @@ export function NodesView({
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {nodes.length === 0 ? (
+              {loading ? (
+                Array.from({ length: 3 }).map((_, idx) => (
+                  <Table.Tr key={`node-skel-${idx}`}>
+                    <Table.Td>
+                      <Stack gap={6}>
+                        <Skeleton height={12} width="55%" radius="xs" />
+                        <Skeleton height={10} width="35%" radius="xs" />
+                      </Stack>
+                    </Table.Td>
+                    <Table.Td><Skeleton height={12} width={64} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="70%" radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={54} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={76} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={22} width={72} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))
+              ) : nodes.length === 0 ? (
                 <Table.Tr>
                   <Table.Td colSpan={6}>
                     <Text size="xs" c="dimmed" ta="center" py="lg">No nodes enrolled.</Text>
@@ -182,7 +205,11 @@ export function NodesView({
         <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
           <Group gap="xs">
             <Text size="sm" fw={600}>Trust Rules</Text>
-            <Text size="xs" c="dimmed" className="mono num">{trustRules.length}</Text>
+            {loading ? (
+              <Skeleton height={14} width={22} radius="xs" />
+            ) : (
+              <Text size="xs" c="dimmed" className="mono num">{trustRules.length}</Text>
+            )}
           </Group>
           <Button variant="default" leftSection={<Plus size={14} />} onClick={onAddTrust}>
             Add Rule
@@ -200,7 +227,17 @@ export function NodesView({
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {trustRules.length === 0 ? (
+              {loading ? (
+                Array.from({ length: 2 }).map((_, idx) => (
+                  <Table.Tr key={`trust-skel-${idx}`}>
+                    <Table.Td><Skeleton height={12} width={60} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="45%" radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="65%" radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={52} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={18} width={18} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))
+              ) : trustRules.length === 0 ? (
                 <Table.Tr>
                   <Table.Td colSpan={5}>
                     <Text size="xs" c="dimmed" ta="center" py="lg">No active trust rules.</Text>

@@ -73,6 +73,8 @@ func run(args []string) error {
 		return runUndo(cfgPath, cmdArgs)
 	case "nodes":
 		return runNodes(cfgPath, cmdArgs)
+	case "healthcheck":
+		return runHealthcheck(cfgPath, cmdArgs)
 	case "version", "-v", "--version":
 		fmt.Printf("%s vigil %s (%s, %s)\n", glyphBrand, Version, Commit, BuildDate)
 		return nil
@@ -137,6 +139,7 @@ func printUsage(w *os.File) {
 		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
 		{"undo <id>", "Revert a journaled remediation action"},
 		{"nodes re-pin <id>", "Authorize planned binary upgrade for a hub node"},
+		{"healthcheck", "Probe local daemon /api/health endpoint (exit 0 on 200)"},
 		{"version", "Print version, commit, and build date"},
 	}
 	for _, r := range rows {

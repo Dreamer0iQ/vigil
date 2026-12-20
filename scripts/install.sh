@@ -6,9 +6,10 @@ INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 SKIP_SETUP=0
+NO_RESTART=0
 CONFIG_PATH="/etc/vigil/config.yaml"
 
-# Filter installer-only flags (--skip-setup) while preserving remaining args verbatim for vigil setup.
+# Filter installer-only flags (--skip-setup, --no-restart) while preserving remaining args verbatim for vigil setup.
 NEXT_IS_CONFIG=0
 ARG_COUNT=$#
 i=0
@@ -23,6 +24,9 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
     case "${arg}" in
       --skip-setup)
         SKIP_SETUP=1
+        ;;
+      --no-restart)
+        NO_RESTART=1
         ;;
       --config|-c)
         NEXT_IS_CONFIG=1
@@ -84,6 +88,39 @@ config_exists() {
     return $?
   fi
   return 1
+}
+
+read_config_value() {
+  _key="$1"
+  if ! config_exists; then
+    return 1
+  fi
+  _awk_prog='
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*:" {
+      sub("^[[:space:]]*" k "[[:space:]]*:[[:space:]]*", "")
+      sub(/[[:space:]]*#.*/, "")
+      gsub(/^["'\'']|["'\'']$/, "")
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      print
+      exit
+    }
+  '
+  if [ -r "${CONFIG_PATH}" ]; then
+    awk -v k="${_key}" "${_awk_prog}" "${CONFIG_PATH}" 2>/dev/null || true
+  elif [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo awk -v k="${_key}" "${_awk_prog}" "${CONFIG_PATH}" 2>/dev/null || true
+  fi
+}
+
+file_sha256() {
+  _target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${_target}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${_target}" | awk '{print $1}'
+  else
+    return 1
+  fi
 }
 
 TMPDIR="$(mktemp -d)"
@@ -186,33 +223,83 @@ if ! "${BIN_PATH}" version >/dev/null 2>&1; then
 fi
 
 # On upgrade, keep the backup intact until systemctl restart vigil succeeds (if running).
-if [ "${IS_UPGRADE}" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
-  if run_priv systemctl is-active --quiet vigil 2>/dev/null; then
-    printf '● restarting vigil systemd service to verify upgrade\n'
-    if ! run_priv systemctl restart vigil; then
-      printf '✕ systemctl restart vigil failed after upgrade; rolling back\n' >&2
-      if rollback_binary; then
-        run_priv systemctl restart vigil || true
-      fi
-      exit 1
+# For remote nodes (role: node), compute the new binary's SHA-256 and display the exact
+# hub re-pin command BEFORE restarting vigil.service so planned upgrades never trigger
+# false BINARY_SHA256_CHANGED tamper alerts.
+if [ "${IS_UPGRADE}" -eq 1 ]; then
+  NODE_ROLE="$(read_config_value role || true)"
+  NEW_SHA256=""
+  REPIN_CMD=""
+  if [ "${NODE_ROLE}" = "node" ]; then
+    NODE_ID="$(read_config_value node_name || true)"
+    if [ -z "${NODE_ID}" ]; then
+      NODE_ID="<node-id>"
     fi
-    sleep 1
-    if ! run_priv systemctl is-active --quiet vigil 2>/dev/null; then
-      printf '✕ vigil service did not stay active after upgrade; rolling back\n' >&2
-      if rollback_binary; then
-        run_priv systemctl restart vigil || true
-      fi
-      exit 1
+    NEW_SHA256="$(file_sha256 "${BIN_PATH}" 2>/dev/null || true)"
+    if [ -n "${NEW_SHA256}" ]; then
+      REPIN_CMD="vigil nodes re-pin ${NODE_ID} --sha256 ${NEW_SHA256}"
+    else
+      REPIN_CMD="vigil nodes re-pin ${NODE_ID}"
     fi
-    printf '✓ vigil service restarted cleanly\n'
+    printf '● remote node upgrade detected (config: %s)\n' "${CONFIG_PATH}"
+    if [ -n "${NEW_SHA256}" ]; then
+      printf '  new binary sha256: %s\n' "${NEW_SHA256}"
+    fi
+    printf '  run on the hub BEFORE restarting vigil.service:\n'
+    printf '    %s\n' "${REPIN_CMD}"
+  fi
+
+  if [ "${NO_RESTART}" -eq 1 ]; then
+    printf '● skipping vigil.service restart (--no-restart)\n'
+    if [ -n "${REPIN_CMD}" ]; then
+      printf '  after re-pinning on the hub, run: sudo systemctl restart vigil\n'
+    fi
+  elif command -v systemctl >/dev/null 2>&1 && run_priv systemctl is-active --quiet vigil 2>/dev/null; then
+    DO_RESTART=1
+    if [ "${NODE_ROLE}" = "node" ]; then
+      if [ -t 0 ]; then
+        printf '  Have you run "%s" on the hub? Press Enter to restart vigil (or type "n" to skip restart): ' "${REPIN_CMD}"
+        IFS= read -r REPIN_REPLY || REPIN_REPLY="n"
+        case "${REPIN_REPLY}" in
+          n|N|no|NO) DO_RESTART=0 ;;
+        esac
+      elif [ -r /dev/tty ]; then
+        printf '  Have you run "%s" on the hub? Press Enter to restart vigil (or type "n" to skip restart): ' "${REPIN_CMD}" >/dev/tty
+        IFS= read -r REPIN_REPLY </dev/tty || REPIN_REPLY="n"
+        case "${REPIN_REPLY}" in
+          n|N|no|NO) DO_RESTART=0 ;;
+        esac
+      else
+        printf '▲ non-interactive shell: pass --no-restart for automated fleet rollouts to re-pin before restarting\n' >&2
+      fi
+    fi
+
+    if [ "${DO_RESTART}" -eq 1 ]; then
+      printf '● restarting vigil systemd service to verify upgrade\n'
+      if ! run_priv systemctl restart vigil; then
+        printf '✕ systemctl restart vigil failed after upgrade; rolling back\n' >&2
+        if rollback_binary; then
+          run_priv systemctl restart vigil || true
+        fi
+        exit 1
+      fi
+      sleep 1
+      if ! run_priv systemctl is-active --quiet vigil 2>/dev/null; then
+        printf '✕ vigil service did not stay active after upgrade; rolling back\n' >&2
+        if rollback_binary; then
+          run_priv systemctl restart vigil || true
+        fi
+        exit 1
+      fi
+      printf '✓ vigil service restarted cleanly\n'
+    else
+      printf '● skipped vigil.service restart; run "sudo systemctl restart vigil" after re-pinning on the hub\n'
+    fi
   fi
 fi
 
 VERSION_OUT="$("${BIN_PATH}" version 2>/dev/null || true)"
 printf '✓ installed %s (%s)\n' "${BIN_PATH}" "${VERSION_OUT}"
-if [ "${IS_UPGRADE}" -eq 1 ]; then
-  printf '● upgrade note: if this host is a remote node, run "vigil nodes re-pin <node-id>" on the hub before restarting\n'
-fi
 
 if [ "${SKIP_SETUP}" -eq 1 ]; then
   printf '● skipping setup (--skip-setup)\n'

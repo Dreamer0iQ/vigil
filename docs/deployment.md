@@ -24,9 +24,9 @@ Pass the DSN via `VIGIL_DATABASE_URL` (takes precedence over YAML fields; `DATAB
 database:
   host: 127.0.0.1
   port: 5432
-  user: vigil
+  user: vigil_runtime
   name: vigil
-  sslmode: require # use verify-full for remote databases
+  sslmode: prefer # use require or verify-full for remote/networked databases
   max_conns: 10
   retention_metrics_days: 14
   retention_steps_days: 30
@@ -34,9 +34,36 @@ database:
   retention_incidents_days: 90
 ```
 
-Schema migrations, periodic retention pruning, and the append-only `trg_event_chain_append_only` trigger run automatically and idempotently on startup (`internal/store/`). `event_chain` rows are never pruned by retention so witness integrity remains intact.
+- **TLS (`sslmode`)**: Use `sslmode=prefer` for local loopback PostgreSQL instances (automatically negotiates TLS when the server supports it) and `sslmode=require` (or `verify-full` with a pinned CA) for any remote or multi-host PostgreSQL deployment. Avoid `sslmode=disable` outside isolated local dev containers.
+- Schema migrations, periodic retention pruning, and the append-only `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE`) + `trg_event_chain_no_truncate` (`BEFORE TRUNCATE`) triggers run automatically and idempotently on startup (`internal/store/`). `event_chain` rows are never pruned by retention so witness integrity remains intact.
 
-### Automated Backups
+### Least-Privilege Runtime Role (`event_chain` Trigger Protection)
+
+To ensure that a compromised runtime database credential cannot `DROP TRIGGER` or `ALTER TABLE event_chain` to tamper with witness history, separate schema ownership from the daemon's runtime role:
+
+```sql
+-- 1. Run as a PostgreSQL superuser once after initial schema migration by the owner role (`vigil_migrator`):
+CREATE ROLE vigil_runtime LOGIN PASSWORD 'replace-with-strong-runtime-password';
+
+-- 2. Grant DML on application tables WITHOUT table ownership or TRIGGER/DDL privileges:
+GRANT USAGE ON SCHEMA public TO vigil_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO vigil_runtime;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO vigil_runtime;
+
+-- 3. Restrict event_chain to append-only writes at the role privilege layer as well:
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE event_chain FROM vigil_runtime;
+GRANT SELECT, INSERT ON TABLE event_chain TO vigil_runtime;
+
+-- 4. Ensure future tables created by vigil_migrator remain accessible to vigil_runtime without ownership:
+ALTER DEFAULT PRIVILEGES FOR ROLE vigil_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO vigil_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE vigil_migrator IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO vigil_runtime;
+```
+
+Run schema upgrades once with the owner role (`vigil_migrator`), then point the long-running `vigil` service (`VIGIL_DATABASE_URL`) at `vigil_runtime`. Because `vigil_runtime` does not own `event_chain` and holds no `TRIGGER` or `SUPERUSER` privilege, PostgreSQL blocks `DROP TRIGGER`, `DISABLE TRIGGER`, `ALTER TABLE`, `UPDATE`, `DELETE`, and `TRUNCATE` on `event_chain`.
+
+### Automated Backups & `event_chain` Archival
 
 ```sh
 # Logical backup (compressed custom format)
@@ -45,11 +72,23 @@ pg_dump --format=custom --file="/var/backups/vigil-$(date -u +%Y%m%d).dump" "$VI
 # Verify archive readability
 pg_restore --list "/var/backups/vigil-$(date -u +%Y%m%d).dump" >/dev/null
 
-# Restore into an empty database
+# Restore into a fresh empty database
 pg_restore --clean --if-exists --dbname="$VIGIL_DATABASE_URL" /var/backups/vigil-YYYYMMDD.dump
 ```
 
-Retention tip: copy encrypted backups off-host (e.g., object storage or secondary VPS) so witness history survives host loss. Note that `event_chain` rejects `UPDATE`/`DELETE` via trigger; use `TRUNCATE` only during full restore or test resets.
+Retention & archival guidance:
+- Copy encrypted backups off-host (e.g., object storage or secondary VPS) so witness history survives host loss.
+- `event_chain` rejects `UPDATE`, `DELETE`, and `TRUNCATE` at the database trigger layer — do **not** attempt `TRUNCATE event_chain` on a live database.
+- For long-term cold archival of older hash-chain segments, export verified slices with `psql` or `pg_dump` before storing them in immutable off-host storage (e.g. S3 Object Lock):
+
+```sh
+# Export an immutable CSV/JSONL archive of event_chain entries for cold storage
+psql "$VIGIL_DATABASE_URL" -c "\copy (SELECT * FROM event_chain WHERE created_at < now() - interval '90 days' ORDER BY id) TO '/var/backups/event_chain-archive.csv' WITH (FORMAT csv, HEADER true)"
+sha256sum /var/backups/event_chain-archive.csv > /var/backups/event_chain-archive.csv.sha256
+
+# Or dump event_chain as a standalone verifiable pg_dump archive
+pg_dump --format=custom --table=event_chain --file="/var/backups/event_chain-$(date -u +%Y%m%d).dump" "$VIGIL_DATABASE_URL"
+```
 
 ## 2. Native TLS, Auto-TLS & Reverse Proxy
 
@@ -171,20 +210,20 @@ sudo systemctl status vigil
 vigil doctor
 ```
 
-> `NoNewPrivileges=false` is intentional where privileged remediation or `fanotify` / systemd / firewall helpers are needed on Linux hosts. On unprivileged or container-only deployments, you may run as the non-root `vigil` user (see `Dockerfile`).
+> `NoNewPrivileges=false` is intentional where privileged remediation or `fanotify` / systemd / firewall helpers are needed on Linux hosts. On unprivileged or container-only deployments, the container image runs as `nonroot:nonroot` (`65532:65532`) on `gcr.io/distroless/static-debian12:nonroot` (see `Dockerfile`).
 
 ## 5. Docker Container Run
 
-Build locally from the multi-stage static `Dockerfile`:
+Build locally from the digest-pinned multi-stage distroless `Dockerfile`:
 
 ```sh
 docker build -t vigil:local .
 docker run --rm -p 127.0.0.1:9090:9090 \
-  -e VIGIL_DATABASE_URL="postgres://vigil:password@host.docker.internal:5432/vigil?sslmode=disable" \
+  -e VIGIL_DATABASE_URL="postgres://vigil_runtime:password@host.docker.internal:5432/vigil?sslmode=prefer" \
   -e VIGIL_WEB_TOKEN="replace-with-strong-random-token" \
   -v /etc/vigil:/etc/vigil:ro \
   -v vigil_state:/var/lib/vigil \
   vigil:local start
 ```
 
-The container runs as non-root user `vigil`, exposes `9090` (Web UI) and `8443` (Hub WS), and defines a `HEALTHCHECK` against `http://127.0.0.1:9090/api/health`.
+The runtime image is a shell-free `gcr.io/distroless/static-debian12:nonroot` container running as `nonroot` (`65532:65532`), exposes `9090` (Web UI) and `8443` (Hub WS), and defines a pure-Go `HEALTHCHECK` (`["/bin/vigil", "healthcheck"]`) that probes `/api/health` over HTTP or locally configured HTTPS. For remote PostgreSQL servers, use `sslmode=require` (or `verify-full`).

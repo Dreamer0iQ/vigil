@@ -57,6 +57,25 @@ func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRec
 	return nil
 }
 
+func (d *deadmanNotifyStore) ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
+	if scoped, ok := d.Store.(interface {
+		ListExpiredDeadmanActionsForNode(context.Context, string, time.Time) ([]core.ActionRecord, error)
+	}); ok {
+		return scoped.ListExpiredDeadmanActionsForNode(ctx, nodeID, now)
+	}
+	all, err := d.Store.ListExpiredDeadmanActions(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.ActionRecord, 0, len(all))
+	for _, rec := range all {
+		if rec.NodeID == nodeID || rec.NodeID == "" {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
 // lazyNotifier breaks the circular dependency between hub.Server (needs Notifier)
 // and telegram.Bot (needs HubDispatcher + HubFingerprint) without typed-nil traps.
 type lazyNotifier struct {
@@ -98,6 +117,50 @@ func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, sum
 		return nil
 	}
 	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
+}
+
+// multiNotifier fans out hub alerts (such as NODE_HEARTBEAT_TIMEOUT, tamper, and MAYDAY
+// incidents) across multiple core.Notifier backends (e.g. Telegram and AlertWebhookNotifier).
+type multiNotifier struct {
+	notifiers []core.Notifier
+}
+
+var _ core.Notifier = (*multiNotifier)(nil)
+
+func newMultiNotifier(notifiers ...core.Notifier) core.Notifier {
+	out := make([]core.Notifier, 0, len(notifiers))
+	for _, n := range notifiers {
+		if n != nil {
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	return &multiNotifier{notifiers: out}
+}
+
+func (m *multiNotifier) NotifyIncident(ctx context.Context, inc *core.Incident) error {
+	var errs []error
+	for _, n := range m.notifiers {
+		if err := n.NotifyIncident(ctx, inc); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *multiNotifier) NotifyText(ctx context.Context, text string) error {
+	var errs []error
+	for _, n := range m.notifiers {
+		if err := n.NotifyText(ctx, text); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // extractRemoteActionRecord extracts a mirrored ActionRecord either from the
@@ -442,8 +505,7 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 			}
 		}
 		toolName := strings.TrimSpace(req.Tool)
-		if toolName == "" || toolName == "run_tool" || toolName == "work" ||
-			toolName == "confirm_action" || toolName == "undo_action" {
+		if toolName == "" || toolName == "run_tool" || toolName == "work" || toolName == "confirm_action" {
 			return core.ToolResult{
 				CallID:     call.ID,
 				Name:       call.Name,
@@ -458,6 +520,29 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 		}
 		// Fail closed: action mode requires BOTH outer hub allowance and explicit inner allow_action=true.
 		effectiveAllow := allowAction && req.AllowAction
+		if toolName == "undo_action" {
+			if !effectiveAllow {
+				return core.ToolResult{
+					CallID:     call.ID,
+					Name:       call.Name,
+					Content:    `error: action "undo_action" denied in read-only mode`,
+					IsError:    true,
+					DurationMS: time.Since(start).Milliseconds(),
+				}
+			}
+			if _, ok := r.inner.Get("undo_action"); ok {
+				return r.inner.Execute(ctx, core.ToolCall{
+					ID:        call.ID,
+					Name:      "undo_action",
+					Arguments: argsStr,
+				}, true)
+			}
+			return r.Execute(ctx, core.ToolCall{
+				ID:        call.ID,
+				Name:      "undo_action",
+				Arguments: argsStr,
+			}, true)
+		}
 		return r.inner.Execute(ctx, core.ToolCall{
 			ID:        call.ID,
 			Name:      toolName,
@@ -660,6 +745,13 @@ func (t *nodeControlTool) Execute(context.Context, json.RawMessage) (string, err
 	return "", errors.New("control tool must be invoked through nodeCommandRegistry.Execute")
 }
 
+const maxRemoteEngines = 128
+
+type cachedRemoteEngine struct {
+	engine   *agent.Engine
+	lastUsed time.Time
+}
+
 // hubRoutingEngine routes AI workflows (TriageIncident, RunThreatHunt, AssessVulns,
 // AskChat, and ExecuteResolve) targeting remote nodes through a per-node agent.Engine
 // backed by remoteNodeRegistry so all inspection and remediation tools run on the
@@ -676,7 +768,7 @@ type hubRoutingEngine struct {
 	hasLLMKey   func() bool
 
 	mu            sync.Mutex
-	remoteEngines map[string]*agent.Engine
+	remoteEngines map[string]*cachedRemoteEngine
 }
 
 // Router exposes the underlying *llm.Router for live budget status queries.
@@ -705,44 +797,160 @@ func (e *hubRoutingEngine) llmConfigured(ctx context.Context) bool {
 	return e.router != nil && e.router.Status(ctx).HasAPIKey
 }
 
-func (e *hubRoutingEngine) engineForNode(nodeID string) core.AgentEngine {
-	if !e.isRemote(nodeID) || e.router == nil || e.baseTools == nil {
-		return e.inner
+func (e *hubRoutingEngine) isNodeEnrolled(ctx context.Context, nodeID string) bool {
+	if nodeID == "" {
+		return false
 	}
+	canVerify := false
+	if lister, ok := e.hub.(interface{ ListNodes() []core.NodeInfo }); ok {
+		canVerify = true
+		for _, n := range lister.ListNodes() {
+			if n.ID == nodeID {
+				return true
+			}
+		}
+	}
+	if e.store != nil {
+		canVerify = true
+		if _, err := e.store.GetNode(ctx, nodeID); err == nil {
+			return true
+		}
+	}
+	return !canVerify
+}
+
+func (e *hubRoutingEngine) enrolledNodeSet(ctx context.Context) (map[string]struct{}, bool) {
+	canVerify := false
+	known := make(map[string]struct{})
+	if lister, ok := e.hub.(interface{ ListNodes() []core.NodeInfo }); ok {
+		canVerify = true
+		for _, n := range lister.ListNodes() {
+			if n.ID != "" {
+				known[n.ID] = struct{}{}
+			}
+		}
+	}
+	if e.store != nil {
+		canVerify = true
+		if nodes, err := e.store.ListNodes(ctx); err == nil {
+			for _, n := range nodes {
+				if n.ID != "" {
+					known[n.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	return known, canVerify
+}
+
+func (e *hubRoutingEngine) engineForNode(ctx context.Context, nodeID string) (core.AgentEngine, error) {
+	if !e.isRemote(nodeID) || e.router == nil || e.baseTools == nil {
+		return e.inner, nil
+	}
+	if !e.isNodeEnrolled(ctx, nodeID) {
+		e.mu.Lock()
+		delete(e.remoteEngines, nodeID)
+		e.mu.Unlock()
+		return nil, fmt.Errorf("unknown or unenrolled node %q", nodeID)
+	}
+
+	now := time.Now().UTC()
+	e.mu.Lock()
+	if entry, ok := e.remoteEngines[nodeID]; ok {
+		entry.lastUsed = now
+		eng := entry.engine
+		e.mu.Unlock()
+		return eng, nil
+	}
+	needsEvict := len(e.remoteEngines) >= maxRemoteEngines
+	e.mu.Unlock()
+
+	var enrolled map[string]struct{}
+	var hasEnrolledSet bool
+	if needsEvict {
+		enrolled, hasEnrolledSet = e.enrolledNodeSet(ctx)
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.remoteEngines == nil {
-		e.remoteEngines = make(map[string]*agent.Engine)
+		e.remoteEngines = make(map[string]*cachedRemoteEngine)
 	}
-	if eng, ok := e.remoteEngines[nodeID]; ok {
-		return eng
+	if entry, ok := e.remoteEngines[nodeID]; ok {
+		entry.lastUsed = now
+		return entry.engine, nil
 	}
+	if len(e.remoteEngines) >= maxRemoteEngines {
+		// First evict any cached engines for nodes that are no longer enrolled.
+		if hasEnrolledSet {
+			for id := range e.remoteEngines {
+				if _, ok := enrolled[id]; !ok {
+					delete(e.remoteEngines, id)
+				}
+			}
+		}
+		// If still at capacity, evict the least-recently-used cached engine.
+		for len(e.remoteEngines) >= maxRemoteEngines {
+			var oldestID string
+			var oldestTS time.Time
+			for id, entry := range e.remoteEngines {
+				if oldestID == "" || entry.lastUsed.Before(oldestTS) {
+					oldestID = id
+					oldestTS = entry.lastUsed
+				}
+			}
+			if oldestID == "" {
+				break
+			}
+			delete(e.remoteEngines, oldestID)
+		}
+	}
+
 	remReg := newRemoteNodeRegistry(e.baseTools, nodeID, e.hub, e.effectiveActionStore())
 	eng := agent.New(e.router, remReg, e.store, e.bus)
 	if e.inner != nil && e.inner.IsPaused() {
 		eng.SetPaused(true)
 	}
-	e.remoteEngines[nodeID] = eng
-	return eng
+	e.remoteEngines[nodeID] = &cachedRemoteEngine{
+		engine:   eng,
+		lastUsed: now,
+	}
+	return eng, nil
 }
 
 func (e *hubRoutingEngine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.Incident, error) {
 	if inc != nil && e.isRemote(inc.NodeID) {
-		return e.engineForNode(inc.NodeID).TriageIncident(ctx, inc)
+		eng, err := e.engineForNode(ctx, inc.NodeID)
+		if err != nil {
+			return inc, err
+		}
+		return eng.TriageIncident(ctx, inc)
 	}
 	return e.inner.TriageIncident(ctx, inc)
 }
 
 func (e *hubRoutingEngine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
-	return e.engineForNode(nodeID).RunThreatHunt(ctx, nodeID)
+	eng, err := e.engineForNode(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return eng.RunThreatHunt(ctx, nodeID)
 }
 
 func (e *hubRoutingEngine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
-	return e.engineForNode(nodeID).AssessVulns(ctx, nodeID, vulns)
+	eng, err := e.engineForNode(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return eng.AssessVulns(ctx, nodeID, vulns)
 }
 
 func (e *hubRoutingEngine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
-	return e.engineForNode(nodeID).AskChat(ctx, nodeID, prompt)
+	eng, err := e.engineForNode(ctx, nodeID)
+	if err != nil {
+		return "", err
+	}
+	return eng.AskChat(ctx, nodeID, prompt)
 }
 
 func (e *hubRoutingEngine) CancelAll() {
@@ -751,8 +959,8 @@ func (e *hubRoutingEngine) CancelAll() {
 	}
 	e.mu.Lock()
 	engines := make([]*agent.Engine, 0, len(e.remoteEngines))
-	for _, eng := range e.remoteEngines {
-		engines = append(engines, eng)
+	for _, entry := range e.remoteEngines {
+		engines = append(engines, entry.engine)
 	}
 	e.mu.Unlock()
 	for _, eng := range engines {
@@ -766,8 +974,8 @@ func (e *hubRoutingEngine) SetPaused(paused bool) {
 	}
 	e.mu.Lock()
 	engines := make([]*agent.Engine, 0, len(e.remoteEngines))
-	for _, eng := range e.remoteEngines {
-		engines = append(engines, eng)
+	for _, entry := range e.remoteEngines {
+		engines = append(engines, entry.engine)
 	}
 	e.mu.Unlock()
 	for _, eng := range engines {
@@ -794,7 +1002,11 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	// whenever an LLM provider is configured. Fall back to deterministic direct action dispatch
 	// only when operating in Tier-0 (no LLM API key configured).
 	if e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
-		return e.engineForNode(inc.NodeID).ExecuteResolve(ctx, inc, approvedAction)
+		eng, err := e.engineForNode(ctx, inc.NodeID)
+		if err != nil {
+			return inc, err
+		}
+		return eng.ExecuteResolve(ctx, inc, approvedAction)
 	}
 
 	req, nextStatus, err := BuildRemoteActionRequest(inc, approvedAction)

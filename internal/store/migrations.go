@@ -8,7 +8,7 @@ import (
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion     int   = 3
+	latestSchemaVersion     int   = 4
 )
 
 type schemaMigration struct {
@@ -249,6 +249,13 @@ var schemaMigrations = []schemaMigration{
 			`CREATE INDEX IF NOT EXISTS idx_agent_steps_ts ON agent_steps(created_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_llm_usage_day ON llm_usage(created_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_incidents_status_updated ON incidents(status, updated_at)`,
+		},
+	},
+	{
+		version: 4,
+		stmts: []string{
+			// Back pruneOrphanEvidenceBatchSQL with an index on evidence(created_at).
+			`CREATE INDEX IF NOT EXISTS idx_evidence_created_at ON evidence (created_at)`,
 		},
 	},
 }

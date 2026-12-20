@@ -8,6 +8,7 @@ import {
   Menu,
   Paper,
   SegmentedControl,
+  Skeleton,
   Stack,
   Table,
   Text,
@@ -66,6 +67,7 @@ interface PackageGroup {
 
 interface VulnsViewProps {
   vulns: VulnFinding[];
+  loading?: boolean;
   onScan: () => void;
   scanning: boolean;
   onAction: (id: string, act: "quarantine" | "restore" | "accept") => void | Promise<void>;
@@ -181,6 +183,7 @@ function buildPackageGroups(items: VulnFinding[]): PackageGroup[] {
 
 export function VulnsView({
   vulns,
+  loading = false,
   onScan,
   scanning,
   onAction,
@@ -377,7 +380,7 @@ export function VulnsView({
       </Group>
 
       {/* Calm fallback notice when 0 actionable CVEs */}
-      {fallbackNotice && (
+      {!loading && fallbackNotice && (
         <Paper px="md" py="xs" style={{ background: "var(--vigil-surface-2)" }}>
           <Group gap="xs" wrap="nowrap">
             <CheckCircle size={15} color="var(--vigil-ok)" style={{ flexShrink: 0 }} />
@@ -405,7 +408,24 @@ export function VulnsView({
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {pagedPackages.length === 0 ? (
+              {loading ? (
+                Array.from({ length: 5 }).map((_, idx) => (
+                  <Table.Tr key={`vuln-pkg-skel-${idx}`}>
+                    <Table.Td>
+                      <Stack gap={6}>
+                        <Skeleton height={12} width="55%" radius="xs" />
+                        <Skeleton height={10} width="40%" radius="xs" />
+                      </Stack>
+                    </Table.Td>
+                    <Table.Td><Skeleton height={12} width={48} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={38} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={54} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="72%" radius="xs" /></Table.Td>
+                    {showStatusCol && <Table.Td><Skeleton height={12} width={56} radius="xs" /></Table.Td>}
+                    <Table.Td><Skeleton height={18} width={18} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))
+              ) : pagedPackages.length === 0 ? (
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 7 : 6}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">
@@ -721,7 +741,23 @@ export function VulnsView({
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
-              {pagedCves.length === 0 ? (
+              {loading ? (
+                Array.from({ length: 5 }).map((_, idx) => (
+                  <Table.Tr key={`vuln-cve-skel-${idx}`}>
+                    <Table.Td>
+                      <Stack gap={6}>
+                        <Skeleton height={12} width="58%" radius="xs" />
+                        <Skeleton height={10} width="72%" radius="xs" />
+                      </Stack>
+                    </Table.Td>
+                    <Table.Td><Skeleton height={12} width={38} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={54} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="70%" radius="xs" /></Table.Td>
+                    {showStatusCol && <Table.Td><Skeleton height={12} width={56} radius="xs" /></Table.Td>}
+                    <Table.Td><Skeleton height={18} width={18} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))
+              ) : pagedCves.length === 0 ? (
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 6 : 5}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">

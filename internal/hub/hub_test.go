@@ -466,6 +466,7 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 		JoinToken:         tok,
 		PrivateKey:        nodePriv,
 		PinnedHubFP:       srv.Fingerprint(),
+		AllowInsecureWS:   true,
 		Tools:             tools,
 		HeartbeatInterval: 10 * time.Second,
 		BufferSize:        50,
@@ -716,12 +717,13 @@ func TestCanonicalHelloBytesAndTOFUPinning(t *testing.T) {
 
 	_, nodePriv, _ := GenerateKeyPair()
 	client, err := NewNodeClient(ClientConfig{
-		HubURL:      ts.URL,
-		NodeID:      "tofu-node",
-		NodeName:    "tofu-node",
-		JoinToken:   tok,
-		PrivateKey:  nodePriv,
-		PinnedHubFP: "", // TOFU: empty on first connect
+		HubURL:          ts.URL,
+		NodeID:          "tofu-node",
+		NodeName:        "tofu-node",
+		JoinToken:       tok,
+		PrivateKey:      nodePriv,
+		PinnedHubFP:     "", // TOFU: empty on first connect
+		AllowInsecureWS: true,
 		OnHubPinned: func(fp string) {
 			mu.Lock()
 			pinnedFP = fp
@@ -1167,12 +1169,13 @@ func TestHubSecurityHardening(t *testing.T) {
 
 	_, clientPriv, _ := GenerateKeyPair()
 	mitmClient, err := NewNodeClient(ClientConfig{
-		HubURL:      mitmSrv.URL,
-		NodeID:      "victim-mitm",
-		NodeName:    "victim-mitm",
-		JoinToken:   "secret-join-tok",
-		PrivateKey:  clientPriv,
-		PinnedHubFP: PubKeyFingerprint(hubPub),
+		HubURL:          mitmSrv.URL,
+		NodeID:          "victim-mitm",
+		NodeName:        "victim-mitm",
+		JoinToken:       "secret-join-tok",
+		PrivateKey:      clientPriv,
+		PinnedHubFP:     PubKeyFingerprint(hubPub),
+		AllowInsecureWS: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1268,6 +1271,7 @@ func TestHubSecurityHardening(t *testing.T) {
 		NodeName:          "cmd-node",
 		PrivateKey:        clientPriv,
 		PinnedHubFP:       PubKeyFingerprint(hubPub),
+		AllowInsecureWS:   true,
 		Tools:             tools,
 		HeartbeatInterval: time.Hour,
 	})
@@ -1491,6 +1495,7 @@ func TestConcurrentEmitAndReconnectReplayOrder(t *testing.T) {
 		NodeName:          "race-node",
 		JoinToken:         tok,
 		PrivateKey:        priv,
+		AllowInsecureWS:   true,
 		HeartbeatInterval: time.Hour,
 		BufferSize:        40,
 		InitialBackoff:    20 * time.Millisecond,
@@ -1673,6 +1678,7 @@ func TestNodeClientBackoffResetsAfterHealthySession(t *testing.T) {
 		NodeName:          "backoff-node",
 		PrivateKey:        priv,
 		PinnedHubFP:       PubKeyFingerprint(hubPub),
+		AllowInsecureWS:   true,
 		HeartbeatInterval: time.Hour,
 		InitialBackoff:    20 * time.Millisecond,
 		MaxBackoff:        800 * time.Millisecond,
@@ -2041,6 +2047,7 @@ func TestNoExternalIOUnderNodeLocks(t *testing.T) {
 		NodeName:          "lock-node",
 		JoinToken:         tok,
 		PrivateKey:        priv,
+		AllowInsecureWS:   true,
 		HeartbeatInterval: time.Hour,
 		BinarySHA256:      strings.Repeat("a", 64),
 	})
@@ -2134,6 +2141,7 @@ func TestSignedNodeTelemetryEndToEnd(t *testing.T) {
 		NodeName:          "telem-node",
 		JoinToken:         tok,
 		PrivateKey:        priv,
+		AllowInsecureWS:   true,
 		HeartbeatInterval: time.Hour,
 		BinarySHA256:      strings.Repeat("7", 64),
 	})
@@ -2302,7 +2310,7 @@ func TestEnsureSelfSignedTLS(t *testing.T) {
 		t.Fatalf("expected existing valid cert reused: fp1=%s fp2=%s", fp1, fp2)
 	}
 
-	// Replace with a cert expiring in 10 days (<30d threshold) -> must rotate.
+	// Replace leaf with a cert expiring in 10 days (<30d threshold) -> leaf MUST rotate while 10-year CA stays identical.
 	expPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	expTmpl := x509.Certificate{
 		SerialNumber: big.NewInt(999),
@@ -2322,33 +2330,39 @@ func TestEnsureSelfSignedTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third EnsureSelfSignedTLS: %v", err)
 	}
+	if fp3 != fp1 {
+		t.Fatalf("expected 10-year Hub CA fingerprint to remain stable across leaf rotation: fp1=%s fp3=%s", fp1, fp3)
+	}
 	expSum := sha256.Sum256(expDER)
 	expFP := "SHA256:" + hex.EncodeToString(expSum[:])
-	if fp3 == expFP {
-		t.Fatalf("expected expiring (<30d) cert to be rotated, got same fp %s", fp3)
-	}
-
-	gotFP, err := CertSHA256Fingerprint(certPath)
+	leafFP3, err := CertSHA256Fingerprint(certPath)
 	if err != nil {
-		t.Fatalf("CertSHA256Fingerprint: %v", err)
+		t.Fatalf("CertSHA256Fingerprint(leaf): %v", err)
 	}
-	if gotFP != fp3 {
-		t.Fatalf("CertSHA256Fingerprint = %q, want %q", gotFP, fp3)
+	if leafFP3 == expFP {
+		t.Fatalf("expected expiring (<30d) leaf cert to be rotated, got same leaf fp %s", leafFP3)
+	}
+	caFPFromFile, err := CertSHA256Fingerprint(filepath.Join(dir, "ca.crt"))
+	if err != nil {
+		t.Fatalf("CertSHA256Fingerprint(ca.crt): %v", err)
+	}
+	if caFPFromFile != fp3 {
+		t.Fatalf("CertSHA256Fingerprint(ca.crt) = %q, want %q", caFPFromFile, fp3)
 	}
 }
 
 func TestAutoTLSNodeClientPinningAndMITMRejection(t *testing.T) {
 	ctx := context.Background()
 
-	// Spin up legitimate Hub with EnsureSelfSignedTLS.
+	// Spin up legitimate Hub with EnsureSelfSignedTLS (CA-backed Auto-TLS).
 	hubTLSDir := t.TempDir()
 	certPath, keyPath, hubTLSFP, err := EnsureSelfSignedTLS(hubTLSDir, []string{"127.0.0.1", "localhost"})
 	if err != nil {
 		t.Fatalf("EnsureSelfSignedTLS (hub): %v", err)
 	}
-	fpFromFile, err := CertSHA256Fingerprint(certPath)
+	fpFromFile, err := CertSHA256Fingerprint(filepath.Join(hubTLSDir, "ca.crt"))
 	if err != nil || fpFromFile != hubTLSFP {
-		t.Fatalf("CertSHA256Fingerprint = (%q, %v), want %q", fpFromFile, err, hubTLSFP)
+		t.Fatalf("CertSHA256Fingerprint(ca.crt) = (%q, %v), want %q", fpFromFile, err, hubTLSFP)
 	}
 	hubPair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
@@ -2730,6 +2744,7 @@ func TestSignedEventAckAndBlackholeRingProtection(t *testing.T) {
 		NodeID:            "bh-node",
 		NodeName:          "bh-node",
 		JoinToken:         "tok",
+		AllowInsecureWS:   true,
 		BufferSize:        4,
 		HeartbeatInterval: time.Hour,
 		InitialBackoff:    20 * time.Millisecond,
@@ -2830,6 +2845,7 @@ func TestRemoteDeadmanConfirmAndUndoCommands(t *testing.T) {
 		NodeID:            "deadman-node",
 		NodeName:          "deadman-node",
 		JoinToken:         tok,
+		AllowInsecureWS:   true,
 		Tools:             reg,
 		HeartbeatInterval: time.Hour,
 	})

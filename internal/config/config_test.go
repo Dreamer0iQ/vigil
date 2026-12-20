@@ -41,7 +41,7 @@ func TestDefaultConfigAndPresets(t *testing.T) {
 	}
 	if cfg.Database.Host != "127.0.0.1" || cfg.Database.Port != 5432 ||
 		cfg.Database.User != "vigil" || cfg.Database.Name != "vigil" ||
-		cfg.Database.SSLMode != "disable" || cfg.Database.MaxConns != 10 {
+		cfg.Database.EffectiveSSLMode() != "disable" || cfg.Database.MaxConns != 10 {
 		t.Fatalf("unexpected database defaults: %+v", cfg.Database)
 	}
 
@@ -109,9 +109,98 @@ func TestDatabaseDSNAndRedaction(t *testing.T) {
 	}
 
 	// IPv6 host handling.
-	ipv6 := DatabaseConfig{Host: "::1", Port: 5432, User: "vigil", Name: "vigil", SSLMode: "disable"}
+	ipv6 := DatabaseConfig{Host: "::1", Port: 5432, User: "vigil", Name: "vigil"}
 	if got := ipv6.EffectiveDSN(); got != "postgres://vigil@[::1]:5432/vigil?sslmode=disable" {
 		t.Fatalf("IPv6 EffectiveDSN() = %q", got)
+	}
+}
+
+func TestDatabaseSSLModeHostAwareDefaults(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     DatabaseConfig
+		wantDSN string
+	}{
+		{
+			name:    "loopback_127_defaults_disable",
+			cfg:     DatabaseConfig{Host: "127.0.0.1", User: "vigil", Name: "vigil"},
+			wantDSN: "postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable",
+		},
+		{
+			name:    "loopback_localhost_defaults_disable",
+			cfg:     DatabaseConfig{Host: "localhost", User: "vigil", Name: "vigil"},
+			wantDSN: "postgres://vigil@localhost:5432/vigil?sslmode=disable",
+		},
+		{
+			name:    "loopback_ipv6_defaults_disable",
+			cfg:     DatabaseConfig{Host: "::1", User: "vigil", Name: "vigil"},
+			wantDSN: "postgres://vigil@[::1]:5432/vigil?sslmode=disable",
+		},
+		{
+			name:    "remote_hostname_defaults_prefer",
+			cfg:     DatabaseConfig{Host: "pg.prod.internal", User: "vigil", Name: "vigil"},
+			wantDSN: "postgres://vigil@pg.prod.internal:5432/vigil?sslmode=prefer",
+		},
+		{
+			name:    "remote_ip_defaults_prefer",
+			cfg:     DatabaseConfig{Host: "10.0.0.5", User: "vigil", Name: "vigil"},
+			wantDSN: "postgres://vigil@10.0.0.5:5432/vigil?sslmode=prefer",
+		},
+		{
+			name:    "explicit_config_sslmode_overrides_remote_default",
+			cfg:     DatabaseConfig{Host: "10.0.0.5", User: "vigil", Name: "vigil", SSLMode: "disable"},
+			wantDSN: "postgres://vigil@10.0.0.5:5432/vigil?sslmode=disable",
+		},
+		{
+			name:    "explicit_config_sslmode_overrides_loopback_default",
+			cfg:     DatabaseConfig{Host: "localhost", User: "vigil", Name: "vigil", SSLMode: "require"},
+			wantDSN: "postgres://vigil@localhost:5432/vigil?sslmode=require",
+		},
+		{
+			name:    "remote_dsn_without_sslmode_defaults_prefer",
+			cfg:     DatabaseConfig{DSN: "postgres://vigil:pw@db.example.com:5432/vigil"},
+			wantDSN: "postgres://vigil:pw@db.example.com:5432/vigil?sslmode=prefer",
+		},
+		{
+			name:    "loopback_dsn_without_sslmode_defaults_disable",
+			cfg:     DatabaseConfig{DSN: "postgres://vigil:pw@localhost:5432/vigil"},
+			wantDSN: "postgres://vigil:pw@localhost:5432/vigil?sslmode=disable",
+		},
+		{
+			name:    "dsn_with_explicit_sslmode_is_honored_verbatim",
+			cfg:     DatabaseConfig{DSN: "postgres://vigil:pw@db.example.com:5432/vigil?sslmode=verify-ca", SSLMode: "disable"},
+			wantDSN: "postgres://vigil:pw@db.example.com:5432/vigil?sslmode=verify-ca",
+		},
+		{
+			name:    "dsn_without_sslmode_honors_config_sslmode",
+			cfg:     DatabaseConfig{DSN: "postgres://vigil:pw@db.example.com:5432/vigil", SSLMode: "require"},
+			wantDSN: "postgres://vigil:pw@db.example.com:5432/vigil?sslmode=require",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.EffectiveDSN(); got != tc.wantDSN {
+				t.Fatalf("EffectiveDSN() = %q, want %q", got, tc.wantDSN)
+			}
+		})
+	}
+
+	// Verify YAML load with remote host and omitted sslmode defaults to prefer (not disable).
+	dir := t.TempDir()
+	path := filepath.Join(dir, "remote-db.yaml")
+	if err := os.WriteFile(path, []byte("database:\n  host: db.prod.example\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := loaded.Database.EffectiveSSLMode(); got != "prefer" {
+		t.Fatalf("loaded remote host EffectiveSSLMode() = %q, want prefer", got)
+	}
+	if got := loaded.Database.EffectiveDSN(); got != "postgres://vigil@db.prod.example:5432/vigil?sslmode=prefer" {
+		t.Fatalf("loaded remote host EffectiveDSN() = %q", got)
 	}
 }
 
@@ -126,7 +215,6 @@ func TestSaveLoadAtomicAndPermissions(t *testing.T) {
 	cfg.Telegram.BotToken = "tg-test-456"
 	cfg.Telegram.AllowedChatIDs = []int64{1001, 1002}
 	cfg.Security.CanaryPaths = []string{"/etc/vigil-canary"}
-	cfg.Security.AllowPorts = []int{22, 443}
 	cfg.Cloud.WebhookHeaders = map[string]string{"X-Auth": "secret"}
 
 	if err := cfg.Save(path); err != nil {

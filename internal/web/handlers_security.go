@@ -250,6 +250,8 @@ func (s *Server) hubFingerprint() string {
 	return ""
 }
 
+const installScriptURL = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
+
 func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	if s.deps.HubDispatcher == nil {
 		writeError(w, http.StatusNotImplemented, "hub mode not enabled")
@@ -276,7 +278,7 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	hubURL := strings.TrimSpace(cfg.Hub.URL)
 	if hubURL == "" {
 		scheme := "ws"
-		if isHTTPS(r) {
+		if isHTTPS(r) || cfg.Hub.AutoTLS || strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
 			scheme = "wss"
 		}
 		host := r.Host
@@ -286,8 +288,8 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, s.hubPort(cfg)))
 	}
 	hubFP := s.hubFingerprint()
-	cmd := fmt.Sprintf("vigil setup --join %s --token %s --node-name %s",
-		shellQuote(hubURL), shellQuote(tok), shellQuote(name))
+	cmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --join %s --token %s --node-name %s",
+		installScriptURL, shellQuote(hubURL), shellQuote(tok), shellQuote(name))
 	if hubFP != "" {
 		cmd += " --hub-fp " + shellQuote(hubFP)
 	}

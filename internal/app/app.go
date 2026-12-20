@@ -6,11 +6,13 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -226,17 +228,18 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		journalStore = dmWrapper
 	}
 
+	nodeID := cfg.NodeName
+	if nodeID == "" {
+		nodeID = "local"
+	}
+
 	eventBus := bus.New()
 	guard := policy.NewGuard(cfg)
 	redactor := policy.NewRedactor()
 	journal := policy.NewJournal(cfg.DataDir, journalStore, cfg.Security.DeadmanMinutes)
+	journal.SetLocalNodeID(nodeID)
 	if strings.TrimSpace(cfgPath) != "" {
 		journal.SetConfigPath(cfgPath)
-	}
-
-	nodeID := cfg.NodeName
-	if nodeID == "" {
-		nodeID = "local"
 	}
 
 	watchLogs := DefaultWatchLogs(cfg)
@@ -245,13 +248,23 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
 	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
 	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
+	if kp := strings.TrimSpace(cfg.Hub.KeyPath); kp != "" {
+		if kw, ok := any(intrusion).(interface{ SetKeyPath(string) }); ok {
+			kw.SetKeyPath(kp)
+		}
+	}
 	if st != nil {
-		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
+		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.BaselineStore) }); ok {
+			bs.SetBaselineStore(st)
+		} else if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
 			bs.SetBaselineStore(st)
 		}
 	} else if cfg.Role == core.RoleNode {
-		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
-			bs.SetBaselineStore(newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json")))
+		fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
+		if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.BaselineStore) }); ok {
+			bs.SetBaselineStore(fbs)
+		} else if bs, ok := any(intrusion).(interface{ SetBaselineStore(core.Store) }); ok {
+			bs.SetBaselineStore(asLegacyBaselineStore(fbs))
 		}
 	}
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
@@ -325,6 +338,8 @@ type App struct {
 	hubSrv        *hub.Server
 	hubHTTP       *http.Server
 	hubFP         string
+	hubTLSConfig  *tls.Config
+	hubTLSCAFP    string
 	hubTLSCert    string
 	hubTLSKey     string
 	signedEventCh chan core.SignedEvent
@@ -400,15 +415,6 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	}
 	defer sub.Close()
 
-	// Startup recovery sweep for any Dead-Man's Switch timers that expired while node was stopped.
-	if sub.Journal != nil {
-		if reverted, rErr := sub.Journal.RevertExpiredDeadman(ctx); rErr != nil {
-			slog.Warn("node startup deadman sweep failed", "err", rErr)
-		} else if reverted > 0 {
-			slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on node startup", "count", reverted)
-		}
-	}
-
 	keyFile := NodeKeyPath(cfg)
 	pub, priv, err := hub.LoadOrCreateKeyPair(keyFile)
 	if err != nil {
@@ -437,6 +443,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		PinnedHubFP:     cfg.Hub.PinnedHubFP,
 		TLSCertFP:       cfg.Hub.HubTLSCertFP,
 		TLSCAFile:       cfg.Hub.TLSCAFile,
+		AllowInsecureWS: cfg.Hub.AllowInsecureWS,
 		Tools:           nodeCmdReg,
 		CloudProvider:   cfg.Cloud.Provider,
 		CloudInstanceID: cfg.Cloud.InstanceID,
@@ -484,7 +491,27 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		},
 	})
 	if err != nil {
+		// Even if hub client init fails, recover any locally expired Dead-Man's Switch actions.
+		if sub.Journal != nil {
+			_, _ = sub.Journal.RevertExpiredDeadman(ctx)
+		}
 		return fmt.Errorf("init node client: %w", err)
+	}
+
+	if sub.Journal != nil {
+		sub.Journal.SetOnReverted(func(rec core.ActionRecord) {
+			rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := client.EmitActionReverted(rCtx, rec.ID, string(rec.Status), "deadman_timeout"); err != nil {
+				slog.Warn("emit action_reverted failed", "action", rec.ID, "status", rec.Status, "err", err)
+			}
+		})
+		// Startup recovery sweep for any Dead-Man's Switch timers that expired while node was stopped.
+		if reverted, rErr := sub.Journal.RevertExpiredDeadman(ctx); rErr != nil {
+			slog.Warn("node startup deadman sweep failed", "err", rErr)
+		} else if reverted > 0 {
+			slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on node startup", "count", reverted)
+		}
 	}
 
 	sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
@@ -744,9 +771,17 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		go func() {
 			defer wg.Done()
 			var serveErr error
-			if hubTLSCert != "" && hubTLSKey != "" {
+			switch {
+			case a.hubHTTP.TLSConfig != nil:
+				ln, listenErr := net.Listen("tcp", a.hubHTTP.Addr)
+				if listenErr != nil {
+					serveErr = listenErr
+				} else {
+					serveErr = a.hubHTTP.ServeTLS(ln, "", "")
+				}
+			case hubTLSCert != "" && hubTLSKey != "":
 				serveErr = a.hubHTTP.ListenAndServeTLS(hubTLSCert, hubTLSKey)
-			} else {
+			default:
 				serveErr = a.hubHTTP.ListenAndServe()
 			}
 			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {

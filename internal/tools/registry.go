@@ -9,13 +9,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/policy"
+)
+
+var (
+	reCmdlineJSONField    = regexp.MustCompile(`(?i)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\})`)
+	reCmdlineUnterminated = regexp.MustCompile(`(?i)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*|\[[^\]]*|\{[^}]*)$`)
 )
 
 // Deps bundles subsystem dependencies injected into the default tool set.
@@ -205,6 +212,9 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 
 	output, err := t.Execute(ctx, rawArgs)
 	redacted, _ := r.redactor.Redact(output)
+	if allowAction {
+		redacted = stripCmdlineFromOutput(redacted)
+	}
 	if len(redacted) > 16384 {
 		redacted = redacted[:16384] + "\n...[truncated]"
 	}
@@ -231,6 +241,52 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		IsError:    false,
 		DurationMS: time.Since(start).Milliseconds(),
 	}
+}
+
+// stripCmdlineFromOutput recursively removes attacker-controlled "cmdline" keys from
+// JSON tool outputs BEFORE truncation so >16KB payloads never truncate mid-cmdline and
+// leak raw argv into action-capable LLM phases. Falls back to complete + unterminated-quote
+// regex scrubbing if the output is not valid JSON.
+func stripCmdlineFromOutput(content string) string {
+	if !strings.Contains(strings.ToLower(content), "cmdline") {
+		return content
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(content), &parsed); err == nil {
+		if !scrubCmdlineValue(parsed) {
+			return content
+		}
+		if out, mErr := json.Marshal(parsed); mErr == nil {
+			return string(out)
+		}
+	}
+	cleaned := reCmdlineJSONField.ReplaceAllString(content, `"_scrubbed_":true`)
+	cleaned = reCmdlineUnterminated.ReplaceAllString(cleaned, `"_scrubbed_":true`)
+	return cleaned
+}
+
+func scrubCmdlineValue(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			if strings.EqualFold(k, "cmdline") {
+				delete(node, k)
+				changed = true
+				continue
+			}
+			if scrubCmdlineValue(val) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, item := range node {
+			if scrubCmdlineValue(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 type funcTool struct {

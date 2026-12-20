@@ -125,6 +125,33 @@ func (s *PostgresStore) ListExpiredDeadmanActions(ctx context.Context, now time.
 	return out, rows.Err()
 }
 
+// ListExpiredDeadmanActionsForNode returns expired applied Dead-Man's Switch actions
+// owned by nodeID (or legacy rows with an empty node_id), ensuring the Hub never
+// executes rollback reverters belonging to remote nodes.
+func (s *PostgresStore) ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+actionCols+` FROM audit_actions
+		 WHERE status = $1 AND deadman_expires_at IS NOT NULL AND deadman_expires_at <= $2
+		   AND (node_id = $3 OR node_id = '')
+		 ORDER BY deadman_expires_at ASC`,
+		core.ActionStatusApplied, now.UTC(), nodeID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []core.ActionRecord
+	for rows.Next() {
+		rec, err := scanAction(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rec)
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) UpdateActionStatus(ctx context.Context, id, status string) error {
 	tag, err := s.pool.Exec(ctx, `UPDATE audit_actions SET status = $1 WHERE id = $2`, status, id)
 	if err != nil {
@@ -336,6 +363,28 @@ func (s *PostgresStore) DeleteBaseline(ctx context.Context, key string) error {
 
 // --- Vulnerabilities ---
 
+const upsertVulnSQL = `
+	INSERT INTO vulns (
+		id, node_id, cve, kev, cvss, pkg, version, ecosystem, service,
+		exposed, patch_available, patch_version, summary, status, detected_at, updated_at
+	) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+	ON CONFLICT(id) DO UPDATE SET
+		kev = EXCLUDED.kev,
+		cvss = EXCLUDED.cvss,
+		version = EXCLUDED.version,
+		service = EXCLUDED.service,
+		exposed = EXCLUDED.exposed,
+		patch_available = EXCLUDED.patch_available,
+		patch_version = EXCLUDED.patch_version,
+		summary = EXCLUDED.summary,
+		status = CASE
+			WHEN vulns.status IN ('accepted', 'quarantined') AND EXCLUDED.status = 'open'
+			THEN vulns.status
+			ELSE EXCLUDED.status
+		END,
+		updated_at = EXCLUDED.updated_at
+`
+
 func (s *PostgresStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) error {
 	now := time.Now().UTC()
 	if v.DetectedAt.IsZero() {
@@ -348,32 +397,60 @@ func (s *PostgresStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) err
 		v.Status = core.VulnStatusOpen
 	}
 
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO vulns (
-			id, node_id, cve, kev, cvss, pkg, version, ecosystem, service,
-			exposed, patch_available, patch_version, summary, status, detected_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-		ON CONFLICT(id) DO UPDATE SET
-			kev = EXCLUDED.kev,
-			cvss = EXCLUDED.cvss,
-			version = EXCLUDED.version,
-			service = EXCLUDED.service,
-			exposed = EXCLUDED.exposed,
-			patch_available = EXCLUDED.patch_available,
-			patch_version = EXCLUDED.patch_version,
-			summary = EXCLUDED.summary,
-			status = CASE
-				WHEN vulns.status IN ('accepted', 'quarantined') AND EXCLUDED.status = 'open'
-				THEN vulns.status
-				ELSE EXCLUDED.status
-			END,
-			updated_at = EXCLUDED.updated_at
-	`,
+	_, err := s.pool.Exec(ctx, upsertVulnSQL,
 		v.ID, v.NodeID, v.CVE, v.KEV, v.CVSS, v.Pkg, v.Version,
 		v.Ecosystem, v.Service, v.Exposed, v.PatchAvailable,
 		v.PatchVersion, v.Summary, v.Status, v.DetectedAt.UTC(), v.UpdatedAt.UTC(),
 	)
 	return err
+}
+
+// UpsertVulnsBatch upserts all vulnerability findings in a single pgx.Batch
+// transaction round-trip, preserving accepted/quarantined statuses on re-detection.
+func (s *PostgresStore) UpsertVulnsBatch(ctx context.Context, vulns []core.VulnFinding) error {
+	if len(vulns) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin vuln batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	batch := &pgx.Batch{}
+	for i := range vulns {
+		v := vulns[i]
+		if v.DetectedAt.IsZero() {
+			v.DetectedAt = now
+		}
+		if v.UpdatedAt.IsZero() {
+			v.UpdatedAt = now
+		}
+		if v.Status == "" {
+			v.Status = core.VulnStatusOpen
+		}
+		batch.Queue(upsertVulnSQL,
+			v.ID, v.NodeID, v.CVE, v.KEV, v.CVSS, v.Pkg, v.Version,
+			v.Ecosystem, v.Service, v.Exposed, v.PatchAvailable,
+			v.PatchVersion, v.Summary, v.Status, v.DetectedAt.UTC(), v.UpdatedAt.UTC(),
+		)
+	}
+
+	br := tx.SendBatch(ctx, batch)
+	for i := range vulns {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return fmt.Errorf("upsert vuln batch item %d (%s): %w", i, vulns[i].ID, err)
+		}
+	}
+	if err := br.Close(); err != nil {
+		return fmt.Errorf("close vuln batch: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit vuln batch tx: %w", err)
+	}
+	return nil
 }
 
 func scanVuln(row pgx.Row) (*core.VulnFinding, error) {

@@ -1,11 +1,14 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
+	"vigil/internal/agent"
 	"vigil/internal/core"
 )
 
@@ -244,6 +247,30 @@ func (s *Server) handleWorkWindow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
+func webChatScope(r *http.Request) string {
+	kind := "anon"
+	cred := ""
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		parts := strings.SplitN(auth, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			if tok := strings.TrimSpace(parts[1]); tok != "" {
+				kind = "bearer"
+				cred = tok
+			}
+		}
+	}
+	if cred == "" {
+		if c, err := r.Cookie(authCookieName); err == nil {
+			if tok := strings.TrimSpace(c.Value); tok != "" {
+				kind = "cookie"
+				cred = tok
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(kind + ":" + cred + ":" + clientIP(r)))
+	return "web:" + hex.EncodeToString(sum[:8])
+}
+
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	if s.deps.AgentEngine == nil {
 		writeError(w, http.StatusNotImplemented, "agent engine not configured")
@@ -262,7 +289,8 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "prompt is required")
 		return
 	}
-	answer, err := s.deps.AgentEngine.AskChat(r.Context(), strings.TrimSpace(req.NodeID), prompt)
+	askCtx := agent.WithChatScope(r.Context(), webChatScope(r))
+	answer, err := s.deps.AgentEngine.AskChat(askCtx, strings.TrimSpace(req.NodeID), prompt)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

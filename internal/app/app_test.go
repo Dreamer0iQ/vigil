@@ -262,24 +262,23 @@ func TestTriagePoolDeduplicatesAndBounds(t *testing.T) {
 }
 
 func TestSignedEventLoopFiltersAndIngests(t *testing.T) {
-	b := bus.New()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	ch := make(chan core.SignedEvent, 8)
+	b := newSignedEventBus(bus.New(), ch)
 
 	gotCh := make(chan core.Signal, 2)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		signedEventLoop(ctx, b, func(_ context.Context, sig core.Signal, checkLocalDeploy bool) {
+		signedEventQueueLoop(ctx, ch, func(_ context.Context, sig core.Signal, checkLocalDeploy bool) {
 			if checkLocalDeploy {
 				t.Error("remote signed events must not check local deploy window")
 			}
 			gotCh <- sig
 		})
 	}()
-
-	// Give subscriber time to attach.
-	time.Sleep(15 * time.Millisecond)
 
 	now := time.Now().UTC()
 	b.Publish(core.BusEvent{
@@ -681,7 +680,7 @@ func TestSignedEventBusDoesNotDropUnderUIBusBackpressure(t *testing.T) {
 	defer unsub()
 
 	signedCh := make(chan core.SignedEvent, 64)
-	wrappedBus := newSignedEventBus(ctx, uiBus, signedCh)
+	wrappedBus := newSignedEventBus(uiBus, signedCh)
 
 	const totalAlerts = 50
 	gotCh := make(chan core.Signal, totalAlerts)

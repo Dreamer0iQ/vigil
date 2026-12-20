@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	cbFailureThreshold = 3
-	cbOpenCooldown     = 60 * time.Second
+	cbFailureThreshold        = 3
+	cbOpenCooldown            = 60 * time.Second
+	failoverPrimaryTimeout    = 20 * time.Second
+	failoverPrimaryMaxRetries = 1
 )
 
 // ErrBudgetExceeded is returned when daily LLM spend has reached DailyBudgetUSD.
@@ -162,23 +164,6 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	t2Override := r.tier2Pricing
 	r.mu.RUnlock()
 
-	t1Provider := strings.ToLower(strings.TrimSpace(cfg.Preset))
-	if t1Provider == "" {
-		t1Provider = detectProvider(cfg.BaseURL)
-	}
-	t1 := NewClient(ClientConfig{
-		Provider: t1Provider,
-		BaseURL:  cfg.BaseURL,
-		APIKey:   cfg.APIKey,
-		Model:    cfg.Model,
-		Pricing: Pricing{
-			InputCostPerM:       cfg.InputCostPerM,
-			OutputCostPerM:      cfg.OutputCostPerM,
-			CachedInputCostPerM: cfg.CachedInputCostPerM,
-		},
-		MaxRetries: defaultMaxRetries,
-	}, r.opts...)
-
 	var fb *Client
 	fbPreset := strings.ToLower(strings.TrimSpace(cfg.FallbackPreset))
 	fbBase := strings.TrimSpace(cfg.FallbackBaseURL)
@@ -210,6 +195,40 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			Pricing:    fallbackPricingFor(cfg, fbProvider, fbModel),
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
+	}
+
+	t1Provider := strings.ToLower(strings.TrimSpace(cfg.Preset))
+	if t1Provider == "" {
+		t1Provider = detectProvider(cfg.BaseURL)
+	}
+	t1Timeout := defaultTimeout
+	t1MaxRetries := defaultMaxRetries
+	if fb != nil {
+		// When a fallback provider is configured, keep primary attempts bounded so a
+		// hung primary fails over cleanly well inside triageIncident's 90s deadline.
+		t1Timeout = failoverPrimaryTimeout
+		t1MaxRetries = failoverPrimaryMaxRetries
+	}
+	t1 := NewClient(ClientConfig{
+		Provider: t1Provider,
+		BaseURL:  cfg.BaseURL,
+		APIKey:   cfg.APIKey,
+		Model:    cfg.Model,
+		Pricing: Pricing{
+			InputCostPerM:       cfg.InputCostPerM,
+			OutputCostPerM:      cfg.OutputCostPerM,
+			CachedInputCostPerM: cfg.CachedInputCostPerM,
+		},
+		Timeout:    t1Timeout,
+		MaxRetries: t1MaxRetries,
+	}, r.opts...)
+	if fb != nil {
+		if t1.timeout <= 0 || t1.timeout > failoverPrimaryTimeout {
+			t1.timeout = failoverPrimaryTimeout
+		}
+		if t1.maxRetries > failoverPrimaryMaxRetries {
+			t1.maxRetries = failoverPrimaryMaxRetries
+		}
 	}
 
 	var t2 *Client
@@ -384,8 +403,9 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 
 	budgetEnforced := r.store != nil && cfg.DailyBudgetUSD > 0
 	var (
-		budgetDay   string
-		reservedAmt float64
+		budgetDay    string
+		reservedAmt  float64
+		reservedSlot bool
 	)
 	if budgetEnforced {
 		budgetDay = time.Now().UTC().Format("2006-01-02")
@@ -399,10 +419,11 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			return nil, err
 		}
 		reservedAmt = est
+		reservedSlot = est > 0
 	}
 	released := false
 	defer func() {
-		if budgetEnforced && !released {
+		if reservedSlot && !released {
 			r.releaseBudget(budgetDay, reservedAmt)
 		}
 	}()
@@ -427,7 +448,21 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			usedFallback = true
 		}
 	} else {
-		resp, err = client.Chat(ctx, req)
+		primaryCtx := ctx
+		var cancelPrimary context.CancelFunc
+		if !useTier2 && fb != nil {
+			if deadline, ok := ctx.Deadline(); ok {
+				if rem := time.Until(deadline); rem > 0 {
+					// Reserve at least half of the remaining caller deadline for fallback
+					// so a hung primary fails over cleanly inside triageIncident's 90s budget.
+					primaryCtx, cancelPrimary = context.WithTimeout(ctx, rem/2)
+				}
+			}
+		}
+		resp, err = client.Chat(primaryCtx, req)
+		if cancelPrimary != nil {
+			cancelPrimary()
+		}
 		if !useTier2 {
 			if err == nil {
 				r.recordPrimarySuccess(halfOpenProbe)
@@ -488,7 +523,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			Task:         task,
 			CreatedAt:    now,
 		}
-		if budgetEnforced {
+		if reservedSlot {
 			r.recordAndReleaseBudget(ctx, budgetDay, reservedAmt, usage, task, tier)
 			released = true
 		} else if err := r.store.RecordLLMUsage(ctx, usage); err != nil {
@@ -500,6 +535,21 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 }
 
 func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUSD float64) error {
+	if estUSD <= 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Local/free ($0) calls cannot exhaust remaining budget: check whether the
+		// daily cap is already reached without acquiring budgetMu or serializing calls.
+		spend, err := r.store.GetDailySpend(ctx, day)
+		if err != nil {
+			return fmt.Errorf("check daily LLM spend: %w", err)
+		}
+		if spend != nil && spend.TotalUSD >= budgetUSD {
+			return ErrBudgetExceeded
+		}
+		return nil
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -520,8 +570,8 @@ func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUS
 		}
 		inFlight := r.inFlightCalls[day]
 		reserved := r.reservedUSD[day]
-		// Admit immediately when no other call is in flight, or when estimated headroom fits.
-		if inFlight == 0 || (estUSD > 0 && spent+reserved+estUSD <= budgetUSD) {
+		// Admit immediately when no other paid call is in flight, or when estimated headroom fits.
+		if inFlight == 0 || spent+reserved+estUSD <= budgetUSD {
 			r.inFlightCalls[day] = inFlight + 1
 			r.reservedUSD[day] = reserved + estUSD
 			r.budgetMu.Unlock()
@@ -539,6 +589,9 @@ func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUS
 }
 
 func (r *Router) releaseBudget(day string, estUSD float64) {
+	if estUSD <= 0 {
+		return
+	}
 	r.budgetMu.Lock()
 	r.releaseBudgetLocked(day, estUSD)
 	r.budgetMu.Unlock()

@@ -35,10 +35,10 @@ jobs:
           --health-retries=10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
           cache: true
@@ -68,7 +68,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run test suite with race detector and enforce coverage floor (>= 55%)
+      - name: Run test suite with race detector and enforce coverage floor (>= 70%)
         env:
           VIGIL_TEST_POSTGRES_DSN: postgres://vigil:vigil_ci_password@127.0.0.1:5432/vigil?sslmode=disable
         run: |
@@ -76,7 +76,7 @@ jobs:
           TOTAL_LINE="$(go tool cover -func=coverage.out | tail -n 1)"
           echo "${TOTAL_LINE}"
           PCT="$(printf '%s\n' "${TOTAL_LINE}" | awk '{gsub(/%/, "", $3); print $3}')"
-          awk -v pct="${PCT}" -v min="55.0" 'BEGIN {
+          awk -v pct="${PCT}" -v min="70.0" 'BEGIN {
             if (pct + 0 < min + 0) {
               printf "ERROR: total test coverage %.1f%% is below minimum floor %.1f%%\n", pct, min > "/dev/stderr"
               exit 1
@@ -89,10 +89,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -135,16 +135,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
           cache: true
 
       - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@v0.3.1
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
 
       - name: Trivy filesystem scan (SARIF report)
         run: |
@@ -157,14 +157,14 @@ jobs:
             .
 
       - name: Upload Trivy FS SARIF artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trivy-fs-sarif
           path: trivy-fs.sarif
           if-no-files-found: ignore
 
       - name: Upload Trivy FS SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         continue-on-error: true
         with:
           sarif_file: trivy-fs.sarif
@@ -200,7 +200,7 @@ jobs:
 
       - name: Upload gosec SARIF artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gosec-sarif
           path: gosec.sarif
@@ -208,7 +208,7 @@ jobs:
 
       - name: Upload gosec SARIF to GitHub Security
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         continue-on-error: true
         with:
           sarif_file: gosec.sarif
@@ -239,10 +239,10 @@ jobs:
         goarch: [amd64, arm64]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
           cache: true

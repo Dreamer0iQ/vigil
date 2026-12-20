@@ -406,6 +406,30 @@ func (m *MemoryStore) ListExpiredDeadmanActions(_ context.Context, now time.Time
 	return out, nil
 }
 
+// ListExpiredDeadmanActionsForNode returns expired applied Dead-Man's Switch actions
+// scoped to nodeID (or legacy records with an empty node_id).
+func (m *MemoryStore) ListExpiredDeadmanActionsForNode(_ context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
+	cutoff := now.UTC()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.ActionRecord
+	for _, rec := range m.actions {
+		if rec.Status != core.ActionStatusApplied || rec.DeadmanExpiresAt == nil {
+			continue
+		}
+		if rec.NodeID != nodeID && rec.NodeID != "" {
+			continue
+		}
+		if !rec.DeadmanExpiresAt.After(cutoff) {
+			out = append(out, cloneAction(rec))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].DeadmanExpiresAt.Before(*out[j].DeadmanExpiresAt)
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) UpdateActionStatus(_ context.Context, id, status string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -566,6 +590,34 @@ func (m *MemoryStore) UpsertVuln(_ context.Context, v *core.VulnFinding) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.upsertVulnLocked(*v)
+	return nil
+}
+
+// UpsertVulnsBatch atomically upserts all vulnerability findings under a single lock acquisition.
+func (m *MemoryStore) UpsertVulnsBatch(_ context.Context, vulns []core.VulnFinding) error {
+	if len(vulns) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, v := range vulns {
+		if v.DetectedAt.IsZero() {
+			v.DetectedAt = now
+		}
+		if v.UpdatedAt.IsZero() {
+			v.UpdatedAt = now
+		}
+		if v.Status == "" {
+			v.Status = core.VulnStatusOpen
+		}
+		m.upsertVulnLocked(v)
+	}
+	return nil
+}
+
+func (m *MemoryStore) upsertVulnLocked(v core.VulnFinding) {
 	if existing, ok := m.vulns[v.ID]; ok {
 		existing.KEV = v.KEV
 		existing.CVSS = v.CVSS
@@ -580,13 +632,12 @@ func (m *MemoryStore) UpsertVuln(_ context.Context, v *core.VulnFinding) error {
 		}
 		existing.UpdatedAt = v.UpdatedAt.UTC()
 		m.vulns[v.ID] = existing
-		return nil
+		return
 	}
-	cp := *v
+	cp := v
 	cp.DetectedAt = cp.DetectedAt.UTC()
 	cp.UpdatedAt = cp.UpdatedAt.UTC()
 	m.vulns[v.ID] = cp
-	return nil
 }
 
 func (m *MemoryStore) GetVuln(_ context.Context, id string) (*core.VulnFinding, error) {

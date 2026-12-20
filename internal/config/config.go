@@ -122,12 +122,62 @@ func (d DatabaseConfig) RetentionPolicy() core.RetentionPolicy {
 	}
 }
 
+func isLoopbackDBHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]"))
+	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func defaultSSLModeForHost(host string) string {
+	if isLoopbackDBHost(host) {
+		return "disable"
+	}
+	return "prefer"
+}
+
+// EffectiveSSLMode returns the configured SSLMode when non-empty, otherwise
+// "disable" for loopback hosts (localhost, 127.0.0.1, ::1) and "prefer" for
+// remote PostgreSQL hosts.
+func (d DatabaseConfig) EffectiveSSLMode() string {
+	if m := strings.TrimSpace(d.SSLMode); m != "" {
+		return m
+	}
+	return defaultSSLModeForHost(d.Host)
+}
+
 // EffectiveDSN returns DSN if set, otherwise builds a URL-escaped postgres:// DSN from individual fields.
+// Explicit sslmode in DSN or DatabaseConfig.SSLMode is always honored; otherwise loopback hosts default
+// to sslmode=disable and remote hosts default to sslmode=prefer.
 func (d DatabaseConfig) EffectiveDSN() string {
 	if raw := strings.TrimSpace(d.DSN); raw != "" {
+		u, err := url.Parse(raw)
+		if err == nil && (strings.EqualFold(u.Scheme, "postgres") || strings.EqualFold(u.Scheme, "postgresql")) {
+			q := u.Query()
+			hasSSLMode := false
+			for k := range q {
+				if strings.EqualFold(k, "sslmode") {
+					hasSSLMode = true
+					break
+				}
+			}
+			if !hasSSLMode {
+				sslmode := strings.TrimSpace(d.SSLMode)
+				if sslmode == "" {
+					sslmode = defaultSSLModeForHost(u.Hostname())
+				}
+				q.Set("sslmode", sslmode)
+				u.RawQuery = q.Encode()
+				return u.String()
+			}
+		}
 		return raw
 	}
-	host := d.Host
+	host := strings.TrimSpace(d.Host)
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -143,10 +193,7 @@ func (d DatabaseConfig) EffectiveDSN() string {
 	if name == "" {
 		name = "vigil"
 	}
-	sslmode := d.SSLMode
-	if sslmode == "" {
-		sslmode = "disable"
-	}
+	sslmode := d.EffectiveSSLMode()
 	u := url.URL{
 		Scheme: "postgres",
 		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
@@ -340,7 +387,6 @@ type SecurityConfig struct {
 	OwnerSSHFingerprints []string `yaml:"owner_ssh_fingerprints" json:"owner_ssh_fingerprints"`
 	AutoFreezeEnabled    bool     `yaml:"auto_freeze_enabled" json:"auto_freeze_enabled"`
 	CanaryPaths          []string `yaml:"canary_paths" json:"canary_paths"`
-	AllowPorts           []int    `yaml:"allow_ports" json:"allow_ports"`
 	DeadmanMinutes       int      `yaml:"deadman_minutes" json:"deadman_minutes"`
 	TrustTTLDays         int      `yaml:"trust_ttl_days" json:"trust_ttl_days"`
 	WatchLogPaths        []string `yaml:"watch_log_paths" json:"watch_log_paths"`
@@ -390,7 +436,6 @@ func DefaultConfig() *Config {
 			Port:                   5432,
 			User:                   "vigil",
 			Name:                   "vigil",
-			SSLMode:                "disable",
 			MaxConns:               10,
 			RetentionMetricsDays:   14,
 			RetentionStepsDays:     30,

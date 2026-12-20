@@ -35,6 +35,7 @@ const (
 	defaultMaxBackoff             = 30 * time.Second
 	defaultHealthySessionDuration = 30 * time.Second
 	defaultAckWaitTimeout         = 2 * time.Second
+	defaultWSWriteTimeout         = 10 * time.Second
 	maxWSMessageBytes             = 2 * 1024 * 1024
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
@@ -61,6 +62,7 @@ type ClientConfig struct {
 	TLSCertFP         string
 	TLSCAFile         string
 	TLSCertFPPath     string
+	AllowInsecureWS   bool
 	Tools             core.ToolRegistry
 	HeartbeatInterval time.Duration
 	BufferSize        int
@@ -155,6 +157,7 @@ type NodeClient struct {
 	privKey       ed25519.PrivateKey
 	wsURL         string
 	tlsCertFPPath string
+	systemRoots   *x509.CertPool // nil uses system roots; overridable in tests
 	log           *slog.Logger
 
 	// Lock ordering: eventMu -> mu, eventMu -> writeMu. Never acquire eventMu while holding mu or writeMu.
@@ -190,6 +193,9 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 	wsURL, err := normalizeWSURL(cfg.HubURL)
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(wsURL, "ws://") && !cfg.AllowInsecureWS {
+		return nil, errors.New("refusing insecure plaintext ws:// hub URL; use wss:// or explicitly set hub.allow_insecure_ws: true")
 	}
 
 	if cfg.NodeName == "" {
@@ -380,11 +386,19 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 
 func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observedPeerFP *string) (*websocket.DialOptions, func(), error) {
 	if !strings.HasPrefix(c.wsURL, "wss://") {
+		if !c.cfg.AllowInsecureWS {
+			return nil, nil, errors.New("refusing insecure plaintext ws:// hub URL; use wss:// or explicitly set hub.allow_insecure_ws: true")
+		}
 		return nil, nil, nil
 	}
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+	}
+
+	expectedHost := ""
+	if parsedURL, pErr := url.Parse(c.wsURL); pErr == nil {
+		expectedHost = parsedURL.Hostname()
 	}
 
 	caFile := strings.TrimSpace(c.cfg.TLSCAFile)
@@ -400,39 +414,63 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 		tlsCfg.RootCAs = pool
 		if pinnedTLSFP != "" {
 			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) == 0 {
-					return errors.New("hub presented no TLS certificate")
+				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, time.Now().UTC())
+				if err != nil {
+					return err
 				}
-				gotFP := CertSHA256FromDER(cs.PeerCertificates[0].Raw)
-				if subtle.ConstantTimeCompare([]byte(gotFP), []byte(pinnedTLSFP)) != 1 {
-					return fmt.Errorf("hub TLS certificate fingerprint mismatch: pinned=%s, got=%s", pinnedTLSFP, gotFP)
-				}
-				*observedPeerFP = gotFP
+				*observedPeerFP = matchedFP
 				return nil
 			}
 		}
 	} else if pinnedTLSFP != "" || allowTOFU {
-		// Self-signed Auto-TLS pinning / initial JoinToken TOFU enrollment:
-		// Certificate identity is enforced via VerifyConnection (SHA-256 leaf fingerprint)
+		// CA-backed Auto-TLS pinning / initial JoinToken TOFU enrollment:
+		// Certificate identity is enforced via VerifyConnection (CA or leaf SHA-256 pin,
+		// or standard WebPKI verification against system roots without leaf-pinning lockout)
 		// and mutual Ed25519 MsgHelloAck signature before any TOFU pin is persisted.
-		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- verified via VerifyConnection SHA-256 cert fingerprint pinning + Ed25519 MsgHelloAck
+		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- verified via VerifyConnection CA/leaf SHA-256 pinning or system roots + Ed25519 MsgHelloAck
 		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("hub presented no TLS certificate")
 			}
-			gotFP := CertSHA256FromDER(cs.PeerCertificates[0].Raw)
+			now := time.Now().UTC()
 			if pinnedTLSFP != "" {
-				if subtle.ConstantTimeCompare([]byte(gotFP), []byte(pinnedTLSFP)) != 1 {
-					return fmt.Errorf("hub TLS certificate fingerprint mismatch: pinned=%s, got=%s", pinnedTLSFP, gotFP)
+				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, now)
+				if err != nil {
+					return err
 				}
-				*observedPeerFP = gotFP
+				*observedPeerFP = matchedFP
 				return nil
 			}
-			// Record peer leaf fingerprint during JoinToken enrollment; persisted only after
-			// Hub proves Ed25519 key possession in MsgHelloAck.
-			*observedPeerFP = gotFP
+			// If hub_tls_fp is empty and the presented chain verifies against system roots
+			// (e.g. Let's Encrypt / WebPKI), allow standard WebPKI verification without
+			// persisting a leaf/CA pin that could lock out future renewals.
+			verifyHost := expectedHost
+			if verifyHost == "" {
+				verifyHost = cs.ServerName
+			}
+			if verifyHost != "" && verifyAgainstSystemRoots(cs.PeerCertificates, verifyHost, c.systemRoots, now) {
+				*observedPeerFP = ""
+				return nil
+			}
+			// Self-signed / Hub Auto-TLS TOFU during JoinToken enrollment:
+			// Prefer pinning the Hub Root CA when a valid [leaf, ca] chain is presented so
+			// future 365-day leaf rotations under the same 10-year CA reconnect seamlessly.
+			if _, ca, ok := verifyPresentedChainCA(cs.PeerCertificates, now); ok {
+				*observedPeerFP = CertSHA256FromDER(ca.Raw)
+				return nil
+			}
+			leaf := cs.PeerCertificates[0]
+			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+				return fmt.Errorf("hub TLS certificate expired or not yet valid (not_before=%s not_after=%s)",
+					leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
+			}
+			// Fallback for single self-signed leaf certificate; persisted only after Hub
+			// proves Ed25519 key possession in MsgHelloAck.
+			*observedPeerFP = CertSHA256FromDER(leaf.Raw)
 			return nil
 		}
+	} else if c.systemRoots != nil {
+		tlsCfg.RootCAs = c.systemRoots
 	}
 
 	var tr *http.Transport
@@ -447,6 +485,89 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 		HTTPClient: &http.Client{Transport: tr},
 	}
 	return opts, tr.CloseIdleConnections, nil
+}
+
+// verifyPresentedChainCA checks whether peer certs contain a valid [leaf, ca] chain where
+// leaf is within its validity window, ca is a valid CA within its validity window, and leaf's
+// signature cryptographically verifies under ca.
+func verifyPresentedChainCA(certs []*x509.Certificate, now time.Time) (leaf, ca *x509.Certificate, ok bool) {
+	if len(certs) < 2 {
+		return nil, nil, false
+	}
+	leaf = certs[0]
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return nil, nil, false
+	}
+	for _, cand := range certs[1:] {
+		if !cand.IsCA || !cand.BasicConstraintsValid {
+			continue
+		}
+		if cand.KeyUsage != 0 && cand.KeyUsage&x509.KeyUsageCertSign == 0 {
+			continue
+		}
+		if now.Before(cand.NotBefore) || now.After(cand.NotAfter) {
+			continue
+		}
+		if err := leaf.CheckSignatureFrom(cand); err == nil {
+			return leaf, cand, true
+		}
+	}
+	return nil, nil, false
+}
+
+// verifyPinnedChain accepts a presented TLS chain if EITHER:
+//  1. A verified [leaf, ca] chain has ca's SHA-256 fingerprint matching pinnedFP
+//     (and leaf is cryptographically signed by ca & within NotBefore/NotAfter), OR
+//  2. The leaf certificate itself matches pinnedFP (backward compatibility for single-cert pins)
+//     and is within NotBefore/NotAfter.
+//
+// Any MITM certificate signed by a rogue CA is rejected.
+func verifyPinnedChain(certs []*x509.Certificate, pinnedFP string, now time.Time) (string, error) {
+	if len(certs) == 0 {
+		return "", errors.New("hub presented no TLS certificate")
+	}
+	leaf := certs[0]
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return "", fmt.Errorf("hub TLS leaf certificate expired or not yet valid (not_before=%s not_after=%s)",
+			leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+
+	if _, ca, ok := verifyPresentedChainCA(certs, now); ok {
+		caFP := CertSHA256FromDER(ca.Raw)
+		if subtle.ConstantTimeCompare([]byte(caFP), []byte(pinnedFP)) == 1 {
+			return caFP, nil
+		}
+	}
+
+	leafFP := CertSHA256FromDER(leaf.Raw)
+	if subtle.ConstantTimeCompare([]byte(leafFP), []byte(pinnedFP)) == 1 {
+		return leafFP, nil
+	}
+
+	gotFP := leafFP
+	if _, ca, ok := verifyPresentedChainCA(certs, now); ok {
+		gotFP = CertSHA256FromDER(ca.Raw)
+	}
+	return "", fmt.Errorf("hub TLS certificate fingerprint mismatch: pinned=%s, got=%s", pinnedFP, gotFP)
+}
+
+func verifyAgainstSystemRoots(certs []*x509.Certificate, serverName string, roots *x509.CertPool, now time.Time) bool {
+	if len(certs) == 0 {
+		return false
+	}
+	inters := x509.NewCertPool()
+	for _, ic := range certs[1:] {
+		inters.AddCert(ic)
+	}
+	opts := x509.VerifyOptions{
+		DNSName:       serverName,
+		Intermediates: inters,
+		Roots:         roots,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	_, err := certs[0].Verify(opts)
+	return err == nil
 }
 
 func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr error) {
@@ -900,6 +1021,25 @@ func (c *NodeClient) SendMayday(ctx context.Context, eventType string, payload a
 	return err
 }
 
+// EmitActionReverted emits a signed "action_reverted" event so the hub updates its mirrored
+// ActionRecord status (e.g. after a local Dead-Man's Switch auto-revert).
+func (c *NodeClient) EmitActionReverted(ctx context.Context, actionID, status, reason string) error {
+	actionID = strings.TrimSpace(actionID)
+	if actionID == "" {
+		return errors.New("action_id is required")
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = core.ActionStatusAutoReverted
+	}
+	_, err := c.EnqueueEvent(ctx, "action_reverted", map[string]any{
+		"action_id": actionID,
+		"status":    status,
+		"reason":    strings.TrimSpace(reason),
+	})
+	return err
+}
+
 func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, payload any) (*core.SignedEvent, error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -1171,7 +1311,12 @@ func (c *NodeClient) sendCommandAck(ctx context.Context, conn *websocket.Conn, s
 func (c *NodeClient) writeConn(ctx context.Context, conn *websocket.Conn, env Envelope) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return wsjson.Write(ctx, conn, env)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, defaultWSWriteTimeout)
+	defer cancel()
+	return wsjson.Write(writeCtx, conn, env)
 }
 
 func normalizeWSURL(raw string) (string, error) {

@@ -139,14 +139,22 @@ func clientIP(r *http.Request) string {
 	}
 	// Trust forwarded client headers only when the immediate peer is loopback (reverse proxy).
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if parsed := net.ParseIP(xri); parsed != nil {
-				return parsed.String()
+		// Parse X-Forwarded-For from RIGHT to LEFT so a reverse proxy (e.g. Caddy/Nginx)
+		// appending the real peer IP cannot be bypassed by a client-spoofed leftmost header
+		// (or an untouched X-Real-IP header).
+		if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
+			for i := len(xffValues) - 1; i >= 0; i-- {
+				parts := strings.Split(xffValues[i], ",")
+				for j := len(parts) - 1; j >= 0; j-- {
+					cand := strings.TrimSpace(parts[j])
+					if parsed := net.ParseIP(cand); parsed != nil && !parsed.IsLoopback() {
+						return parsed.String()
+					}
+				}
 			}
 		}
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if parsed := net.ParseIP(first); parsed != nil {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if parsed := net.ParseIP(xri); parsed != nil && !parsed.IsLoopback() {
 				return parsed.String()
 			}
 		}

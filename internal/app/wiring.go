@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -168,9 +169,7 @@ func (a *App) broadcastWorkCommand(mode string, dur time.Duration, targetNode st
 	}
 }
 
-// ensureAutoSelfSignedTLS delegates to hub.EnsureSelfSignedTLS to reuse or generate
-// an ECDSA P-256 self-signed server certificate covering hosts.
-func ensureAutoSelfSignedTLS(tlsDir string, hosts []string) (certPath, keyPath string, err error) {
+func cleanAutoTLSHosts(hosts []string) []string {
 	cleaned := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		h = strings.TrimSpace(h)
@@ -186,7 +185,13 @@ func ensureAutoSelfSignedTLS(tlsDir string, hosts []string) (certPath, keyPath s
 		}
 		cleaned = append(cleaned, h)
 	}
-	certPath, keyPath, _, err = hub.EnsureSelfSignedTLS(tlsDir, cleaned)
+	return cleaned
+}
+
+// ensureAutoSelfSignedTLS delegates to hub.EnsureSelfSignedTLS to reuse or generate
+// an ECDSA P-256 self-signed server certificate covering hosts.
+func ensureAutoSelfSignedTLS(tlsDir string, hosts []string) (certPath, keyPath string, err error) {
+	certPath, keyPath, _, err = hub.EnsureSelfSignedTLS(tlsDir, cleanAutoTLSHosts(hosts))
 	return certPath, keyPath, err
 }
 
@@ -221,20 +226,33 @@ func (a *App) initHub(ctx context.Context) error {
 	// hubs never leak background workers or silently serve plaintext WebSockets.
 	certPath := strings.TrimSpace(a.cfg.Hub.TLSCertPath)
 	keyPath := strings.TrimSpace(a.cfg.Hub.TLSKeyPath)
+	var tlsCfg *tls.Config
+	var caFP string
 	switch {
 	case certPath == "" && keyPath == "":
 		if a.cfg.Hub.AutoTLS {
-			genCert, genKey, tlsErr := ensureAutoSelfSignedTLS(filepath.Join(a.cfg.DataDir, "tls"), hubAutoTLSHosts(a.cfg))
+			tlsDir := filepath.Join(a.cfg.DataDir, "tls")
+			cfgTLS, fp, genCert, tlsErr := hub.NewAutoTLSServerConfig(tlsDir, cleanAutoTLSHosts(hubAutoTLSHosts(a.cfg)))
 			if tlsErr != nil {
 				return fmt.Errorf("hub auto-TLS setup: %w", tlsErr)
 			}
-			certPath, keyPath = genCert, genKey
-			slog.Info("hub auto-TLS certificate ready", "cert", certPath, "addr", listenAddr)
+			tlsCfg = cfgTLS
+			caFP = fp
+			certPath = genCert
+			keyPath = filepath.Join(tlsDir, "tls.key")
+			slog.Info("hub auto-TLS certificate ready (hot-reload enabled)", "cert", certPath, "ca_fp", caFP, "addr", listenAddr)
 		} else if !a.cfg.Hub.AllowInsecureWS {
 			return errors.New("hub TLS required: configure hub.tls_cert_path/tls_key_path, enable hub.auto_tls, or explicitly set hub.allow_insecure_ws: true")
 		}
 	case certPath == "" || keyPath == "":
 		return errors.New("hub TLS required: both hub.tls_cert_path and hub.tls_key_path must be set")
+	default:
+		cfgTLS, tlsErr := hub.NewStaticTLSServerConfig(certPath, keyPath)
+		if tlsErr != nil {
+			return fmt.Errorf("hub static TLS setup: %w", tlsErr)
+		}
+		tlsCfg = cfgTLS
+		slog.Info("hub static TLS certificate ready (hot-reload enabled)", "cert", certPath, "addr", listenAddr)
 	}
 
 	hKeyPath := HubKeyPath(a.cfg)
@@ -244,10 +262,20 @@ func (a *App) initHub(ctx context.Context) error {
 	}
 	hbTimeout := safeDuration(a.cfg.Hub.HeartbeatTimeoutSec, 60*time.Second)
 	a.signedEventCh = make(chan core.SignedEvent, defaultSignedEventBufSize)
+
+	var hubNotifiers []core.Notifier
+	if a.lazyNotif != nil {
+		hubNotifiers = append(hubNotifiers, a.lazyNotif)
+	}
+	if a.alertWebhook != nil {
+		hubNotifiers = append(hubNotifiers, a.alertWebhook)
+	}
+	hubNotifier := newMultiNotifier(hubNotifiers...)
+
 	hubSrv, err := hub.NewServer(hub.ServerConfig{
 		Store:            a.sub.Store,
-		Bus:              newSignedEventBus(ctx, a.sub.Bus, a.signedEventCh),
-		Notifier:         a.lazyNotif,
+		Bus:              newSignedEventBus(a.sub.Bus, a.signedEventCh),
+		Notifier:         hubNotifier,
 		HubPrivKey:       priv,
 		HeartbeatTimeout: hbTimeout,
 		Logger:           slog.Default(),
@@ -293,14 +321,17 @@ func (a *App) initHub(ctx context.Context) error {
 	a.hubHTTP = &http.Server{
 		Addr:              listenAddr,
 		Handler:           hubSrv.Handler(),
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	a.hubTLSConfig = tlsCfg
+	a.hubTLSCAFP = caFP
 	a.hubTLSCert = certPath
 	a.hubTLSKey = keyPath
 
 	slog.Info("hub identity ready", "fingerprint", a.hubFP)
-	if a.hubTLSCert != "" && a.hubTLSKey != "" {
-		slog.Info("hub listening with TLS", "addr", listenAddr)
+	if a.hubTLSConfig != nil {
+		slog.Info("hub listening with hot-reload TLS", "addr", listenAddr)
 	} else {
 		slog.Warn("hub listening plaintext WS (hub.allow_insecure_ws=true); configure TLS for production", "addr", listenAddr)
 	}
@@ -531,15 +562,9 @@ func (a *App) buildWebDeps() web.Deps {
 				return nil, err
 			}
 			findings := a.sub.Vulns.LatestVulns()
-			var upsertErr error
-			for i := range findings {
-				f := findings[i]
-				if err := a.sub.Store.UpsertVuln(vCtx, &f); err != nil {
-					slog.Warn("upsert vuln failed", "vuln", f.ID, "cve", f.CVE, "err", err)
-					if upsertErr == nil {
-						upsertErr = err
-					}
-				}
+			upsertErr := upsertVulns(vCtx, a.sub.Store, findings)
+			if upsertErr != nil {
+				slog.Warn("upsert vulns failed", "count", len(findings), "err", upsertErr)
 			}
 			a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
 			if upsertErr != nil {

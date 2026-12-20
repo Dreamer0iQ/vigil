@@ -40,8 +40,25 @@ func parsePoolConfig(dsn string, maxConns int32) (*pgxpool.Config, error) {
 		cfg.MinConns = cfg.MaxConns
 	}
 	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnLifetimeJitter = 5 * time.Minute
 	cfg.MaxConnIdleTime = 5 * time.Minute
 	cfg.HealthCheckPeriod = time.Minute
+	if !strings.Contains(strings.ToLower(dsn), "connect_timeout") {
+		cfg.ConnConfig.ConnectTimeout = 10 * time.Second
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	hasStmtTimeout := false
+	for k := range cfg.ConnConfig.RuntimeParams {
+		if strings.EqualFold(k, "statement_timeout") {
+			hasStmtTimeout = true
+			break
+		}
+	}
+	if !hasStmtTimeout {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "15000"
+	}
 	return cfg, nil
 }
 

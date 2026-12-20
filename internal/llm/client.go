@@ -133,19 +133,21 @@ func WithOpenRouterHeaders(referer, title string) ClientOption {
 
 // Client implements core.LLMClient against any OpenAI-compatible chat completions API.
 type Client struct {
-	provider    string
-	baseURL     string
-	apiKey      string
-	model       string
-	pricing     Pricing
-	timeout     time.Duration
-	maxRetries  int
-	baseBackoff time.Duration
-	httpReferer string
-	xTitle      string
-	httpClient  *http.Client
-	sessionID   string
-	reqSeq      atomic.Uint64
+	provider                   string
+	baseURL                    string
+	apiKey                     string
+	model                      string
+	pricing                    Pricing
+	timeout                    time.Duration
+	maxRetries                 int
+	baseBackoff                time.Duration
+	httpReferer                string
+	xTitle                     string
+	httpClient                 *http.Client
+	sessionID                  string
+	reqSeq                     atomic.Uint64
+	disableThinkingUnsupported atomic.Bool
+	responseFormatUnsupported  atomic.Bool
 }
 
 var _ core.LLMClient = (*Client)(nil)
@@ -276,9 +278,19 @@ type responseFormat struct {
 	Type string `json:"type"`
 }
 
+type cacheControl struct {
+	Type string `json:"type"`
+}
+
+type wireContentPart struct {
+	Type         string        `json:"type"`
+	Text         string        `json:"text"`
+	CacheControl *cacheControl `json:"cache_control,omitempty"`
+}
+
 type wireMessage struct {
 	Role             string         `json:"role"`
-	Content          string         `json:"content"`
+	Content          any            `json:"content"`
 	ReasoningContent string         `json:"reasoning_content,omitempty"`
 	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
@@ -376,11 +388,14 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 
 	wireReq := c.buildWireRequest(ctx, model, req)
 	resp, err := c.doChat(ctx, model, wireReq)
+	droppedThinking := false
+	droppedResponseFormat := false
 	if err != nil && wireReq.Thinking != nil {
 		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
 			slog.Debug("llm client: provider rejected thinking control; retrying without it",
 				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
 			wireReq.Thinking = nil
+			droppedThinking = true
 			resp, err = c.doChat(ctx, model, wireReq)
 		}
 	}
@@ -389,7 +404,16 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 			slog.Debug("llm client: provider rejected response_format; retrying without it",
 				"provider", c.provider, "model", model, "status", statusErr.StatusCode)
 			wireReq.ResponseFormat = nil
+			droppedResponseFormat = true
 			resp, err = c.doChat(ctx, model, wireReq)
+		}
+	}
+	if err == nil {
+		if droppedThinking {
+			c.disableThinkingUnsupported.Store(true)
+		}
+		if droppedResponseFormat {
+			c.responseFormatUnsupported.Store(true)
 		}
 	}
 	return resp, err
@@ -505,12 +529,24 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return err
 }
 
+func isClaudeModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "claude")
+}
+
 func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LLMRequest) chatCompletionReq {
 	msgs := make([]wireMessage, 0, len(req.Messages)+1)
 	if req.System != "" {
+		var sysContent any = req.System
+		if isClaudeModel(model) {
+			sysContent = []wireContentPart{{
+				Type:         "text",
+				Text:         req.System,
+				CacheControl: &cacheControl{Type: "ephemeral"},
+			}}
+		}
 		msgs = append(msgs, wireMessage{
 			Role:    "system",
-			Content: req.System,
+			Content: sysContent,
 		})
 	}
 	for _, m := range req.Messages {
@@ -550,10 +586,10 @@ func (c *Client) buildWireRequest(ctx context.Context, model string, req core.LL
 		t := req.Temperature
 		wr.Temperature = &t
 	}
-	if req.DisableThinking && c.supportsThinkingControl() {
+	if req.DisableThinking && c.supportsThinkingControl() && !c.disableThinkingUnsupported.Load() {
 		wr.Thinking = &thinkingControl{Type: "disabled"}
 	}
-	if rf := responseFormatFromContext(ctx); rf != "" {
+	if rf := responseFormatFromContext(ctx); rf != "" && !c.responseFormatUnsupported.Load() {
 		wr.ResponseFormat = &responseFormat{Type: rf}
 	}
 	if len(req.Tools) > 0 {

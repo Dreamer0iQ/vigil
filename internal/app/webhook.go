@@ -7,18 +7,118 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"vigil/internal/core"
 )
 
-const maxAlertWebhookRespBytes = 4096
+const (
+	maxAlertWebhookRespBytes  = 4096
+	defaultWebhookMaxAttempts = 3
+	defaultWebhookRetryBase   = 250 * time.Millisecond
+)
+
+var (
+	errWebhookBlockedIP = errors.New("alert webhook target IP blocked by egress SSRF guard")
+
+	blockedWebhookPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local & AWS/GCP/Azure IMDS
+		netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
+		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
+		netip.MustParsePrefix("0.0.0.0/8"),          // IPv4 "this network" / unspecified
+	}
+)
+
+func isBlockedWebhookIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, pfx := range blockedWebhookPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func newSafeWebhookHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return safeWebhookDialContext(ctx, dialer, network, addr)
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("alert webhook: too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("alert webhook: unsupported redirect scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
+func safeWebhookDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		if isBlockedWebhookIP(ip) {
+			return nil, fmt.Errorf("%w: %s", errWebhookBlockedIP, ip)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("alert webhook: no IPs resolved for %q", host)
+	}
+	// Reject if ANY resolved address falls in a blocked cloud-metadata/link-local range,
+	// and dial the validated literal IP directly to prevent DNS rebinding.
+	for _, ip := range addrs {
+		if isBlockedWebhookIP(ip) {
+			return nil, fmt.Errorf("%w: %s (%s)", errWebhookBlockedIP, ip, host)
+		}
+	}
+	var lastErr error
+	for _, ip := range addrs {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
 
 // AlertWebhookPayload is the JSON body delivered by AlertWebhookNotifier.
 type AlertWebhookPayload struct {
@@ -34,15 +134,19 @@ type AlertWebhookPayload struct {
 	TS         time.Time        `json:"ts"`
 }
 
-// AlertWebhookNotifier delivers JSON alert webhooks with optional HMAC-SHA256
-// signatures (X-Vigil-Signature-256: sha256=<hex>) for high/critical incidents,
-// tamper alerts, and MAYDAYs.
+// AlertWebhookNotifier delivers JSON alert webhooks with X-Vigil-Timestamp and
+// optional HMAC-SHA256 signatures (X-Vigil-Signature-256: sha256=<hex> over
+// "<timestamp>.<body>") for high/critical incidents, tamper alerts, and MAYDAYs.
 type AlertWebhookNotifier struct {
-	url    string
-	secret string
-	client *http.Client
-	nowFn  func() time.Time
+	url         string
+	secret      string
+	client      *http.Client
+	nowFn       func() time.Time
+	maxAttempts int
+	retryBase   time.Duration
 }
+
+var _ core.Notifier = (*AlertWebhookNotifier)(nil)
 
 // NewAlertWebhookNotifier constructs an AlertWebhookNotifier when webhookURL is a
 // valid http(s) URL, returning nil when alerting webhook delivery is unconfigured.
@@ -57,10 +161,12 @@ func NewAlertWebhookNotifier(webhookURL, secret string) *AlertWebhookNotifier {
 		return nil
 	}
 	return &AlertWebhookNotifier{
-		url:    raw,
-		secret: strings.TrimSpace(secret),
-		client: &http.Client{Timeout: 10 * time.Second},
-		nowFn:  func() time.Time { return time.Now().UTC() },
+		url:         raw,
+		secret:      strings.TrimSpace(secret),
+		client:      newSafeWebhookHTTPClient(),
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		maxAttempts: defaultWebhookMaxAttempts,
+		retryBase:   defaultWebhookRetryBase,
 	}
 }
 
@@ -95,6 +201,25 @@ func (n *AlertWebhookNotifier) NotifyIncident(ctx context.Context, inc *core.Inc
 		Verdict:    inc.Verdict,
 		Status:     inc.Status,
 		TS:         ts.UTC(),
+	})
+}
+
+// NotifyText delivers a plain-text alert message to the configured webhook endpoint.
+func (n *AlertWebhookNotifier) NotifyText(ctx context.Context, text string) error {
+	if n == nil {
+		return nil
+	}
+	msg := strings.TrimSpace(text)
+	if msg == "" {
+		return nil
+	}
+	return n.send(ctx, AlertWebhookPayload{
+		Event:    "alert",
+		Severity: core.SeverityHigh,
+		Title:    truncateStr(msg, 140),
+		Summary:  msg,
+		Source:   "hub",
+		TS:       n.nowFn().UTC(),
 	})
 }
 
@@ -135,36 +260,81 @@ func (n *AlertWebhookNotifier) send(ctx context.Context, payload AlertWebhookPay
 	if err != nil {
 		return fmt.Errorf("alert webhook marshal: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("alert webhook request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "vigil")
-	req.Header.Set("X-Vigil-Event", payload.Event)
-	if n.secret != "" {
-		mac := hmac.New(sha256.New, []byte(n.secret))
-		_, _ = mac.Write(body)
-		req.Header.Set("X-Vigil-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	}
 
 	client := n.client
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = newSafeWebhookHTTPClient()
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("alert webhook %s: %w", payload.Event, err)
+	attempts := n.maxAttempts
+	if attempts <= 0 {
+		attempts = defaultWebhookMaxAttempts
 	}
-	defer func() { _ = resp.Body.Close() }()
+	retryBase := n.retryBase
+	if retryBase <= 0 {
+		retryBase = defaultWebhookRetryBase
+	}
+	nowFn := n.nowFn
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxAlertWebhookRespBytes))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			backoff := retryBase << uint(attempt-1)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return fmt.Errorf("%w (canceled: %v)", lastErr, ctx.Err())
+				}
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
+		if err != nil {
+			return fmt.Errorf("alert webhook request: %w", err)
+		}
+		ts := strconv.FormatInt(nowFn().UTC().Unix(), 10)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "vigil")
+		req.Header.Set("X-Vigil-Event", payload.Event)
+		req.Header.Set("X-Vigil-Timestamp", ts)
+		if n.secret != "" {
+			mac := hmac.New(sha256.New, []byte(n.secret))
+			_, _ = mac.Write([]byte(ts))
+			_, _ = mac.Write([]byte("."))
+			_, _ = mac.Write(body)
+			req.Header.Set("X-Vigil-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("alert webhook %s: %w", payload.Event, err)
+			if errors.Is(err, errWebhookBlockedIP) || ctx.Err() != nil {
+				return lastErr
+			}
+			continue
+		}
+
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxAlertWebhookRespBytes))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+
 		msg := strings.TrimSpace(string(respBody))
 		if n.secret != "" {
 			msg = strings.ReplaceAll(msg, n.secret, "[REDACTED]")
 		}
-		return fmt.Errorf("alert webhook %s: HTTP %d: %s", payload.Event, resp.StatusCode, msg)
+		lastErr = fmt.Errorf("alert webhook %s: HTTP %d: %s", payload.Event, resp.StatusCode, msg)
+		if resp.StatusCode < 500 || resp.StatusCode >= 600 {
+			// Do not retry 4xx client errors.
+			return lastErr
+		}
 	}
-	return nil
+	return lastErr
 }

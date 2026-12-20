@@ -10,6 +10,12 @@ import (
 	"vigil/internal/core"
 )
 
+const defaultIngestDBTimeout = 10 * time.Second
+
+type vulnBatchUpserter interface {
+	UpsertVulnsBatch(context.Context, []core.VulnFinding) error
+}
+
 func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) {
 	var hb HeartbeatPayload
 	if err := json.Unmarshal(env.Payload, &hb); err != nil {
@@ -35,7 +41,9 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 		return
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalHeartbeatBytes(hb), env.Signature); err != nil {
-		s.flagIdentityTampered(ctx, sess.nodeID, fmt.Sprintf("invalid heartbeat signature from %s: %v", sess.nodeID, err))
+		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+		s.flagIdentityTampered(dbCtx, sess.nodeID, fmt.Sprintf("invalid heartbeat signature from %s: %v", sess.nodeID, err))
+		dbCancel()
 		s.sendError(ctx, sess, "node_identity_tampered", "invalid heartbeat signature")
 		return
 	}
@@ -49,26 +57,28 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 	sess.lastHeartbeatTS = hb.TS
 	sess.hbMu.Unlock()
 
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
 
-	node := s.getOrLoadNode(ctx, sess.nodeID)
-	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256(ctx, &node, hb.BinarySHA256)
+	node := s.getOrLoadNode(dbCtx, sess.nodeID)
+	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256(dbCtx, &node, hb.BinarySHA256)
 
 	node.BootID = hb.BootID
 	node.UptimeSec = hb.UptimeSec
 	node.LastHeartbeat = now
 	node.UpdatedAt = now
-	s.saveNode(ctx, node)
+	s.saveNode(dbCtx, node)
 
 	var createdInc *core.Incident
 	if mismatch {
-		createdInc = s.saveCriticalIncidentLocked(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+node.ID, tamperReason, map[string]any{
+		createdInc = s.saveCriticalIncidentLocked(dbCtx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+node.ID, tamperReason, map[string]any{
 			"old_binary_sha256": node.BinarySHA256,
 			"new_binary_sha256": hb.BinarySHA256,
 		})
 	}
 	lock.Unlock()
+	dbCancel()
 
 	s.dispatchCriticalIncident(ctx, createdInc)
 	if notifyTamper && s.cfg.OnTamper != nil {
@@ -104,7 +114,9 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		return
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalTelemetryBytes(tp), env.Signature); err != nil {
-		s.flagIdentityTampered(ctx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, err))
+		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+		s.flagIdentityTampered(dbCtx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, err))
+		dbCancel()
 		s.sendError(ctx, sess, "node_identity_tampered", "invalid telemetry signature")
 		return
 	}
@@ -126,26 +138,36 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		tp.Vulns[i].NodeID = sess.nodeID
 	}
 
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
 	if s.cfg.Store != nil {
 		if tp.Snapshot != nil {
-			if err := s.cfg.Store.SaveNodeSnapshot(ctx, tp.Snapshot); err != nil {
+			if err := s.cfg.Store.SaveNodeSnapshot(dbCtx, tp.Snapshot); err != nil {
 				s.log.Warn("failed to persist remote node snapshot", "node_id", sess.nodeID, "err", err)
 			}
 		}
 		if tp.Metrics != nil {
-			if err := s.cfg.Store.SaveMetrics(ctx, tp.Metrics); err != nil {
+			if err := s.cfg.Store.SaveMetrics(dbCtx, tp.Metrics); err != nil {
 				s.log.Warn("failed to persist remote node metrics", "node_id", sess.nodeID, "err", err)
 			}
 		}
-		for i := range tp.Vulns {
-			if err := s.cfg.Store.UpsertVuln(ctx, &tp.Vulns[i]); err != nil {
-				s.log.Warn("failed to persist remote node vuln", "node_id", sess.nodeID, "vuln_id", tp.Vulns[i].ID, "err", err)
+		if len(tp.Vulns) > 0 {
+			if batcher, ok := s.cfg.Store.(vulnBatchUpserter); ok {
+				if err := batcher.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+					s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
+				}
+			} else {
+				for i := range tp.Vulns {
+					if err := s.cfg.Store.UpsertVuln(dbCtx, &tp.Vulns[i]); err != nil {
+						s.log.Warn("failed to persist remote node vuln", "node_id", sess.nodeID, "vuln_id", tp.Vulns[i].ID, "err", err)
+					}
+				}
 			}
 		}
 	}
 	lock.Unlock()
+	dbCancel()
 
 	s.publishBus(core.BusEvent{
 		Type:    "node_telemetry",
@@ -172,15 +194,17 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		return
 	}
 
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
 
-	node := s.getOrLoadNode(ctx, sess.nodeID)
+	node := s.getOrLoadNode(dbCtx, sess.nodeID)
 
 	if err := VerifyEventSignature(sess.pubKey, ev); err != nil {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: signature/hash verification failed: %v", sess.nodeID, err)
-		tamperedNode, createdInc := s.flagLogTamperingLocked(ctx, node, ev, reason)
+		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
+		dbCancel()
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
@@ -189,7 +213,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 
 	lastSeq, lastHash := node.LastSeq, node.LastHash
 	if s.cfg.Store != nil {
-		if last, err := s.cfg.Store.GetLastSignedEvent(ctx, sess.nodeID); err == nil && last != nil {
+		if last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, sess.nodeID); err == nil && last != nil {
 			lastSeq, lastHash = last.Seq, last.Hash
 		}
 	}
@@ -197,6 +221,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	// Idempotent duplicate replay (e.g. reconnect after lost event_ack).
 	if ev.Seq == lastSeq && ev.Hash == lastHash {
 		lock.Unlock()
+		dbCancel()
 		s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
 		return
 	}
@@ -204,8 +229,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	// Enforce strict append-only hash chain continuity.
 	if ev.Seq != lastSeq+1 {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: seq gap/rewrite (expected %d, got %d)", sess.nodeID, lastSeq+1, ev.Seq)
-		tamperedNode, createdInc := s.flagLogTamperingLocked(ctx, node, ev, reason)
+		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
+		dbCancel()
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
@@ -214,8 +240,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	if lastSeq == 0 {
 		if ev.PrevHash != "" && ev.PrevHash != GenesisHash {
 			reason := fmt.Sprintf("LOG_TAMPERING on %s: invalid genesis prev_hash %q", sess.nodeID, ev.PrevHash)
-			tamperedNode, createdInc := s.flagLogTamperingLocked(ctx, node, ev, reason)
+			tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 			lock.Unlock()
+			dbCancel()
 			s.dispatchCriticalIncident(ctx, createdInc)
 			s.notifyTamper(ctx, tamperedNode, reason)
 			s.sendError(ctx, sess, "log_tampering", reason)
@@ -223,8 +250,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		}
 	} else if ev.PrevHash != lastHash {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: broken prev_hash at seq %d (expected %s, got %s)", sess.nodeID, ev.Seq, lastHash, ev.PrevHash)
-		tamperedNode, createdInc := s.flagLogTamperingLocked(ctx, node, ev, reason)
+		tamperedNode, createdInc := s.flagLogTamperingLocked(dbCtx, node, ev, reason)
 		lock.Unlock()
+		dbCancel()
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
@@ -232,8 +260,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	}
 
 	if s.cfg.Store != nil {
-		if err := s.cfg.Store.AppendSignedEvent(ctx, &ev); err != nil {
+		if err := s.cfg.Store.AppendSignedEvent(dbCtx, &ev); err != nil {
 			lock.Unlock()
+			dbCancel()
 			s.log.Error("append signed event failed", "node_id", sess.nodeID, "seq", ev.Seq, "err", err)
 			s.sendError(ctx, sess, "store_error", err.Error())
 			return
@@ -245,18 +274,23 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	node.LastHash = ev.Hash
 	node.LastHeartbeat = now
 	node.UpdatedAt = now
-	s.saveNode(ctx, node)
+	s.saveNode(dbCtx, node)
+
+	if ev.EventType == "action_reverted" && s.cfg.Store != nil {
+		s.applyActionRevertedEvent(dbCtx, ev)
+	}
 
 	fireMayday := isMayday || strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY")
 	var maydayInc *core.Incident
 	if fireMayday {
 		title := "MAYDAY: " + ev.EventType
-		maydayInc = s.saveCriticalIncidentLocked(ctx, node, title, fmt.Sprintf("mayday:%s:%d", node.ID, ev.Seq),
+		maydayInc = s.saveCriticalIncidentLocked(dbCtx, node, title, fmt.Sprintf("mayday:%s:%d", node.ID, ev.Seq),
 			fmt.Sprintf("Immediate MAYDAY alert received from node %s (seq %d): %s", node.Name, ev.Seq, ev.EventType),
 			ev,
 		)
 	}
 	lock.Unlock()
+	dbCancel()
 
 	s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
 
@@ -271,6 +305,41 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		if s.cfg.OnMayday != nil {
 			s.cfg.OnMayday(ctx, node, ev)
 		}
+	}
+}
+
+func (s *Server) applyActionRevertedEvent(dbCtx context.Context, ev core.SignedEvent) {
+	var p struct {
+		ActionID string `json:"action_id"`
+		Status   string `json:"status"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+		s.log.Warn("invalid action_reverted payload", "node_id", ev.NodeID, "err", err)
+		return
+	}
+	actionID := strings.TrimSpace(p.ActionID)
+	status := strings.TrimSpace(p.Status)
+	if actionID == "" {
+		return
+	}
+	switch status {
+	case core.ActionStatusAutoReverted, "reverted":
+	default:
+		s.log.Warn("ignoring action_reverted event with disallowed status", "node_id", ev.NodeID, "action_id", actionID, "status", status)
+		return
+	}
+	act, err := s.cfg.Store.GetAction(dbCtx, actionID)
+	if err != nil {
+		s.log.Warn("action_reverted target action lookup failed", "node_id", ev.NodeID, "action_id", actionID, "err", err)
+		return
+	}
+	if act.NodeID != ev.NodeID {
+		s.log.Warn("rejecting cross-node action_reverted event", "event_node_id", ev.NodeID, "action_node_id", act.NodeID, "action_id", actionID)
+		return
+	}
+	if err := s.cfg.Store.UpdateActionStatus(dbCtx, actionID, status); err != nil {
+		s.log.Warn("failed to update mirrored action status from action_reverted", "node_id", ev.NodeID, "action_id", actionID, "status", status, "err", err)
 	}
 }
 
