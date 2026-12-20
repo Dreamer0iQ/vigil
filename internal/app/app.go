@@ -442,20 +442,21 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	})
 
-	if len(cfg.Security.CanaryPaths) > 0 {
-		if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil {
-			slog.Warn("canary watcher unavailable", "err", err)
-		} else {
-			slog.Info("canary watcher active", "paths", len(cfg.Security.CanaryPaths))
-		}
-	}
-
 	slog.Info("dialing hub (outbound-only)", "hub_url", cfg.Hub.URL, "config", cfgPath)
 	if cfg.Security.AutoFreezeEnabled {
 		slog.Warn("auto-freeze enabled for non-interactive canary triggers")
 	}
 
 	var wg sync.WaitGroup
+	if len(cfg.Security.CanaryPaths) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("canary watcher exited", "err", err)
+			}
+		}()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -542,14 +543,6 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 		sub.Manager.Accept(ctx, sig)
 	})
 
-	if len(cfg.Security.CanaryPaths) > 0 {
-		if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil {
-			slog.Warn("canary watcher unavailable", "err", err)
-		} else {
-			slog.Info("canary watcher active", "paths", len(cfg.Security.CanaryPaths))
-		}
-	}
-
 	webSrv := web.New(a.buildWebDeps())
 	webAddr := strings.TrimSpace(cfg.Web.Listen)
 	if webAddr == "" {
@@ -574,6 +567,16 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
+
+	if len(cfg.Security.CanaryPaths) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("canary watcher exited", "err", err)
+			}
+		}()
+	}
 
 	wg.Add(1)
 	go func() {

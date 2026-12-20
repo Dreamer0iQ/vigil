@@ -18,9 +18,10 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
     -o /out/vigil ./cmd/vigil
 
-FROM alpine:3.21
+FROM alpine:3.22
 
-RUN apk add --no-cache ca-certificates wget \
+RUN apk update && apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates wget \
     && addgroup -S vigil \
     && adduser -S -G vigil -h /var/lib/vigil -s /sbin/nologin vigil \
     && mkdir -p /etc/vigil /var/lib/vigil \
