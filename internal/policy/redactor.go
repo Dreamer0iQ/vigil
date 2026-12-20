@@ -58,8 +58,13 @@ var (
 	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)([^\s"';,}{]{8,})`)
 
 	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
-	// including prefixed env vars such as POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
-	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key))\b(\s*[:=]\s*["']?)([^\s"',;}{\]]{8,})(["']?)`)
+	// including JSON-quoted keys ({"password": "..."}) and prefixed env vars such as
+	// POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
+	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b(["']?\s*[:=]\s*["']?)([^\s"',;}{\]]{8,})(["']?)`)
+
+	// Matches 64-character (256-bit) pure-hex values in KV assignments (env, YAML, JSON),
+	// filtered by isSafeHexHashKey to avoid redacting SHA256 fingerprints, digests, or hashes.
+	reKVHex256 = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*["']?)([0-9a-fA-F]{64})\b(["']?)`)
 
 	// Matches standalone high-entropy base64/hex-like candidate tokens (aligned with minEntropyLen=24).
 	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{24,}\b`)
@@ -239,6 +244,50 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		}
 	}
 
+	// 3b. Pure-hex 256-bit (64-char) secrets in KV context, excluding safe hash/digest/fingerprint keys.
+	if matches := reKVHex256.FindAllStringSubmatchIndex(out, -1); len(matches) > 0 {
+		var sb strings.Builder
+		last := 0
+		const redPrefix = "[REDACTED:"
+		for _, loc := range matches {
+			mStart, mEnd := loc[0], loc[1]
+			if mStart >= len(redPrefix) && out[mStart-len(redPrefix):mStart] == redPrefix {
+				continue
+			}
+			kStart, kEnd := loc[2], loc[3]
+			sStart, sEnd := loc[4], loc[5]
+			vStart, vEnd := loc[6], loc[7]
+			qStart, qEnd := loc[8], loc[9]
+			key := out[kStart:kEnd]
+			val := out[vStart:vEnd]
+			if isSafeHexHashKey(key) {
+				continue
+			}
+			ent := ShannonEntropy(val)
+			if !isHighEntropyHex(val, ent) {
+				continue
+			}
+			repl, h := formatRedaction("hex_secret", val)
+			findings = append(findings, SecretFinding{
+				Class:   "hex_secret",
+				Hash8:   h,
+				Offset:  strings.Index(text, val),
+				Length:  len(val),
+				Entropy: round2(ent),
+			})
+			sb.WriteString(out[last:mStart])
+			sb.WriteString(key)
+			sb.WriteString(out[sStart:sEnd])
+			sb.WriteString(repl)
+			sb.WriteString(out[qStart:qEnd])
+			last = mEnd
+		}
+		if last > 0 {
+			sb.WriteString(out[last:])
+			out = sb.String()
+		}
+	}
+
 	// 4. High-entropy standalone tokens (redacts base64 keys with slashes while avoiding filesystem paths).
 	if matches := reGenericCandidate.FindAllStringIndex(out, -1); len(matches) > 0 {
 		var sb strings.Builder
@@ -349,6 +398,44 @@ func hasMixedClasses(s string) bool {
 		classes++
 	}
 	return classes >= 3
+}
+
+func isSafeHexHashKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return true
+	}
+	tokens := strings.FieldsFunc(k, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.'
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "sha256", "sha512", "sha1", "md5", "sha",
+			"hash", "prevhash", "lasthash", "digest", "checksum", "sum", "sha256sum",
+			"fingerprint", "fp", "pubkey", "publickey",
+			"commit", "revision", "rev", "tree", "blob", "parent",
+			"container", "image", "layer", "etag",
+			"signature", "sig", "nonce", "trace", "span", "txid", "block", "id":
+			return true
+		}
+	}
+	return false
+}
+
+func isHighEntropyHex(val string, entropy float64) bool {
+	if entropy < 3.2 {
+		return false
+	}
+	var hasDigit, hasAlpha bool
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hasAlpha = true
+		}
+	}
+	return hasDigit && hasAlpha
 }
 
 func round2(v float64) float64 {

@@ -194,9 +194,10 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		}
 	}
 
-	// Idempotent duplicate replay (e.g. reconnect).
+	// Idempotent duplicate replay (e.g. reconnect after lost event_ack).
 	if ev.Seq == lastSeq && ev.Hash == lastHash {
 		lock.Unlock()
+		s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
 		return
 	}
 
@@ -257,6 +258,8 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	}
 	lock.Unlock()
 
+	s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
+
 	s.publishBus(core.BusEvent{
 		Type:    "signed_event",
 		NodeID:  sess.nodeID,
@@ -268,6 +271,32 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		if s.cfg.OnMayday != nil {
 			s.cfg.OnMayday(ctx, node, ev)
 		}
+	}
+}
+
+func (s *Server) sendEventAck(ctx context.Context, sess *nodeSession, seq int64, hash string) {
+	if seq <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	ack := EventAckPayload{
+		NodeID:       sess.nodeID,
+		AckSeq:       uint64(seq),
+		AckHash:      hash,
+		SessionNonce: sess.nonce,
+		TS:           now,
+	}
+	sig := SignBytes(s.privKey, canonicalEventAckBytes(ack))
+	env, err := marshalEnvelope(MsgEventAck, fmt.Sprintf("%s-%d", sess.nodeID, seq), sess.nodeID, ack, sig)
+	if err != nil {
+		return
+	}
+	env.Nonce = sess.nonce
+	env.TS = now
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := sess.send(wctx, env); err != nil {
+		s.log.Debug("send event_ack failed", "node_id", sess.nodeID, "seq", seq, "err", err)
 	}
 }
 

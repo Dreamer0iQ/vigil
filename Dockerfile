@@ -35,7 +35,7 @@ WORKDIR /var/lib/vigil
 EXPOSE 9090 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:9090/api/health >/dev/null || exit 1
+    CMD wget --no-check-certificate -qO- https://127.0.0.1:9090/api/health >/dev/null 2>&1 || wget -qO- http://127.0.0.1:9090/api/health >/dev/null 2>&1 || exit 1
 
 ENTRYPOINT ["/usr/local/bin/vigil"]
 CMD ["start"]

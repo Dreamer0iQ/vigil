@@ -95,9 +95,58 @@ func EnsureSelfSignedTLS(dir string, hosts []string) (certPath, keyPath string, 
 		return "", "", "", fmt.Errorf("write tls cert %s: %w", certPath, err)
 	}
 
-	sum := sha256.Sum256(derBytes)
-	fp = "SHA256:" + hex.EncodeToString(sum[:])
+	fp = CertSHA256FromDER(derBytes)
 	return certPath, keyPath, fp, nil
+}
+
+// CertSHA256Fingerprint computes the "SHA256:<hex>" fingerprint of the leaf X.509 certificate
+// stored in PEM format at certPath.
+func CertSHA256Fingerprint(certPath string) (string, error) {
+	data, err := os.ReadFile(strings.TrimSpace(certPath))
+	if err != nil {
+		return "", fmt.Errorf("read tls cert %s: %w", certPath, err)
+	}
+	for len(data) > 0 {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", fmt.Errorf("parse tls cert %s: %w", certPath, err)
+		}
+		return CertSHA256FromDER(cert.Raw), nil
+	}
+	return "", fmt.Errorf("no CERTIFICATE PEM block found in %s", certPath)
+}
+
+// CertSHA256FromDER returns the canonical "SHA256:<lowercase-hex>" fingerprint of a DER-encoded X.509 certificate.
+func CertSHA256FromDER(der []byte) string {
+	sum := sha256.Sum256(der)
+	return "SHA256:" + hex.EncodeToString(sum[:])
+}
+
+// NormalizeCertFingerprint validates and canonicalizes a TLS certificate SHA-256 fingerprint
+// (accepting either "SHA256:<64-hex>" or raw "<64-hex>") into "SHA256:<lowercase-64-hex>".
+func NormalizeCertFingerprint(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(s)
+	lower = strings.TrimPrefix(lower, "sha256:")
+	lower = strings.ReplaceAll(lower, ":", "")
+	if len(lower) != 64 {
+		return "", fmt.Errorf("invalid TLS certificate SHA-256 fingerprint length (%d hex chars, want 64)", len(lower))
+	}
+	if _, err := hex.DecodeString(lower); err != nil {
+		return "", fmt.Errorf("invalid TLS certificate SHA-256 fingerprint: %w", err)
+	}
+	return "SHA256:" + lower, nil
 }
 
 func tryLoadValidTLS(certPath, keyPath string, now time.Time) (string, bool) {
@@ -112,8 +161,7 @@ func tryLoadValidTLS(certPath, keyPath string, now time.Time) (string, bool) {
 	if now.Before(leaf.NotBefore) || leaf.NotAfter.Sub(now) <= autoTLSReuseThreshold {
 		return "", false
 	}
-	sum := sha256.Sum256(leaf.Raw)
-	return "SHA256:" + hex.EncodeToString(sum[:]), true
+	return CertSHA256FromDER(leaf.Raw), true
 }
 
 func collectSANs(hosts []string) (dnsNames []string, ipAddrs []net.IP, cn string) {

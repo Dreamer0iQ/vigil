@@ -661,7 +661,7 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 
 		if inode != 0 && prev.Inode != 0 && inode != prev.Inode {
 			// Check whether legitimate log rotation created <path>.1 or <path>.1.gz.
-			if !hasRecentRotatedSibling(p, now) {
+			if !hasRecentRotatedSibling(p, now, inode, prev.Size) {
 				findings = append(findings, LogIntegrityFinding{
 					Path:      p,
 					Kind:      "inode_swap",
@@ -679,7 +679,7 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 		if size < prev.Size {
 			// Handle logrotate copytruncate: if a freshly rotated sibling exists within 120s,
 			// treat the size reset as legitimate rotation rather than malicious truncation.
-			if !hasRotatedSiblingWithin(p, now, 120*time.Second) {
+			if !hasRotatedSiblingWithin(p, now, 120*time.Second, inode, prev.Size) {
 				findings = append(findings, LogIntegrityFinding{
 					Path:      p,
 					Kind:      "truncated",
@@ -706,11 +706,45 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 	return findings
 }
 
-func hasRecentRotatedSibling(path string, now time.Time) bool {
-	return hasRotatedSiblingWithin(path, now, 2*time.Hour)
+func hasRecentRotatedSibling(path string, now time.Time, liveInode uint64, prevSize int64) bool {
+	return hasRotatedSiblingWithin(path, now, 2*time.Hour, liveInode, prevSize)
 }
 
-func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration) bool {
+func isCompressedLogSibling(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".gz") ||
+		strings.HasSuffix(lower, ".xz") ||
+		strings.HasSuffix(lower, ".zst") ||
+		strings.HasSuffix(lower, ".bz2")
+}
+
+func hasValidCompressionMagic(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	var hdr [6]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 2 {
+		return false
+	}
+	lower := strings.ToLower(path)
+	switch {
+	case strings.HasSuffix(lower, ".gz"):
+		return n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b
+	case strings.HasSuffix(lower, ".xz"):
+		return n >= 6 && bytes.Equal(hdr[:6], []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00})
+	case strings.HasSuffix(lower, ".zst"):
+		return n >= 4 && bytes.Equal(hdr[:4], []byte{0x28, 0xb5, 0x2f, 0xfd})
+	case strings.HasSuffix(lower, ".bz2"):
+		return n >= 3 && hdr[0] == 'B' && hdr[1] == 'Z' && hdr[2] == 'h'
+	default:
+		return false
+	}
+}
+
+func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration, liveInode uint64, prevSize int64) bool {
 	today := now.Format("20060102")
 	yesterday := now.AddDate(0, 0, -1).Format("20060102")
 	candidates := []string{
@@ -730,15 +764,32 @@ func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration) b
 			candidates = append(candidates, matches...)
 		}
 	}
+	minUncompressed := prevSize / 4
+	if minUncompressed < 1 {
+		minUncompressed = 1
+	}
 	for _, cand := range candidates {
-		fi, err := os.Stat(cand)
-		if err != nil || fi.IsDir() {
+		fi, err := os.Lstat(cand)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {
+			continue
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && liveInode != 0 && st.Ino == liveInode {
 			continue
 		}
 		age := now.Sub(fi.ModTime())
-		if age >= -time.Minute && age <= maxAge {
+		if age < -time.Minute || age > maxAge {
+			continue
+		}
+		if isCompressedLogSibling(cand) {
+			if fi.Size() < 20 || !hasValidCompressionMagic(cand) {
+				continue
+			}
 			return true
 		}
+		if fi.Size() < minUncompressed {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -923,73 +974,53 @@ func isVigilConfigReadSafePath(p string) bool {
 	return clean == "/etc/vigil" || clean == "/etc/vigil/config.yaml"
 }
 
-func sameFileIdentityErr(a, b string) (bool, error) {
+func sameFileIdentity(a, b string) bool {
 	fiA, err := os.Stat(a)
 	if err != nil {
-		return false, err
+		return false
 	}
 	fiB, err := os.Stat(b)
 	if err != nil {
-		return false, err
+		return false
 	}
 	stA, okA := fiA.Sys().(*syscall.Stat_t)
 	stB, okB := fiB.Sys().(*syscall.Stat_t)
 	if !okA || !okB {
-		return false, nil
+		return false
 	}
-	return stA.Dev == stB.Dev && stA.Ino == stB.Ino, nil
-}
-
-func sameFileIdentity(a, b string) bool {
-	ok, _ := sameFileIdentityErr(a, b)
-	return ok
+	return stA.Dev == stB.Dev && stA.Ino == stB.Ino
 }
 
 // shouldIgnoreFanotifyEvent evaluates whether a fanotify event should be suppressed as a
-// self-access or short-lived self-CLI read-only race on /etc/vigil/config.yaml.
-// Modifications (fanModify), canary files outside /etc/vigil, and verified external PIDs are NEVER ignored.
+// verified self-access.
+// Modifications (fanModify), canary files outside /etc/vigil, sensitive /etc/vigil files
+// (node.key, hub.key, env) without verified self identity, and short-lived external PIDs
+// whose /proc/<pid>/exe has already vanished are NEVER ignored.
 func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, evPID, selfPID int) (ignore bool, comm string) {
-	if evPID == selfPID {
+	if selfPID > 0 && evPID == selfPID {
 		return true, ""
 	}
 	comm = "unknown"
-	var commNotExist bool
 	if evPID > 0 {
-		data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm"))
-		if rerr == nil {
+		if data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm")); rerr == nil {
 			if s := strings.TrimSpace(string(data)); s != "" {
 				comm = s
 			}
-		} else if os.IsNotExist(rerr) {
-			commNotExist = true
 		}
 	}
 
 	if isVigilConfigPath(path) && mask&fanModify == 0 {
-		// Never emit spurious PID 0 (unknown) MAYDAYs on read-only opens of /etc/vigil.
-		if evPID <= 0 {
-			return true, comm
-		}
-		exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
-		same, exeErr := sameFileIdentityErr(selfExePath, exePath)
-		if same {
-			return true, comm
-		}
-		if exeErr != nil && os.IsNotExist(exeErr) {
-			// Short-lived process exited before /proc/<evPID>/exe could be inspected.
-			selfBase := filepath.Base(selfExePath)
-			if resolved, rerr := os.Readlink(selfExePath); rerr == nil && resolved != "" {
-				selfBase = filepath.Base(strings.TrimSuffix(resolved, " (deleted)"))
+		if evPID == 0 {
+			// When kernel/pid-ns cannot attribute a PID (evPID == 0), skip ONLY read-only
+			// opens of /etc/vigil or /etc/vigil/config.yaml; keys, env, and canaries ALWAYS alert.
+			if isVigilConfigReadSafePath(path) {
+				return true, comm
 			}
-			if comm != "" && comm != "unknown" {
-				if comm == selfBase || (len(selfBase) > 15 && comm == selfBase[:15]) {
-					return true, comm
-				}
-				// Verified external process name -> alert.
-				return false, comm
-			}
-			if commNotExist && isVigilConfigReadSafePath(path) {
-				// Short-lived process exited completely before attribution on read-only open of config.yaml.
+			return false, comm
+		}
+		if evPID > 0 {
+			exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
+			if sameFileIdentity(selfExePath, exePath) {
 				return true, comm
 			}
 		}

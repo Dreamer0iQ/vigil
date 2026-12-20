@@ -1023,6 +1023,24 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				stats.ResolvedIncidents++
 			}
 		}
+		for id, ev := range m.evidence {
+			if ev.IncidentID != "" && ev.CreatedAt.Before(cutoff) {
+				if _, exists := m.incidents[ev.IncidentID]; !exists {
+					delete(m.evidence, id)
+				}
+			}
+		}
+	}
+
+	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
+		for nodeID := range m.snapshots {
+			if nodeID == "local" {
+				continue
+			}
+			if _, exists := m.nodes[nodeID]; !exists {
+				delete(m.snapshots, nodeID)
+			}
+		}
 	}
 
 	return stats, nil
@@ -1030,7 +1048,7 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 
 func isPrunableIncidentStatus(status string) bool {
 	switch status {
-	case core.IncidentStatusResolved, core.IncidentStatusContained, "false_positive":
+	case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored:
 		return true
 	default:
 		return false

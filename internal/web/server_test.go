@@ -1548,3 +1548,234 @@ func TestWebServerTLSConfigHelper(t *testing.T) {
 		t.Fatalf("unexpected TLSConfigured: cert=%q key=%q ok=%v", cert, key, ok)
 	}
 }
+
+func TestGraphIPAndCIDRTargetsNeverPromotedToServices(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	now := time.Now().UTC()
+	_ = st.UpsertNode(ctx, &core.NodeInfo{
+		ID:            "edge-fw-1",
+		Name:          "edge-fw-1",
+		Status:        core.NodeStatusOnline,
+		LastHeartbeat: now,
+		UpdatedAt:     now,
+	})
+	_ = st.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+		NodeID: "edge-fw-1",
+		Services: []core.ServiceStatus{
+			{Name: "nginx.service", Kind: "systemd", State: "running", Active: true, Healthy: true, UpdatedAt: now},
+		},
+		CollectedAt: now,
+	})
+	// Attacker IP, CIDR, and IPv6 firewall blocks must NEVER become monitored services.
+	for _, a := range []core.ActionRecord{
+		{ID: "act-ip4", NodeID: "edge-fw-1", ActionType: "firewall_block", Target: "185.220.101.42", Status: core.ActionStatusConfirmed, CreatedAt: now},
+		{ID: "act-cidr", NodeID: "edge-fw-1", ActionType: "firewall_block", Target: "203.0.113.0/24", Status: core.ActionStatusApplied, CreatedAt: now},
+		{ID: "act-ip6", NodeID: "edge-fw-1", ActionType: "firewall_block", Target: "2001:db8::42", Status: core.ActionStatusApplied, CreatedAt: now},
+		{ID: "act-svc", NodeID: "edge-fw-1", ActionType: "disable_service", Target: "rogue-proxy.service", Status: core.ActionStatusApplied, CreatedAt: now},
+	} {
+		rec := a
+		_ = st.SaveAction(ctx, &rec)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-local"
+	cfg.Web.AuthToken = "graph-ip-tok"
+	srv := New(Deps{Config: cfg, Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	r := doReq(t, http.MethodGet, ts.URL+"/api/graph/edge-fw-1", "graph-ip-tok", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph/edge-fw-1 status = %d", r.StatusCode)
+	}
+	var detail graphNodeDetailResponse
+	if err := json.NewDecoder(r.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode graph detail: %v", err)
+	}
+	r.Body.Close()
+
+	svcByID := map[string]bool{}
+	for _, sv := range detail.Services {
+		svcByID[sv.ID] = true
+		if isIPOrCIDRTarget(sv.Name) {
+			t.Fatalf("banned IP/CIDR %q was wrongly promoted into services column: %+v", sv.Name, detail.Services)
+		}
+	}
+	if !svcByID["svc:nginx.service"] || !svcByID["svc:rogue-proxy.service"] {
+		t.Fatalf("expected nginx.service and rogue-proxy.service in services, got %+v", detail.Services)
+	}
+
+	hostAttached := 0
+	for _, m := range detail.Mitigations {
+		if isIPOrCIDRTarget(m.Target) {
+			if m.ServiceID != hostServiceID {
+				t.Fatalf("expected IP/CIDR mitigation %s (%s) to attach to %q, got %q", m.ID, m.Target, hostServiceID, m.ServiceID)
+			}
+			hostAttached++
+		}
+	}
+	if hostAttached != 3 {
+		t.Fatalf("expected 3 IP/CIDR mitigations attached to %q, got %d", hostServiceID, hostAttached)
+	}
+
+	// Ensure zero dangling svc:* edges.
+	for _, e := range detail.Edges {
+		if strings.HasPrefix(e.From, "svc:") && !svcByID[e.From] {
+			t.Fatalf("dangling edge %+v references absent service", e)
+		}
+	}
+}
+
+func TestAPIBearerAndCookieAuthRateLimiting429(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "api-real-secret"
+	srv := New(Deps{Config: cfg})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 10 failed Bearer/Cookie auth attempts on /api/overview must return 401.
+	for i := 0; i < loginRateLimitMax; i++ {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Real-IP", "198.51.100.77")
+		if i%2 == 0 {
+			req.Header.Set("Authorization", "Bearer wrong-token")
+		} else {
+			req.AddCookie(&http.Cookie{Name: authCookieName, Value: "wrong-cookie"})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+
+	// 11th request from same IP must return 429 with Retry-After even with a valid Bearer token.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+	req.Header.Set("X-Real-IP", "198.51.100.77")
+	req.Header.Set("Authorization", "Bearer api-real-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after %d failed API auth attempts, got %d", loginRateLimitMax, resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
+	}
+
+	// A separate IP with a few failures followed by valid auth must reset its failure count.
+	for i := 0; i < 3; i++ {
+		badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+		badReq.Header.Set("X-Real-IP", "198.51.100.88")
+		badReq.Header.Set("Authorization", "Bearer nope")
+		badResp, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", badResp.StatusCode)
+		}
+	}
+	okReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+	okReq.Header.Set("X-Real-IP", "198.51.100.88")
+	okReq.Header.Set("Authorization", "Bearer api-real-secret")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid Bearer token for separate IP, got %d", okResp.StatusCode)
+	}
+}
+
+func TestPrometheusPerNodeStatusMetric(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	now := time.Now().UTC()
+	_ = st.UpsertNode(ctx, &core.NodeInfo{ID: "node-a", Name: "node-a", Status: core.NodeStatusOnline, LastHeartbeat: now})
+	_ = st.UpsertNode(ctx, &core.NodeInfo{ID: "node-b", Name: "node-b", Status: core.NodeStatusOffline, LastHeartbeat: now})
+	_ = st.UpsertNode(ctx, &core.NodeInfo{ID: "node-c", Name: "node-c", Status: core.NodeStatusTampered, LastHeartbeat: now})
+	_ = st.SaveIncident(ctx, &core.Incident{ID: "i-open", NodeID: "node-a", Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now})
+	_ = st.SaveIncident(ctx, &core.Incident{ID: "i-res", NodeID: "node-a", Status: core.IncidentStatusResolving, CreatedAt: now, UpdatedAt: now})
+	_ = st.SaveIncident(ctx, &core.Incident{ID: "i-done", NodeID: "node-a", Status: core.IncidentStatusResolved, CreatedAt: now, UpdatedAt: now})
+
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "prom-tok"
+	srv := New(Deps{Config: cfg, Store: st})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	r := doReq(t, http.MethodGet, ts.URL+"/metrics", "prom-tok", nil)
+	raw, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d", r.StatusCode)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		"vigil_incidents_open 2",
+		`vigil_node_status{node="node-a",status="online"} 1`,
+		`vigil_node_status{node="node-b",status="offline"} 1`,
+		`vigil_node_status{node="node-c",status="tampered"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing %q\nfull output:\n%s", want, body)
+		}
+	}
+}
+
+func TestProvidersTier2PricingAndFallbackAPI(t *testing.T) {
+	env := newTestEnv(t, "prov-tok")
+
+	payload := map[string]any{
+		"tier2_enabled":           true,
+		"tier2_model":             "anthropic/claude-sonnet-4",
+		"tier2_input_cost_per_m":  3.0,
+		"tier2_output_cost_per_m": 15.0,
+		"fallback_preset":         "deepseek",
+		"fallback_base_url":       "https://api.deepseek.com/v1",
+		"fallback_model":          "deepseek-flash",
+		"fallback_api_key":        "sk-fallback-secret-1234",
+	}
+	r := doReq(t, http.MethodPut, env.ts.URL+"/api/providers", "prov-tok", payload)
+	raw, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/providers status = %d body = %s", r.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), "sk-fallback-secret-1234") {
+		t.Fatalf("raw fallback_api_key leaked in response: %s", string(raw))
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode providers response: %v", err)
+	}
+	if resp["tier2_input_cost_per_m"] != 3.0 || resp["tier2_output_cost_per_m"] != 15.0 {
+		t.Fatalf("unexpected tier2 pricing: %+v", resp)
+	}
+	if resp["fallback_preset"] != "deepseek" || resp["fallback_model"] != "deepseek-flash" || resp["has_fallback_api_key"] != true {
+		t.Fatalf("unexpected fallback provider fields: %+v", resp)
+	}
+	if env.cfg.Provider.FallbackAPIKey != "sk-fallback-secret-1234" {
+		t.Fatalf("expected FallbackAPIKey persisted on config, got %q", env.cfg.Provider.FallbackAPIKey)
+	}
+}

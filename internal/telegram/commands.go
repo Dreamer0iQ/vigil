@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
+	"vigil/internal/agent"
 	"vigil/internal/core"
 )
 
 func (b *Bot) handleMessage(ctx context.Context, msg *Message) {
 	chatID := msg.Chat.ID
 	if !b.isAllowed(chatID) {
-		b.logger.Printf("telegram: dropped unauthorized message from chat_id=%d", chatID)
+		b.logger.Warn("telegram: dropped unauthorized message", "chat_id", chatID)
 		return
 	}
 	text := strings.TrimSpace(msg.Text)
@@ -46,7 +48,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 	case "/scan":
 		b.cmdScan(ctx, chatID)
 	case "/hunt":
-		b.cmdHunt(ctx, chatID)
+		b.cmdHunt(ctx, chatID, argStr)
 	case "/vulns":
 		b.cmdVulns(ctx, chatID)
 	case "/ports":
@@ -104,13 +106,19 @@ func (b *Bot) cmdScan(ctx context.Context, chatID int64) {
 	b.replyHTML(ctx, chatID, fmt.Sprintf("🔎 <b>%s:</b> %s", EscapeHTML(ui.ScanHeader), EscapeHTML(res)))
 }
 
-func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
+func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 	ui := b.ui()
 	if b.agent == nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
 		return
 	}
-	inc, err := b.agent.RunThreatHunt(ctx, b.nodeID)
+	targetNode := b.nodeID
+	if fields := strings.Fields(strings.TrimSpace(targetArg)); len(fields) > 0 {
+		if candidate := strings.TrimPrefix(fields[0], "@"); candidate != "" {
+			targetNode = candidate
+		}
+	}
+	inc, err := b.agent.RunThreatHunt(ctx, targetNode)
 	if err != nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntErrorPrefix)+EscapeHTML(err.Error()))
 		return
@@ -129,7 +137,7 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
 		ReplyMarkup:           markup,
 	})
 	if err != nil {
-		b.logger.Printf("telegram: send hunt incident %s to chat %d failed: %v", inc.ID, chatID, err)
+		b.logger.Warn("telegram: send hunt incident failed", "incident_id", inc.ID, "chat_id", chatID, "err", err)
 		return
 	}
 	if msg != nil && msg.MessageID != 0 {
@@ -138,7 +146,7 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64) {
 			inc.TGMessageID = msg.MessageID
 			if b.store != nil && inc.ID != "" {
 				if saveErr := b.store.SaveIncident(ctx, inc); saveErr != nil {
-					b.logger.Printf("telegram: persist hunt TGMessageID for %s failed: %v", inc.ID, saveErr)
+					b.logger.Warn("telegram: persist hunt TGMessageID failed", "incident_id", inc.ID, "err", saveErr)
 				}
 			}
 		}
@@ -340,13 +348,40 @@ func (b *Bot) cmdStop(ctx context.Context, chatID int64) {
 	b.replyHTML(ctx, chatID, EscapeHTML(ui.StopConfirmed))
 }
 
+func parseAskTarget(rawPrompt, defaultNode string) (nodeID, question string) {
+	trimmed := strings.TrimSpace(rawPrompt)
+	if !strings.HasPrefix(trimmed, "@") {
+		return defaultNode, trimmed
+	}
+	idx := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if idx < 0 {
+		// Only "@node" with no question text.
+		candidate := strings.TrimPrefix(trimmed, "@")
+		if candidate == "" {
+			return defaultNode, trimmed
+		}
+		return candidate, ""
+	}
+	candidate := strings.TrimPrefix(trimmed[:idx], "@")
+	if candidate == "" {
+		return defaultNode, trimmed
+	}
+	return candidate, strings.TrimSpace(trimmed[idx:])
+}
+
 func (b *Bot) handleAsk(ctx context.Context, chatID int64, prompt string) {
 	ui := b.ui()
 	if b.agent == nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
 		return
 	}
-	answer, err := b.agent.AskChat(ctx, b.nodeID, prompt)
+	targetNode, question := parseAskTarget(prompt, b.nodeID)
+	if strings.TrimSpace(question) == "" {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.AskArgPlaceholder))
+		return
+	}
+	askCtx := agent.WithChatScope(ctx, fmt.Sprintf("tg:%d", chatID))
+	answer, err := b.agent.AskChat(askCtx, targetNode, question)
 	if err != nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AskErrorPrefix)+EscapeHTML(err.Error()))
 		return

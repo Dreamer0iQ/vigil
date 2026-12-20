@@ -372,50 +372,126 @@ func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*co
 
 // --- Retention / pruning ---
 
+const pruneBatchSize = 1000
+
+const (
+	pruneMetricsBatchSQL = `
+		DELETE FROM metrics_history
+		WHERE ctid IN (
+			SELECT ctid FROM metrics_history
+			WHERE ts < $1
+			LIMIT 1000
+		)`
+	pruneAgentStepsBatchSQL = `
+		DELETE FROM agent_steps
+		WHERE ctid IN (
+			SELECT ctid FROM agent_steps
+			WHERE created_at < $1
+			LIMIT 1000
+		)`
+	pruneLLMUsageBatchSQL = `
+		DELETE FROM llm_usage
+		WHERE ctid IN (
+			SELECT ctid FROM llm_usage
+			WHERE created_at < $1
+			LIMIT 1000
+		)`
+	pruneIncidentsBatchSQL = `
+		DELETE FROM incidents
+		WHERE ctid IN (
+			SELECT ctid FROM incidents
+			WHERE status IN ('resolved', 'contained', 'ignored')
+			  AND updated_at < $1
+			LIMIT 1000
+		)`
+	pruneOrphanEvidenceBatchSQL = `
+		DELETE FROM evidence
+		WHERE ctid IN (
+			SELECT e.ctid FROM evidence e
+			WHERE e.incident_id <> ''
+			  AND e.created_at < $1
+			  AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = e.incident_id)
+			LIMIT 1000
+		)`
+	pruneOrphanSnapshotsBatchSQL = `
+		DELETE FROM node_snapshots
+		WHERE ctid IN (
+			SELECT ns.ctid FROM node_snapshots ns
+			WHERE ns.node_id <> 'local'
+			  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = ns.node_id)
+			LIMIT 1000
+		)`
+)
+
+func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args ...any) (int64, error) {
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		tag, err := s.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return total, err
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n < pruneBatchSize {
+			return total, nil
+		}
+	}
+}
+
 // PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
-// and closed incidents according to policy. It NEVER modifies event_chain.
+// closed/ignored incidents, and orphaned evidence/node_snapshots in bounded 1000-row
+// batches according to policy. It NEVER modifies event_chain.
 func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
 	now := time.Now().UTC()
 	var stats core.PruneStats
 
 	if policy.MetricsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.MetricsDays)
-		tag, err := s.pool.Exec(ctx, `DELETE FROM metrics_history WHERE ts < $1`, cutoff)
+		n, err := s.deleteInBatches(ctx, pruneMetricsBatchSQL, cutoff)
 		if err != nil {
 			return stats, fmt.Errorf("prune metrics_history: %w", err)
 		}
-		stats.Metrics = tag.RowsAffected()
+		stats.Metrics = n
 	}
 
 	if policy.AgentStepsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.AgentStepsDays)
-		tag, err := s.pool.Exec(ctx, `DELETE FROM agent_steps WHERE created_at < $1`, cutoff)
+		n, err := s.deleteInBatches(ctx, pruneAgentStepsBatchSQL, cutoff)
 		if err != nil {
 			return stats, fmt.Errorf("prune agent_steps: %w", err)
 		}
-		stats.AgentSteps = tag.RowsAffected()
+		stats.AgentSteps = n
 	}
 
 	if policy.LLMUsageDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.LLMUsageDays)
-		tag, err := s.pool.Exec(ctx, `DELETE FROM llm_usage WHERE created_at < $1`, cutoff)
+		n, err := s.deleteInBatches(ctx, pruneLLMUsageBatchSQL, cutoff)
 		if err != nil {
 			return stats, fmt.Errorf("prune llm_usage: %w", err)
 		}
-		stats.LLMUsage = tag.RowsAffected()
+		stats.LLMUsage = n
 	}
 
 	if policy.ResolvedIncidentsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.ResolvedIncidentsDays)
-		tag, err := s.pool.Exec(ctx, `
-			DELETE FROM incidents
-			WHERE status IN ('resolved', 'false_positive', 'contained')
-			  AND updated_at < $1
-		`, cutoff)
+		n, err := s.deleteInBatches(ctx, pruneIncidentsBatchSQL, cutoff)
 		if err != nil {
 			return stats, fmt.Errorf("prune incidents: %w", err)
 		}
-		stats.ResolvedIncidents = tag.RowsAffected()
+		stats.ResolvedIncidents = n
+
+		if _, err := s.deleteInBatches(ctx, pruneOrphanEvidenceBatchSQL, cutoff); err != nil {
+			return stats, fmt.Errorf("prune orphan evidence: %w", err)
+		}
+	}
+
+	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
+		if _, err := s.deleteInBatches(ctx, pruneOrphanSnapshotsBatchSQL); err != nil {
+			return stats, fmt.Errorf("prune orphan node_snapshots: %w", err)
+		}
 	}
 
 	return stats, nil

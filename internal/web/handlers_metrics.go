@@ -3,16 +3,23 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"vigil/internal/core"
 )
 
+func promEscapeLabel(val string) string {
+	val = strings.ReplaceAll(val, `\`, `\\`)
+	val = strings.ReplaceAll(val, `"`, `\"`)
+	val = strings.ReplaceAll(val, "\n", `\n`)
+	return val
+}
+
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
-	if !cfg.Web.MetricsPublic && !s.isAuthenticated(r) {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	if !cfg.Web.MetricsPublic && !s.checkAuthWithRateLimit(w, r) {
 		return
 	}
 
@@ -32,12 +39,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	var spendTodayUSD float64
 
 	if s.deps.Store != nil {
-		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Limit: 1000}); err == nil {
-			for _, inc := range incs {
-				if inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving {
-					incidentsOpen++
-				}
-			}
+		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusOpen}); err == nil {
+			incidentsOpen += len(incs)
+		}
+		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Status: core.IncidentStatusResolving}); err == nil {
+			incidentsOpen += len(incs)
 		}
 		if vulns, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
 			vulnsOpen = len(vulns)
@@ -56,6 +62,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nodes := s.collectNodes(ctx)
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].ID < nodes[j].ID
+	})
 	nodesTotal := len(nodes)
 	nodesOnline, nodesTampered := 0, 0
 	for _, n := range nodes {
@@ -83,6 +92,24 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	writeGauge("vigil_nodes_total", "Total number of known witness nodes.", fmt.Sprintf("%d", nodesTotal))
 	writeGauge("vigil_nodes_online", "Number of witness nodes currently online.", fmt.Sprintf("%d", nodesOnline))
 	writeGauge("vigil_nodes_tampered", "Number of witness nodes currently flagged as tampered.", fmt.Sprintf("%d", nodesTampered))
+	if len(nodes) > 0 {
+		b.WriteString("# HELP vigil_node_status Per-node witness status indicator (1 for the node's current status).\n")
+		b.WriteString("# TYPE vigil_node_status gauge\n")
+		for _, n := range nodes {
+			nodeID := strings.TrimSpace(n.ID)
+			if nodeID == "" {
+				nodeID = strings.TrimSpace(n.Name)
+			}
+			if nodeID == "" {
+				continue
+			}
+			st := strings.TrimSpace(n.Status)
+			if st == "" {
+				st = "unknown"
+			}
+			fmt.Fprintf(&b, "vigil_node_status{node=\"%s\",status=\"%s\"} 1\n", promEscapeLabel(nodeID), promEscapeLabel(st))
+		}
+	}
 	writeGauge("vigil_llm_spend_usd_today", "Total LLM API spend in USD for the current UTC day.", fmt.Sprintf("%.6f", spendTodayUSD))
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

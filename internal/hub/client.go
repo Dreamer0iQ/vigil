@@ -4,13 +4,19 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
+	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +34,7 @@ const (
 	defaultInitialBackoff         = 500 * time.Millisecond
 	defaultMaxBackoff             = 30 * time.Second
 	defaultHealthySessionDuration = 30 * time.Second
+	defaultAckWaitTimeout         = 2 * time.Second
 	maxWSMessageBytes             = 2 * 1024 * 1024
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
@@ -37,7 +44,7 @@ const (
 var (
 	// ErrNotConnected is returned when an immediate send is attempted while disconnected from the hub.
 	ErrNotConnected = errors.New("node client not connected to hub")
-	// ErrOfflineBufferFull is returned when the offline ring buffer is full of unsent events and
+	// ErrOfflineBufferFull is returned when the offline ring buffer is full of unacknowledged events and
 	// accepting another event would overwrite an unacknowledged event and break hash-chain continuity.
 	ErrOfflineBufferFull = errors.New("offline event buffer full")
 )
@@ -49,7 +56,11 @@ type ClientConfig struct {
 	NodeName          string
 	JoinToken         string
 	PrivateKey        ed25519.PrivateKey
+	KeyPath           string
 	PinnedHubFP       string
+	TLSCertFP         string
+	TLSCAFile         string
+	TLSCertFPPath     string
 	Tools             core.ToolRegistry
 	HeartbeatInterval time.Duration
 	BufferSize        int
@@ -60,6 +71,7 @@ type ClientConfig struct {
 	BinarySHA256      string
 	Logger            *slog.Logger
 	OnHubPinned       func(fingerprint string)
+	OnTLSCertPinned   func(fingerprint string)
 	OnEnrolled        func()
 }
 
@@ -103,6 +115,23 @@ func (r *eventRing) oldestSeq() int64 {
 	return r.buf[r.head].Seq
 }
 
+func (r *eventRing) find(seq int64) (core.SignedEvent, bool) {
+	lo, hi := 0, r.count-1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		ev := r.buf[(r.head+mid)%r.cap]
+		if ev.Seq == seq {
+			return ev, true
+		}
+		if ev.Seq < seq {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return core.SignedEvent{}, false
+}
+
 func (r *eventRing) after(seq int64) []core.SignedEvent {
 	var out []core.SignedEvent
 	for i := 0; i < r.count; i++ {
@@ -121,24 +150,28 @@ func (r *eventRing) len() int {
 // NodeClient maintains an outbound WebSocket connection to a vigil witness hub
 // (requiring zero inbound listening ports on the monitored node).
 type NodeClient struct {
-	cfg     ClientConfig
-	pubKey  ed25519.PublicKey
-	privKey ed25519.PrivateKey
-	wsURL   string
-	log     *slog.Logger
+	cfg           ClientConfig
+	pubKey        ed25519.PublicKey
+	privKey       ed25519.PrivateKey
+	wsURL         string
+	tlsCertFPPath string
+	log           *slog.Logger
 
 	// Lock ordering: eventMu -> mu, eventMu -> writeMu. Never acquire eventMu while holding mu or writeMu.
 	eventMu sync.Mutex
 
 	mu                     sync.Mutex
 	joinToken              string
+	tlsCertFP              string
 	conn                   *websocket.Conn
 	sessionNonce           string
 	hubPubKey              ed25519.PublicKey
 	lastAck                HelloAckPayload
 	connected              bool
 	lastSeq                int64
-	sentSeq                int64
+	ackedSeq               int64
+	ackCh                  chan struct{}
+	ackWaitTimeout         time.Duration
 	lastHash               string
 	ring                   *eventRing
 	offlineDropped         uint64
@@ -202,13 +235,43 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		pub = priv.Public().(ed25519.PublicKey)
 	}
 
+	tlsFPPath := strings.TrimSpace(cfg.TLSCertFPPath)
+	if tlsFPPath == "" && strings.TrimSpace(cfg.KeyPath) != "" {
+		tlsFPPath = filepath.Join(filepath.Dir(strings.TrimSpace(cfg.KeyPath)), "hub_tls_fp")
+	}
+
+	var tlsCertFP string
+	if strings.TrimSpace(cfg.TLSCertFP) != "" {
+		fp, fpErr := NormalizeCertFingerprint(cfg.TLSCertFP)
+		if fpErr != nil {
+			return nil, fmt.Errorf("invalid tls_cert_fp: %w", fpErr)
+		}
+		tlsCertFP = fp
+	} else if tlsFPPath != "" {
+		if raw, readErr := os.ReadFile(tlsFPPath); readErr == nil {
+			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+				fp, fpErr := NormalizeCertFingerprint(trimmed)
+				if fpErr != nil {
+					return nil, fmt.Errorf("invalid persisted hub TLS fingerprint %s: %w", tlsFPPath, fpErr)
+				}
+				tlsCertFP = fp
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("read persisted hub TLS fingerprint %s: %w", tlsFPPath, readErr)
+		}
+	}
+
 	return &NodeClient{
 		cfg:                    cfg,
 		pubKey:                 pub,
 		privKey:                priv,
 		wsURL:                  wsURL,
+		tlsCertFPPath:          tlsFPPath,
 		log:                    cfg.Logger,
 		joinToken:              cfg.JoinToken,
+		tlsCertFP:              tlsCertFP,
+		ackCh:                  make(chan struct{}),
+		ackWaitTimeout:         defaultAckWaitTimeout,
 		lastHash:               GenesisHash,
 		ring:                   newEventRing(cfg.BufferSize),
 		healthySessionDuration: defaultHealthySessionDuration,
@@ -238,6 +301,20 @@ func (c *NodeClient) LastHubAck() HelloAckPayload {
 	return c.lastAck
 }
 
+// AckedSeq returns the highest event sequence number durably acknowledged by the hub via signed MsgHelloAck or MsgEventAck.
+func (c *NodeClient) AckedSeq() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ackedSeq
+}
+
+// PinnedTLSCertFP returns the currently pinned Hub TLS certificate SHA-256 fingerprint ("SHA256:<hex>"), if any.
+func (c *NodeClient) PinnedTLSCertFP() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tlsCertFP
+}
+
 // BufferedCount returns the number of signed events retained in the local ring buffer.
 func (c *NodeClient) BufferedCount() int {
 	c.mu.Lock()
@@ -250,6 +327,14 @@ func (c *NodeClient) OfflineDroppedCount() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.offlineDropped
+}
+
+// notifyAckLocked wakes any emitter waiting on event_ack backpressure. Caller must hold c.mu.
+func (c *NodeClient) notifyAckLocked() {
+	if c.ackCh != nil {
+		close(c.ackCh)
+	}
+	c.ackCh = make(chan struct{})
 }
 
 // Run connects to the hub and automatically reconnects with exponential backoff + jitter
@@ -293,8 +378,93 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	return err
 }
 
+func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observedPeerFP *string) (*websocket.DialOptions, func(), error) {
+	if !strings.HasPrefix(c.wsURL, "wss://") {
+		return nil, nil, nil
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+
+	caFile := strings.TrimSpace(c.cfg.TLSCAFile)
+	if caFile != "" {
+		pemData, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read tls ca file %s: %w", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, nil, fmt.Errorf("no valid CA certificates found in %s", caFile)
+		}
+		tlsCfg.RootCAs = pool
+		if pinnedTLSFP != "" {
+			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("hub presented no TLS certificate")
+				}
+				gotFP := CertSHA256FromDER(cs.PeerCertificates[0].Raw)
+				if subtle.ConstantTimeCompare([]byte(gotFP), []byte(pinnedTLSFP)) != 1 {
+					return fmt.Errorf("hub TLS certificate fingerprint mismatch: pinned=%s, got=%s", pinnedTLSFP, gotFP)
+				}
+				*observedPeerFP = gotFP
+				return nil
+			}
+		}
+	} else if pinnedTLSFP != "" || allowTOFU {
+		// Self-signed Auto-TLS pinning / initial JoinToken TOFU enrollment:
+		// Certificate identity is enforced via VerifyConnection (SHA-256 leaf fingerprint)
+		// and mutual Ed25519 MsgHelloAck signature before any TOFU pin is persisted.
+		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- verified via VerifyConnection SHA-256 cert fingerprint pinning + Ed25519 MsgHelloAck
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("hub presented no TLS certificate")
+			}
+			gotFP := CertSHA256FromDER(cs.PeerCertificates[0].Raw)
+			if pinnedTLSFP != "" {
+				if subtle.ConstantTimeCompare([]byte(gotFP), []byte(pinnedTLSFP)) != 1 {
+					return fmt.Errorf("hub TLS certificate fingerprint mismatch: pinned=%s, got=%s", pinnedTLSFP, gotFP)
+				}
+				*observedPeerFP = gotFP
+				return nil
+			}
+			// Record peer leaf fingerprint during JoinToken enrollment; persisted only after
+			// Hub proves Ed25519 key possession in MsgHelloAck.
+			*observedPeerFP = gotFP
+			return nil
+		}
+	}
+
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.TLSClientConfig = tlsCfg
+
+	opts := &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: tr},
+	}
+	return opts, tr.CloseIdleConnections, nil
+}
+
 func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr error) {
-	conn, _, err := websocket.Dial(ctx, c.wsURL, nil)
+	c.mu.Lock()
+	pinnedTLSFP := c.tlsCertFP
+	allowTOFU := c.joinToken != ""
+	c.mu.Unlock()
+
+	var observedTLSFP string
+	dialOpts, cleanupTransport, err := c.buildDialOptions(pinnedTLSFP, allowTOFU, &observedTLSFP)
+	if err != nil {
+		return false, fmt.Errorf("configure hub TLS for %s: %w", c.wsURL, err)
+	}
+	if cleanupTransport != nil {
+		defer cleanupTransport()
+	}
+
+	conn, _, err := websocket.Dial(ctx, c.wsURL, dialOpts)
 	if err != nil {
 		return false, fmt.Errorf("dial hub %s: %w", c.wsURL, err)
 	}
@@ -306,6 +476,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			c.conn = nil
 			c.sessionNonce = ""
 			c.connected = false
+			c.notifyAckLocked()
 		}
 		threshold := c.healthySessionDuration
 		c.mu.Unlock()
@@ -421,18 +592,64 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		return false, fmt.Errorf("invalid hello_ack signature from hub: %w", err)
 	}
 
+	// Start the single inbound frame reader before replay so hub-signed MsgEventAck frames
+	// are drained concurrently during large replays without filling TCP buffers.
+	readErrCh := make(chan error, 1)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			var env Envelope
+			if rErr := wsjson.Read(ctx, conn, &env); rErr != nil {
+				readErrCh <- rErr
+				return
+			}
+			switch env.Type {
+			case MsgEventAck:
+				c.handleEventAck(hubPub, ch.Nonce, env)
+			case MsgCommand:
+				select {
+				case c.cmdSem <- struct{}{}:
+					go func(e Envelope) {
+						defer func() { <-c.cmdSem }()
+						c.handleCommand(ctx, conn, hubPub, ch.Nonce, e)
+					}(env)
+				case <-ctx.Done():
+					readErrCh <- ctx.Err()
+					return
+				}
+			case MsgError:
+				var ep ErrorPayload
+				_ = json.Unmarshal(env.Payload, &ep)
+				c.log.Warn("hub error", "code", ep.Code, "message", ep.Message)
+			}
+		}
+	}()
+	defer func() {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		<-readDone
+	}()
+
 	// Step 4: Hold eventMu across replay and transition to connected=true so live emits
 	// can NEVER race ahead of buffered replay events on the wire.
 	var onPinned func(string)
+	var onTLSPinned func(string)
+	var newlyPinnedTLSFP string
 	var onEnrolled func()
 	c.eventMu.Lock()
 	c.mu.Lock()
 	c.hubPubKey = hubPub
 	c.lastAck = ack
-	// Persist TOFU pin on first successful authenticated handshake.
+	// Persist Ed25519 TOFU pin on first successful authenticated handshake.
 	if c.cfg.PinnedHubFP == "" && hubFP != "" {
 		c.cfg.PinnedHubFP = hubFP
 		onPinned = c.cfg.OnHubPinned
+	}
+	// Persist TLS cert TOFU pin ONLY after Hub proved Ed25519 key possession in MsgHelloAck.
+	if c.tlsCertFP == "" && observedTLSFP != "" {
+		c.tlsCertFP = observedTLSFP
+		newlyPinnedTLSFP = observedTLSFP
+		onTLSPinned = c.cfg.OnTLSCertPinned
 	}
 	// Clear single-use join token once enrolled.
 	if tok != "" {
@@ -446,14 +663,14 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			c.lastHash = ack.LastHash
 		}
 	}
-	if ack.LastSeq > c.sentSeq {
-		c.sentSeq = ack.LastSeq
+	if ack.LastSeq > c.ackedSeq {
+		c.ackedSeq = ack.LastSeq
+		c.notifyAckLocked()
 	}
 	toReplay := c.ring.after(ack.LastSeq)
 	c.mu.Unlock()
 
 	var replayErr error
-	var lastReplayedSeq int64
 	for _, ev := range toReplay {
 		msgType := MsgEvent
 		if strings.HasPrefix(strings.ToUpper(ev.EventType), "MAYDAY") {
@@ -467,7 +684,6 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			replayErr = fmt.Errorf("replay event seq %d: %w", ev.Seq, wErr)
 			break
 		}
-		lastReplayedSeq = ev.Seq
 	}
 
 	if replayErr == nil {
@@ -475,16 +691,22 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		c.conn = conn
 		c.sessionNonce = ch.Nonce
 		c.connected = true
-		if lastReplayedSeq > c.sentSeq {
-			c.sentSeq = lastReplayedSeq
-		}
+		c.notifyAckLocked()
 		c.mu.Unlock()
 		authAt = time.Now()
 	}
 	c.eventMu.Unlock()
 
+	if newlyPinnedTLSFP != "" && c.tlsCertFPPath != "" {
+		if wErr := writeFileAtomic(c.tlsCertFPPath, []byte(newlyPinnedTLSFP+"\n"), 0o600); wErr != nil {
+			c.log.Warn("failed to persist TOFU hub TLS fingerprint", "path", c.tlsCertFPPath, "err", wErr)
+		}
+	}
 	if onPinned != nil {
 		onPinned(hubFP)
+	}
+	if onTLSPinned != nil {
+		onTLSPinned(newlyPinnedTLSFP)
 	}
 	if onEnrolled != nil {
 		onEnrolled()
@@ -506,29 +728,55 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		<-hbDone
 	}()
 
-	// Step 6: Read hub messages (commands, errors).
-	for {
-		var env Envelope
-		if err := wsjson.Read(ctx, conn, &env); err != nil {
-			return false, err
+	// Step 6: Wait until the inbound reader terminates (disconnect or ctx cancel).
+	return false, <-readErrCh
+}
+
+func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
+	var ack EventAckPayload
+	if err := json.Unmarshal(env.Payload, &ack); err != nil {
+		c.log.Warn("invalid event_ack payload", "err", err)
+		return
+	}
+	if ack.NodeID != c.cfg.NodeID {
+		c.log.Warn("event_ack node_id mismatch", "got", ack.NodeID, "want", c.cfg.NodeID)
+		return
+	}
+	if sessionNonce != "" && ack.SessionNonce != sessionNonce {
+		c.log.Warn("event_ack session nonce mismatch", "seq", ack.AckSeq)
+		return
+	}
+	if ack.TS.IsZero() {
+		c.log.Warn("event_ack missing timestamp", "seq", ack.AckSeq)
+		return
+	}
+	skew := time.Since(ack.TS)
+	if skew < -commandMaxSkew || skew > commandMaxSkew {
+		c.log.Warn("event_ack timestamp outside allowed skew window", "seq", ack.AckSeq, "skew", skew)
+		return
+	}
+	if err := VerifyBytes(hubPub, canonicalEventAckBytes(ack), env.Signature); err != nil {
+		c.log.Warn("invalid event_ack signature from hub", "seq", ack.AckSeq, "err", err)
+		return
+	}
+	if ack.AckSeq == 0 || ack.AckSeq > math.MaxInt64 {
+		return
+	}
+	seq := int64(ack.AckSeq)
+
+	c.mu.Lock()
+	if seq <= c.lastSeq {
+		if ev, ok := c.ring.find(seq); ok && ack.AckHash != "" && ev.Hash != ack.AckHash {
+			c.mu.Unlock()
+			c.log.Warn("event_ack hash mismatch", "seq", seq, "got", ack.AckHash, "want", ev.Hash)
+			return
 		}
-		switch env.Type {
-		case MsgCommand:
-			select {
-			case c.cmdSem <- struct{}{}:
-				go func(e Envelope) {
-					defer func() { <-c.cmdSem }()
-					c.handleCommand(ctx, conn, hubPub, ch.Nonce, e)
-				}(env)
-			case <-ctx.Done():
-				return false, ctx.Err()
-			}
-		case MsgError:
-			var ep ErrorPayload
-			_ = json.Unmarshal(env.Payload, &ep)
-			c.log.Warn("hub error", "code", ep.Code, "message", ep.Message)
+		if seq > c.ackedSeq {
+			c.ackedSeq = seq
+			c.notifyAckLocked()
 		}
 	}
+	c.mu.Unlock()
 }
 
 func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, sessionNonce string) {
@@ -663,17 +911,55 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	c.eventMu.Lock()
 	defer c.eventMu.Unlock()
 
-	c.mu.Lock()
-	if c.ring.isFull() && c.ring.oldestSeq() > c.sentSeq {
-		c.offlineDropped++
-		dropped := c.offlineDropped
-		capSize := c.ring.cap
-		c.mu.Unlock()
-		if dropped == 1 || dropped%100 == 0 {
-			c.log.Warn("offline event ring buffer full; dropping event to preserve hash-chain continuity",
-				"event_type", eventType, "cap", capSize, "dropped_total", dropped)
+	var waitTimer *time.Timer
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
 		}
-		return nil, ErrOfflineBufferFull
+	}()
+
+	c.mu.Lock()
+	for c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
+		if !c.connected || c.conn == nil {
+			c.offlineDropped++
+			dropped := c.offlineDropped
+			capSize := c.ring.cap
+			c.mu.Unlock()
+			if dropped == 1 || dropped%100 == 0 {
+				c.log.Warn("offline event ring buffer full; dropping event to preserve hash-chain continuity",
+					"event_type", eventType, "cap", capSize, "dropped_total", dropped)
+			}
+			return nil, ErrOfflineBufferFull
+		}
+		if waitTimer == nil {
+			waitDur := c.ackWaitTimeout
+			if waitDur <= 0 {
+				waitDur = defaultAckWaitTimeout
+			}
+			waitTimer = time.NewTimer(waitDur)
+		}
+		ackCh := c.ackCh
+		c.mu.Unlock()
+
+		select {
+		case <-ackCh:
+			c.mu.Lock()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-waitTimer.C:
+			c.mu.Lock()
+			if c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
+				c.offlineDropped++
+				dropped := c.offlineDropped
+				capSize := c.ring.cap
+				c.mu.Unlock()
+				if dropped == 1 || dropped%100 == 0 {
+					c.log.Warn("unacknowledged event ring buffer full (hub ack timeout); dropping event to preserve hash-chain continuity",
+						"event_type", eventType, "cap", capSize, "dropped_total", dropped)
+				}
+				return nil, ErrOfflineBufferFull
+			}
+		}
 	}
 
 	nextSeq := c.lastSeq + 1
@@ -715,16 +1001,14 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 			c.conn = nil
 			c.sessionNonce = ""
 			c.connected = false
+			c.notifyAckLocked()
 		}
 		c.mu.Unlock()
 		_ = conn.Close(websocket.StatusInternalError, "event write failed")
 		return &ev, err
 	}
-	c.mu.Lock()
-	if ev.Seq > c.sentSeq {
-		c.sentSeq = ev.Seq
-	}
-	c.mu.Unlock()
+	// Do NOT advance ackedSeq on socket write: only a hub-signed MsgEventAck (or MsgHelloAck)
+	// confirms durable persistence and permits evicting this event from the offline ring.
 	return &ev, nil
 }
 

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,8 +17,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"vigil/internal/agent"
+	"vigil/internal/bus"
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/llm"
+	"vigil/internal/store"
 )
 
 // recordedCall captures a single HTTP call made to the mock Telegram Bot API.
@@ -264,6 +268,7 @@ type fakeAgent struct {
 	huntNode       string
 	huntResult     *core.Incident
 	huntHandler    func(ctx context.Context, nodeID string) (*core.Incident, error)
+	askNodes       []string
 	askPrompts     []string
 	askReply       string
 	canceled       bool
@@ -312,9 +317,10 @@ func (a *fakeAgent) ExecuteResolve(_ context.Context, inc *core.Incident, act co
 	return &cp, nil
 }
 
-func (a *fakeAgent) AskChat(_ context.Context, _, prompt string) (string, error) {
+func (a *fakeAgent) AskChat(_ context.Context, nodeID, prompt string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.askNodes = append(a.askNodes, nodeID)
 	a.askPrompts = append(a.askPrompts, prompt)
 	return a.askReply, nil
 }
@@ -390,7 +396,7 @@ func newTestBot(t *testing.T, srv *mockTGServer, store *fakeStore, agent *fakeAg
 		HubFingerprint: "SHA256:test-hub-fp",
 		NodeID:         "prod-1",
 		DailyBudget:    2.50,
-		Logger:         log.New(io.Discard, "", 0),
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:            func() time.Time { return fixedNow },
 		PollTimeout:    1,
 	})
@@ -881,7 +887,7 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 		Config: config.TelegramConfig{BotToken: srv.tokenStr, AllowedChatIDs: []int64{1001}},
 		Client: NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
 		Hub:    &fakeHub{token: "t1"},
-		Logger: log.New(io.Discard, "", 0),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	srv.resetCalls()
 	noURLBot.HandleUpdate(context.Background(), Update{
@@ -1069,7 +1075,7 @@ func TestMultiChatTGMessageIDNoCrossChatCorruption(t *testing.T) {
 		},
 		Client: NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
 		Store:  st,
-		Logger: log.New(io.Discard, "", 0),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:    func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
 	})
 
@@ -1415,7 +1421,7 @@ func TestI18nEnglishDefaultAndRussianMode(t *testing.T) {
 		Store:       stRU,
 		Agent:       &fakeAgent{},
 		DailyBudget: 2.0,
-		Logger:      log.New(io.Discard, "", 0),
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:         func() time.Time { return now },
 	})
 
@@ -1518,7 +1524,7 @@ func TestDynamicDailyBudgetFromRouterStatus(t *testing.T) {
 		Store:       st,
 		Router:      liveRouter,
 		DailyBudget: 2.00, // stale startup value
-		Logger:      log.New(io.Discard, "", 0),
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:         func() time.Time { return now },
 	})
 
@@ -1540,5 +1546,171 @@ func TestDynamicDailyBudgetFromRouterStatus(t *testing.T) {
 	sends = srv.getCalls("sendMessage")
 	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "$12.00") {
 		t.Fatalf("expected SendDailyDigest to show hot-reloaded budget $12.00, got %+v", sends)
+	}
+}
+
+func TestMultiNodeHuntAskAndPerChatHistoryIsolation(t *testing.T) {
+	// 1) Multi-node /hunt [node] and /ask [@node] <question>
+	srv := newMockTGServer(t, "tok-multi")
+	st := newFakeStore()
+	fa := &fakeAgent{
+		huntResult: &core.Incident{ID: "hunt-msk", NodeID: "msk-node-1", Title: "Hunt ok", Severity: core.SeverityInfo, Status: core.IncidentStatusOpen},
+		askReply:   "disk is 91% full on /var/log",
+	}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	bot := newTestBot(t, srv, st, fa, nil, Callbacks{}, now)
+
+	// /hunt msk-node-1 routes to msk-node-1
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt msk-node-1"}})
+	if fa.huntNode != "msk-node-1" {
+		t.Fatalf("/hunt msk-node-1 routed to %q, want msk-node-1", fa.huntNode)
+	}
+	// /hunt @eu-node-2 also strips optional @ prefix
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 2, Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}, Text: "/hunt @eu-node-2"}})
+	if fa.huntNode != "eu-node-2" {
+		t.Fatalf("/hunt @eu-node-2 routed to %q, want eu-node-2", fa.huntNode)
+	}
+	// /hunt without arg defaults to b.nodeID ("prod-1")
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 3, Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/hunt"}})
+	if fa.huntNode != "prod-1" {
+		t.Fatalf("/hunt default routed to %q, want prod-1", fa.huntNode)
+	}
+
+	// /ask @msk-node-1 why is disk full?
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 4, Message: &Message{MessageID: 4, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 why is disk full?"}})
+	// /ask without @node defaults to b.nodeID ("prod-1")
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 5, Message: &Message{MessageID: 5, Chat: Chat{ID: 1001}, Text: "/ask check cpu"}})
+	// /ask @msk-node-1 without question returns usage hint without calling AskChat
+	srv.resetCalls()
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 6, Message: &Message{MessageID: 6, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1"}})
+	usageSends := srv.getCalls("sendMessage")
+	if len(usageSends) != 1 || !strings.Contains(usageSends[0].Body["text"].(string), "Usage:") {
+		t.Fatalf("expected usage hint for /ask @node without question, got %+v", usageSends)
+	}
+
+	if len(fa.askNodes) != 2 || fa.askNodes[0] != "msk-node-1" || fa.askNodes[1] != "prod-1" {
+		t.Fatalf("askNodes = %v, want [msk-node-1 prod-1]", fa.askNodes)
+	}
+	if len(fa.askPrompts) != 2 || fa.askPrompts[0] != "why is disk full?" || fa.askPrompts[1] != "check cpu" {
+		t.Fatalf("askPrompts = %v, want [why is disk full?, check cpu]", fa.askPrompts)
+	}
+
+	// 2) End-to-end per-chat /ask history isolation via real agent.Engine + agent.WithChatScope.
+	var mu sync.Mutex
+	var llmCalls [][]map[string]any
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawMsgs, _ := body["messages"].([]any)
+		msgs := make([]map[string]any, 0, len(rawMsgs))
+		for _, item := range rawMsgs {
+			if m, ok := item.(map[string]any); ok {
+				msgs = append(msgs, m)
+			}
+		}
+		mu.Lock()
+		llmCalls = append(llmCalls, msgs)
+		idx := len(llmCalls)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ans-%d"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, idx)
+	}))
+	defer llmSrv.Close()
+
+	memStore := store.NewMemoryStore()
+	defer memStore.Close()
+	router := llm.NewRouter(config.ProviderConfig{Preset: "custom", BaseURL: llmSrv.URL, Model: "m"}, memStore)
+	realEng := agent.New(router, nil, memStore, bus.New())
+
+	srvChat := newMockTGServer(t, "tok-chat-iso")
+	botIso := New(Options{
+		Config: config.TelegramConfig{
+			BotToken:       srvChat.tokenStr,
+			AllowedChatIDs: []int64{1001, 2002},
+		},
+		Client: NewClient(srvChat.tokenStr, WithBaseURL(srvChat.server.URL)),
+		Store:  memStore,
+		Agent:  realEng,
+		NodeID: "prod-1",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:    func() time.Time { return now },
+	})
+
+	// Chat 1001 asks on @msk-node-1
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 10, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 secret-alpha"}})
+	// Chat 2002 asks on the SAME @msk-node-1 — must NOT see Chat 1001's history
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 11, Message: &Message{MessageID: 2, Chat: Chat{ID: 2002}, Text: "/ask @msk-node-1 question-beta"}})
+	// Chat 1001 follows up on @msk-node-1 — MUST see its own history
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 12, Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 followup-alpha"}})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(llmCalls) != 3 {
+		t.Fatalf("expected 3 LLM calls, got %d", len(llmCalls))
+	}
+	if len(llmCalls[1]) != 2 {
+		t.Fatalf("chat 2002 should have isolated history (2 msgs), got %d: %+v", len(llmCalls[1]), llmCalls[1])
+	}
+	if len(llmCalls[2]) != 4 {
+		t.Fatalf("chat 1001 follow-up should keep its own history (4 msgs), got %d: %+v", len(llmCalls[2]), llmCalls[2])
+	}
+}
+
+func TestRussianStatusZeroLeakedEnglishLabels(t *testing.T) {
+	srv := newMockTGServer(t, "tok-ru-status")
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	bot := New(Options{
+		Config: config.TelegramConfig{
+			BotToken:       srv.tokenStr,
+			AllowedChatIDs: []int64{1001},
+			Lang:           "ru",
+		},
+		Client: NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
+		NodeID: "msk-1",
+		Callbacks: Callbacks{
+			OnGetSurvival: func(context.Context) (*core.SurvivalMetrics, error) {
+				return &core.SurvivalMetrics{
+					NodeID:          "msk-1",
+					Status:          core.SurvivalPressure,
+					CPUPct:          64.2,
+					Load1:           2.1,
+					Load5:           1.8,
+					Load15:          1.5,
+					NProc:           4,
+					MemTotalBytes:   8 * 1024 * 1024 * 1024,
+					MemAvailBytes:   1536 * 1024 * 1024,
+					MemLeakMBPerMin: 12.5,
+					ETAOMMMin:       45,
+					DiskPct:         88.5,
+					DiskFreeBytes:   10 * 1024 * 1024 * 1024,
+					DiskETAFullDays: 3.5,
+					InodesPct:       41.2,
+					ConntrackCount:  1200,
+					ConntrackMax:    65536,
+					FileNR:          4096,
+					FileMax:         100000,
+				}, nil
+			},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:    func() time.Time { return now },
+	})
+
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/status"}})
+	sends := srv.getCalls("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 sendMessage for /status, got %d", len(sends))
+	}
+	text, _ := sends[0].Body["text"].(string)
+
+	for _, want := range []string{"Статус узла:", "Свободно ОЗУ:", "ГБ", "утечка +12.5 МБ/мин", "до OOM ~45 мин", "Диск:", "свободно 10.0 ГБ", "до заполнения ~3.5 дн", "Иноды: 41.2%", "Файлы:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Russian /status missing localized %q:\n%s", want, text)
+		}
+	}
+	for _, forbidden := range []string{"leak", "ETA OOM", "Inodes", " GB"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("Russian /status leaked English label %q:\n%s", forbidden, text)
+		}
 	}
 }

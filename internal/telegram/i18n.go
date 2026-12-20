@@ -66,7 +66,12 @@ type langStrings struct {
 	// Status metrics
 	StatusHostHeaderFmt string // "%s <b>Host Status: %s</b> (%s)\n"
 	StatusRAMAvail      string
+	StatusUnitGB        string
+	StatusRAMLeakFmt    string // " (leak +%.1f MB/min"
+	StatusETAOOMFmt     string // ", ETA OOM %.0fm"
 	StatusDisk          string
+	StatusDiskETAFmt    string // ", ETA %.1fd"
+	StatusInodes        string
 	StatusFiles         string
 	StatusTopCPU        string
 	StatusTopMem        string
@@ -195,7 +200,7 @@ var enStrings = langStrings{
 		"<b>Vigil — Control Commands</b>",
 		"/status — host survival metrics (PSI, CPU, RAM, disk, top offenders)",
 		"/scan — run immediate deterministic scan",
-		"/hunt — start AI Threat Hunt",
+		"/hunt [node] — start AI Threat Hunt",
 		"/vulns — CVE &amp; KEV summary (exposed vs local)",
 		"/ports — public ports and proxy/SSRF warnings",
 		"/services — systemd/docker service status",
@@ -205,7 +210,7 @@ var enStrings = langStrings{
 		"/undo &lt;actionID&gt; — revert an applied action",
 		"/unban &lt;ip&gt; — unblock an IP address",
 		"/cost — today's LLM spend and cache hit %",
-		"/ask &lt;question&gt; — ask the AI agent (or send plain text)",
+		"/ask [@node] &lt;question&gt; — ask the AI agent (or send plain text)",
 		"/stop — cancel active tasks and pause the agent",
 	},
 
@@ -256,7 +261,12 @@ var enStrings = langStrings{
 
 	StatusHostHeaderFmt: "%s <b>Host Status: %s</b> (%s)\n",
 	StatusRAMAvail:      "RAM avail",
+	StatusUnitGB:        "GB",
+	StatusRAMLeakFmt:    " (leak +%.1f MB/min",
+	StatusETAOOMFmt:     ", ETA OOM %.0fm",
 	StatusDisk:          "Disk",
+	StatusDiskETAFmt:    ", ETA %.1fd",
+	StatusInodes:        "Inodes",
 	StatusFiles:         "Files",
 	StatusTopCPU:        "Top CPU",
 	StatusTopMem:        "Top Mem",
@@ -282,7 +292,7 @@ var enStrings = langStrings{
 	AndMoreFmt: "… and %d more",
 
 	UsagePrefix:           "Usage: ",
-	AskArgPlaceholder:     "/ask <question>",
+	AskArgPlaceholder:     "/ask [@node] <question>",
 	AddNodeArgPlaceholder: "/addnode <name>",
 	UndoArgPlaceholder:    "/undo <actionID>",
 	UnbanArgPlaceholder:   "/unban <ip>",
@@ -379,7 +389,7 @@ var ruStrings = langStrings{
 		"<b>Vigil — команды управления</b>",
 		"/status — метрики выживания (PSI, CPU, RAM, диск, топ процессов)",
 		"/scan — немедленное детерминированное сканирование",
-		"/hunt — запустить AI-поиск угроз",
+		"/hunt [узел] — запустить AI-поиск угроз",
 		"/vulns — сводка CVE и KEV (публичные и локальные)",
 		"/ports — публичные порты и предупреждения прокси/SSRF",
 		"/services — статус сервисов systemd и Docker",
@@ -389,7 +399,7 @@ var ruStrings = langStrings{
 		"/undo &lt;actionID&gt; — откатить применённое действие",
 		"/unban &lt;ip&gt; — разблокировать IP-адрес",
 		"/cost — расходы LLM за сегодня и % попаданий в кэш",
-		"/ask &lt;вопрос&gt; — вопрос AI-агенту (или просто напишите текст)",
+		"/ask [@узел] &lt;вопрос&gt; — вопрос AI-агенту (или просто напишите текст)",
 		"/stop — остановить задачи и поставить агента на паузу",
 	},
 
@@ -440,7 +450,12 @@ var ruStrings = langStrings{
 
 	StatusHostHeaderFmt: "%s <b>Статус узла: %s</b> (%s)\n",
 	StatusRAMAvail:      "Свободно ОЗУ",
+	StatusUnitGB:        "ГБ",
+	StatusRAMLeakFmt:    " (утечка +%.1f МБ/мин",
+	StatusETAOOMFmt:     ", до OOM ~%.0f мин",
 	StatusDisk:          "Диск",
+	StatusDiskETAFmt:    ", до заполнения ~%.1f дн",
+	StatusInodes:        "Иноды",
 	StatusFiles:         "Файлы",
 	StatusTopCPU:        "Топ CPU",
 	StatusTopMem:        "Топ памяти",
@@ -466,7 +481,7 @@ var ruStrings = langStrings{
 	AndMoreFmt: "… и ещё %d",
 
 	UsagePrefix:           "Использование: ",
-	AskArgPlaceholder:     "/ask <вопрос>",
+	AskArgPlaceholder:     "/ask [@узел] <вопрос>",
 	AddNodeArgPlaceholder: "/addnode <имя>",
 	UndoArgPlaceholder:    "/undo <actionID>",
 	UnbanArgPlaceholder:   "/unban <ip>",

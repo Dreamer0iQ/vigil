@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math"
@@ -21,6 +24,7 @@ import (
 	"vigil/internal/agent"
 	"vigil/internal/app"
 	"vigil/internal/collector"
+	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/llm"
 	"vigil/internal/policy"
@@ -418,15 +422,18 @@ func runDoctor(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	failures := 0
 	if cfg.Role == core.RoleNode {
 		st.info(os.Stdout, "PostgreSQL not required for node role")
 	} else {
 		redacted := cfg.Database.RedactedDSN()
 		if pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2); pErr != nil {
+			failures++
 			st.fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
 			fmt.Fprintf(os.Stdout, "  %s start with: docker compose up -d postgres  (or pass --db-url)\n", glyphArrow)
 		} else {
 			if pingErr := pgStore.Ping(ctx); pingErr != nil {
+				failures++
 				st.fail(os.Stdout, "PostgreSQL ping (%s): %v", redacted, pingErr)
 			} else {
 				st.ok(os.Stdout, "PostgreSQL reachable (%s)", redacted)
@@ -438,6 +445,7 @@ func runDoctor(cfgPath string) error {
 	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
 		router := llm.NewRouter(cfg.Provider, nil)
 		if lErr := router.TestConnection(ctx); lErr != nil {
+			failures++
 			st.fail(os.Stdout, "LLM (%s / %s): %v", cfg.Provider.Preset, cfg.Provider.Model, lErr)
 		} else {
 			st.ok(os.Stdout, "LLM (%s / %s) reachable", cfg.Provider.Preset, cfg.Provider.Model)
@@ -449,6 +457,7 @@ func runDoctor(cfgPath string) error {
 	if strings.TrimSpace(cfg.Telegram.BotToken) != "" {
 		tc := telegram.NewClient(cfg.Telegram.BotToken)
 		if me, tErr := tc.GetMe(ctx); tErr != nil {
+			failures++
 			st.fail(os.Stdout, "Telegram bot: %v", tErr)
 		} else {
 			st.ok(os.Stdout, "Telegram bot @%s reachable", me.Username)
@@ -468,6 +477,9 @@ func runDoctor(cfgPath string) error {
 	if sErr := syscall.Statfs(target, &fsStat); sErr == nil && fsStat.Bsize > 0 {
 		freeBytes := fsStat.Bavail * uint64(fsStat.Bsize)
 		st.ok(os.Stdout, "disk free on %s: %s", target, humanBytes(freeBytes))
+	}
+	if failures > 0 {
+		return fmt.Errorf("doctor found %d failing check(s)", failures)
 	}
 	return nil
 }
@@ -525,6 +537,74 @@ func localDialAddr(listen string) string {
 	}
 }
 
+func isLoopbackDialAddr(dialAddr string) bool {
+	host := dialAddr
+	if h, _, err := net.SplitHostPort(dialAddr); err == nil {
+		host = h
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// localWebAPIClient returns the base URL, dial address, and HTTP client for talking to
+// the local vigil daemon web API, automatically using HTTPS when web.tls_cert_path is set.
+func localWebAPIClient(cfg *config.Config, timeout time.Duration) (baseURL, dialAddr string, client *http.Client) {
+	dialAddr = localDialAddr(cfg.Web.Listen)
+	certPath := strings.TrimSpace(cfg.Web.TLSCertPath)
+	if certPath == "" {
+		return "http://" + dialAddr, dialAddr, &http.Client{Timeout: timeout}
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+
+	var pinnedLeaf []byte
+	// #nosec G703 -- operator-configured local TLS certificate path
+	if rawPEM, err := os.ReadFile(filepath.Clean(certPath)); err == nil {
+		for rest := rawPEM; len(rest) > 0; {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type == "CERTIFICATE" {
+				if _, pErr := x509.ParseCertificate(block.Bytes); pErr == nil {
+					pinnedLeaf = block.Bytes
+					break
+				}
+			}
+		}
+	}
+
+	if len(pinnedLeaf) > 0 {
+		// Pin directly to the configured local TLS leaf certificate so domain certs
+		// (e.g. Let's Encrypt for vigil.example.com) validate cleanly over 127.0.0.1.
+		// #nosec G402 -- peer leaf certificate is verified byte-for-byte via VerifyConnection
+		tlsCfg.InsecureSkipVerify = true
+		tlsCfg.SessionTicketsDisabled = true
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, pinnedLeaf) {
+				return fmt.Errorf("local daemon TLS certificate does not match %s", certPath)
+			}
+			return nil
+		}
+	} else if isLoopbackDialAddr(dialAddr) {
+		// #nosec G402 -- loopback-only CLI connection when root-owned cert file is unreadable
+		tlsCfg.InsecureSkipVerify = true
+	}
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	return "https://" + dialAddr, dialAddr, &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+
 func runWork(cfgPath string, args []string) error {
 	st := newStyler(os.Stdout)
 	dur := 30 * time.Minute
@@ -554,8 +634,8 @@ func runWork(cfgPath string, args []string) error {
 		return nil
 	}
 
-	dialAddr := localDialAddr(cfg.Web.Listen)
-	endpoint := "http://" + dialAddr + "/api/work"
+	baseURL, dialAddr, client := localWebAPIClient(cfg, 5*time.Second)
+	endpoint := baseURL + "/api/work"
 	payload, _ := json.Marshal(map[string]any{"minutes": minutes})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -571,7 +651,6 @@ func runWork(cfgPath string, args []string) error {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
 	// #nosec G704 -- CLI targets locally configured vigil daemon API
 	resp, err := client.Do(req)
 	if err != nil {
@@ -683,8 +762,8 @@ func runNodesRePin(cfgPath string, args []string) error {
 
 	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
 
-	dialAddr := localDialAddr(cfg.Web.Listen)
-	endpoint := "http://" + dialAddr + "/api/nodes/" + url.PathEscape(nodeID) + "/repin"
+	baseURL, dialAddr, client := localWebAPIClient(cfg, 10*time.Second)
+	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/repin"
 	bodyMap := map[string]any{}
 	if sha256Hex != "" {
 		bodyMap["binary_sha256"] = sha256Hex
@@ -704,7 +783,6 @@ func runNodesRePin(cfgPath string, args []string) error {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
 	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
 	resp, reqErr := client.Do(req)
 	if reqErr == nil {

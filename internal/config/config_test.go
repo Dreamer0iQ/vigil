@@ -343,8 +343,8 @@ func TestNewConfigFieldsDefaultsAndEnvRedaction(t *testing.T) {
 	if cfg.Telegram.Lang != "en" {
 		t.Fatalf("expected default telegram lang en, got %q", cfg.Telegram.Lang)
 	}
-	if cfg.Hub.AutoTLS || cfg.Hub.AllowInsecureWS {
-		t.Fatalf("expected hub AutoTLS and AllowInsecureWS false by default: %+v", cfg.Hub)
+	if !cfg.Hub.AutoTLS || cfg.Hub.AllowInsecureWS || cfg.Hub.HubTLSCertFP != "" || cfg.Hub.TLSCAFile != "" {
+		t.Fatalf("expected hub AutoTLS=true, AllowInsecureWS=false, and empty TLS pin/CA by default: %+v", cfg.Hub)
 	}
 	if cfg.Web.TLSCertPath != "" || cfg.Web.TLSKeyPath != "" || cfg.Web.MetricsPublic {
 		t.Fatalf("unexpected web TLS/metrics defaults: %+v", cfg.Web)
@@ -371,8 +371,10 @@ provider:
   tier2_cached_input_cost_per_m: 0.25
   fallback_preset: openrouter
 hub:
-  auto_tls: true
+  auto_tls: false
   allow_insecure_ws: true
+  hub_tls_cert_fp: SHA256:0123456789abcdef
+  tls_ca_file: /etc/vigil/ca.pem
 web:
   tls_cert_path: /etc/vigil/web.crt
   tls_key_path: /etc/vigil/web.key
@@ -410,7 +412,9 @@ alerting:
 		loaded.Provider.FallbackAPIKey != "env-fallback-secret" {
 		t.Fatalf("fallback provider mismatch: %+v", loaded.Provider)
 	}
-	if !loaded.Hub.AutoTLS || !loaded.Hub.AllowInsecureWS {
+	if loaded.Hub.AutoTLS || !loaded.Hub.AllowInsecureWS ||
+		loaded.Hub.HubTLSCertFP != "SHA256:0123456789abcdef" ||
+		loaded.Hub.TLSCAFile != "/etc/vigil/ca.pem" {
 		t.Fatalf("hub flags mismatch: %+v", loaded.Hub)
 	}
 	if loaded.Web.TLSCertPath != "/etc/vigil/web.crt" || loaded.Web.TLSKeyPath != "/etc/vigil/web.key" || !loaded.Web.MetricsPublic {

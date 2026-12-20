@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,7 +24,30 @@ import (
 var (
 	reUntrustedDelim     = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
 	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?untrusted_tool_output[^>]*>`)
+	reCmdlineJSONField   = regexp.MustCompile(`(?i)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\})`)
+
+	rePIDPattern             = regexp.MustCompile(`(?i)\b(?:pid|ppid|process(?:[_\s-]?id)?)\s*(?:=|:|#|\s)\s*(\d{1,7})\b`)
+	rePortKeywordPattern     = regexp.MustCompile(`(?i)\b(?:port|dport|sport|tcp|udp)\s*(?:=|:|/|\s)\s*(\d{1,5})\b`)
+	rePortProtoSuffixPattern = regexp.MustCompile(`(?i)\b(\d{1,5})/(?:tcp|udp)\b`)
+	reIPv4PortPattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}:(\d{1,5})\b`)
+	reIPv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+\]:(\d{1,5})\b`)
+	reHostPortPattern        = regexp.MustCompile(`(?i)(?:^|[\s(\["',=])(?:localhost|\*|[a-z][a-z0-9.-]*\.[a-z]{2,}):(\d{1,5})\b`)
+	reBareColonPortPattern   = regexp.MustCompile(`(?:^|[\s(\["',=]):(\d{1,5})(?:$|[\s)\]"',;/])`)
+	reIPv4Candidate          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reIPv6Candidate          = regexp.MustCompile(`(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}`)
 )
+
+var allowedForensicRoots = []string{
+	"/var/log/",
+	"/etc/nginx/",
+	"/etc/caddy/",
+	"/etc/systemd/system/",
+	"/etc/cron.d/",
+	"/etc/cron.daily/",
+	"/etc/cron.hourly/",
+	"/tmp/",
+	"/dev/shm/",
+}
 
 func escapeUntrustedDelimiters(s string) string {
 	return reUntrustedDelim.ReplaceAllStringFunc(s, func(tag string) string {
@@ -45,20 +70,22 @@ func wrapUntrustedToolOutput(toolName, content string) string {
 
 // stripCmdlineFromJSON recursively removes attacker-controlled "cmdline" fields from
 // JSON tool outputs during action-capable phases (e.g. get_survival top process lists).
+// If the input is not valid JSON (e.g. already truncated upstream), a regex fallback
+// strips `"cmdline": ...` pairs so untrusted argv content never fails open.
 func stripCmdlineFromJSON(content string) string {
 	if !strings.Contains(strings.ToLower(content), "cmdline") {
 		return content
 	}
 	var parsed any
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return content
+		return reCmdlineJSONField.ReplaceAllString(content, `"_scrubbed_":true`)
 	}
 	if !scrubCmdlineValue(parsed) {
 		return content
 	}
 	out, err := json.Marshal(parsed)
 	if err != nil {
-		return content
+		return reCmdlineJSONField.ReplaceAllString(content, `"_scrubbed_":true`)
 	}
 	return string(out)
 }
@@ -88,25 +115,32 @@ func scrubCmdlineValue(v any) bool {
 }
 
 // actionTargetScope binds destructive/mutating PhaseResolve actions to entities
-// explicitly referenced in the incident's evidence, title, summary, plan, or Pass-1 facts.
+// explicitly referenced in trusted/sanitized incident metadata (never raw inc.Evidence)
+// and enforces per-action operation and forensic-root restrictions.
 type actionTargetScope struct {
+	approved core.RecommendedAction
 	rawLower string
 	services map[string]struct{}
 	ips      map[string]struct{}
 	ports    map[int]struct{}
+	pids     map[int]struct{}
 	entities map[string]struct{}
 }
 
-func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence) *actionTargetScope {
+func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, approved core.RecommendedAction) *actionTargetScope {
 	s := &actionTargetScope{
+		approved: approved,
 		services: make(map[string]struct{}),
 		ips:      make(map[string]struct{}),
 		ports:    make(map[int]struct{}),
+		pids:     make(map[int]struct{}),
 		entities: make(map[string]struct{}),
 	}
 	var parts []string
 	if inc != nil {
-		parts = append(parts, inc.Title, inc.Summary, inc.Evidence, inc.ProposedPlan)
+		// Strictly exclude raw attacker-controlled inc.Evidence from the target allowlist;
+		// only trusted/sanitized incident metadata and Pass-1 facts may populate target scope.
+		parts = append(parts, inc.Title, inc.Summary, inc.ProposedPlan, inc.NodeID)
 	}
 	parts = append(parts, sanitized.Summary)
 	for _, svc := range sanitized.ObservedServices {
@@ -116,15 +150,14 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence) *ac
 		}
 	}
 	for _, ip := range sanitized.ObservedIPs {
-		if norm := strings.ToLower(strings.TrimSpace(ip)); norm != "" {
+		if norm, ok := normalizeIPToken(ip); ok {
 			s.ips[norm] = struct{}{}
-			parts = append(parts, ip)
+			parts = append(parts, norm)
 		}
 	}
 	for _, p := range sanitized.ObservedPorts {
-		if p > 0 {
+		if p > 0 && p <= 65535 {
 			s.ports[p] = struct{}{}
-			parts = append(parts, strconv.Itoa(p))
 		}
 	}
 	for _, ent := range sanitized.ObservedEntities {
@@ -138,8 +171,85 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence) *ac
 			parts = append(parts, path)
 		}
 	}
-	s.rawLower = strings.ToLower(strings.Join(parts, "\n"))
+	trustedText := strings.Join(parts, "\n")
+	s.rawLower = strings.ToLower(trustedText)
+	s.extractStructuredTargets(trustedText)
 	return s
+}
+
+func normalizeIPToken(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	trimmed = strings.Trim(trimmed, "[]")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().String(), true
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+		return pfx.Addr().Unmap().String(), true
+	}
+	return "", false
+}
+
+func (s *actionTargetScope) extractStructuredTargets(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	for _, m := range rePIDPattern.FindAllStringSubmatch(text, -1) {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 1 {
+			s.pids[pid] = struct{}{}
+		}
+	}
+	for _, rx := range []*regexp.Regexp{
+		rePortKeywordPattern,
+		rePortProtoSuffixPattern,
+		reIPv4PortPattern,
+		reIPv6BracketPortPattern,
+		reHostPortPattern,
+		reBareColonPortPattern,
+	} {
+		for _, m := range rx.FindAllStringSubmatch(text, -1) {
+			if port, err := strconv.Atoi(m[1]); err == nil && port >= 1 && port <= 65535 {
+				s.ports[port] = struct{}{}
+			}
+		}
+	}
+	for _, idx := range reIPv4Candidate.FindAllStringIndex(text, -1) {
+		start, end := idx[0], idx[1]
+		if start > 0 && isIdentChar(lowerASCII(text[start-1])) {
+			continue
+		}
+		if end < len(text) && isIdentChar(lowerASCII(text[end])) && !(text[end] == '.' && (end+1 == len(text) || !isIdentChar(lowerASCII(text[end+1])))) {
+			continue
+		}
+		if norm, ok := normalizeIPToken(text[start:end]); ok {
+			s.ips[norm] = struct{}{}
+		}
+	}
+	for _, idx := range reIPv6Candidate.FindAllStringIndex(text, -1) {
+		start, end := idx[0], idx[1]
+		if start > 0 && isHexDigit(text[start-1]) {
+			continue
+		}
+		if end < len(text) && isHexDigit(text[end]) {
+			continue
+		}
+		if norm, ok := normalizeIPToken(text[start:end]); ok {
+			s.ips[norm] = struct{}{}
+		}
+	}
+}
+
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func normalizeServiceToken(name string) string {
@@ -174,32 +284,45 @@ func (s *actionTargetScope) hasService(name string) bool {
 	if _, ok := s.entities[base]; ok {
 		return true
 	}
-	return containsBoundaryMatch(s.rawLower, raw) || containsBoundaryMatch(s.rawLower, base)
+	unit := base + ".service"
+	if _, ok := s.entities[unit]; ok {
+		return true
+	}
+	return containsBoundaryMatch(s.rawLower, raw) ||
+		containsBoundaryMatch(s.rawLower, base) ||
+		containsBoundaryMatch(s.rawLower, unit)
 }
 
 func (s *actionTargetScope) hasIP(ip string) bool {
-	norm := strings.ToLower(strings.TrimSpace(ip))
-	if norm == "" || s == nil {
+	if s == nil {
 		return false
 	}
-	if _, ok := s.ips[norm]; ok {
-		return true
+	norm, ok := normalizeIPToken(ip)
+	if !ok {
+		return false
 	}
-	return containsBoundaryMatch(s.rawLower, norm)
+	_, found := s.ips[norm]
+	return found
 }
 
 func (s *actionTargetScope) hasPort(port int) bool {
-	if port <= 0 || s == nil {
+	if port <= 0 || port > 65535 || s == nil {
 		return false
 	}
-	if _, ok := s.ports[port]; ok {
-		return true
+	_, ok := s.ports[port]
+	return ok
+}
+
+func (s *actionTargetScope) hasPID(pid int) bool {
+	if pid <= 1 || s == nil {
+		return false
 	}
-	return containsBoundaryMatch(s.rawLower, strconv.Itoa(port))
+	_, ok := s.pids[pid]
+	return ok
 }
 
 func isIdentChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
 }
 
 func containsBoundaryMatch(haystack, needle string) bool {
@@ -215,12 +338,105 @@ func containsBoundaryMatch(haystack, needle string) bool {
 		pos := start + idx
 		end := pos + len(needle)
 		leftOK := pos == 0 || !isIdentChar(haystack[pos-1])
-		rightOK := end == len(haystack) || !isIdentChar(haystack[end])
+		rightOK := end == len(haystack) || !isIdentChar(haystack[end]) ||
+			(haystack[end] == '.' && (end+1 == len(haystack) || !isIdentChar(haystack[end+1])))
 		if leftOK && rightOK {
 			return true
 		}
 		start = pos + 1
 	}
+}
+
+func isSafeForensicPath(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
+		return false
+	}
+	allowed := false
+	for _, root := range allowedForensicRoots {
+		if strings.HasPrefix(clean, root) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	return !isDeniedForensicPath(clean)
+}
+
+func isDeniedForensicPath(clean string) bool {
+	lower := strings.ToLower(clean)
+	switch lower {
+	case "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/master.passwd", "/etc/vigil":
+		return true
+	}
+	if strings.HasPrefix(lower, "/etc/vigil/") {
+		return true
+	}
+	if strings.HasPrefix(lower, "/proc/") && strings.HasSuffix(lower, "/environ") {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(clean))
+	if base == ".env" || strings.HasPrefix(base, ".env.") || base == ".netrc" || base == ".pgpass" {
+		return true
+	}
+	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	for _, privKey := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
+		if base == privKey || (strings.HasPrefix(base, privKey+".") && !strings.HasSuffix(base, ".pub")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *actionTargetScope) verifyActionOp(toolName, op string) error {
+	opNorm := strings.ToLower(strings.TrimSpace(op))
+	switch s.approved {
+	case core.ActionContain:
+		switch toolName {
+		case "firewall_action":
+			if opNorm != "block_ip" && opNorm != "close_port" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: block_ip, close_port)", toolName, op, s.approved)
+			}
+		case "freeze_process":
+			if opNorm != "" && opNorm != "freeze" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: freeze)", toolName, op, s.approved)
+			}
+		case "systemd_action":
+			if opNorm != "stop" && opNorm != "disable" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: stop, disable)", toolName, op, s.approved)
+			}
+		case "docker_action":
+			if opNorm != "stop" && opNorm != "pause" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: stop, pause)", toolName, op, s.approved)
+			}
+		}
+	case core.ActionFreeze:
+		if toolName == "freeze_process" && opNorm != "" && opNorm != "freeze" {
+			return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: freeze)", toolName, op, s.approved)
+		}
+	case core.ActionDisableService:
+		switch toolName {
+		case "systemd_action":
+			if opNorm != "stop" && opNorm != "disable" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: stop, disable)", toolName, op, s.approved)
+			}
+		case "docker_action":
+			if opNorm != "stop" && opNorm != "pause" {
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: stop, pause)", toolName, op, s.approved)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store, incidentID string, call core.ToolCall) error {
@@ -234,38 +450,49 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		IP        string `json:"ip"`
 		Port      int    `json:"port"`
 		PID       int    `json:"pid"`
+		Path      string `json:"path"`
 		ActionID  string `json:"action_id"`
 	}
-	if strings.TrimSpace(call.Arguments) == "" {
-		return nil
+	if strings.TrimSpace(call.Arguments) != "" {
+		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+			return fmt.Errorf("error: action tool %q arguments must be valid JSON", call.Name)
+		}
 	}
-	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-		return nil
+	if err := s.verifyActionOp(call.Name, args.Op); err != nil {
+		return err
 	}
 	switch call.Name {
 	case "systemd_action":
 		if unit := strings.TrimSpace(args.Unit); unit != "" && !s.hasService(unit) {
-			return fmt.Errorf("error: action tool %q target unit %q is not referenced in incident evidence or plan", call.Name, unit)
+			return fmt.Errorf("error: action tool %q target unit %q is not referenced in sanitized incident context or plan", call.Name, unit)
 		}
 	case "docker_action":
 		if ctr := strings.TrimSpace(args.Container); ctr != "" && !s.hasService(ctr) {
-			return fmt.Errorf("error: action tool %q target container %q is not referenced in incident evidence or plan", call.Name, ctr)
+			return fmt.Errorf("error: action tool %q target container %q is not referenced in sanitized incident context or plan", call.Name, ctr)
 		}
 	case "firewall_action":
-		if args.Op == "close_port" {
-			if args.Port > 0 && !s.hasPort(args.Port) {
-				return fmt.Errorf("error: action tool %q target port %d is not referenced in incident evidence or plan", call.Name, args.Port)
+		opNorm := strings.ToLower(strings.TrimSpace(args.Op))
+		if opNorm == "close_port" {
+			if args.Port <= 0 || !s.hasPort(args.Port) {
+				return fmt.Errorf("error: action tool %q target port %d is not referenced in sanitized incident context or plan", call.Name, args.Port)
 			}
 		} else if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
-			return fmt.Errorf("error: action tool %q target IP %q is not referenced in incident evidence or plan", call.Name, ip)
+			return fmt.Errorf("error: action tool %q target IP %q is not referenced in sanitized incident context or plan", call.Name, ip)
 		}
 	case "crowdsec_ban":
 		if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
-			return fmt.Errorf("error: action tool %q target IP %q is not referenced in incident evidence or plan", call.Name, ip)
+			return fmt.Errorf("error: action tool %q target IP %q is not referenced in sanitized incident context or plan", call.Name, ip)
 		}
 	case "freeze_process", "kill_process":
-		if args.PID > 0 && !s.containsToken(strconv.Itoa(args.PID)) {
-			return fmt.Errorf("error: action tool %q target pid %d is not referenced in incident evidence or plan", call.Name, args.PID)
+		if args.PID > 0 && !s.hasPID(args.PID) {
+			return fmt.Errorf("error: action tool %q target pid %d is not referenced in sanitized incident context or plan", call.Name, args.PID)
+		}
+	case "save_evidence":
+		if args.PID > 0 && !s.hasPID(args.PID) {
+			return fmt.Errorf("error: action tool %q target pid %d is not referenced in sanitized incident context or plan", call.Name, args.PID)
+		}
+		if p := strings.TrimSpace(args.Path); p != "" && !isSafeForensicPath(p) {
+			return fmt.Errorf("error: action tool %q path %q is outside allowed forensic roots", call.Name, p)
 		}
 	case "undo_action":
 		if aid := strings.TrimSpace(args.ActionID); aid != "" && !s.containsToken(aid) {

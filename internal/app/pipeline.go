@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vigil/internal/agent"
@@ -164,7 +165,7 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	}
 }
 
-const defaultSignedEventBufSize = 1024
+const defaultSignedEventBufSize = 2048
 
 func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 	if st == nil {
@@ -208,15 +209,26 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 			return
 		}
 	}
-	if sig.Source == "vulns" && a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
-		findings := a.sub.Vulns.LatestVulns()
-		for _, f := range findings {
-			fc := f
-			if err := a.sub.Store.UpsertVuln(sCtx, &fc); err != nil {
-				slog.Warn("upsert vuln failed", "vuln", fc.ID, "cve", fc.CVE, "err", err)
+	if sig.Source == "vulns" {
+		handledByAssess := false
+		if a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
+			findings := a.sub.Vulns.LatestVulns()
+			for _, f := range findings {
+				fc := f
+				if err := a.sub.Store.UpsertVuln(sCtx, &fc); err != nil {
+					slog.Warn("upsert vuln failed", "vuln", fc.ID, "cve", fc.CVE, "err", err)
+				}
+			}
+			handledByAssess = a.maybeAssessVulns(sCtx, firstNonEmpty(sig.NodeID, a.localNodeName()), findings)
+		} else if sig.NodeID != "" && sig.NodeID != a.localNodeName() && a.sub.Store != nil {
+			if findings, err := a.sub.Store.ListVulns(sCtx, sig.NodeID, core.VulnStatusOpen); err == nil && len(findings) > 0 {
+				handledByAssess = a.maybeAssessVulns(sCtx, sig.NodeID, findings)
 			}
 		}
-		a.maybeAssessVulns(sCtx, firstNonEmpty(sig.NodeID, a.localNodeName()), findings)
+		if handledByAssess {
+			// AssessVulns creates and notifies its own incident; skip redundant upsert + TriageIncident.
+			return
+		}
 	}
 	inc, isNew := upsertSignalIncident(sCtx, a.sub.Store, a.sub.Redactor, sig)
 	if inc == nil {
@@ -277,12 +289,13 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 }
 
 // signedEventBus wraps the shared UI EventBus for hub.Server so remote signal
-// signed_events are delivered on a dedicated non-lossy channel rather than
-// contending with noisy UI/SSE traffic on the lossy EventBus.
+// signed_events are routed to a dedicated buffered channel without ever blocking
+// hub WS read loops when PostgreSQL slows down (honoring core.EventBus contract).
 type signedEventBus struct {
 	core.EventBus
-	ctx context.Context
-	ch  chan core.SignedEvent
+	ctx     context.Context
+	ch      chan core.SignedEvent
+	dropped atomic.Uint64
 }
 
 func newSignedEventBus(ctx context.Context, inner core.EventBus, ch chan core.SignedEvent) *signedEventBus {
@@ -293,12 +306,21 @@ func newSignedEventBus(ctx context.Context, inner core.EventBus, ch chan core.Si
 	}
 }
 
+func (b *signedEventBus) Dropped() uint64 {
+	return b.dropped.Load()
+}
+
 func (b *signedEventBus) Publish(ev core.BusEvent) {
 	if ev.Type == "signed_event" && b.ch != nil {
 		if sev, ok := extractSignedEvent(ev.Payload); ok && isRemoteSignalEvent(sev) {
 			select {
 			case b.ch <- sev:
-			case <-b.ctx.Done():
+			default:
+				n := b.dropped.Add(1)
+				if n == 1 || n%100 == 0 {
+					slog.Warn("signed event queue full; dropping remote signal to keep hub WS non-blocking",
+						"node", sev.NodeID, "seq", sev.Seq, "event_type", sev.EventType, "dropped", n)
+				}
 			}
 		}
 	}
@@ -468,20 +490,21 @@ func vulnDigest(findings []core.VulnFinding) string {
 
 // maybeAssessVulns dispatches an asynchronous AI AssessVulns run when findings include
 // high/critical/KEV/exposed vulnerabilities and LLM + budget are available.
-func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []core.VulnFinding) {
+// It returns true when AssessVulns handled (or already assessed) the finding set.
+func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []core.VulnFinding) bool {
 	qualifying := qualifyingVulnsForAssess(findings)
 	if len(qualifying) == 0 {
-		return
+		return false
 	}
 	eng := a.activeEngine()
 	if eng == nil || eng.IsPaused() || !a.hasLLMKey() {
-		return
+		return false
 	}
 	if a.router != nil {
 		st := a.router.Status(ctx)
 		if st.DailyBudgetUSD > 0 && st.TodaySpendUSD >= st.DailyBudgetUSD {
 			slog.Debug("skipping AssessVulns: daily LLM budget exhausted", "node", nodeID, "spend", st.TodaySpendUSD, "budget", st.DailyBudgetUSD)
-			return
+			return false
 		}
 	}
 
@@ -495,7 +518,7 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 	}
 	if a.vulnAssessSeen[nodeID] == digest {
 		a.vulnAssessMu.Unlock()
-		return
+		return true
 	}
 	a.vulnAssessSeen[nodeID] = digest
 	a.vulnAssessMu.Unlock()
@@ -527,6 +550,7 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 			a.notifierFn(nCtx, inc)
 		}
 	}()
+	return true
 }
 
 // handleNodeTelemetry persists remote node snapshots, survival metrics, and vulnerability

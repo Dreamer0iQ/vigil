@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,7 +95,7 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 		"CPUQuota=15%",
 		"OOMScoreAdjust=-500",
 		"ProtectSystem=full",
-		"ReadWritePaths=/var/lib/vigil /etc/vigil",
+		"ReadWritePaths=/var/lib/vigil /etc/vigil -/etc/ufw -/etc/nftables.conf",
 		"PrivateTmp=true",
 		"LimitNOFILE=65536",
 		"Restart=always",
@@ -621,5 +622,95 @@ func TestCLICommandsDispatchAndDiagnostics(t *testing.T) {
 	}
 	if err := runWork(soloCfg, []string{"10m"}); err != nil {
 		t.Fatalf("runWork unreachable daemon should return nil, got %v", err)
+	}
+}
+
+func TestDoctorReturnsNonZeroErrorOnFailure(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "doctor-fail.yaml")
+	if err := runSetup(cfgPath, []string{
+		"--role", "solo",
+		"--db-host", "127.0.0.1",
+		"--db-port", "1",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	err := runDoctor(cfgPath)
+	if err == nil {
+		t.Fatalf("expected runDoctor to return non-zero error when PostgreSQL check fails, got nil")
+	}
+	if !strings.Contains(err.Error(), "failing check") {
+		t.Fatalf("unexpected error message from runDoctor: %v", err)
+	}
+}
+
+func TestWorkAndRePinUseHTTPSWhenTLSCertConfigured(t *testing.T) {
+	var workCalled, repinCalled bool
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tls-cli-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/work":
+			workCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"phase": "work", "until": "2026-12-20T19:00:00Z"})
+		case "/api/nodes/edge-tls-1/repin":
+			repinCalled = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"node": core.NodeInfo{ID: "edge-tls-1", Status: core.NodeStatusOnline, BinarySHA256: "abcdef1234"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	tmp := t.TempDir()
+	certPath := filepath.Join(tmp, "web.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: ts.Certificate().Raw,
+	})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(tmp, "hub-tls.yaml")
+	if err := runSetup(cfgPath, []string{
+		"--role", "hub",
+		"--web-listen", strings.TrimPrefix(ts.URL, "https://"),
+		"--web-token", "tls-cli-secret",
+		"--non-interactive",
+		"--no-systemd",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Web.TLSCertPath = certPath
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runWork(cfgPath, []string{"20m"}); err != nil {
+		t.Fatalf("runWork over HTTPS failed: %v", err)
+	}
+	if !workCalled {
+		t.Fatalf("expected runWork to hit HTTPS /api/work")
+	}
+
+	if err := runNodesRePin(cfgPath, []string{"edge-tls-1", "--sha256", "abcdef1234"}); err != nil {
+		t.Fatalf("runNodesRePin over HTTPS failed: %v", err)
+	}
+	if !repinCalled {
+		t.Fatalf("expected runNodesRePin to hit HTTPS /api/nodes/edge-tls-1/repin")
 	}
 }
