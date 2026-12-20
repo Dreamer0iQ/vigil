@@ -6,6 +6,7 @@ import {
   Paper,
   SegmentedControl,
   SimpleGrid,
+  Skeleton,
   Stack,
   Table,
   Text,
@@ -26,6 +27,7 @@ interface OverviewViewProps {
   history: any[];
   ports: any[];
   services: any[];
+  loading?: boolean;
   onScan: () => void;
   onHunt: () => void;
   onWork: () => void;
@@ -40,6 +42,7 @@ export function OverviewView({
   history,
   ports,
   services,
+  loading = false,
   onScan,
   onHunt,
   onWork,
@@ -49,6 +52,152 @@ export function OverviewView({
   onOpenVulns,
 }: OverviewViewProps) {
   const [offenderKind, setOffenderKind] = useState("cpu");
+
+  if (loading) {
+    return (
+      <Stack gap="md">
+        {/* Survival Banner Skeleton */}
+        <Paper p="md">
+          <Group justify="space-between" wrap="wrap" gap="sm">
+            <Stack gap={8} style={{ flex: 1, minWidth: 240 }}>
+              <Group gap="xs">
+                <Skeleton height={18} width={18} radius="xl" />
+                <Skeleton height={14} width={150} radius="xs" />
+              </Group>
+              <Skeleton height={12} width="70%" maw={420} radius="xs" />
+            </Stack>
+            <Group gap="xs" wrap="wrap">
+              <Skeleton height={28} width={68} radius="sm" />
+              <Skeleton height={28} width={104} radius="sm" />
+              <Skeleton height={28} width={92} radius="sm" />
+              <Skeleton height={28} width={94} radius="sm" />
+            </Group>
+          </Group>
+        </Paper>
+
+        {/* KPI Strip Skeleton */}
+        <SimpleGrid cols={{ base: 2, sm: 3, lg: 6 }} spacing="sm">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <Paper key={`ov-kpi-skel-${idx}`} p="sm">
+              <Skeleton height={11} width="62%" radius="xs" />
+              <Skeleton height={24} width="48%" mt={8} mb={8} radius="xs" />
+              <Skeleton height={11} width="78%" radius="xs" />
+            </Paper>
+          ))}
+        </SimpleGrid>
+
+        {/* Sparklines Skeleton */}
+        <SimpleGrid cols={{ base: 1, md: 3 }} spacing="sm">
+          {Array.from({ length: 3 }).map((_, idx) => (
+            <Paper key={`ov-spark-skel-${idx}`} p="sm">
+              <Group justify="space-between" mb={8}>
+                <Skeleton height={11} width={110} radius="xs" />
+                <Skeleton height={14} width={52} radius="xs" />
+              </Group>
+              <Skeleton height={76} width="100%" radius="sm" />
+              <Skeleton height={11} width="72%" mt={8} radius="xs" />
+            </Paper>
+          ))}
+        </SimpleGrid>
+
+        {/* Top Processes & Listening Ports Skeletons */}
+        <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="sm">
+          <Paper p={0} style={{ overflow: "hidden" }}>
+            <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+              <Text size="sm" fw={600}>Top Processes</Text>
+              <Skeleton height={24} width={120} radius="sm" />
+            </Group>
+            <Table.ScrollContainer minWidth={640}>
+              <Table>
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th>PID</Table.Th>
+                    <Table.Th>Process</Table.Th>
+                    <Table.Th>User</Table.Th>
+                    <Table.Th style={{ textAlign: "right" }}>Usage</Table.Th>
+                    <Table.Th>Tag</Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <Table.Tr key={`ov-proc-skel-${idx}`}>
+                      <Table.Td><Skeleton height={12} width={44} radius="xs" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width="75%" radius="xs" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width={56} radius="xs" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width={48} radius="xs" ml="auto" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width={54} radius="xs" /></Table.Td>
+                    </Table.Tr>
+                  ))}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
+          </Paper>
+
+          <Paper p={0} style={{ overflow: "hidden" }}>
+            <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+              <Text size="sm" fw={600}>Listening Ports</Text>
+              <Skeleton height={12} width={22} radius="xs" />
+            </Group>
+            <Table.ScrollContainer minWidth={640}>
+              <Table>
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th>Bind</Table.Th>
+                    <Table.Th>Process / Service</Table.Th>
+                    <Table.Th>Exposure</Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <Table.Tr key={`ov-port-skel-${idx}`}>
+                      <Table.Td><Skeleton height={12} width={96} radius="xs" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width="68%" radius="xs" /></Table.Td>
+                      <Table.Td><Skeleton height={12} width={64} radius="xs" /></Table.Td>
+                    </Table.Tr>
+                  ))}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
+          </Paper>
+        </SimpleGrid>
+
+        {/* Services Skeleton */}
+        <Paper p={0} style={{ overflow: "hidden" }}>
+          <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
+            <Text size="sm" fw={600}>Services</Text>
+            <Skeleton height={12} width={22} radius="xs" />
+          </Group>
+          <Table.ScrollContainer minWidth={640}>
+            <Table>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Name</Table.Th>
+                  <Table.Th>Kind</Table.Th>
+                  <Table.Th>State</Table.Th>
+                  <Table.Th>User</Table.Th>
+                  <Table.Th>Working Dir / Image</Table.Th>
+                  <Table.Th style={{ textAlign: "right" }}>Restarts</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {Array.from({ length: 4 }).map((_, idx) => (
+                  <Table.Tr key={`ov-svc-skel-${idx}`}>
+                    <Table.Td><Skeleton height={12} width={110} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={60} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={64} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={52} radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width="72%" radius="xs" /></Table.Td>
+                    <Table.Td><Skeleton height={12} width={28} radius="xs" ml="auto" /></Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
+        </Paper>
+      </Stack>
+    );
+  }
+
   const surv = overview?.survival || {};
   const status = String(overview?.status || surv?.status || "ok").toLowerCase();
   const isOk = status === "ok";

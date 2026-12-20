@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -12,7 +13,20 @@ import (
 	"vigil/internal/core"
 )
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store != nil {
+		if pinger, ok := s.deps.Store.(interface{ Ping(context.Context) error }); ok {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := pinger.Ping(ctx); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"ok": false,
+					"db": "unreachable",
+				})
+				return
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -248,6 +262,14 @@ func (s *Server) handleWorkWindow(w http.ResponseWriter, r *http.Request) {
 }
 
 func webChatScope(r *http.Request) string {
+	return webChatScopeForIP(r, clientIP(r))
+}
+
+func (s *Server) webChatScope(r *http.Request) string {
+	return webChatScopeForIP(r, s.clientIP(r))
+}
+
+func webChatScopeForIP(r *http.Request, ip string) string {
 	kind := "anon"
 	cred := ""
 	if auth := r.Header.Get("Authorization"); auth != "" {
@@ -267,7 +289,7 @@ func webChatScope(r *http.Request) string {
 			}
 		}
 	}
-	sum := sha256.Sum256([]byte(kind + ":" + cred + ":" + clientIP(r)))
+	sum := sha256.Sum256([]byte(kind + ":" + cred + ":" + ip))
 	return "web:" + hex.EncodeToString(sum[:8])
 }
 
@@ -289,7 +311,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "prompt is required")
 		return
 	}
-	askCtx := agent.WithChatScope(r.Context(), webChatScope(r))
+	askCtx := agent.WithChatScope(r.Context(), s.webChatScope(r))
 	answer, err := s.deps.AgentEngine.AskChat(askCtx, strings.TrimSpace(req.NodeID), prompt)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

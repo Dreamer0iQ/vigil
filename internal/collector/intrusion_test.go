@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -354,6 +356,40 @@ func TestAuditLogIntegrityAcceptsRealGzipRotation(t *testing.T) {
 	}
 }
 
+// deterministicHighEntropyBytes returns n pseudo-random high-entropy (~7.9 bits/byte) bytes
+// for testing .zst/.xz compressed payload validation without non-deterministic randomness.
+func deterministicHighEntropyBytes(n int) []byte {
+	out := make([]byte, 0, n)
+	var block [32]byte
+	for i := 0; len(out) < n; i++ {
+		h := sha256.Sum256(append(block[:], byte(i), byte(i>>8)))
+		block = h
+		need := n - len(out)
+		if need > len(h) {
+			need = len(h)
+		}
+		out = append(out, h[:need]...)
+	}
+	return out
+}
+
+func decodeBase64Fixture(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatalf("decode base64 fixture: %v", err)
+	}
+	return b
+}
+
+// Real compressed fixtures of 120 realistic sshd log lines (11,172 bytes uncompressed).
+const (
+	fixtureEmptyBz2B64 = "QlpoORdyRThQkAAAAAA="
+	fixtureTinyBz2B64  = "QlpoOTFBWSZTWcAlIsUAAATRgAAQYAAOIYQgIAAxANNNBAGmmkphYRJ5eLuSKcKEhgEpFig="
+	fixtureRealBz2B64  = "QlpoOTFBWSZTWVdBy58AC0dfgEAQQAF/8CQAAAofbt8gYAY/YA8+DYe3VdapUeyAQKaD9JNAAAAENVE/1Jv/VJUUaZAAGgYZGBNMCZDE0YCRpUSjQ0MIDIaYDU/1KlTfpN6qagBoGgAFKVGSj9RP1EYCbRMCaa8hVwFXcKvQVfAq/gq+xV/Wqq7v61VXdn2fb8vu+f0+/5AAAAAAAAAAAAAAAAAAH61VXd+PnznOc5zjgAAAAAAAAAAAAAAAAAHxVVd2ANAAAAAAAAAAAAAAAAAAOrqrqqVVXdy7uqud1VXdp5AEgAkDM5555+wEk6dD6jyQykFSCpBUgqQVIKkFSCpBwSTJajiGUhaAAOJNa0ostAAAgWcyTWtccAAAQOJaAABAstAAAgWWgAAQLLQAAIFloAAECy0AAAS7u5Xn1nrnOc75ADUgASBmZmc/DnpfibfkhxtiG2xDbYhtsQ22IbbENtiG2xDbYhmmreDbghwbYguWgSRqqqqqq1W8GcrcWBJHLcVy3FctxXLcVy3H3AkixOUlcSqRmZogAEIQhuREZnO9mZmZmeEQAACQMzMzPiqq7vnXr4r2qqu78e081PE8VPEsVYqxVirFWKsT0Tte3bt379+/jmddA1IAEgZmZmZVVd3lVV3e+OVKsVYqxVirFWKsVYqxOJzz59euc5zm7oGpAAkDMzMzeuV71RJHXFalalalalalalalalruu++/bv39/f35u7oNSABIGZmZm9eMVYqxVirFWKsVYqxVic169evWc5znN3d0NSABIGZmZm9VEIQhCEIa3N73vN5mZmZmZ111nSABIGZmZm9VJUlSVJUlSVJUlSX1XXXXW763d3d3d01IAEgZmZmZuEIQhCEITck1rRN73vMztmbu7u7rVSACgZmZmb1UlSVJUlEIQhrlzOeeeczPrJNa111xJrWrbJrWrQAAAAAAAAAAAAAAABmZmZmZmZmZuKvIVdoq03Zrvvvvvv+vztPoA3e++++++++98AOh5AwPYHsDA8gdDwA9EAO1Btttttt9Cr1FXMVcxV7CriKvAVeoq9BVqKvcVeAVcwq+BVoKvcVfIq9hVyFXyKvoVcBVoKvsVdQq4iriKtRVgq1CroCrQKvwKuIVcBVyFX/F3JFOFCQV0HLnwA=="
+	fixtureRealXzB64   = "/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4CujAj9dACIZSGIBHOytloGfIRnjBJBh1oW/4+nQDF7tiRPdMeds9rYPpz7PBxotxpWQQFwnP5wFMAAmE1wJinp3Btli9FK3WjAq78OUQr8arINYz5+8JIEZFH88NA5eqhqB3v8GrGT7dD8Y4bPrNhcSLu7WE/m23CMwSnjtbtdvuuR88iOfG8gtt7+em2pZUNrG1i4Xp7SSNqTgMBZsUafkBI0bCdzhF5k1U3/9FKkEp6JP+O2kARX+U9yvVgkN4bl88DCICuecSPiwx/U5tNY/JEND9lzkVHqzFS+5w5c88TFenBMGfvZJNNqyK5IDtmWVlGttTH9RHgmFSmC3BSYrtFtBInh0oMMTfkTI6tw3q/UzQe8nKz0Hbh0vituMxQKdTvScwnyK6A5YkwRpnwoiBOq+jtVdR9HMiscnkRS3jEE6PCvJd4os6BR2zWlkY1jG4TouHDqM7a/G6gV9vOb8k3fRaLKxvttBdWleueMB254WlsfERYeycnnOe29CqOs9G0qQtn2u1fYHbo4WtC0DMsa2E1jB0Of0m6KTTT8wwmeL7BBTVY6eoZO5s4/TVT0eZQzI/8ltzm/TGqF+pq8oBn2rvlmx++/xzq/5coD61QURn1MkpHkOH6pXzWmYdoeFbGc8rvnbmKHhrmt0C+CnWSjZB4Q4zK3VwaPsL/KVJQfg3sCBN8nqlyiDGscV3zRyvGgH0RpkqbmZm3gnxQtXaWvXwxZa8Iuk/KtPwaBS+dqGTIP50rEsMwOYMkT6l52hicsAAACgeSPb06hAQwAB2wSkVwAAlijW5bHEZ/sCAAAAAARZWg=="
+)
+
 func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -369,7 +405,6 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 	}{
 		{ext: ".1.zst", magic: []byte{0x28, 0xb5, 0x2f, 0xfd}},
 		{ext: ".1.xz", magic: []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}},
-		{ext: ".1.bz2", magic: []byte{'B', 'Z', 'h'}},
 	}
 
 	for _, tc := range cases {
@@ -378,7 +413,7 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = ic.AuditLogIntegrity(ctx)
-		stub := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0xaa}, 20-len(tc.magic))...)
+		stub := append(append([]byte(nil), tc.magic...), deterministicHighEntropyBytes(20-len(tc.magic))...)
 		sibling := logPath + tc.ext
 		if err := os.WriteFile(sibling, stub, 0o644); err != nil {
 			t.Fatal(err)
@@ -396,7 +431,7 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = ic.AuditLogIntegrity(ctx)
-		undersized := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0xbb}, 200-len(tc.magic))...)
+		undersized := append(append([]byte(nil), tc.magic...), deterministicHighEntropyBytes(200-len(tc.magic))...)
 		if err := os.WriteFile(sibling, undersized, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -408,12 +443,12 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatalf("ext %s: expected CRITICAL truncated against undersized 200-byte stub, got %+v", tc.ext, fsUnder)
 		}
 
-		// 3. Realistic compressed sibling (>= minCompressedSiblingSize) with valid magic -> accepted.
+		// 3. Realistic high-entropy compressed sibling (>= minCompressedSiblingSize) with valid magic -> accepted.
 		if err := os.WriteFile(logPath, largeLog, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		_ = ic.AuditLogIntegrity(ctx)
-		realistic := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0xcc}, 2048)...)
+		realistic := append(append([]byte(nil), tc.magic...), deterministicHighEntropyBytes(2048)...)
 		if err := os.WriteFile(sibling, realistic, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -421,8 +456,362 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-			t.Fatalf("ext %s: expected 0 findings for realistic compressed sibling, got %+v", tc.ext, fsOK)
+			t.Fatalf("ext %s: expected 0 findings for realistic high-entropy compressed sibling, got %+v", tc.ext, fsOK)
 		}
 		_ = os.Remove(sibling)
+	}
+}
+
+func TestAuditLogIntegrityRejectsMagicPlusZerosZstAndXzStubs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "auth.log")
+	initialLog := []byte(strings.Repeat("Dec 20 18:15:00 vps sshd[444]: Failed password for root from 198.51.100.9 port 44444 ssh2\n", 130)) // ~11.6 KiB
+
+	ic := NewIntrusionCollector("node-zst-xz-redteam", time.Minute, nil, nil, []string{logPath})
+	ic.SetJournaldChecker(func(ctx context.Context) bool { return true })
+
+	cases := []struct {
+		ext   string
+		magic []byte
+	}{
+		{ext: ".1.zst", magic: []byte{0x28, 0xb5, 0x2f, 0xfd}},
+		{ext: ".1.xz", magic: []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}},
+	}
+
+	for _, tc := range cases {
+		sibling := logPath + tc.ext
+
+		// 1. 4 KiB magic + zeros attacker stub (~0.0 bits/byte, 100% zero bytes) MUST be rejected.
+		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		zeroStub := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0x00}, 4096)...)
+		if err := os.WriteFile(sibling, zeroStub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		fsZero := ic.AuditLogIntegrity(ctx)
+		if len(fsZero) != 1 || fsZero[0].Kind != "truncated" || fsZero[0].Severity != core.SeverityCritical {
+			t.Fatalf("ext %s: expected CRITICAL truncated against 4 KiB magic+zeros stub, got %+v", tc.ext, fsZero)
+		}
+
+		// 2. 4 KiB magic + repeated non-zero byte (0xCC, ~0.0 bits/byte) MUST be rejected.
+		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		repeatStub := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0xcc}, 4096)...)
+		if err := os.WriteFile(sibling, repeatStub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		fsRep := ic.AuditLogIntegrity(ctx)
+		if len(fsRep) != 1 || fsRep[0].Kind != "truncated" || fsRep[0].Severity != core.SeverityCritical {
+			t.Fatalf("ext %s: expected CRITICAL truncated against 4 KiB low-entropy repeated stub, got %+v", tc.ext, fsRep)
+		}
+
+		// 3. 4 KiB 60% zeros + 40% high-entropy payload (> 50% zero ratio) MUST be rejected.
+		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		paddedStub := append(append([]byte(nil), tc.magic...), bytes.Repeat([]byte{0x00}, 2500)...)
+		paddedStub = append(paddedStub, deterministicHighEntropyBytes(1600)...)
+		if err := os.WriteFile(sibling, paddedStub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		fsPadded := ic.AuditLogIntegrity(ctx)
+		if len(fsPadded) != 1 || fsPadded[0].Kind != "truncated" || fsPadded[0].Severity != core.SeverityCritical {
+			t.Fatalf("ext %s: expected CRITICAL truncated against >50%% zero-padded stub, got %+v", tc.ext, fsPadded)
+		}
+
+		_ = os.Remove(sibling)
+	}
+
+	// 4. Genuine compressed .1.xz rotated log archive MUST be accepted.
+	if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	realXZ := decodeBase64Fixture(t, fixtureRealXzB64)
+	if err := os.WriteFile(logPath+".1.xz", realXZ, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
+		t.Fatalf("expected 0 findings for genuine .1.xz rotated archive, got %+v", fsOK)
+	}
+}
+
+func TestAuditLogIntegrityValidatesBz2Decompression(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "auth.log")
+	initialLog := []byte(strings.Repeat("Dec 20 18:20:00 vps sshd[555]: Accepted publickey for ops from 203.0.113.10 port 41000 ssh2\n", 120))
+
+	ic := NewIntrusionCollector("node-bz2-redteam", time.Minute, nil, nil, []string{logPath})
+	ic.SetJournaldChecker(func(ctx context.Context) bool { return true })
+	sibling := logPath + ".1.bz2"
+
+	rejectCases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "4KiB magic+zeros stub",
+			data: append([]byte("BZh9"), bytes.Repeat([]byte{0x00}, 4096)...),
+		},
+		{
+			name: "4KiB magic+high-entropy corrupt bz2 stream",
+			data: append([]byte("BZh9"), deterministicHighEntropyBytes(4096)...),
+		},
+		{
+			name: "valid empty bz2 archive",
+			data: decodeBase64Fixture(t, fixtureEmptyBz2B64),
+		},
+		{
+			name: "undersized valid bz2 decoy",
+			data: decodeBase64Fixture(t, fixtureTinyBz2B64),
+		},
+	}
+
+	for _, tc := range rejectCases {
+		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		if err := os.WriteFile(sibling, tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		fs := ic.AuditLogIntegrity(ctx)
+		if len(fs) != 1 || fs[0].Kind != "truncated" || fs[0].Severity != core.SeverityCritical {
+			t.Fatalf("%s: expected CRITICAL truncated finding, got %+v", tc.name, fs)
+		}
+	}
+
+	// Genuine compressed .1.bz2 archive decompressing to ~11 KiB MUST be accepted.
+	if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.WriteFile(sibling, decodeBase64Fixture(t, fixtureRealBz2B64), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
+		t.Fatalf("expected 0 findings for genuine .1.bz2 rotated archive, got %+v", fsOK)
+	}
+}
+
+type narrowMemBaselineStore struct {
+	data map[string]string
+}
+
+var _ core.BaselineStore = (*narrowMemBaselineStore)(nil)
+
+func (m *narrowMemBaselineStore) SetBaseline(_ context.Context, key, valueJSON string) error {
+	if m.data == nil {
+		m.data = make(map[string]string)
+	}
+	m.data[key] = valueJSON
+	return nil
+}
+
+func (m *narrowMemBaselineStore) GetBaseline(_ context.Context, key string) (*core.Baseline, error) {
+	v, ok := m.data[key]
+	if !ok {
+		return nil, nil
+	}
+	return &core.Baseline{Key: key, ValueJSON: v}, nil
+}
+
+func (m *narrowMemBaselineStore) ListBaselines(_ context.Context, prefix string) ([]core.Baseline, error) {
+	var out []core.Baseline
+	for k, v := range m.data {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, core.Baseline{Key: k, ValueJSON: v})
+		}
+	}
+	return out, nil
+}
+
+func (m *narrowMemBaselineStore) DeleteBaseline(_ context.Context, key string) error {
+	delete(m.data, key)
+	return nil
+}
+
+func TestIntrusionSetBaselineStoreAcceptsNarrowBaselineStore(t *testing.T) {
+	dir := t.TempDir()
+	watched := filepath.Join(dir, "authorized_keys")
+	if err := os.WriteFile(watched, []byte("ssh-ed25519 AAAA-initial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bs := &narrowMemBaselineStore{}
+
+	procDir := t.TempDir()
+	ic1 := NewIntrusionCollector("node-narrow-bs", time.Minute, nil, nil, nil)
+	ic1.procRoot = procDir
+	ic1.persistenceGlobs = []string{watched}
+	ic1.SetBaselineStore(bs)
+	if fs := ic1.AuditPersistence(); len(fs) != 0 {
+		t.Fatalf("expected 0 baseline findings on initial pass, got %+v", fs)
+	}
+
+	// Modify file while daemon is restarted; new IntrusionCollector using only core.BaselineStore must detect drift.
+	if err := os.WriteFile(watched, []byte("ssh-ed25519 AAAA-initial\nssh-ed25519 BBBB-attacker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ic2 := NewIntrusionCollector("node-narrow-bs", time.Minute, nil, nil, nil)
+	ic2.procRoot = procDir
+	ic2.persistenceGlobs = []string{watched}
+	ic2.SetBaselineStore(bs)
+	fs := ic2.AuditPersistence()
+	found := false
+	for _, f := range fs {
+		if f.Rule == "persistence_drift" && f.File == watched {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected persistence_drift after restart using narrow core.BaselineStore, got %+v", fs)
+	}
+}
+
+func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
+	// 1. Default candidates include both /var/lib/vigil/keys and /var/lib/vigil/tls.
+	icDef := NewIntrusionCollector("node-def-tls", time.Minute, nil, nil, nil)
+	defCands := icDef.candidateCanaryWatchPaths()
+	for _, want := range []string{"/etc/vigil", "/var/lib/vigil/keys", "/var/lib/vigil/tls"} {
+		if !slices.Contains(defCands, want) {
+			t.Fatalf("expected default watch candidates to include %q, got %v", want, defCands)
+		}
+	}
+
+	// 2. AddKeyPaths(<DataDir>/keys, <DataDir>/tls) watches those dirs (and NOT parent <DataDir>).
+	dataDir := t.TempDir()
+	keysDir := filepath.Join(dataDir, "keys")
+	tlsDir := filepath.Join(dataDir, "tls")
+	for _, d := range []string{keysDir, tlsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeKey := filepath.Join(keysDir, "node.key")
+	caKey := filepath.Join(tlsDir, "ca.key")
+	tlsKey := filepath.Join(tlsDir, "tls.key")
+	caCert := filepath.Join(tlsDir, "ca.crt")
+	baselinesFile := filepath.Join(dataDir, "baselines.json")
+	for p, body := range map[string]string{
+		nodeKey:       "ed25519-privkey",
+		caKey:         "hub-ca-privkey",
+		tlsKey:        "hub-tls-privkey",
+		caCert:        "hub-ca-public-cert",
+		baselinesFile: "{}",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ic := NewIntrusionCollector("hub-datadir", time.Minute, nil, nil, nil)
+	ic.vigilConfigDir = filepath.Join(dataDir, "nonexistent-etc")
+	ic.defaultKeyDir = filepath.Join(dataDir, "nonexistent-default-keys")
+	ic.defaultTLSDir = filepath.Join(dataDir, "nonexistent-default-tls")
+	ic.AddKeyPaths(keysDir, tlsDir)
+
+	resolved := ic.resolveCanaryWatchPaths()
+	if !slices.Contains(resolved, keysDir) || !slices.Contains(resolved, tlsDir) {
+		t.Fatalf("expected resolved watch paths to include %q and %q, got %v", keysDir, tlsDir, resolved)
+	}
+	if slices.Contains(resolved, dataDir) {
+		t.Fatalf("did not expect parent DataDir %q in resolved watch paths %v", dataDir, resolved)
+	}
+
+	// CheckCanaryEvent marks tls/*.key and keys/* as critical MAYDAY, while DataDir/baselines.json is NOT a key path.
+	for _, secretPath := range []string{nodeKey, caKey, tlsKey, "/var/lib/vigil/tls/ca.key", "/var/lib/vigil/tls/tls.key"} {
+		sig := ic.CheckCanaryEvent(secretPath, 4321, "cat")
+		if sig.Severity != core.SeverityCritical || !sig.ForceImmediate {
+			t.Fatalf("expected CRITICAL ForceImmediate for %s, got %+v", secretPath, sig)
+		}
+		if mayday, _ := sig.RawData["mayday"].(bool); !mayday || !strings.HasPrefix(sig.Title, "MAYDAY:") || !strings.HasPrefix(sig.Fingerprint, "mayday:") {
+			t.Fatalf("expected MAYDAY signal for %s, got title=%q fp=%q raw=%+v", secretPath, sig.Title, sig.Fingerprint, sig.RawData)
+		}
+	}
+	if ic.isProtectedKeyPath(baselinesFile) {
+		t.Fatalf("expected sibling DataDir file %s NOT to be treated as protected key path", baselinesFile)
+	}
+
+	// 3. SetDataDir configures both <DataDir>/keys and <DataDir>/tls directly.
+	ic2 := NewIntrusionCollector("hub-setdatadir", time.Minute, nil, nil, nil)
+	ic2.vigilConfigDir = filepath.Join(dataDir, "nonexistent-etc")
+	ic2.SetDataDir(dataDir)
+	resolved2 := ic2.resolveCanaryWatchPaths()
+	if !slices.Contains(resolved2, keysDir) || !slices.Contains(resolved2, tlsDir) {
+		t.Fatalf("SetDataDir: expected %q and %q in resolved watch paths, got %v", keysDir, tlsDir, resolved2)
+	}
+
+	// 4. Live watcher catches external reads of tls/ca.key, tls/tls.key, and keys/node.key as MAYDAY.
+	hits := make(chan core.Signal, 32)
+	ic.SetMaydayCallback(func(sig core.Signal, _ int, _ bool) {
+		select {
+		case hits <- sig:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ic.StartCanaryWatcher(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+
+	waitForMayday := func(wantPath string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case sig := <-hits:
+				p, _ := sig.RawData["path"].(string)
+				mayday, _ := sig.RawData["mayday"].(bool)
+				if p == wantPath && mayday && sig.Severity == core.SeverityCritical && sig.ForceImmediate {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for MAYDAY event on %s", wantPath)
+			}
+		}
+	}
+
+	for _, target := range []string{caKey, tlsKey, nodeKey} {
+		if err := exec.Command("cat", target).Run(); err != nil {
+			t.Fatalf("failed to read %s: %v", target, err)
+		}
+		waitForMayday(target)
 	}
 }

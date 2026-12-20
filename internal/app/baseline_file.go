@@ -36,34 +36,6 @@ func newFileBaselineStore(path string) *fileBaselineStore {
 	return s
 }
 
-// legacyBaselineStore adapts a narrow core.BaselineStore to core.Store solely for
-// callers whose setter signature still accepts core.Store (without allocating a
-// 36-method MemoryStore).
-type legacyBaselineStore struct {
-	core.Store
-	bs core.BaselineStore
-}
-
-func asLegacyBaselineStore(bs core.BaselineStore) core.Store {
-	return &legacyBaselineStore{bs: bs}
-}
-
-func (l *legacyBaselineStore) SetBaseline(ctx context.Context, key, valueJSON string) error {
-	return l.bs.SetBaseline(ctx, key, valueJSON)
-}
-
-func (l *legacyBaselineStore) GetBaseline(ctx context.Context, key string) (*core.Baseline, error) {
-	return l.bs.GetBaseline(ctx, key)
-}
-
-func (l *legacyBaselineStore) ListBaselines(ctx context.Context, prefix string) ([]core.Baseline, error) {
-	return l.bs.ListBaselines(ctx, prefix)
-}
-
-func (l *legacyBaselineStore) DeleteBaseline(ctx context.Context, key string) error {
-	return l.bs.DeleteBaseline(ctx, key)
-}
-
 func (s *fileBaselineStore) loadFromDisk() {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {

@@ -2,9 +2,15 @@ package telegram
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -36,58 +42,63 @@ type BudgetStatusProvider interface {
 // Callbacks provides optional hooks keeping the telegram package decoupled from
 // collectors, policy enforcement, and cloud controllers.
 type Callbacks struct {
-	OnScan           func(ctx context.Context) (string, error)
-	OnDeployWindow   func(ctx context.Context, mode string, dur time.Duration) error
-	OnUndo           func(ctx context.Context, actionID string) (string, error)
-	OnConfirm        func(ctx context.Context, actionID string) error
-	OnUnban          func(ctx context.Context, ip string) (string, error)
-	OnTrust          func(ctx context.Context, inc *core.Incident, days int) error
-	OnBanIP          func(ctx context.Context, ip string, reason string) error
-	OnGetSurvival    func(ctx context.Context) (*core.SurvivalMetrics, error)
-	OnGetPorts       func(ctx context.Context) ([]core.PortExposure, error)
-	OnGetServices    func(ctx context.Context) ([]core.ServiceStatus, error)
-	OnDisableService func(ctx context.Context, inc *core.Incident) (string, error)
-	OnCloudLock      func(ctx context.Context, nodeID string) (string, error)
-	OnCloudSnapOff   func(ctx context.Context, nodeID string) (string, error)
+	OnScan                 func(ctx context.Context) (string, error)
+	OnDeployWindow         func(ctx context.Context, mode string, dur time.Duration) error
+	OnUndo                 func(ctx context.Context, actionID string) (string, error)
+	OnConfirm              func(ctx context.Context, actionID string) error
+	OnUnban                func(ctx context.Context, ip string) (string, error)
+	OnTrust                func(ctx context.Context, inc *core.Incident, days int) error
+	OnBanIP                func(ctx context.Context, ip string, reason string) error
+	OnGetSurvival          func(ctx context.Context) (*core.SurvivalMetrics, error)
+	OnGetPorts             func(ctx context.Context) ([]core.PortExposure, error)
+	OnGetServices          func(ctx context.Context) ([]core.ServiceStatus, error)
+	OnDisableService       func(ctx context.Context, inc *core.Incident) (string, error)
+	OnCloudLock            func(ctx context.Context, nodeID string) (string, error)
+	OnCloudSnapOff         func(ctx context.Context, nodeID string) (string, error)
+	OnGetHubTLSFingerprint func() string
 }
 
 // Options configures a Bot instance.
 type Options struct {
-	Config         config.TelegramConfig
-	Client         *Client
-	Store          core.Store
-	Agent          core.AgentEngine
-	Router         BudgetStatusProvider
-	Hub            core.HubDispatcher
-	Bus            core.EventBus
-	Callbacks      Callbacks
-	HubURL         string
-	HubFingerprint string
-	NodeID         string
-	DailyBudget    float64
-	Logger         *slog.Logger
-	Now            func() time.Time
-	PollTimeout    int
+	Config            config.TelegramConfig
+	Client            *Client
+	Store             core.Store
+	Agent             core.AgentEngine
+	Router            BudgetStatusProvider
+	Hub               core.HubDispatcher
+	Bus               core.EventBus
+	Callbacks         Callbacks
+	HubURL            string
+	HubFingerprint    string
+	HubTLSFingerprint string
+	HubTLSCertPath    string
+	NodeID            string
+	DailyBudget       float64
+	Logger            *slog.Logger
+	Now               func() time.Time
+	PollTimeout       int
 }
 
 // Bot implements core.Notifier and an interactive Telegram long-polling bot.
 type Bot struct {
-	cfg         config.TelegramConfig
-	lang        string
-	client      *Client
-	store       core.Store
-	agent       core.AgentEngine
-	router      BudgetStatusProvider
-	hub         core.HubDispatcher
-	bus         core.EventBus
-	callbacks   Callbacks
-	hubURL      string
-	hubFP       string
-	nodeID      string
-	dailyBudget float64
-	logger      *slog.Logger
-	now         func() time.Time
-	pollTimeout int
+	cfg            config.TelegramConfig
+	lang           string
+	client         *Client
+	store          core.Store
+	agent          core.AgentEngine
+	router         BudgetStatusProvider
+	hub            core.HubDispatcher
+	bus            core.EventBus
+	callbacks      Callbacks
+	hubURL         string
+	hubFP          string
+	hubTLSFP       string
+	hubTLSCertPath string
+	nodeID         string
+	dailyBudget    float64
+	logger         *slog.Logger
+	now            func() time.Time
+	pollTimeout    int
 
 	allowed map[int64]struct{}
 
@@ -130,27 +141,90 @@ func New(opts Options) *Bot {
 	}
 
 	return &Bot{
-		cfg:         opts.Config,
-		lang:        config.NormalizeLang(opts.Config.Lang),
-		client:      client,
-		store:       opts.Store,
-		agent:       opts.Agent,
-		router:      opts.Router,
-		hub:         opts.Hub,
-		bus:         opts.Bus,
-		callbacks:   opts.Callbacks,
-		hubURL:      strings.TrimRight(strings.TrimSpace(opts.HubURL), "/"),
-		hubFP:       strings.TrimSpace(opts.HubFingerprint),
-		nodeID:      nodeID,
-		dailyBudget: opts.DailyBudget,
-		logger:      logger,
-		now:         nowFn,
-		pollTimeout: pollTimeout,
-		allowed:     allowed,
-		msgIDs:      make(map[string]map[int64]int64),
-		shortIDs:    make(map[string]string),
-		inFlight:    make(map[string]struct{}),
+		cfg:            opts.Config,
+		lang:           config.NormalizeLang(opts.Config.Lang),
+		client:         client,
+		store:          opts.Store,
+		agent:          opts.Agent,
+		router:         opts.Router,
+		hub:            opts.Hub,
+		bus:            opts.Bus,
+		callbacks:      opts.Callbacks,
+		hubURL:         strings.TrimRight(strings.TrimSpace(opts.HubURL), "/"),
+		hubFP:          strings.TrimSpace(opts.HubFingerprint),
+		hubTLSFP:       strings.TrimSpace(opts.HubTLSFingerprint),
+		hubTLSCertPath: strings.TrimSpace(opts.HubTLSCertPath),
+		nodeID:         nodeID,
+		dailyBudget:    opts.DailyBudget,
+		logger:         logger,
+		now:            nowFn,
+		pollTimeout:    pollTimeout,
+		allowed:        allowed,
+		msgIDs:         make(map[string]map[int64]int64),
+		shortIDs:       make(map[string]string),
+		inFlight:       make(map[string]struct{}),
 	}
+}
+
+// resolveHubTLSFingerprint returns the canonical Hub Auto-TLS CA SHA-256 fingerprint
+// ("SHA256:<hex>") when configured explicitly, provided by callback/Hub, or readable
+// from a configured ca.crt/tls.crt path.
+func (b *Bot) resolveHubTLSFingerprint() string {
+	if fp := strings.TrimSpace(b.hubTLSFP); fp != "" {
+		return fp
+	}
+	if b.callbacks.OnGetHubTLSFingerprint != nil {
+		if fp := strings.TrimSpace(b.callbacks.OnGetHubTLSFingerprint()); fp != "" {
+			return fp
+		}
+	}
+	if p, ok := b.hub.(interface{ TLSFingerprint() string }); ok {
+		if fp := strings.TrimSpace(p.TLSFingerprint()); fp != "" {
+			return fp
+		}
+	}
+	if certPath := strings.TrimSpace(b.hubTLSCertPath); certPath != "" {
+		if fp, err := readCertSHA256Fingerprint(certPath); err == nil && fp != "" {
+			return fp
+		}
+	}
+	return ""
+}
+
+func readCertSHA256Fingerprint(certPath string) (string, error) {
+	p := strings.TrimSpace(certPath)
+	if p == "" {
+		return "", nil
+	}
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		p = filepath.Join(p, "ca.crt")
+	} else if filepath.Base(p) == "tls.crt" {
+		caSibling := filepath.Join(filepath.Dir(p), "ca.crt")
+		if _, caErr := os.Stat(caSibling); caErr == nil {
+			p = caSibling
+		}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	for len(data) > 0 {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(cert.Raw)
+		return "SHA256:" + hex.EncodeToString(sum[:]), nil
+	}
+	return "", fmt.Errorf("no PEM certificate found in %s", p)
 }
 
 // currentDailyBudget reads the live DailyBudgetUSD from Router.Status() when available,

@@ -113,6 +113,7 @@ func (s *Server) watchdogLoop(ctx context.Context) {
 func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 	nodes := s.ListNodes()
 	for _, snap := range nodes {
+		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 		lock := s.getNodeLock(snap.ID)
 		lock.Lock()
 
@@ -127,12 +128,13 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		shouldMonitor := node.Status == core.NodeStatusOnline || (node.Status == core.NodeStatusTampered && hasSession)
 		if !shouldMonitor || now.Sub(node.LastHeartbeat) <= s.cfg.HeartbeatTimeout {
 			lock.Unlock()
+			dbCancel()
 			continue
 		}
 
 		node.Status = core.NodeStatusOffline
 		node.UpdatedAt = now
-		s.saveNode(ctx, node)
+		s.saveNode(dbCtx, node)
 
 		var tail []core.SignedEvent
 		if s.cfg.Store != nil {
@@ -140,14 +142,14 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			if node.LastSeq > maxDeadmanEvidenceCount {
 				afterSeq = node.LastSeq - maxDeadmanEvidenceCount
 			}
-			if evs, err := s.cfg.Store.ListSignedEvents(ctx, node.ID, afterSeq, maxDeadmanEvidenceCount); err == nil {
+			if evs, err := s.cfg.Store.ListSignedEvents(dbCtx, node.ID, afterSeq, maxDeadmanEvidenceCount); err == nil {
 				tail = evs
 			}
 		}
 
 		summary := fmt.Sprintf("Dead-Man's heartbeat timeout: node %s (%s) silent for %s",
 			node.Name, node.ID, now.Sub(node.LastHeartbeat).Round(time.Second))
-		createdInc := s.saveCriticalIncidentLocked(ctx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary, map[string]any{
+		createdInc := s.saveCriticalIncidentLocked(dbCtx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary, map[string]any{
 			"node_id":        node.ID,
 			"last_heartbeat": node.LastHeartbeat,
 			"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
@@ -159,6 +161,7 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		delete(s.conns, node.ID)
 		s.mu.Unlock()
 		lock.Unlock()
+		dbCancel()
 
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.publishBus(core.BusEvent{

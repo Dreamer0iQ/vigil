@@ -3,12 +3,15 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1053,4 +1056,230 @@ func truncateString(s string, maxBytes int) string {
 func mustMarshalJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+type lockedResolveContext struct {
+	IncidentID        string   `json:"incident_id"`
+	NodeID            string   `json:"node_id"`
+	Category          string   `json:"category,omitempty"`
+	Severity          string   `json:"severity,omitempty"`
+	Fingerprint       string   `json:"fingerprint,omitempty"`
+	InjectionDetected bool     `json:"injection_detected"`
+	AllowedServices   []string `json:"allowed_services,omitempty"`
+	AllowedIPs        []string `json:"allowed_ips,omitempty"`
+	AllowedPorts      []int    `json:"allowed_ports,omitempty"`
+	AllowedPIDs       []int    `json:"allowed_pids,omitempty"`
+	AllowedEntities   []string `json:"allowed_entities,omitempty"`
+}
+
+// buildLockedResolveContextJSON builds a minimal structured JSON payload containing
+// ONLY immutable collector facts and allowlisted targets from scope when Pass-1
+// detected prompt-injection signals, withholding all LLM-authored sanitized prose.
+func buildLockedResolveContextJSON(inc *core.Incident, scope *actionTargetScope) string {
+	ctxObj := lockedResolveContext{
+		InjectionDetected: true,
+	}
+	if inc != nil {
+		ctxObj.IncidentID = inc.ID
+		ctxObj.NodeID = inc.NodeID
+		ctxObj.Category = strings.TrimSpace(inc.Source)
+		if ctxObj.Category == "" && inc.Fingerprint != "" {
+			if idx := strings.IndexByte(inc.Fingerprint, ':'); idx > 0 {
+				ctxObj.Category = strings.TrimSpace(inc.Fingerprint[:idx])
+			}
+		}
+		ctxObj.Severity = string(inc.Severity)
+		ctxObj.Fingerprint = inc.Fingerprint
+	}
+	if scope != nil {
+		ctxObj.AllowedServices = sortedMapKeys(scope.services)
+		ctxObj.AllowedIPs = sortedMapKeys(scope.ips)
+		ctxObj.AllowedPorts = sortedIntKeys(scope.ports)
+		ctxObj.AllowedPIDs = sortedIntKeys(scope.pids)
+		ctxObj.AllowedEntities = sortedMapKeys(scope.entities)
+	}
+	return mustMarshalJSON(ctxObj)
+}
+
+func sortedMapKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedIntKeys(m map[int]struct{}) []int {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// vulnAssessFingerprint returns a deterministic incident fingerprint derived from
+// (nodeID, sorted unique CVE/package identifiers) so Hub restarts deduplicate
+// open vulnerability assessments instead of creating duplicate open incidents.
+func vulnAssessFingerprint(nodeID string, vulns []core.VulnFinding) string {
+	node := strings.TrimSpace(nodeID)
+	seen := make(map[string]struct{}, len(vulns))
+	keys := make([]string, 0, len(vulns))
+	for _, v := range vulns {
+		cve := strings.ToUpper(strings.TrimSpace(v.CVE))
+		pkg := strings.ToLower(strings.TrimSpace(v.Pkg))
+		if cve == "" && pkg == "" {
+			continue
+		}
+		k := cve + "|" + pkg
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(node))
+	_, _ = h.Write([]byte{'\n'})
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("vuln:%s:summary:%s", node, hex.EncodeToString(sum[:8]))
+}
+
+type compactVulnItem struct {
+	CVE            string  `json:"cve"`
+	Pkg            string  `json:"pkg"`
+	Version        string  `json:"version,omitempty"`
+	Ecosystem      string  `json:"ecosystem,omitempty"`
+	Service        string  `json:"service,omitempty"`
+	CVSS           float64 `json:"cvss,omitempty"`
+	KEV            bool    `json:"kev,omitempty"`
+	Exposed        bool    `json:"exposed,omitempty"`
+	PatchAvailable bool    `json:"patch_available,omitempty"`
+	PatchVersion   string  `json:"patch_version,omitempty"`
+	Summary        string  `json:"summary,omitempty"`
+}
+
+type compactVulnPayload struct {
+	TotalFindings int               `json:"total_findings"`
+	Included      int               `json:"included"`
+	Omitted       int               `json:"omitted,omitempty"`
+	Findings      []compactVulnItem `json:"findings"`
+}
+
+func vulnPriorityTier(v core.VulnFinding) int {
+	isListening := v.Exposed || strings.TrimSpace(v.Service) != ""
+	isCritical := v.CVSS >= 9.0
+	switch {
+	case v.KEV:
+		return 0
+	case isCritical && isListening:
+		return 1
+	case isCritical:
+		return 2
+	case isListening:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// compactVulnsPayload prioritizes KEV, Critical (CVSS >= 9.0), and Exposed/Listening
+// findings first and packs them into a valid JSON object strictly <= maxBytes so large
+// vulnerability lists never truncate mid-JSON into a broken Pass-1 prompt.
+func compactVulnsPayload(vulns []core.VulnFinding, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxSanitizeInputBytes - 256
+	}
+	sorted := make([]core.VulnFinding, len(vulns))
+	copy(sorted, vulns)
+	sort.Slice(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		ta, tb := vulnPriorityTier(a), vulnPriorityTier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		if a.Exposed != b.Exposed {
+			return a.Exposed
+		}
+		aSvc := strings.TrimSpace(a.Service) != ""
+		bSvc := strings.TrimSpace(b.Service) != ""
+		if aSvc != bSvc {
+			return aSvc
+		}
+		if a.CVSS != b.CVSS {
+			return a.CVSS > b.CVSS
+		}
+		if a.CVE != b.CVE {
+			return a.CVE < b.CVE
+		}
+		if a.Pkg != b.Pkg {
+			return a.Pkg < b.Pkg
+		}
+		return a.Version < b.Version
+	})
+
+	// Reserve headroom for the outer envelope fields.
+	const envelopeOverhead = 128
+	budget := maxBytes - envelopeOverhead
+	if budget < 0 {
+		budget = 0
+	}
+
+	items := make([]compactVulnItem, 0, len(sorted))
+	used := 0
+	for _, v := range sorted {
+		item := compactVulnItem{
+			CVE:            strings.TrimSpace(v.CVE),
+			Pkg:            strings.TrimSpace(v.Pkg),
+			Version:        strings.TrimSpace(v.Version),
+			Ecosystem:      strings.TrimSpace(v.Ecosystem),
+			Service:        strings.TrimSpace(v.Service),
+			CVSS:           v.CVSS,
+			KEV:            v.KEV,
+			Exposed:        v.Exposed,
+			PatchAvailable: v.PatchAvailable,
+			PatchVersion:   strings.TrimSpace(v.PatchVersion),
+			Summary:        truncateString(strings.TrimSpace(v.Summary), 160),
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			continue
+		}
+		sep := 0
+		if len(items) > 0 {
+			sep = 1
+		}
+		if used+sep+len(raw) > budget {
+			break
+		}
+		items = append(items, item)
+		used += sep + len(raw)
+	}
+
+	for {
+		payload := compactVulnPayload{
+			TotalFindings: len(sorted),
+			Included:      len(items),
+			Omitted:       len(sorted) - len(items),
+			Findings:      items,
+		}
+		out, err := json.Marshal(payload)
+		if err == nil && (len(out) <= maxBytes || len(items) == 0) {
+			return string(out)
+		}
+		items = items[:len(items)-1]
+	}
 }

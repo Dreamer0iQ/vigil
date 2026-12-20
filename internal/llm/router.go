@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -360,6 +361,10 @@ func isFailoverEligible(ctx context.Context, err error) bool {
 	}
 	var statusErr *HTTPStatusError
 	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+			return true
+		}
 		return isRetryableStatus(statusErr.StatusCode) || statusErr.StatusCode >= 500
 	}
 	// Network / transport / read errors after retries are failover-eligible.

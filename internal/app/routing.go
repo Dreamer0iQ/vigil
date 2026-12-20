@@ -20,6 +20,7 @@ import (
 	"vigil/internal/llm"
 	"vigil/internal/policy"
 	"vigil/internal/telegram"
+	"vigil/internal/tools"
 )
 
 // deadmanNotifyStore wraps core.Store solely for policy.Journal so newly armed
@@ -29,6 +30,8 @@ type deadmanNotifyStore struct {
 	mu     sync.RWMutex
 	notify func(ctx context.Context, rec *core.ActionRecord)
 }
+
+var _ core.Store = (*deadmanNotifyStore)(nil)
 
 func (d *deadmanNotifyStore) setNotifier(fn func(ctx context.Context, rec *core.ActionRecord)) {
 	d.mu.Lock()
@@ -58,22 +61,7 @@ func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRec
 }
 
 func (d *deadmanNotifyStore) ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
-	if scoped, ok := d.Store.(interface {
-		ListExpiredDeadmanActionsForNode(context.Context, string, time.Time) ([]core.ActionRecord, error)
-	}); ok {
-		return scoped.ListExpiredDeadmanActionsForNode(ctx, nodeID, now)
-	}
-	all, err := d.Store.ListExpiredDeadmanActions(ctx, now)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]core.ActionRecord, 0, len(all))
-	for _, rec := range all {
-		if rec.NodeID == nodeID || rec.NodeID == "" {
-			out = append(out, rec)
-		}
-	}
-	return out, nil
+	return d.Store.ListExpiredDeadmanActionsForNode(ctx, nodeID, now)
 }
 
 // lazyNotifier breaks the circular dependency between hub.Server (needs Notifier)
@@ -323,9 +311,10 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 		NodeID: r.nodeID,
 		Action: "run_tool",
 		Params: map[string]any{
-			"tool":         call.Name,
-			"args":         argsMap,
-			"allow_action": allowAction && spec.Mode == core.ToolModeAction,
+			"tool":          call.Name,
+			"args":          argsMap,
+			"allow_action":  allowAction && spec.Mode == core.ToolModeAction,
+			"scrub_cmdline": allowAction,
 		},
 	}
 	resp, err := r.dispatcher.DispatchCommand(ctx, r.nodeID, req)
@@ -465,9 +454,54 @@ func (r *nodeCommandRegistry) ListAll() []core.ToolSpec {
 }
 
 type runToolRequest struct {
-	Tool        string          `json:"tool"`
-	Args        json.RawMessage `json:"args"`
-	AllowAction bool            `json:"allow_action"`
+	Tool         string          `json:"tool"`
+	Args         json.RawMessage `json:"args"`
+	AllowAction  bool            `json:"allow_action"`
+	ScrubCmdline bool            `json:"scrub_cmdline"`
+}
+
+// normalizeUndoActionResult guarantees that successful undo_action executions
+// always return the canonical {"action_id", "status", "reverted", "action_record"}
+// envelope so extractRemoteActionRecord mirrors status updates into Hub storage.
+func normalizeUndoActionResult(res core.ToolResult) core.ToolResult {
+	if res.IsError {
+		return res
+	}
+	raw := strings.TrimSpace(res.Content)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return res
+	}
+	var env struct {
+		ActionID     string             `json:"action_id"`
+		Status       string             `json:"status"`
+		Reverted     *bool              `json:"reverted"`
+		ActionRecord *core.ActionRecord `json:"action_record"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err == nil && env.ActionRecord != nil && strings.TrimSpace(env.ActionRecord.ID) != "" {
+		actionID := strings.TrimSpace(firstNonEmpty(env.ActionID, env.ActionRecord.ID))
+		status := strings.TrimSpace(firstNonEmpty(env.Status, env.ActionRecord.Status))
+		reverted := true
+		if env.Reverted != nil {
+			reverted = *env.Reverted
+		}
+		res.Content = mustMarshalJSON(map[string]any{
+			"action_id":     actionID,
+			"status":        status,
+			"reverted":      reverted,
+			"action_record": env.ActionRecord,
+		})
+		return res
+	}
+	var flat core.ActionRecord
+	if err := json.Unmarshal([]byte(raw), &flat); err == nil && strings.TrimSpace(flat.ID) != "" {
+		res.Content = mustMarshalJSON(map[string]any{
+			"action_id":     flat.ID,
+			"status":        flat.Status,
+			"reverted":      true,
+			"action_record": &flat,
+		})
+	}
+	return res
 }
 
 type workCommandRequest struct {
@@ -520,6 +554,10 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 		}
 		// Fail closed: action mode requires BOTH outer hub allowance and explicit inner allow_action=true.
 		effectiveAllow := allowAction && req.AllowAction
+		execCtx := ctx
+		if req.ScrubCmdline {
+			execCtx = tools.WithScrubCmdline(execCtx)
+		}
 		if toolName == "undo_action" {
 			if !effectiveAllow {
 				return core.ToolResult{
@@ -531,19 +569,19 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 				}
 			}
 			if _, ok := r.inner.Get("undo_action"); ok {
-				return r.inner.Execute(ctx, core.ToolCall{
+				return normalizeUndoActionResult(r.inner.Execute(execCtx, core.ToolCall{
 					ID:        call.ID,
 					Name:      "undo_action",
 					Arguments: argsStr,
-				}, true)
+				}, true))
 			}
-			return r.Execute(ctx, core.ToolCall{
+			return r.Execute(execCtx, core.ToolCall{
 				ID:        call.ID,
 				Name:      "undo_action",
 				Arguments: argsStr,
 			}, true)
 		}
-		return r.inner.Execute(ctx, core.ToolCall{
+		return r.inner.Execute(execCtx, core.ToolCall{
 			ID:        call.ID,
 			Name:      toolName,
 			Arguments: argsStr,
@@ -794,7 +832,11 @@ func (e *hubRoutingEngine) llmConfigured(ctx context.Context) bool {
 	if e.hasLLMKey != nil {
 		return e.hasLLMKey()
 	}
-	return e.router != nil && e.router.Status(ctx).HasAPIKey
+	if e.router == nil {
+		return false
+	}
+	st := e.router.Status(ctx)
+	return st.HasAPIKey || isKeylessLocalLLM(st.Preset, st.BaseURL)
 }
 
 func (e *hubRoutingEngine) isNodeEnrolled(ctx context.Context, nodeID string) bool {

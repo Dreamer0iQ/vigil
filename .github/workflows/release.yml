@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: vigil
           POSTGRES_PASSWORD: vigil_release_password
@@ -67,13 +67,23 @@ jobs:
             exit 1
           fi
 
-      - name: Pre-release race test gate (PostgreSQL 16)
+      - name: Pre-release race test gate & coverage floor (>= 70%, PostgreSQL 16)
         env:
           VIGIL_TEST_POSTGRES_DSN: postgres://vigil:vigil_release_password@127.0.0.1:5432/vigil?sslmode=disable
         run: |
           go vet ./...
           go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-          go test -race -count=1 ./...
+          go test -race -coverprofile=coverage.out -count=1 ./...
+          TOTAL_LINE="$(go tool cover -func=coverage.out | tail -n 1)"
+          echo "${TOTAL_LINE}"
+          PCT="$(printf '%s\n' "${TOTAL_LINE}" | awk '{gsub(/%/, "", $3); print $3}')"
+          awk -v pct="${PCT}" -v min="70.0" 'BEGIN {
+            if (pct + 0 < min + 0) {
+              printf "ERROR: total test coverage %.1f%% is below minimum floor %.1f%%\n", pct, min > "/dev/stderr"
+              exit 1
+            }
+            printf "Verified: total test coverage %.1f%% >= %.1f%%\n", pct, min
+          }'
 
       - name: Pre-release govulncheck gate
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
@@ -186,22 +196,24 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      - name: Build local container image for Trivy scan
+      - name: Pre-push Trivy gate (linux/amd64 and linux/arm64)
         run: |
-          docker build \
-            --build-arg VERSION="${GITHUB_REF_NAME}" \
-            --build-arg COMMIT="${GITHUB_SHA}" \
-            --build-arg BUILD_DATE="${{ steps.meta.outputs.created }}" \
-            -t vigil:release-scan .
-
-      - name: Trivy container image gate (CRITICAL/HIGH fixed)
-        run: |
-          trivy image \
-            --severity CRITICAL,HIGH \
-            --ignore-unfixed \
-            --format table \
-            --exit-code 1 \
-            vigil:release-scan
+          for arch in amd64 arm64; do
+            docker buildx build \
+              --platform "linux/${arch}" \
+              --build-arg VERSION="${GITHUB_REF_NAME}" \
+              --build-arg COMMIT="${GITHUB_SHA}" \
+              --build-arg BUILD_DATE="${{ steps.meta.outputs.created }}" \
+              --output "type=oci,dest=/tmp/vigil-${arch}.tar" \
+              .
+            trivy image \
+              --input "/tmp/vigil-${arch}.tar" \
+              --severity CRITICAL,HIGH \
+              --ignore-unfixed \
+              --format table \
+              --exit-code 1
+            rm -f "/tmp/vigil-${arch}.tar"
+          done
 
       - name: Build and push multi-arch container image
         id: push
@@ -218,6 +230,22 @@ jobs:
             BUILD_DATE=${{ steps.meta.outputs.created }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify pushed multi-arch manifest with Trivy (scan-what-you-ship)
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE_REF="ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}"
+          for arch in amd64 arm64; do
+            trivy image \
+              --platform "linux/${arch}" \
+              --severity CRITICAL,HIGH \
+              --ignore-unfixed \
+              --format table \
+              --exit-code 1 \
+              "${IMAGE_REF}"
+          done
 
       - name: Attest container image provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2

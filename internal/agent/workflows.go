@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -97,22 +98,42 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 					Reasoning:  "tier2 escalation returned invalid verdict JSON; retaining tier1 compromise verdict",
 				})
 			}
-		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
+		} else if errors.Is(escErr, context.Canceled) {
 			return inc, escErr
 		} else {
-			// Keep Tier-1 compromise verdict so alerting is never blinded.
-			e.recordStep(ctx, inc.NodeID, &core.AgentStep{
+			// Keep confirmed Tier-1 compromise verdict on timeout, budget cap, or provider error
+			// so compromise alerting is never silently dropped.
+			slog.Warn("agent: tier2 escalation failed; retaining confirmed tier1 compromise verdict",
+				"incident_id", inc.ID,
+				"node_id", inc.NodeID,
+				"phase", core.PhaseTriage,
+				"err", escErr,
+			)
+			stepCtx := ctx
+			if stepCtx.Err() != nil {
+				var cancelStep context.CancelFunc
+				stepCtx, cancelStep = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancelStep()
+			}
+			e.recordStep(stepCtx, inc.NodeID, &core.AgentStep{
 				IncidentID: inc.ID,
 				StepNum:    nextStep(&stepNum),
 				Phase:      core.PhaseTriage,
 				Reasoning:  fmt.Sprintf("tier2 escalation failed (%v); retaining tier1 compromise verdict", escErr),
 			})
+			verdict.Summary = appendWarningBanner(verdict.Summary, "[tier-2 escalation failed; retained confirmed tier-1 compromise verdict]")
 		}
 	}
 
 	applyVerdictToIncident(inc, verdict)
 	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
-	e.saveAndPublishIncident(ctx, inc)
+	saveCtx := ctx
+	if saveCtx.Err() != nil {
+		var cancelSave context.CancelFunc
+		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelSave()
+	}
+	e.saveAndPublishIncident(saveCtx, inc)
 	return inc, nil
 }
 
@@ -188,20 +209,39 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 					Reasoning:  "tier2 escalation returned invalid verdict JSON; retaining tier1 compromise verdict",
 				})
 			}
-		} else if errors.Is(escErr, context.Canceled) || errors.Is(escErr, context.DeadlineExceeded) {
+		} else if errors.Is(escErr, context.Canceled) {
 			return inc, escErr
 		} else {
-			e.recordStep(ctx, nodeID, &core.AgentStep{
+			slog.Warn("agent: tier2 escalation failed; retaining confirmed tier1 compromise verdict",
+				"incident_id", inc.ID,
+				"node_id", nodeID,
+				"phase", core.PhaseHunt,
+				"err", escErr,
+			)
+			stepCtx := ctx
+			if stepCtx.Err() != nil {
+				var cancelStep context.CancelFunc
+				stepCtx, cancelStep = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancelStep()
+			}
+			e.recordStep(stepCtx, nodeID, &core.AgentStep{
 				IncidentID: inc.ID,
 				StepNum:    nextStep(&stepNum),
 				Phase:      core.PhaseHunt,
 				Reasoning:  fmt.Sprintf("tier2 escalation failed (%v); retaining tier1 compromise verdict", escErr),
 			})
+			verdict.Summary = appendWarningBanner(verdict.Summary, "[tier-2 escalation failed; retained confirmed tier-1 compromise verdict]")
 		}
 	}
 
 	applyVerdictToIncident(inc, verdict)
-	e.saveAndPublishIncident(ctx, inc)
+	saveCtx := ctx
+	if saveCtx.Err() != nil {
+		var cancelSave context.CancelFunc
+		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelSave()
+	}
+	e.saveAndPublishIncident(saveCtx, inc)
 	return inc, nil
 }
 
@@ -219,6 +259,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	defer cleanup()
 
 	now := time.Now().UTC()
+	fp := vulnAssessFingerprint(nodeID, vulns)
 	inc := &core.Incident{
 		ID:          newID("inc"),
 		NodeID:      nodeID,
@@ -227,14 +268,22 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		Severity:    core.SeverityWarn,
 		Verdict:     core.VerdictVulnRisk,
 		Status:      core.IncidentStatusOpen,
-		Fingerprint: fmt.Sprintf("vuln:%s:%d", nodeID, now.Unix()),
+		Fingerprint: fp,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
+	if e.store != nil {
+		if existing, getErr := e.store.GetIncidentByFingerprint(runCtx, nodeID, fp); getErr == nil && existing != nil &&
+			(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
+			inc.ID = existing.ID
+			inc.CreatedAt = existing.CreatedAt
+			inc.TGMessageID = existing.TGMessageID
+		}
+	}
 	stepNum := 0
 
-	rawVulns, _ := json.Marshal(vulns)
-	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, nodeID, string(rawVulns), &stepNum)
+	rawVulns := compactVulnsPayload(vulns, maxSanitizeInputBytes-256)
+	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, nodeID, rawVulns, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
 			applyDeterministicVulnFallback(inc, vulns)
@@ -331,9 +380,17 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	allowedActionTools := allowedActionToolsFor(approvedAction)
 	targetScope := buildActionTargetScope(inc, sanitized, approvedAction)
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
-	sanitizedJSON, _ := json.Marshal(sanitized)
+	var resolveContextJSON string
+	if len(sanitized.InjectionSignals) > 0 {
+		// Withhold all Pass-1 LLM-authored prose when prompt injection was detected;
+		// pass only immutable collector metadata and allowlisted targets.
+		resolveContextJSON = buildLockedResolveContextJSON(inc, targetScope)
+	} else {
+		b, _ := json.Marshal(sanitized)
+		resolveContextJSON = string(b)
+	}
 	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action against verified incident targets.",
-		inc.ID, approvedAction, inc.Verdict, string(sanitizedJSON))
+		inc.ID, approvedAction, inc.Verdict, resolveContextJSON)
 
 	var mutatingActions atomic.Int32
 	resolveText, err := e.runLoop(runCtx, router, loopParams{

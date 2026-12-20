@@ -3,6 +3,7 @@ package collector
 import (
 	"bufio"
 	"bytes"
+	"compress/bzip2"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -66,11 +67,12 @@ type IntrusionCollector struct {
 	keyPaths       []string
 	vigilConfigDir string
 	defaultKeyDir  string
+	defaultTLSDir  string
 	watchLogPaths  []string
 	onMayday       MaydayCallback
 	autoFreeze     bool
 
-	baselineStore          core.Store
+	baselineStore          core.BaselineStore
 	baselineLoaded         bool
 	persistenceHashes      map[string]string
 	persistenceInitialized bool
@@ -110,12 +112,29 @@ func NewIntrusionCollector(
 		canaryPaths:       append([]string(nil), canaryPaths...),
 		vigilConfigDir:    "/etc/vigil",
 		defaultKeyDir:     "/var/lib/vigil/keys",
+		defaultTLSDir:     "/var/lib/vigil/tls",
 		watchLogPaths:     append([]string(nil), watchLogPaths...),
 		persistenceHashes: make(map[string]string),
 		logStates:         make(map[string]LogState),
 		journaldCheckFn:   defaultJournaldActive,
 		freezePIDFn:       defaultFreezePID,
 	}
+}
+
+// SetDataDir configures the vigil data directory whose keys/ and tls/ subdirectories
+// are watched by StartCanaryWatcher for immediate MAYDAY alerts.
+func (c *IntrusionCollector) SetDataDir(dir string) {
+	c.mu.Lock()
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		c.defaultKeyDir = "/var/lib/vigil/keys"
+		c.defaultTLSDir = "/var/lib/vigil/tls"
+	} else {
+		clean := filepath.Clean(trimmed)
+		c.defaultKeyDir = filepath.Join(clean, "keys")
+		c.defaultTLSDir = filepath.Join(clean, "tls")
+	}
+	c.mu.Unlock()
 }
 
 // SetKeyPath configures an Ed25519 identity key file or directory (such as cfg.Hub.KeyPath)
@@ -131,8 +150,8 @@ func (c *IntrusionCollector) SetKeyPath(keyPath string) {
 	c.mu.Unlock()
 }
 
-// AddKeyPaths appends additional Ed25519 key files or directories to watch alongside
-// /etc/vigil and /var/lib/vigil/keys.
+// AddKeyPaths appends additional Ed25519/TLS key files or directories (such as <DataDir>/keys
+// and <DataDir>/tls) to watch alongside /etc/vigil and /var/lib/vigil/{keys,tls}.
 func (c *IntrusionCollector) AddKeyPaths(paths ...string) {
 	c.mu.Lock()
 	for _, p := range paths {
@@ -143,9 +162,9 @@ func (c *IntrusionCollector) AddKeyPaths(paths ...string) {
 	c.mu.Unlock()
 }
 
-// SetBaselineStore attaches an optional persistent Store for saving and reloading
+// SetBaselineStore attaches an optional persistent BaselineStore for saving and reloading
 // persistence hash baselines ("persistence_hashes:" + nodeID) across daemon restarts.
-func (c *IntrusionCollector) SetBaselineStore(s core.Store) {
+func (c *IntrusionCollector) SetBaselineStore(s core.BaselineStore) {
 	c.mu.Lock()
 	c.baselineStore = s
 	c.baselineLoaded = false
@@ -767,34 +786,8 @@ func openRegularReadOnly(path string) (*os.File, error) {
 	return f, nil
 }
 
-func hasValidCompressionMagic(path string) bool {
-	f, err := openRegularReadOnly(path)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-	var hdr [6]byte
-	n, err := f.Read(hdr[:])
-	if err != nil || n < 2 {
-		return false
-	}
-	lower := strings.ToLower(path)
-	switch {
-	case strings.HasSuffix(lower, ".gz"):
-		return n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b
-	case strings.HasSuffix(lower, ".xz"):
-		return n >= 6 && bytes.Equal(hdr[:6], []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00})
-	case strings.HasSuffix(lower, ".zst"):
-		return n >= 4 && bytes.Equal(hdr[:4], []byte{0x28, 0xb5, 0x2f, 0xfd})
-	case strings.HasSuffix(lower, ".bz2"):
-		return n >= 3 && hdr[0] == 'B' && hdr[1] == 'Z' && hdr[2] == 'h'
-	default:
-		return false
-	}
-}
-
 // minGzipUncompressedBytes computes the minimum number of real decompressed bytes a
-// rotated .gz sibling must yield so 20-byte magic stubs and empty gzip archives are rejected.
+// rotated .gz/.bz2 sibling must yield so 20-byte magic stubs and empty archives are rejected.
 func minGzipUncompressedBytes(prevSize int64) int64 {
 	if prevSize < 256 {
 		req := prevSize / 2
@@ -811,6 +804,28 @@ func minGzipUncompressedBytes(prevSize int64) int64 {
 		req = 65536
 	}
 	return req
+}
+
+func readMinUncompressedBytes(r io.Reader, minReq int64) bool {
+	var total int64
+	buf := make([]byte, 8192)
+	for total < minReq {
+		want := minReq - total
+		if want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+		n, rerr := r.Read(buf[:want])
+		if n > 0 {
+			total += int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total >= minReq
+			}
+			return false
+		}
+	}
+	return total >= minReq
 }
 
 // hasValidGzipSibling opens path as a regular file, decompresses it via compress/gzip.NewReader,
@@ -830,30 +845,106 @@ func hasValidGzipSibling(path string, prevSize int64) bool {
 	}
 	defer func() { _ = gz.Close() }()
 
-	minReq := minGzipUncompressedBytes(prevSize)
-	var total int64
-	buf := make([]byte, 8192)
-	for total < minReq {
-		want := minReq - total
-		if want > int64(len(buf)) {
-			want = int64(len(buf))
+	return readMinUncompressedBytes(gz, minGzipUncompressedBytes(prevSize))
+}
+
+// hasValidBzip2Sibling opens path as a regular file, decompresses it via compress/bzip2.NewReader,
+// and confirms it yields at least minGzipUncompressedBytes(prevSize) real uncompressed bytes
+// without bzip2 header or stream errors (bounded to <=64 KiB).
+func hasValidBzip2Sibling(path string, prevSize int64) bool {
+	f, err := openRegularReadOnly(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	bz := bzip2.NewReader(f)
+	return readMinUncompressedBytes(bz, minGzipUncompressedBytes(prevSize))
+}
+
+const (
+	compressedEntropySampleBytes = 65536
+	minCompressedPayloadEntropy  = 5.0
+	maxCompressedPayloadZeroRate = 0.50
+)
+
+// shannonEntropyAndZeroRatio computes the Shannon entropy (in bits/byte, 0..8) and zero-byte
+// fraction (0..1) of payload.
+func shannonEntropyAndZeroRatio(payload []byte) (entropy float64, zeroRatio float64) {
+	n := len(payload)
+	if n == 0 {
+		return 0, 1
+	}
+	var freq [256]int
+	for _, b := range payload {
+		freq[b]++
+	}
+	nf := float64(n)
+	zeroRatio = float64(freq[0]) / nf
+	for _, count := range freq {
+		if count == 0 {
+			continue
 		}
-		n, rerr := gz.Read(buf[:want])
-		if n > 0 {
-			total += int64(n)
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return total >= minReq
-			}
+		p := float64(count) / nf
+		entropy -= p * math.Log2(p)
+	}
+	return entropy, zeroRatio
+}
+
+// hasValidHighEntropyCompressedSibling verifies magic bytes for .zst/.xz rotated siblings
+// and checks up to 64 KiB of compressed payload past the header for realistic Shannon entropy
+// (>= 5.0 bits/byte) and zero-byte ratio (<= 50%), defeating magic+zeros / repeated-byte stubs.
+func hasValidHighEntropyCompressedSibling(path string) bool {
+	f, err := openRegularReadOnly(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	var hdr [6]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	lower := strings.ToLower(path)
+	var magicLen int
+	switch {
+	case strings.HasSuffix(lower, ".xz"):
+		if n < 6 || !bytes.Equal(hdr[:6], []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}) {
 			return false
 		}
+		magicLen = 6
+	case strings.HasSuffix(lower, ".zst"):
+		if n < 4 || !bytes.Equal(hdr[:4], []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+			return false
+		}
+		magicLen = 4
+	default:
+		return false
 	}
-	return total >= minReq
+
+	payload := make([]byte, 0, compressedEntropySampleBytes)
+	if n > magicLen {
+		payload = append(payload, hdr[magicLen:n]...)
+	}
+	rest := make([]byte, compressedEntropySampleBytes-len(payload))
+	nr, rerr := io.ReadFull(f, rest)
+	if nr > 0 {
+		payload = append(payload, rest[:nr]...)
+	}
+	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		return false
+	}
+	if len(payload) == 0 {
+		return false
+	}
+
+	entropy, zeroRatio := shannonEntropyAndZeroRatio(payload)
+	return zeroRatio <= maxCompressedPayloadZeroRate && entropy >= minCompressedPayloadEntropy
 }
 
 // minCompressedSiblingSize computes the minimum on-disk compressed byte floor for
-// non-gzip rotated siblings (.zst/.xz/.bz2) so tiny header-only stubs are rejected.
+// non-gzip rotated siblings (.zst/.xz) so tiny header-only stubs are rejected.
 func minCompressedSiblingSize(prevSize int64) int64 {
 	req := int64(128)
 	if prevSize > 4096 {
@@ -906,16 +997,24 @@ func hasRotatedSiblingWithin(path string, now time.Time, maxAge time.Duration, l
 			continue
 		}
 		if isCompressedLogSibling(cand) {
-			if strings.HasSuffix(strings.ToLower(cand), ".gz") {
+			lowerCand := strings.ToLower(cand)
+			switch {
+			case strings.HasSuffix(lowerCand, ".gz"):
 				if !hasValidGzipSibling(cand, prevSize) {
 					continue
 				}
 				return true
+			case strings.HasSuffix(lowerCand, ".bz2"):
+				if !hasValidBzip2Sibling(cand, prevSize) {
+					continue
+				}
+				return true
+			default: // .zst, .xz
+				if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidHighEntropyCompressedSibling(cand) {
+					continue
+				}
+				return true
 			}
-			if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidCompressionMagic(cand) {
-				continue
-			}
-			return true
 		}
 		if fi.Size() < minUncompressed {
 			continue
@@ -971,7 +1070,11 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 		title = fmt.Sprintf("MAYDAY: /etc/vigil accessed (%s) by PID %d (%s)", path, pid, procName)
 		fp = fmt.Sprintf("mayday:%s:%s:%d", c.nodeID, path, pid)
 	} else if isKeyMayday {
-		title = fmt.Sprintf("MAYDAY: vigil Ed25519 key accessed (%s) by PID %d (%s)", path, pid, procName)
+		if c.isProtectedTLSPath(path) {
+			title = fmt.Sprintf("MAYDAY: vigil TLS key accessed (%s) by PID %d (%s)", path, pid, procName)
+		} else {
+			title = fmt.Sprintf("MAYDAY: vigil Ed25519 key accessed (%s) by PID %d (%s)", path, pid, procName)
+		}
 		fp = fmt.Sprintf("mayday:%s:%s:%d", c.nodeID, path, pid)
 	}
 	if froze {
@@ -1114,7 +1217,7 @@ func isVigilConfigPath(p string) bool {
 }
 
 func isVigilKeyPath(p string) bool {
-	return pathWithinDir(p, "/var/lib/vigil/keys")
+	return pathWithinDir(p, "/var/lib/vigil/keys") || pathWithinDir(p, "/var/lib/vigil/tls")
 }
 
 func isVigilConfigReadSafePath(p string) bool {
@@ -1123,6 +1226,24 @@ func isVigilConfigReadSafePath(p string) bool {
 	}
 	clean := filepath.Clean(p)
 	return clean == "/etc/vigil" || clean == "/etc/vigil/config.yaml"
+}
+
+// isKeyDirectoryPath reports whether raw represents a directory path (such as <DataDir>/keys
+// or <DataDir>/tls) rather than an individual key file path (such as /custom/node.key).
+func isKeyDirectoryPath(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasSuffix(trimmed, string(filepath.Separator)) {
+		return true
+	}
+	clean := filepath.Clean(trimmed)
+	if fi, err := os.Stat(clean); err == nil {
+		return fi.IsDir()
+	}
+	base := strings.ToLower(filepath.Base(clean))
+	return base == "keys" || base == "tls" || base == "certs"
 }
 
 func (c *IntrusionCollector) isWatchedConfigPath(p string) bool {
@@ -1135,6 +1256,44 @@ func (c *IntrusionCollector) isWatchedConfigPath(p string) bool {
 	return vigilDir != "" && pathWithinDir(p, vigilDir)
 }
 
+func (c *IntrusionCollector) isProtectedTLSPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if pathWithinDir(p, "/var/lib/vigil/tls") {
+		return true
+	}
+	c.mu.Lock()
+	defaultTLSDir := c.defaultTLSDir
+	keyPaths := append([]string(nil), c.keyPaths...)
+	c.mu.Unlock()
+	if defaultTLSDir != "" && pathWithinDir(p, defaultTLSDir) {
+		return true
+	}
+	for _, kp := range keyPaths {
+		kp = strings.TrimSpace(kp)
+		if kp == "" {
+			continue
+		}
+		cleanKP := filepath.Clean(kp)
+		if strings.EqualFold(filepath.Base(cleanKP), "tls") && pathWithinDir(p, cleanKP) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *IntrusionCollector) isPublicTLSCertPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if !strings.HasSuffix(strings.ToLower(clean), ".crt") {
+		return false
+	}
+	return c.isProtectedTLSPath(clean)
+}
+
 func (c *IntrusionCollector) isProtectedKeyPath(p string) bool {
 	if p == "" {
 		return false
@@ -1144,9 +1303,13 @@ func (c *IntrusionCollector) isProtectedKeyPath(p string) bool {
 	}
 	c.mu.Lock()
 	defaultKeyDir := c.defaultKeyDir
+	defaultTLSDir := c.defaultTLSDir
 	keyPaths := append([]string(nil), c.keyPaths...)
 	c.mu.Unlock()
 	if defaultKeyDir != "" && pathWithinDir(p, defaultKeyDir) {
+		return true
+	}
+	if defaultTLSDir != "" && pathWithinDir(p, defaultTLSDir) {
 		return true
 	}
 	for _, kp := range keyPaths {
@@ -1157,6 +1320,9 @@ func (c *IntrusionCollector) isProtectedKeyPath(p string) bool {
 		cleanKP := filepath.Clean(kp)
 		if pathWithinDir(p, cleanKP) {
 			return true
+		}
+		if isKeyDirectoryPath(kp) {
+			continue
 		}
 		parent := filepath.Dir(cleanKP)
 		if parent != "" && parent != "." && parent != string(filepath.Separator) && pathWithinDir(p, parent) {
@@ -1257,13 +1423,14 @@ func waitFDReadable(fd int, timeout time.Duration) (bool, error) {
 
 // candidateCanaryWatchPaths returns the deduplicated candidate paths that should be monitored
 // by fanotify/inotify: configured canaryPaths, /etc/vigil and its existing immediate subdirectories,
-// /var/lib/vigil/keys (and any immediate subdirectories), and any configured KeyPath parent dirs.
+// <DataDir>/keys and <DataDir>/tls (and any immediate subdirectories), and any configured KeyPath dirs.
 func (c *IntrusionCollector) candidateCanaryWatchPaths() []string {
 	c.mu.Lock()
 	canaryPaths := append([]string(nil), c.canaryPaths...)
 	keyPaths := append([]string(nil), c.keyPaths...)
 	vigilDir := c.vigilConfigDir
 	defaultKeyDir := c.defaultKeyDir
+	defaultTLSDir := c.defaultTLSDir
 	c.mu.Unlock()
 
 	if vigilDir == "" {
@@ -1271,6 +1438,9 @@ func (c *IntrusionCollector) candidateCanaryWatchPaths() []string {
 	}
 	if defaultKeyDir == "" {
 		defaultKeyDir = "/var/lib/vigil/keys"
+	}
+	if defaultTLSDir == "" {
+		defaultTLSDir = "/var/lib/vigil/tls"
 	}
 
 	var candidates []string
@@ -1303,11 +1473,12 @@ func (c *IntrusionCollector) candidateCanaryWatchPaths() []string {
 	}
 	addDirAndSubdirs(vigilDir)
 	addDirAndSubdirs(defaultKeyDir)
+	addDirAndSubdirs(defaultTLSDir)
 
 	for _, kp := range keyPaths {
 		clean := filepath.Clean(kp)
-		if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
-			add(clean)
+		if isKeyDirectoryPath(kp) {
+			addDirAndSubdirs(clean)
 			continue
 		}
 		parent := filepath.Dir(clean)
@@ -1514,9 +1685,10 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 					full = filepath.Join(full, name)
 				}
 				if full != "" {
-					// inotify cannot attribute PIDs; avoid false MAYDAY storms on /etc/vigil/config.yaml
-					// read-only opens from self, while still alerting on key reads and any modify/create/delete/move/attrib event.
-					if isVigilConfigReadSafePath(full) && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&writeOrMetaMask == 0 {
+					// inotify cannot attribute PIDs; avoid false MAYDAY storms on read-only opens of
+					// /etc/vigil/config.yaml or public *.crt certs, while ALWAYS alerting on private
+					// key reads (keys/*, tls/*.key) and any modify/create/delete/move/attrib event.
+					if (isVigilConfigReadSafePath(full) || c.isPublicTLSCertPath(full)) && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&writeOrMetaMask == 0 {
 						offset = end
 						continue
 					}

@@ -33,11 +33,30 @@ import (
 	"vigil/internal/telegram"
 )
 
-func runStatus(cfgPath string) error {
+func runStatus(cfgPath string, args []string) error {
+	jsonOut := false
+	for _, a := range args {
+		switch strings.TrimSpace(a) {
+		case "--json":
+			jsonOut = true
+		default:
+			return fmt.Errorf("unknown argument %q (usage: vigil status [--json])", a)
+		}
+	}
 	st := newStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(map[string]any{
+			"role":      cfg.Role,
+			"node_name": cfg.NodeName,
+			"data_dir":  cfg.DataDir,
+		})
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -722,6 +741,74 @@ func runUndo(cfgPath string, args []string) error {
 	return nil
 }
 
+var (
+	migrateOpenFn = func(ctx context.Context, dsn string) (interface{ Close() error }, error) {
+		return store.Open(ctx, dsn, 2)
+	}
+	nodeHealthcheckProcRoot = "/proc"
+)
+
+func runMigrate(cfgPath string, args []string) error {
+	timeout := 5 * time.Minute
+	dbURLOverride := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case (a == "--db-url" || a == "--dsn") && i+1 < len(args):
+			dbURLOverride = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--db-url="):
+			dbURLOverride = strings.TrimSpace(strings.TrimPrefix(a, "--db-url="))
+		case strings.HasPrefix(a, "--dsn="):
+			dbURLOverride = strings.TrimSpace(strings.TrimPrefix(a, "--dsn="))
+		case a == "--db-url" || a == "--dsn":
+			return fmt.Errorf("%s requires a PostgreSQL DSN value", a)
+		case a == "--timeout" && i+1 < len(args):
+			d, err := time.ParseDuration(strings.TrimSpace(args[i+1]))
+			if err != nil || d <= 0 {
+				return fmt.Errorf("invalid --timeout %q", args[i+1])
+			}
+			timeout = d
+			i++
+		case strings.HasPrefix(a, "--timeout="):
+			raw := strings.TrimSpace(strings.TrimPrefix(a, "--timeout="))
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("invalid --timeout %q", raw)
+			}
+			timeout = d
+		case a == "--timeout":
+			return fmt.Errorf("--timeout requires a duration value")
+		default:
+			return fmt.Errorf("unknown argument %q (usage: vigil migrate [--db-url <dsn>] [--timeout 5m])", a)
+		}
+	}
+
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if dbURLOverride != "" {
+		cfg.Database.DSN = dbURLOverride
+	} else if cfg.Role == core.RoleNode {
+		return fmt.Errorf("role=node does not use PostgreSQL (pass --db-url explicitly to migrate a database)")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	pgStore, err := migrateOpenFn(ctx, cfg.Database.EffectiveDSN())
+	if err != nil {
+		return fmt.Errorf("migrate postgres (%s): %w", cfg.Database.RedactedDSN(), err)
+	}
+	_ = pgStore.Close()
+
+	ver := store.LatestSchemaVersion()
+	st.ok(os.Stdout, "PostgreSQL schema up to date (version=%d, dsn=%s)", ver, cfg.Database.RedactedDSN())
+	return nil
+}
+
 func runHealthcheck(cfgPath string, args []string) error {
 	timeout := 4 * time.Second
 	for i := 0; i < len(args); i++ {
@@ -751,6 +838,9 @@ func runHealthcheck(cfgPath string, args []string) error {
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return runNodeHealthcheck(cfg)
 	}
 
 	baseURL, dialAddr, client := localWebAPIClient(cfg, timeout)
@@ -796,6 +886,92 @@ func runHealthcheck(cfgPath string, args []string) error {
 		return fmt.Errorf("healthcheck %s returned HTTP %d", endpoint, status)
 	}
 	return nil
+}
+
+func runNodeHealthcheck(cfg *config.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("node healthcheck invalid config: %w", err)
+	}
+	if strings.TrimSpace(cfg.Hub.URL) == "" {
+		return fmt.Errorf("node healthcheck: hub.url is empty")
+	}
+	keyPath := app.NodeKeyPath(cfg)
+	// #nosec G703 -- local node key path derived from operator config
+	fi, err := os.Stat(keyPath)
+	if err != nil {
+		return fmt.Errorf("node healthcheck: node key missing at %s: %w", keyPath, err)
+	}
+	if fi.IsDir() || fi.Size() == 0 {
+		return fmt.Errorf("node healthcheck: node key at %s is empty or invalid", keyPath)
+	}
+	if !hasLiveVigilDaemon(nodeHealthcheckProcRoot, os.Getpid()) {
+		return fmt.Errorf("node healthcheck: no running vigil start daemon found in %s", nodeHealthcheckProcRoot)
+	}
+	return nil
+}
+
+func hasLiveVigilDaemon(procRoot string, selfPID int) bool {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		pid := 0
+		validNum := len(name) > 0
+		for i := 0; i < len(name); i++ {
+			if name[i] < '0' || name[i] > '9' {
+				validNum = false
+				break
+			}
+			pid = pid*10 + int(name[i]-'0')
+		}
+		if !validNum || pid <= 0 || pid == selfPID {
+			continue
+		}
+		rawCmd, err := os.ReadFile(filepath.Join(procRoot, name, "cmdline"))
+		if err != nil || len(rawCmd) == 0 {
+			continue
+		}
+		parts := bytes.Split(rawCmd, []byte{0})
+		var argv []string
+		for _, p := range parts {
+			if len(p) > 0 {
+				argv = append(argv, string(p))
+			}
+		}
+		if len(argv) < 2 {
+			continue
+		}
+		binBase := filepath.Base(argv[0])
+		if binBase != "vigil" && !strings.HasPrefix(binBase, "vigil-") {
+			continue
+		}
+		hasStart := false
+		for _, arg := range argv[1:] {
+			if arg == "start" {
+				hasStart = true
+				break
+			}
+		}
+		if !hasStart {
+			continue
+		}
+		// Exclude zombie processes if stat is present.
+		if statData, sErr := os.ReadFile(filepath.Join(procRoot, name, "stat")); sErr == nil {
+			if idx := bytes.LastIndexByte(statData, ')'); idx >= 0 && idx+2 < len(statData) {
+				state := statData[idx+2]
+				if state == 'Z' || state == 'X' {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func runNodes(cfgPath string, args []string) error {

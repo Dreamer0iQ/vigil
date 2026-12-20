@@ -35,6 +35,7 @@ type Journal struct {
 	store           core.Store
 	deadmanMinutes  int
 	deadmanDuration time.Duration
+	reverterTimeout time.Duration
 	configPath      string
 	useSystemdRun   bool
 	localNodeID     string
@@ -45,8 +46,9 @@ type Journal struct {
 }
 
 const (
-	systemdRunTimeout    = 10 * time.Second
-	systemdCancelTimeout = 5 * time.Second
+	systemdRunTimeout      = 10 * time.Second
+	systemdCancelTimeout   = 5 * time.Second
+	defaultReverterTimeout = 30 * time.Second
 )
 
 type nodeScopedDeadmanStore interface {
@@ -66,6 +68,7 @@ func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 		store:           store,
 		deadmanMinutes:  deadmanMinutes,
 		deadmanDuration: time.Duration(deadmanMinutes) * time.Minute,
+		reverterTimeout: defaultReverterTimeout,
 		useSystemdRun:   true,
 		reverters:       make(map[string]RevertFunc),
 		timers:          make(map[string]*time.Timer),
@@ -592,14 +595,30 @@ func (j *Journal) readActionFile(id string) (*core.ActionRecord, error) {
 	return &rec, nil
 }
 
+// SetReverterTimeout overrides the maximum execution duration of a reverter callback
+// (defaults to 30s). Primarily used in tests.
+func (j *Journal) SetReverterTimeout(d time.Duration) {
+	j.mu.Lock()
+	if d > 0 {
+		j.reverterTimeout = d
+	}
+	j.mu.Unlock()
+}
+
 func (j *Journal) runReverter(ctx context.Context, rec core.ActionRecord) error {
 	j.mu.Lock()
 	fn, ok := j.reverters[strings.ToLower(strings.TrimSpace(rec.ActionType))]
+	timeout := j.reverterTimeout
 	j.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no reverter registered for action type %q", rec.ActionType)
 	}
-	return fn(ctx, rec)
+	if timeout <= 0 {
+		timeout = defaultReverterTimeout
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return fn(rctx, rec)
 }
 
 func (j *Journal) cancelTimer(id string) {

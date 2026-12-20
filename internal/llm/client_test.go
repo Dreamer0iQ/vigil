@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1424,5 +1425,292 @@ func TestRouterHungPrimaryFailoverWithinDeadline(t *testing.T) {
 	}
 	if elapsed >= 1200*time.Millisecond {
 		t.Fatalf("failover took too long (%v); expected quick failover well inside deadline", elapsed)
+	}
+}
+
+func TestRouterFailoverOn402_401_403(t *testing.T) {
+	for _, code := range []int{http.StatusPaymentRequired, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("http_%d", code), func(t *testing.T) {
+			st := store.NewMemoryStore()
+			defer st.Close()
+
+			var primaryHits, fallbackHits atomic.Int32
+			primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primaryHits.Add(1)
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"error":{"message":"billing or auth rejected"}}`))
+			}))
+			defer primarySrv.Close()
+
+			fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fallbackHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model":"fb-m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok-from-fallback"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			}))
+			defer fallbackSrv.Close()
+
+			router := NewRouter(config.ProviderConfig{
+				Preset:          "custom",
+				BaseURL:         primarySrv.URL,
+				APIKey:          "revoked-or-empty-key",
+				Model:           "primary-m",
+				FallbackBaseURL: fallbackSrv.URL,
+				FallbackAPIKey:  "healthy-fb-key",
+				FallbackModel:   "fb-m",
+			}, st, WithBaseBackoff(1*time.Millisecond))
+
+			resp, err := router.Complete(context.Background(), core.LLMRequest{
+				Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
+			}, "triage", false)
+			if err != nil {
+				t.Fatalf("expected immediate failover on HTTP %d, got err=%v", code, err)
+			}
+			if resp.Content != "ok-from-fallback" {
+				t.Fatalf("content = %q, want ok-from-fallback", resp.Content)
+			}
+			if primaryHits.Load() != 1 {
+				t.Fatalf("expected exactly 1 primary attempt (no retry backoff) on HTTP %d, got %d", code, primaryHits.Load())
+			}
+			if fallbackHits.Load() != 1 {
+				t.Fatalf("expected 1 fallback hit on HTTP %d, got %d", code, fallbackHits.Load())
+			}
+		})
+	}
+}
+
+func TestCapabilityMemoizationDoesNotFalselyDisableThinkingOnResponseFormat400(t *testing.T) {
+	t.Run("explicit_response_format_keyword_preserves_thinking", func(t *testing.T) {
+		var attempts atomic.Int32
+		var sawThinking []bool
+		var sawRF []bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			_, hasThinking := body["thinking"]
+			_, hasRF := body["response_format"]
+			sawThinking = append(sawThinking, hasThinking)
+			sawRF = append(sawRF, hasRF)
+			if hasRF {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"json_object response_format is not supported for this model"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "openrouter", BaseURL: srv.URL, APIKey: "sk-test-key", Model: "m"}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		req := core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "sanitize"}},
+			DisableThinking: true,
+		}
+
+		// Call 1: should strip ONLY response_format on retry and keep thinking intact (2 attempts).
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("first Chat: %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("first call attempts = %d, want 2", attempts.Load())
+		}
+		if c.disableThinkingUnsupported.Load() {
+			t.Fatal("falsely memoized disableThinkingUnsupported=true when only response_format was rejected")
+		}
+		if !c.responseFormatUnsupported.Load() {
+			t.Fatal("expected responseFormatUnsupported=true")
+		}
+		if !sawThinking[0] || !sawThinking[1] {
+			t.Fatalf("expected thinking preserved on both attempts, got %v", sawThinking)
+		}
+
+		// Call 2: 1 attempt, thinking STILL sent, response_format omitted.
+		attempts.Store(0)
+		sawThinking = nil
+		sawRF = nil
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("second Chat: %v", err)
+		}
+		if attempts.Load() != 1 || len(sawThinking) != 1 || !sawThinking[0] || sawRF[0] {
+			t.Fatalf("second call unexpected: attempts=%d thinking=%v rf=%v", attempts.Load(), sawThinking, sawRF)
+		}
+	})
+
+	t.Run("ambiguous_400_probes_single_flag_and_preserves_thinking", func(t *testing.T) {
+		var attempts atomic.Int32
+		var lastHadThinking atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempts.Add(1)
+			_, hasThinking := body["thinking"]
+			_, hasRF := body["response_format"]
+			lastHadThinking.Store(hasThinking)
+			if hasRF {
+				// Opaque generic error with NO keyword hinting at response_format vs thinking.
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid request payload"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{Provider: "deepseek", BaseURL: srv.URL, APIKey: "sk-test-key", Model: "m"}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		req := core.LLMRequest{
+			Messages:        []core.ChatMessage{{Role: "user", Content: "sanitize"}},
+			DisableThinking: true,
+		}
+
+		// Call 1: attempt 1 (both -> 400), attempt 2 (no thinking + RF -> 400), attempt 3 (restored thinking + no RF -> 200!).
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("first Chat: %v", err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("first call attempts = %d, want 3 (probe restoring thinking)", attempts.Load())
+		}
+		if !lastHadThinking.Load() {
+			t.Fatal("expected succeeding probe to have restored thinking control")
+		}
+		if c.disableThinkingUnsupported.Load() {
+			t.Fatal("falsely memoized disableThinkingUnsupported=true on ambiguous response_format-only 400")
+		}
+		if !c.responseFormatUnsupported.Load() {
+			t.Fatal("expected responseFormatUnsupported=true")
+		}
+
+		// Call 2: single roundtrip with thinking STILL enabled and response_format omitted.
+		attempts.Store(0)
+		if _, err := c.Chat(ctx, req); err != nil {
+			t.Fatalf("second Chat: %v", err)
+		}
+		if attempts.Load() != 1 || !lastHadThinking.Load() {
+			t.Fatalf("second call unexpected: attempts=%d hadThinking=%v", attempts.Load(), lastHadThinking.Load())
+		}
+	})
+}
+
+func TestClaudeMultiTurnCacheControlBreakpoints(t *testing.T) {
+	var captured []map[string]any
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		captured = append(captured, body)
+		mu.Unlock()
+		model, _ := body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"` + model + `","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1500,"completion_tokens":20}}`))
+	}))
+	defer srv.Close()
+
+	tools := []core.ToolSpec{
+		{Name: "get_survival", Description: "Host health", ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`)},
+		{Name: "list_ports", Description: "Listening ports", ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`)},
+	}
+
+	// 1. Multi-turn Claude request with system + 2 tools + [user, assistant(tool_call), tool]:
+	//    cache_control must appear on system, last tool (tools[1]), and last tool message (messages[3]).
+	claudeClient := NewClient(ClientConfig{
+		Provider: "openrouter",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "anthropic/claude-3.7-sonnet",
+	}, WithMaxRetries(0))
+	if _, err := claudeClient.Chat(context.Background(), core.LLMRequest{
+		System: "You are vigil's Tier-2 analyst.",
+		Tools:  tools,
+		Messages: []core.ChatMessage{
+			{Role: "user", Content: "Investigate suspicious process"},
+			{
+				Role:    "assistant",
+				Content: "",
+				ToolCalls: []core.ToolCall{{
+					ID:        "tc_1",
+					Name:      "list_ports",
+					Arguments: "{}",
+				}},
+			},
+			{Role: "tool", ToolCallID: "tc_1", Name: "list_ports", Content: `[{"port":4444,"public":true}]`},
+		},
+	}); err != nil {
+		t.Fatalf("Claude multi-turn Chat: %v", err)
+	}
+
+	// 2. Non-Claude model with identical multi-turn payload must emit ZERO cache_control fields.
+	dsClient := NewClient(ClientConfig{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+	}, WithMaxRetries(0))
+	if _, err := dsClient.Chat(context.Background(), core.LLMRequest{
+		System: "You are vigil's Tier-1 analyst.",
+		Tools:  tools,
+		Messages: []core.ChatMessage{
+			{Role: "user", Content: "Investigate"},
+			{Role: "assistant", Content: "Checking"},
+			{Role: "user", Content: "Any findings?"},
+		},
+	}); err != nil {
+		t.Fatalf("DeepSeek multi-turn Chat: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 captured requests, got %d", len(captured))
+	}
+
+	claudeBody := captured[0]
+
+	// Verify (1) system block has cache_control.
+	msgs, _ := claudeBody["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 Claude messages (system+user+assistant+tool), got %d", len(msgs))
+	}
+	sysParts, ok := msgs[0].(map[string]any)["content"].([]any)
+	if !ok || len(sysParts) != 1 {
+		t.Fatalf("expected Claude system content array, got %#v", msgs[0].(map[string]any)["content"])
+	}
+	sysCC, _ := sysParts[0].(map[string]any)["cache_control"].(map[string]any)
+	if sysCC["type"] != "ephemeral" {
+		t.Fatalf("expected cache_control=ephemeral on Claude system block, got %#v", sysCC)
+	}
+
+	// Verify (2) last tool definition has cache_control, first tool does not.
+	wireTools, _ := claudeBody["tools"].([]any)
+	if len(wireTools) != 2 {
+		t.Fatalf("expected 2 wire tools, got %d", len(wireTools))
+	}
+	if _, hasFirstCC := wireTools[0].(map[string]any)["cache_control"]; hasFirstCC {
+		t.Fatalf("first tool should not have cache_control: %#v", wireTools[0])
+	}
+	lastToolCC, _ := wireTools[1].(map[string]any)["cache_control"].(map[string]any)
+	if lastToolCC["type"] != "ephemeral" {
+		t.Fatalf("expected cache_control=ephemeral on last tool definition, got %#v", wireTools[1])
+	}
+
+	// Verify (3) earlier user turn stays plain string, last tool turn gets advancing cache_control.
+	if _, isStr := msgs[1].(map[string]any)["content"].(string); !isStr {
+		t.Fatalf("expected earlier user turn (messages[1]) to remain plain string, got %#v", msgs[1])
+	}
+	lastToolParts, ok := msgs[3].(map[string]any)["content"].([]any)
+	if !ok || len(lastToolParts) != 1 {
+		t.Fatalf("expected last tool turn (messages[3]) to have content array with cache_control, got %#v", msgs[3])
+	}
+	lastMsgCC, _ := lastToolParts[0].(map[string]any)["cache_control"].(map[string]any)
+	if lastMsgCC["type"] != "ephemeral" {
+		t.Fatalf("expected cache_control=ephemeral on last tool turn, got %#v", lastToolParts[0])
+	}
+
+	// Verify non-Claude payload has zero cache_control anywhere.
+	rawDS, _ := json.Marshal(captured[1])
+	if strings.Contains(string(rawDS), "cache_control") {
+		t.Fatalf("non-Claude multi-turn request must not emit cache_control: %s", string(rawDS))
 	}
 }

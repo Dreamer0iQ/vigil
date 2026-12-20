@@ -39,6 +39,7 @@ func runSetup(cfgPath string, args []string) error {
 	hubURL := fs.String("hub", "", "Alias for --join (Hub URL to join; implies --role node)")
 	joinToken := fs.String("token", "", "One-time node join token")
 	hubFP := fs.String("hub-fp", "", "Pinned Hub Ed25519 SHA256 fingerprint (optional; TOFU if empty)")
+	tlsFP := fs.String("tls-fp", "", "Pinned Hub Auto-TLS CA/cert SHA256 fingerprint (optional; blocks TOFU MITM before first dial)")
 	nodeName := fs.String("node-name", "", "Node display name/ID (defaults to hostname)")
 
 	dbURL := fs.String("db-url", "", "PostgreSQL connection URL/DSN (solo/hub only)")
@@ -60,6 +61,7 @@ func runSetup(cfgPath string, args []string) error {
 	webListen := fs.String("web-listen", "", "Web dashboard listen address (default 127.0.0.1:9090)")
 	webToken := fs.String("web-token", "", "Web dashboard auth token (auto-generated if omitted)")
 	hubListen := fs.String("hub-listen", "", "Hub WebSocket listen address (default 0.0.0.0:8443)")
+	hubPublicURL := fs.String("hub-url", "", "Public/reachable Hub URL advertised to remote nodes (hub role, e.g. wss://hub.example.com:8443)")
 
 	cloudProvider := fs.String("cloud-provider", "", "Cloud kill-switch provider: hetzner, proxmox, webhook, or none")
 	cloudToken := fs.String("cloud-token", "", "Cloud API token")
@@ -150,6 +152,13 @@ func runSetup(cfgPath string, args []string) error {
 		if strings.TrimSpace(*hubFP) != "" {
 			cfg.Hub.PinnedHubFP = strings.TrimSpace(*hubFP)
 		}
+		if strings.TrimSpace(*tlsFP) != "" {
+			normTLSFP, fpErr := hub.NormalizeCertFingerprint(*tlsFP)
+			if fpErr != nil {
+				return fmt.Errorf("invalid --tls-fp: %w", fpErr)
+			}
+			cfg.Hub.HubTLSCertFP = normTLSFP
+		}
 		if cfg.Hub.URL == "" {
 			return errors.New("node role requires --join <hub_url>")
 		}
@@ -162,6 +171,21 @@ func runSetup(cfgPath string, args []string) error {
 			return fmt.Errorf("create node keypair: %w", err)
 		}
 		st.ok(os.Stdout, "node keypair ready %s", hub.PubKeyFingerprint(pub))
+
+		// Persist pre-pinned Hub TLS CA/cert fingerprint (0600) before first dial so
+		// TOFU join-token MITM is blocked from the very first TLS handshake.
+		if strings.TrimSpace(cfg.Hub.HubTLSCertFP) != "" {
+			tlsFPPath := filepath.Clean(filepath.Join(filepath.Dir(kPath), "hub_tls_fp"))
+			// #nosec G703 -- hub_tls_fp path derived from operator-configured DataDir/KeyPath
+			if err := os.MkdirAll(filepath.Dir(tlsFPPath), 0o700); err != nil {
+				return fmt.Errorf("create keys dir: %w", err)
+			}
+			// #nosec G703 -- hub_tls_fp written with strict 0600 permissions inside DataDir
+			if err := os.WriteFile(tlsFPPath, []byte(strings.TrimSpace(cfg.Hub.HubTLSCertFP)+"\n"), 0o600); err != nil {
+				return fmt.Errorf("save hub TLS fingerprint: %w", err)
+			}
+			st.ok(os.Stdout, "hub TLS CA fingerprint pinned %s", cfg.Hub.HubTLSCertFP)
+		}
 
 		// Persist join token atomically with 0600 permissions if supplied.
 		tok := strings.TrimSpace(*joinToken)
@@ -322,10 +346,23 @@ func runSetup(cfgPath string, args []string) error {
 			st.ok(os.Stdout, "generated 32-byte web auth token (stored in %s)", cfgPath)
 		}
 
-		// Hub-specific listener & Ed25519 keypair.
+		// Hub-specific listener, public URL & Ed25519 keypair.
 		if cfg.Role == core.RoleHub {
 			if *hubListen != "" {
 				cfg.Hub.Listen = strings.TrimSpace(*hubListen)
+			}
+			if strings.TrimSpace(*hubPublicURL) != "" {
+				cfg.Hub.URL = strings.TrimSpace(*hubPublicURL)
+			} else if interactive && strings.TrimSpace(cfg.Hub.URL) == "" {
+				u := promptDefault(reader, "Public Hub URL for remote nodes (e.g. wss://hub.example.com:8443)", "")
+				if strings.TrimSpace(u) != "" {
+					cfg.Hub.URL = strings.TrimSpace(u)
+				}
+			}
+			if strings.TrimSpace(cfg.Hub.URL) != "" {
+				st.ok(os.Stdout, "hub URL configured %s", cfg.Hub.URL)
+			} else {
+				st.warn(os.Stdout, "hub.url is unset; pass --hub-url wss://<host>:8443 so /addnode generates reachable join commands")
 			}
 			hKeyPath := app.HubKeyPath(cfg)
 			cfg.Hub.KeyPath = hKeyPath
@@ -571,7 +608,7 @@ func shouldRunInteractive(stdinTTY, nonInteractive bool, visited map[string]bool
 	}
 	anyDBFlag := visited["db-url"] || visited["db-host"] || visited["db-port"] ||
 		visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
-	if visited["role"] && (anyDBFlag || visited["hub-listen"] || visited["provider"] || visited["api-key"] || visited["tg-token"]) {
+	if visited["role"] && (anyDBFlag || visited["hub-listen"] || visited["hub-url"] || visited["provider"] || visited["api-key"] || visited["tg-token"]) {
 		return false
 	}
 	return true

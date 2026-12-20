@@ -52,19 +52,25 @@ func TestParsePoolConfigTuning(t *testing.T) {
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion < 4 {
-		t.Fatalf("latestSchemaVersion = %d, want >= 4", latestSchemaVersion)
+	if latestSchemaVersion < 5 || LatestSchemaVersion() != latestSchemaVersion {
+		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want >= 5", latestSchemaVersion, LatestSchemaVersion())
 	}
-	var foundV3, foundV4 bool
-	var joinedV3, joinedV4 string
+	if migrationDisableTimeoutSQL != "SET LOCAL statement_timeout = '0'" {
+		t.Fatalf("migrationDisableTimeoutSQL = %q, want SET LOCAL statement_timeout = '0'", migrationDisableTimeoutSQL)
+	}
+	var foundV3, foundV4, foundV5 bool
+	var joinedV3, joinedV4, joinedV5 string
 	for _, m := range schemaMigrations {
-		if m.version == 3 {
+		switch m.version {
+		case 3:
 			foundV3 = true
 			joinedV3 = strings.Join(m.stmts, "\n")
-		}
-		if m.version == 4 {
+		case 4:
 			foundV4 = true
 			joinedV4 = strings.Join(m.stmts, "\n")
+		case 5:
+			foundV5 = true
+			joinedV5 = strings.Join(m.stmts, "\n")
 		}
 	}
 	if !foundV3 {
@@ -90,6 +96,64 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	}
 	if !strings.Contains(joinedV4, "idx_evidence_created_at") || !strings.Contains(joinedV4, "ON evidence (created_at)") {
 		t.Errorf("migration v4 missing idx_evidence_created_at on evidence(created_at): %s", joinedV4)
+	}
+	if !foundV5 {
+		t.Fatal("migration v5 missing from schemaMigrations")
+	}
+	if !strings.Contains(joinedV5, "idx_trust_rules_expires_at") || !strings.Contains(joinedV5, "ON trust_rules (expires_at)") {
+		t.Errorf("migration v5 missing idx_trust_rules_expires_at: %s", joinedV5)
+	}
+}
+
+func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
+	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL migration statement_timeout test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("Open postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Pool connections must still have runtime statement_timeout (15s by default) outside migrations.
+	var outerTimeout string
+	if err := st.pool.QueryRow(ctx, `SHOW statement_timeout`).Scan(&outerTimeout); err != nil {
+		t.Fatalf("SHOW statement_timeout: %v", err)
+	}
+	if outerTimeout == "0" {
+		t.Fatalf("expected non-zero runtime statement_timeout outside migration tx, got %q", outerTimeout)
+	}
+
+	// Inside a transaction, executing migrationDisableTimeoutSQL must set local statement_timeout to 0
+	// without leaking to subsequent queries after COMMIT.
+	tx, err := st.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
+		t.Fatalf("exec migrationDisableTimeoutSQL: %v", err)
+	}
+	var innerTimeout string
+	if err := tx.QueryRow(ctx, `SHOW statement_timeout`).Scan(&innerTimeout); err != nil {
+		t.Fatalf("SHOW statement_timeout in tx: %v", err)
+	}
+	if innerTimeout != "0" {
+		t.Fatalf("expected statement_timeout=0 inside migration tx, got %q", innerTimeout)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+
+	var idxCount int
+	if err := st.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'trust_rules' AND indexname = 'idx_trust_rules_expires_at'`,
+	).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("expected idx_trust_rules_expires_at in pg_indexes, count=%d err=%v", idxCount, err)
 	}
 }
 
@@ -244,21 +308,46 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 		// - old resolved (pruned)
 		// - old ignored (pruned)
 		// - old contained (pruned)
+		// - old muted (pruned)
 		// - old open (MUST NOT be pruned)
 		// - old resolving (MUST NOT be pruned)
 		// - recent resolved (MUST NOT be pruned)
+		// - recent muted (MUST NOT be pruned)
 		incCases := []core.Incident{
 			{ID: "inc-old-res", NodeID: "edge-1", Source: "s", Title: "old res", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-ign", NodeID: "edge-1", Source: "s", Title: "old ignored", Severity: core.SeverityWarn, Status: core.IncidentStatusIgnored, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-cnt", NodeID: "edge-1", Source: "s", Title: "old cnt", Severity: core.SeverityWarn, Status: core.IncidentStatusContained, CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-mut", NodeID: "edge-1", Source: "s", Title: "old muted", Severity: core.SeverityWarn, Status: core.IncidentStatusMuted, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-open", NodeID: "edge-1", Source: "s", Title: "old open", Severity: core.SeverityHigh, Status: core.IncidentStatusOpen, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-old-rsv", NodeID: "edge-1", Source: "s", Title: "old resolving", Severity: core.SeverityHigh, Status: core.IncidentStatusResolving, CreatedAt: old100d, UpdatedAt: old100d},
 			{ID: "inc-new-res", NodeID: "edge-1", Source: "s", Title: "new res", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: recent1d, UpdatedAt: recent1d},
+			{ID: "inc-new-mut", NodeID: "edge-1", Source: "s", Title: "new muted", Severity: core.SeverityWarn, Status: core.IncidentStatusMuted, CreatedAt: recent1d, UpdatedAt: recent1d},
 		}
 		for i := range incCases {
 			inc := incCases[i]
 			if err := st.SaveIncident(ctx, &inc); err != nil {
 				t.Fatalf("SaveIncident %s: %v", inc.ID, err)
+			}
+		}
+
+		// Trust rules:
+		// - expired 30d ago (> 7d grace -> pruned)
+		// - expired 2d ago (within 7d grace -> kept)
+		// - expires in +30d (active -> kept)
+		// - no expiry (permanent -> kept)
+		expOld := now.AddDate(0, 0, -30)
+		expRecent := now.AddDate(0, 0, -2)
+		expFuture := now.AddDate(0, 0, 30)
+		trustCases := []core.TrustRule{
+			{ID: "tr-exp-old", Scope: "ip", MatchExpr: "198.51.100.10", ExpiresAt: &expOld, CreatedAt: old100d},
+			{ID: "tr-exp-recent", Scope: "ip", MatchExpr: "198.51.100.11", ExpiresAt: &expRecent, CreatedAt: old30d},
+			{ID: "tr-future", Scope: "ip", MatchExpr: "198.51.100.12", ExpiresAt: &expFuture, CreatedAt: recent1d},
+			{ID: "tr-perm", Scope: "ip", MatchExpr: "198.51.100.13", ExpiresAt: nil, CreatedAt: old100d},
+		}
+		for i := range trustCases {
+			tr := trustCases[i]
+			if err := st.SaveTrustRule(ctx, &tr); err != nil {
+				t.Fatalf("SaveTrustRule %s: %v", tr.ID, err)
 			}
 		}
 
@@ -316,6 +405,9 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 		if _, err := st.GetNodeSnapshot(ctx, "ghost-deleted-node"); err != nil {
 			t.Fatalf("zero policy must not prune snapshots: %v", err)
 		}
+		if _, err := st.GetTrustRule(ctx, "tr-exp-old"); err != nil {
+			t.Fatalf("zero policy must not prune expired trust_rules: %v", err)
+		}
 
 		// Real retention policy.
 		stats, err := st.PruneOldData(ctx, core.RetentionPolicy{
@@ -336,11 +428,14 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 		if stats.LLMUsage != 1 {
 			t.Errorf("stats.LLMUsage = %d, want 1", stats.LLMUsage)
 		}
-		if stats.ResolvedIncidents != 3 {
-			t.Errorf("stats.ResolvedIncidents = %d, want 3", stats.ResolvedIncidents)
+		if stats.ResolvedIncidents != 4 {
+			t.Errorf("stats.ResolvedIncidents = %d, want 4", stats.ResolvedIncidents)
 		}
-		if stats.Total() != 7 {
-			t.Errorf("stats.Total() = %d, want 7", stats.Total())
+		if stats.ExpiredTrustRules != 1 {
+			t.Errorf("stats.ExpiredTrustRules = %d, want 1", stats.ExpiredTrustRules)
+		}
+		if stats.Total() != 9 {
+			t.Errorf("stats.Total() = %d, want 9", stats.Total())
 		}
 
 		// Verify remaining rows.
@@ -361,11 +456,24 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 			t.Fatalf("expected only u-new usage remaining, got %+v (err=%v)", usage, err)
 		}
 		remainingIncs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "edge-1"})
-		if err != nil || len(remainingIncs) != 3 {
-			t.Fatalf("expected 3 remaining incidents (old open, old resolving, new resolved), got %d: %+v (err=%v)", len(remainingIncs), remainingIncs, err)
+		if err != nil || len(remainingIncs) != 4 {
+			t.Fatalf("expected 4 remaining incidents (old open, old resolving, new resolved, new muted), got %d: %+v (err=%v)", len(remainingIncs), remainingIncs, err)
 		}
 		if _, err := st.GetIncident(ctx, "inc-old-ign"); !errors.Is(err, core.ErrNotFound) {
 			t.Fatalf("expected old ignored incident to be pruned, got err=%v", err)
+		}
+		if _, err := st.GetIncident(ctx, "inc-old-mut"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected old muted incident to be pruned, got err=%v", err)
+		}
+
+		// Expired trust rule past 7d grace must be removed; others must stay.
+		if _, err := st.GetTrustRule(ctx, "tr-exp-old"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected old expired trust rule to be pruned, got err=%v", err)
+		}
+		for _, keptID := range []string{"tr-exp-recent", "tr-future", "tr-perm"} {
+			if _, err := st.GetTrustRule(ctx, keptID); err != nil {
+				t.Fatalf("expected trust rule %s to remain, got err=%v", keptID, err)
+			}
 		}
 
 		// Orphaned evidence for pruned incident must be removed; live incident evidence must stay.
@@ -397,26 +505,30 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 
 func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
 	queries := map[string]string{
-		"metrics":   pruneMetricsBatchSQL,
-		"steps":     pruneAgentStepsBatchSQL,
-		"usage":     pruneLLMUsageBatchSQL,
-		"incidents": pruneIncidentsBatchSQL,
-		"evidence":  pruneOrphanEvidenceBatchSQL,
-		"snapshots": pruneOrphanSnapshotsBatchSQL,
+		"metrics":     pruneMetricsBatchSQL,
+		"steps":       pruneAgentStepsBatchSQL,
+		"usage":       pruneLLMUsageBatchSQL,
+		"incidents":   pruneIncidentsBatchSQL,
+		"evidence":    pruneOrphanEvidenceBatchSQL,
+		"snapshots":   pruneOrphanSnapshotsBatchSQL,
+		"trust_rules": pruneExpiredTrustRulesBatchSQL,
 	}
 	for name, q := range queries {
 		if !strings.Contains(q, "ctid IN (") || !strings.Contains(q, "LIMIT 1000") {
 			t.Errorf("%s prune SQL must use batched ctid LIMIT 1000 delete: %s", name, q)
 		}
 	}
-	if !strings.Contains(pruneIncidentsBatchSQL, "'ignored'") {
-		t.Errorf("incidents prune SQL must include 'ignored': %s", pruneIncidentsBatchSQL)
+	if !strings.Contains(pruneIncidentsBatchSQL, "'ignored'") || !strings.Contains(pruneIncidentsBatchSQL, "'muted'") {
+		t.Errorf("incidents prune SQL must include 'ignored' and 'muted': %s", pruneIncidentsBatchSQL)
 	}
 	if strings.Contains(pruneIncidentsBatchSQL, "false_positive") {
 		t.Errorf("incidents prune SQL must not reference non-existent 'false_positive': %s", pruneIncidentsBatchSQL)
 	}
 	if !strings.Contains(pruneOrphanSnapshotsBatchSQL, "NOT EXISTS") || !strings.Contains(pruneOrphanSnapshotsBatchSQL, "'local'") {
 		t.Errorf("orphan snapshots prune SQL must check NOT EXISTS against nodes and preserve 'local': %s", pruneOrphanSnapshotsBatchSQL)
+	}
+	if !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at IS NOT NULL") || !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at < $1") {
+		t.Errorf("trust_rules prune SQL must filter expires_at IS NOT NULL AND expires_at < $1: %s", pruneExpiredTrustRulesBatchSQL)
 	}
 }
 

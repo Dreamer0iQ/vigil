@@ -133,6 +133,7 @@ export function App() {
   const [toastMsg, setToastMsg] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
 
   const [overview, setOverview] = useState<any>(null);
+  const [overviewLoading, setOverviewLoading] = useState(true);
   const [history, setHistory] = useState<any[]>([]);
   const [ports, setPorts] = useState<any[]>([]);
   const [services, setServices] = useState<any[]>([]);
@@ -177,6 +178,7 @@ export function App() {
   const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [newNodeName, setNewNodeName] = useState("");
   const [newNodeCmd, setNewNodeCmd] = useState("");
+  const [newNodeWarning, setNewNodeWarning] = useState("");
   const [copiedNodeCmd, setCopiedNodeCmd] = useState(false);
 
   const [addTrustOpen, setAddTrustOpen] = useState(false);
@@ -221,11 +223,13 @@ export function App() {
       setHistory(Array.isArray(hist) ? hist : []);
       setPorts(Array.isArray(ps) ? ps : []);
       setServices(Array.isArray(sv) ? sv : []);
+      setOverviewLoading(false);
       setAuthed(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthed(false);
       } else if (authed) {
+        setOverviewLoading(false);
         handleApiError(err, "Failed to load overview");
       }
     }
@@ -466,6 +470,7 @@ export function App() {
     try {
       await api("/api/login", { method: "POST", body: { token: loginToken.trim() } });
       setLoginToken("");
+      setOverviewLoading(true);
       setAuthed(true);
       await loadOverview();
     } catch (err: any) {
@@ -475,6 +480,8 @@ export function App() {
 
   const handleLogout = async () => {
     try { await api("/api/logout", { method: "POST" }); } catch {}
+    setOverview(null);
+    setOverviewLoading(true);
     setAuthed(false);
   };
 
@@ -749,6 +756,7 @@ export function App() {
               history={history}
               ports={ports}
               services={services}
+              loading={overviewLoading}
               onScan={async () => {
                 try {
                   await api("/api/scan", { method: "POST" });
@@ -889,6 +897,7 @@ export function App() {
               onAddNode={() => {
                 setNewNodeName("");
                 setNewNodeCmd("");
+                setNewNodeWarning("");
                 setCopiedNodeCmd(false);
                 setAddNodeOpen(true);
               }}
@@ -1061,6 +1070,7 @@ export function App() {
         opened={addNodeOpen}
         onClose={() => {
           setAddNodeOpen(false);
+          setNewNodeWarning("");
           setCopiedNodeCmd(false);
         }}
         title="Enroll Remote Node"
@@ -1073,6 +1083,11 @@ export function App() {
             onChange={(e) => setNewNodeName(e.currentTarget.value)}
             classNames={{ input: "mono" }}
           />
+          {newNodeWarning && (
+            <Text size="xs" style={{ color: "var(--vigil-warn)" }}>
+              {newNodeWarning}
+            </Text>
+          )}
           {newNodeCmd && (
             <>
               <Group justify="space-between" align="center">
@@ -1118,6 +1133,7 @@ export function App() {
                 try {
                   const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });
                   setNewNodeCmd(res.command || "");
+                  setNewNodeWarning(res.warning || "");
                   setCopiedNodeCmd(false);
                 } catch (err) {
                   handleApiError(err, "Failed to generate join token");

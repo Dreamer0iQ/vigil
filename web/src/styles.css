@@ -1,6 +1,7 @@
 /* vigil — Mantine + Geist calm overrides (zero external assets) */
 
-:root {
+:root,
+[data-mantine-color-scheme="light"] {
   --vigil-canvas: #ffffff;
   --vigil-surface: #fafafa;
   --vigil-surface-2: #f4f4f5;
@@ -9,7 +10,8 @@
   --vigil-border-strong: #d4d4d8;
   --vigil-text: #111113;
   --vigil-muted: #52525b;
-  --vigil-subtle: #71717a;
+  --vigil-subtle: #52525b;
+  --mantine-color-dimmed: #52525b;
   --vigil-dot: rgba(0, 0, 0, 0.07);
   --vigil-hover: rgba(0, 0, 0, 0.025);
   --vigil-ok: #15803d;
@@ -32,6 +34,7 @@
   --vigil-text: #ededed;
   --vigil-muted: #a1a1aa;
   --vigil-subtle: #a1a1aa;
+  --mantine-color-dimmed: #a1a1aa;
   --vigil-dot: rgba(255, 255, 255, 0.07);
   --vigil-hover: rgba(255, 255, 255, 0.025);
   --vigil-ok: #22c55e;
@@ -266,6 +269,7 @@ body {
   width: 100%;
   height: clamp(540px, calc(100vh - 280px), 680px);
   background: var(--vigil-canvas);
+  --xy-background-color: var(--vigil-canvas);
   border: 1px solid var(--vigil-border);
   border-radius: 6px;
   overflow: hidden;
@@ -276,6 +280,12 @@ body {
   flex: 1;
   min-height: 0;
   width: 100%;
+}
+
+.vigil-flow-wrap .react-flow,
+.vigil-flow-wrap .react-flow__background {
+  --xy-background-color: var(--vigil-canvas);
+  background-color: var(--vigil-canvas);
 }
 
 .vigil-flow-wrap .react-flow__node {

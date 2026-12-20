@@ -4,12 +4,16 @@ import { MantineProvider } from "@mantine/core";
 import "@mantine/core/styles.css";
 import "@xyflow/react/dist/style.css";
 import "./styles.css";
-import { vigilTheme } from "./theme";
+import { vigilCssVariablesResolver, vigilTheme } from "./theme";
 import { App } from "./App";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <MantineProvider theme={vigilTheme} defaultColorScheme="dark">
+    <MantineProvider
+      theme={vigilTheme}
+      cssVariablesResolver={vigilCssVariablesResolver}
+      defaultColorScheme="dark"
+    >
       <App />
     </MantineProvider>
   </StrictMode>

@@ -525,11 +525,12 @@ type PruneStats struct {
 	AgentSteps        int64 `json:"agent_steps"`
 	LLMUsage          int64 `json:"llm_usage"`
 	ResolvedIncidents int64 `json:"resolved_incidents"`
+	ExpiredTrustRules int64 `json:"expired_trust_rules,omitempty"`
 }
 
 // Total returns the total number of pruned rows across all tables.
 func (p PruneStats) Total() int64 {
-	return p.Metrics + p.AgentSteps + p.LLMUsage + p.ResolvedIncidents
+	return p.Metrics + p.AgentSteps + p.LLMUsage + p.ResolvedIncidents + p.ExpiredTrustRules
 }
 
 // BaselineStore defines persistent key-value storage for collector baselines.
@@ -542,12 +543,16 @@ type BaselineStore interface {
 
 // Store defines persistent storage operations across all vigil domain tables.
 type Store interface {
+	// Health
+	Ping(ctx context.Context) error
+
 	// Incidents
 	SaveIncident(ctx context.Context, inc *Incident) error
 	UpsertSignalIncident(ctx context.Context, inc *Incident) (saved *Incident, isNew bool, err error)
 	GetIncident(ctx context.Context, id string) (*Incident, error)
 	GetIncidentByFingerprint(ctx context.Context, nodeID, fingerprint string) (*Incident, error)
 	ListIncidents(ctx context.Context, filter IncidentFilter) ([]Incident, error)
+	CountIncidentsByStatus(ctx context.Context) (map[string]int, error)
 	UpdateIncidentStatus(ctx context.Context, id, status string) error
 	DeleteIncident(ctx context.Context, id string) error
 
@@ -560,6 +565,7 @@ type Store interface {
 	GetAction(ctx context.Context, id string) (*ActionRecord, error)
 	ListActions(ctx context.Context, incidentID, nodeID string, limit int) ([]ActionRecord, error)
 	ListExpiredDeadmanActions(ctx context.Context, now time.Time) ([]ActionRecord, error)
+	ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]ActionRecord, error)
 	UpdateActionStatus(ctx context.Context, id, status string) error
 
 	// Trust rules
@@ -574,6 +580,7 @@ type Store interface {
 
 	// Vulnerabilities
 	UpsertVuln(ctx context.Context, v *VulnFinding) error
+	UpsertVulnsBatch(ctx context.Context, vulns []VulnFinding) error
 	GetVuln(ctx context.Context, id string) (*VulnFinding, error)
 	ListVulns(ctx context.Context, nodeID, status string) ([]VulnFinding, error)
 	UpdateVulnStatus(ctx context.Context, id, status string) error
@@ -607,6 +614,7 @@ type Store interface {
 	// Survival metrics history
 	SaveMetrics(ctx context.Context, m *SurvivalMetrics) error
 	ListMetrics(ctx context.Context, nodeID string, since time.Time, limit int) ([]SurvivalMetrics, error)
+	LatestMetricsAllNodes(ctx context.Context) (map[string]SurvivalMetrics, error)
 
 	// Retention / pruning
 	PruneOldData(ctx context.Context, policy RetentionPolicy) (PruneStats, error)

@@ -33,8 +33,11 @@ type Redactor struct {
 }
 
 var (
-	// Matches PEM private key blocks across multiple lines.
+	// Matches complete PEM private key blocks across multiple lines.
 	rePEMBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+
+	// Matches truncated PEM private key blocks missing their closing -----END marker.
+	rePEMTruncated = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\\r|\\n|\r|\n)+(?:(?:(?:Proc-Type|DEK-Info):[^\r\n"]+|(?:\.\.\.)?\[truncated\]|[ \t]*[A-Za-z0-9+/=]+[ \t]*)(?:(?:\\r|\\n|\r|\n)+|$))*(?:(?:\.\.\.)?\[truncated\]|[ \t]*[A-Za-z0-9+/=]{8,}[ \t]*)?|[ \t]+[A-Za-z0-9+/=]{8,})?`)
 
 	// Matches DSN URLs with user:password@host.
 	reDSN = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@([^\s"'` + "`" + `<>]+)`)
@@ -54,8 +57,8 @@ var (
 	// Matches JWTs (header.payload.signature).
 	reJWT = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 
-	// Matches Authorization: Bearer <token> headers.
-	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)([^\s"';,}{]{8,})`)
+	// Matches Authorization: Bearer <token> and Authorization: Basic <credentials> headers.
+	reBearer = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"';,}{]{4,})`)
 
 	// Matches common key/value secret assignments for sensitive keys (>= 8 chars),
 	// including JSON-quoted keys ({"password": "..."}) and prefixed env vars such as
@@ -66,8 +69,9 @@ var (
 	// filtered by isSafeHexHashKey to avoid redacting SHA256 fingerprints, digests, or hashes.
 	reKVHex256 = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*["']?)([0-9a-fA-F]{64})\b(["']?)`)
 
-	// Matches standalone high-entropy base64/hex-like candidate tokens (aligned with minEntropyLen=24).
-	reGenericCandidate = regexp.MustCompile(`\b[A-Za-z0-9+/_=-]{24,}\b`)
+	// Matches standalone high-entropy base64/hex-like candidate tokens (aligned with minEntropyLen=24)
+	// without \b stripping trailing '=' / '==' base64 padding.
+	reGenericCandidate = regexp.MustCompile(`[A-Za-z0-9+/_-]{22,}(?:={1,2}|[A-Za-z0-9+/_-]{2,})`)
 
 	// Matches values that look like pure hex or path-like hashes to reduce noise on known safe words.
 	rePlaceholder = regexp.MustCompile(`^\[REDACTED:[a-z0-9_]+:[0-9a-f]{8}\]$`)
@@ -80,6 +84,7 @@ func NewRedactor() *Redactor {
 	return &Redactor{
 		patterns: []secretPattern{
 			{class: "pem_key", re: rePEMBlock},
+			{class: "pem_key", re: rePEMTruncated},
 			{class: "openai_key", re: reOpenAI},
 			{class: "github_token", re: reGitHub},
 			{class: "aws_key", re: reAWS},
@@ -179,7 +184,7 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		return sub[1] + sub[2] + ":" + repl + "@" + sub[4]
 	})
 
-	// 2b. Authorization: Bearer <token> headers.
+	// 2b. Authorization: Bearer / Basic <token> headers.
 	out = reBearer.ReplaceAllStringFunc(out, func(match string) string {
 		sub := reBearer.FindStringSubmatch(match)
 		if len(sub) < 3 {
@@ -189,9 +194,13 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		if strings.HasPrefix(tok, "[REDACTED:") {
 			return match
 		}
-		repl, h := formatRedaction("bearer_token", tok)
+		class := "bearer_token"
+		if strings.Contains(strings.ToLower(sub[1]), "basic") {
+			class = "basic_auth"
+		}
+		repl, h := formatRedaction(class, tok)
 		findings = append(findings, SecretFinding{
-			Class:   "bearer_token",
+			Class:   class,
 			Hash8:   h,
 			Offset:  strings.Index(text, tok),
 			Length:  len(tok),
@@ -288,13 +297,24 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		}
 	}
 
-	// 4. High-entropy standalone tokens (redacts base64 keys with slashes while avoiding filesystem paths).
+	// 4. High-entropy standalone tokens (redacts base64 keys with slashes/padding while avoiding filesystem paths).
 	if matches := reGenericCandidate.FindAllStringIndex(out, -1); len(matches) > 0 {
 		var sb strings.Builder
 		last := 0
 		for _, loc := range matches {
 			mStart, mEnd := loc[0], loc[1]
 			match := out[mStart:mEnd]
+			// If trailing '=' is an assignment delimiter (e.g. SomeLongKey=value or SomeLongKey="val")
+			// rather than base64 padding, trim the '=' back out of the candidate.
+			if strings.HasSuffix(match, "=") && mEnd < len(out) {
+				next := out[mEnd]
+				isAssignQuote := (next == '"' || next == '\'') && (mStart == 0 || out[mStart-1] != next)
+				if isBase64BodyChar(next) || next == '=' || isAssignQuote {
+					trimmed := strings.TrimRight(match, "=")
+					mEnd = mStart + len(trimmed)
+					match = trimmed
+				}
+			}
 			if strings.HasPrefix(match, "[REDACTED:") || len(match) < r.minEntropyLen {
 				continue
 			}
@@ -331,6 +351,11 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 	}
 
 	return out, findings
+}
+
+func isBase64BodyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '+' || c == '/' || c == '_' || c == '-'
 }
 
 var commonPathPrefixes = []string{

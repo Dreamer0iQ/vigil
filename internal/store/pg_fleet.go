@@ -298,6 +298,37 @@ func (s *PostgresStore) ListMetrics(ctx context.Context, nodeID string, since ti
 	return out, rows.Err()
 }
 
+// LatestMetricsAllNodes returns the most recent SurvivalMetrics sample per node_id
+// in a single DISTINCT ON SQL query.
+func (s *PostgresStore) LatestMetricsAllNodes(ctx context.Context) (map[string]core.SurvivalMetrics, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (node_id) node_id, payload_json
+		FROM metrics_history
+		ORDER BY node_id, ts DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]core.SurvivalMetrics)
+	for rows.Next() {
+		var nodeID, payload string
+		if err := rows.Scan(&nodeID, &payload); err != nil {
+			return nil, err
+		}
+		var m core.SurvivalMetrics
+		if err := json.Unmarshal([]byte(payload), &m); err != nil {
+			return nil, fmt.Errorf("unmarshal latest metrics for %s: %w", nodeID, err)
+		}
+		if m.NodeID == "" {
+			m.NodeID = nodeID
+		}
+		out[nodeID] = m
+	}
+	return out, rows.Err()
+}
+
 // --- Node snapshots ---
 
 // SaveNodeSnapshot persists the latest services/ports snapshot for a node.
@@ -372,7 +403,10 @@ func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*co
 
 // --- Retention / pruning ---
 
-const pruneBatchSize = 1000
+const (
+	pruneBatchSize            = 1000
+	expiredTrustRuleGraceDays = 7
+)
 
 const (
 	pruneMetricsBatchSQL = `
@@ -400,7 +434,7 @@ const (
 		DELETE FROM incidents
 		WHERE ctid IN (
 			SELECT ctid FROM incidents
-			WHERE status IN ('resolved', 'contained', 'ignored')
+			WHERE status IN ('resolved', 'contained', 'ignored', 'muted')
 			  AND updated_at < $1
 			LIMIT 1000
 		)`
@@ -419,6 +453,14 @@ const (
 			SELECT ns.ctid FROM node_snapshots ns
 			WHERE ns.node_id <> 'local'
 			  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = ns.node_id)
+			LIMIT 1000
+		)`
+	pruneExpiredTrustRulesBatchSQL = `
+		DELETE FROM trust_rules
+		WHERE ctid IN (
+			SELECT ctid FROM trust_rules
+			WHERE expires_at IS NOT NULL
+			  AND expires_at < $1
 			LIMIT 1000
 		)`
 )
@@ -442,8 +484,8 @@ func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args 
 }
 
 // PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
-// closed/ignored incidents, and orphaned evidence/node_snapshots in bounded 1000-row
-// batches according to policy. It NEVER modifies event_chain.
+// closed/ignored/muted incidents, expired trust_rules, and orphaned evidence/node_snapshots
+// in bounded 1000-row batches according to policy. It NEVER modifies event_chain.
 func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
 	now := time.Now().UTC()
 	var stats core.PruneStats
@@ -492,6 +534,12 @@ func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionP
 		if _, err := s.deleteInBatches(ctx, pruneOrphanSnapshotsBatchSQL); err != nil {
 			return stats, fmt.Errorf("prune orphan node_snapshots: %w", err)
 		}
+		trustCutoff := now.AddDate(0, 0, -expiredTrustRuleGraceDays)
+		n, err := s.deleteInBatches(ctx, pruneExpiredTrustRulesBatchSQL, trustCutoff)
+		if err != nil {
+			return stats, fmt.Errorf("prune expired trust_rules: %w", err)
+		}
+		stats.ExpiredTrustRules = n
 	}
 
 	return stats, nil

@@ -3,7 +3,9 @@ package collector
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"vigil/internal/core"
@@ -770,55 +773,99 @@ func probeHTTPGetStatus(ctx context.Context, addr string) string {
 	return strings.TrimSpace(statusLine)
 }
 
-// ProbeHTTPExposure executes bounded read-only HTTP checks for exposed secrets/debug endpoints and CORS reflection.
-func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
-	client := &http.Client{
-		Timeout: 1500 * time.Millisecond,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+func isKnownTLSPort(port int) bool {
+	switch port {
+	case 443, 8443, 4443, 9443:
+		return true
+	default:
+		return false
 	}
-	base := "http://" + net.JoinHostPort(host, strconv.Itoa(port))
-	paths := []string{"/.env", "/.git/config", "/swagger.json", "/docs", "/metrics", "/debug/pprof", "/../etc/passwd", "/%2e%2e/etc/passwd"}
-	var findings []string
+}
 
-	for _, p := range paths {
+func isHTTPSMismatchBody(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "https") ||
+		strings.Contains(lower, "ssl") ||
+		strings.Contains(lower, "tls")
+}
+
+func isLikelyTLSTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	return true
+}
+
+func probeHTTPExposureWithScheme(ctx context.Context, client *http.Client, scheme, host string, port int) (findings []string, firstStatus int, firstErr error) {
+	base := scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+	protoLabel := strings.ToUpper(scheme)
+	paths := []string{"/.env", "/.git/config", "/swagger.json", "/docs", "/metrics", "/debug/pprof", "/admin", "/../etc/passwd", "/%2e%2e/etc/passwd"}
+
+	for i, p := range paths {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+p, nil)
 		if err != nil {
 			continue
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			break // service not HTTP
+			if i == 0 {
+				return nil, 0, err
+			}
+			break // service stopped speaking HTTP/HTTPS
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		if i == 0 {
+			firstStatus = resp.StatusCode
+			if scheme == "http" && resp.StatusCode == http.StatusBadRequest && isHTTPSMismatchBody(string(body)) {
+				return nil, resp.StatusCode, nil
+			}
+		}
 		if resp.StatusCode == http.StatusOK && len(body) > 0 {
 			content := string(body)
+			lower := strings.ToLower(content)
 			switch p {
 			case "/.env":
-				if strings.Contains(content, "=") && !strings.Contains(strings.ToLower(content), "<html") {
-					findings = append(findings, "exposed /.env (HTTP 200)")
+				if strings.Contains(content, "=") && !strings.Contains(lower, "<html") {
+					findings = append(findings, fmt.Sprintf("exposed /.env (%s 200)", protoLabel))
 				}
 			case "/.git/config":
 				if strings.Contains(content, "[core]") {
-					findings = append(findings, "exposed /.git/config (HTTP 200)")
+					findings = append(findings, fmt.Sprintf("exposed /.git/config (%s 200)", protoLabel))
 				}
 			case "/metrics":
 				if strings.Contains(content, "# HELP") || strings.Contains(content, "# TYPE") {
-					findings = append(findings, "exposed Prometheus /metrics (HTTP 200)")
+					findings = append(findings, fmt.Sprintf("exposed Prometheus /metrics (%s 200)", protoLabel))
 				}
 			case "/debug/pprof":
 				if strings.Contains(content, "goroutine") || strings.Contains(content, "pprof") {
-					findings = append(findings, "exposed /debug/pprof (HTTP 200)")
+					findings = append(findings, fmt.Sprintf("exposed /debug/pprof (%s 200)", protoLabel))
 				}
 			case "/swagger.json":
 				if strings.Contains(content, "openapi") || strings.Contains(content, "swagger") {
-					findings = append(findings, "exposed /swagger.json (HTTP 200)")
+					findings = append(findings, fmt.Sprintf("exposed /swagger.json (%s 200)", protoLabel))
 				}
 			case "/docs":
-				if strings.Contains(strings.ToLower(content), "swagger") || strings.Contains(strings.ToLower(content), "redoc") {
-					findings = append(findings, "exposed API /docs (HTTP 200)")
+				if strings.Contains(lower, "swagger") || strings.Contains(lower, "redoc") {
+					findings = append(findings, fmt.Sprintf("exposed API /docs (%s 200)", protoLabel))
+				}
+			case "/admin":
+				hasLoginGate := strings.Contains(lower, `type="password"`) ||
+					strings.Contains(lower, `type='password'`) ||
+					strings.Contains(lower, "sign in") ||
+					strings.Contains(lower, "log in") ||
+					strings.Contains(lower, "login")
+				if !hasLoginGate && (strings.Contains(lower, "admin panel") || strings.Contains(lower, "admin dashboard") || strings.Contains(lower, "<title>index of /admin")) {
+					findings = append(findings, fmt.Sprintf("exposed unauthenticated /admin (%s 200)", protoLabel))
 				}
 			case "/../etc/passwd", "/%2e%2e/etc/passwd":
 				if strings.Contains(content, "root:x:0:0:") {
@@ -828,7 +875,7 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 		}
 	}
 
-	// CORS reflection check
+	// CORS reflection and root directory listing check.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
 	if err == nil {
 		const evilOrigin = "https://vigil-cors-check.invalid"
@@ -836,10 +883,59 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 		if resp, err := client.Do(req); err == nil {
 			acao := resp.Header.Get("Access-Control-Allow-Origin")
 			acac := resp.Header.Get("Access-Control-Allow-Credentials")
+			rootBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if acao == evilOrigin && strings.EqualFold(acac, "true") {
 				findings = append(findings, "reflected CORS Origin with Allow-Credentials: true")
 			}
+			if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(string(rootBody)), "<title>index of /") {
+				findings = append(findings, fmt.Sprintf("exposed directory listing on / (%s 200)", protoLabel))
+			}
+		}
+	}
+	return findings, firstStatus, nil
+}
+
+// ProbeHTTPExposure executes bounded read-only HTTP/HTTPS checks for exposed secrets,
+// debug/admin endpoints, directory listings, and CORS reflection.
+// Known TLS ports (443, 8443, 4443, 9443) are probed over HTTPS first, and plain HTTP
+// probes that hit HTTP 400 or a TLS transport error automatically retry over HTTPS.
+func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // #nosec G402 -- read-only localhost exposure probe against local/self-signed TLS listeners
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   1500 * time.Millisecond,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	if isKnownTLSPort(port) {
+		findings, _, err := probeHTTPExposureWithScheme(ctx, client, "https", host, port)
+		if err == nil {
+			return findings
+		}
+		if ctx.Err() == nil && isLikelyTLSTransportError(err) {
+			httpFindings, _, httpErr := probeHTTPExposureWithScheme(ctx, client, "http", host, port)
+			if httpErr == nil {
+				return httpFindings
+			}
+		}
+		return findings
+	}
+
+	findings, firstStatus, firstErr := probeHTTPExposureWithScheme(ctx, client, "http", host, port)
+	if ctx.Err() == nil && (firstStatus == http.StatusBadRequest || isLikelyTLSTransportError(firstErr)) {
+		httpsFindings, _, httpsErr := probeHTTPExposureWithScheme(ctx, client, "https", host, port)
+		if httpsErr == nil {
+			return httpsFindings
 		}
 	}
 	return findings

@@ -265,6 +265,17 @@ func (m *MemoryStore) ListIncidents(_ context.Context, filter core.IncidentFilte
 	return out, nil
 }
 
+// CountIncidentsByStatus returns incident counts grouped by status.
+func (m *MemoryStore) CountIncidentsByStatus(_ context.Context) (map[string]int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	counts := make(map[string]int)
+	for _, inc := range m.incidents {
+		counts[inc.Status]++
+	}
+	return counts, nil
+}
+
 func (m *MemoryStore) UpdateIncidentStatus(_ context.Context, id, status string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -971,6 +982,32 @@ func (m *MemoryStore) ListMetrics(_ context.Context, nodeID string, since time.T
 	return out, nil
 }
 
+// LatestMetricsAllNodes returns the most recent SurvivalMetrics sample per node_id.
+func (m *MemoryStore) LatestMetricsAllNodes(_ context.Context) (map[string]core.SurvivalMetrics, error) {
+	m.mu.RLock()
+	latest := make(map[string]metricsEntry)
+	for _, e := range m.metrics {
+		cur, ok := latest[e.nodeID]
+		if !ok || !e.ts.Before(cur.ts) {
+			latest[e.nodeID] = e
+		}
+	}
+	m.mu.RUnlock()
+
+	out := make(map[string]core.SurvivalMetrics, len(latest))
+	for nodeID, e := range latest {
+		var sm core.SurvivalMetrics
+		if err := json.Unmarshal(e.payload, &sm); err != nil {
+			return nil, fmt.Errorf("unmarshal latest metrics for %s: %w", nodeID, err)
+		}
+		if sm.NodeID == "" {
+			sm.NodeID = nodeID
+		}
+		out[nodeID] = sm
+	}
+	return out, nil
+}
+
 // --- Node snapshots ---
 
 func cloneNodeSnapshot(snap core.NodeSnapshot) core.NodeSnapshot {
@@ -1092,6 +1129,13 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				delete(m.snapshots, nodeID)
 			}
 		}
+		trustCutoff := now.AddDate(0, 0, -expiredTrustRuleGraceDays)
+		for id, rule := range m.trustRules {
+			if rule.ExpiresAt != nil && rule.ExpiresAt.Before(trustCutoff) {
+				delete(m.trustRules, id)
+				stats.ExpiredTrustRules++
+			}
+		}
 	}
 
 	return stats, nil
@@ -1099,7 +1143,7 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 
 func isPrunableIncidentStatus(status string) bool {
 	switch status {
-	case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored:
+	case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored, core.IncidentStatusMuted:
 		return true
 	default:
 		return false

@@ -200,6 +200,26 @@ func (s *PostgresStore) ListIncidents(ctx context.Context, filter core.IncidentF
 	return out, rows.Err()
 }
 
+// CountIncidentsByStatus returns incident counts grouped by status in a single SQL query.
+func (s *PostgresStore) CountIncidentsByStatus(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT status, COUNT(*) FROM incidents GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		counts[status] = n
+	}
+	return counts, rows.Err()
+}
+
 func (s *PostgresStore) UpdateIncidentStatus(ctx context.Context, id, status string) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE incidents SET status = $1, updated_at = $2 WHERE id = $3`,

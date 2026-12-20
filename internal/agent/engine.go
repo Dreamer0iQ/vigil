@@ -47,10 +47,11 @@ var untrustedContentTools = map[string]struct{}{
 }
 
 // partialUntrustedTools return structured telemetry that can still carry
-// attacker-influenced strings (e.g. CWD/warnings, cron/unit paths, mount labels, OSV summaries).
-// They remain callable during PhaseResolve for operational context, but their outputs are
-// wrapped inside escaped <untrusted_tool_output> delimiters in every phase including PhaseResolve.
+// attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, cron/unit paths, mount labels, OSV summaries).
+// They remain callable during PhaseResolve for operational context (with cmdline stripped during PhaseResolve),
+// and their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
 var partialUntrustedTools = map[string]struct{}{
+	"get_survival":      {},
 	"list_ports":        {},
 	"check_persistence": {},
 	"audit_isolation":   {},

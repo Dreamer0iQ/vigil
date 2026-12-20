@@ -628,23 +628,57 @@ func hasPTY(procRoot string, pid int) bool {
 	return false
 }
 
+var trustedSSHDBinaries = map[string]struct{}{
+	"/usr/sbin/sshd":                    {},
+	"/usr/bin/sshd":                     {},
+	"/sbin/sshd":                        {},
+	"/bin/sshd":                         {},
+	"/usr/lib/openssh/sshd-session":     {},
+	"/usr/libexec/openssh/sshd-session": {},
+	"/usr/libexec/sshd-session":         {},
+}
+
+func isTrustedRootSSHD(procRoot string, pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe"))
+	if err != nil || strings.HasSuffix(exe, " (deleted)") {
+		return false
+	}
+	cleanExe := filepath.Clean(exe)
+	if !filepath.IsAbs(cleanExe) {
+		return false
+	}
+	if _, ok := trustedSSHDBinaries[cleanExe]; !ok {
+		return false
+	}
+	realUID, effUID, uidOK := readProcUIDs(procRoot, pid)
+	return uidOK && realUID == 0 && effUID == 0
+}
+
 func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
-	cur := pid
-	for depth := 0; depth < 16 && cur > 1; depth++ {
-		name, ppid, err := readProcNameAndPPID(procRoot, cur)
-		if err != nil {
+	// Never trust /proc/<pid>/status Name: (prctl-spoofable) and never inspect cur == pid
+	// at depth 0; walk strict ancestors starting from ppid (depth >= 1).
+	ppid, err := readProcPPID(procRoot, pid)
+	if err != nil || ppid <= 1 || ppid == pid {
+		return false
+	}
+	visited := map[int]struct{}{pid: {}}
+	cur := ppid
+	for depth := 1; depth <= 16 && cur > 1; depth++ {
+		if _, seen := visited[cur]; seen {
 			break
 		}
-		lower := strings.ToLower(name)
-		if lower == "sshd" || strings.HasPrefix(lower, "sshd:") || strings.Contains(lower, "sshd-session") {
-			// If we can read SSH_CONNECTION from environ, confirm whether it belongs to a whitelisted IP.
-			// Fail-safe: if unreadable or matches owner IP, treat as owner SSH session.
+		visited[cur] = struct{}{}
+
+		if isTrustedRootSSHD(procRoot, cur) {
+			// A genuine root-owned trusted system sshd ancestor was verified.
+			// If SSH_CONNECTION/SSH_CLIENT is present on this trusted ancestor, check owner IP policy.
 			if envIP := readSSHClientIP(procRoot, cur); envIP != "" {
 				if g.IsOwnerIP(envIP) {
 					return true
 				}
-				// Even non-matched SSH interactive PTY shouldn't be auto-frozen if env matches nothing?
-				// Check active owner list: if no owner FPs configured, protect all interactive SSH sessions.
 				g.mu.RLock()
 				hasFPs := len(g.ownerFPs) > 0
 				g.mu.RUnlock()
@@ -652,32 +686,34 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 			}
 			return true
 		}
-		if ppid <= 1 || ppid == cur {
+
+		nextPPID, err := readProcPPID(procRoot, cur)
+		if err != nil || nextPPID <= 1 || nextPPID == cur {
 			break
 		}
-		cur = ppid
+		cur = nextPPID
 	}
 	return false
 }
 
-func readProcNameAndPPID(procRoot string, pid int) (string, int, error) {
+func readProcPPID(procRoot string, pid int) (int, error) {
 	statusPath := filepath.Join(procRoot, strconv.Itoa(pid), "status")
 	data, err := os.ReadFile(statusPath)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
-	var name string
-	var ppid int
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "Name:") {
-			name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
-		} else if strings.HasPrefix(line, "PPid:") {
-			ppid, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")))
+		if strings.HasPrefix(line, "PPid:") {
+			ppid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")))
+			if err != nil {
+				return 0, err
+			}
+			return ppid, nil
 		}
 	}
-	return name, ppid, nil
+	return 0, fmt.Errorf("PPid not found in %s", statusPath)
 }
 
 // readProcUIDs parses the real and effective UIDs from /proc/<pid>/status ("Uid:\t<r> <e> <s> <fs>").

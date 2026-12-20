@@ -241,7 +241,7 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AddNodeTokenErrPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	cmd := fmt.Sprintf("curl -fsSL %s | sh -s -- --join %s --token %s --node-name %s",
+	cmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --join %s --token %s --node-name %s",
 		installScriptURL,
 		shellSafeArg(b.hubURL),
 		shellSafeArg(tok),
@@ -249,6 +249,9 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 	)
 	if b.hubFP != "" {
 		cmd += " --hub-fp " + shellSafeArg(b.hubFP)
+	}
+	if tlsFP := b.resolveHubTLSFingerprint(); tlsFP != "" {
+		cmd += " --tls-fp " + shellSafeArg(tlsFP)
 	}
 	msg := fmt.Sprintf(ui.AddNodeHeaderFmt, FormatCode(name), FormatPre(cmd))
 	b.replyHTML(ctx, chatID, msg)

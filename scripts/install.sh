@@ -7,9 +7,10 @@ BIN_PATH="${INSTALL_DIR}/vigil"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
 SKIP_SETUP=0
 NO_RESTART=0
+AUTO_RESTART=0
 CONFIG_PATH="/etc/vigil/config.yaml"
 
-# Filter installer-only flags (--skip-setup, --no-restart) while preserving remaining args verbatim for vigil setup.
+# Filter installer-only flags (--skip-setup, --no-restart, --auto-restart) while preserving remaining args verbatim for vigil setup.
 NEXT_IS_CONFIG=0
 ARG_COUNT=$#
 i=0
@@ -27,6 +28,9 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
         ;;
       --no-restart)
         NO_RESTART=1
+        ;;
+      --auto-restart)
+        AUTO_RESTART=1
         ;;
       --config|-c)
         NEXT_IS_CONFIG=1
@@ -79,6 +83,18 @@ run_priv() {
   fi
 }
 
+path_exists() {
+  _p="$1"
+  if [ -e "${_p}" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo test -e "${_p}" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
 config_exists() {
   if [ -f "${CONFIG_PATH}" ]; then
     return 0
@@ -90,25 +106,38 @@ config_exists() {
   return 1
 }
 
-read_config_value() {
-  _key="$1"
-  if ! config_exists; then
-    return 1
+# Detect installed role and node_name WITHOUT opening /etc/vigil/config.yaml from a shell utility
+# (awk/grep/cat on /etc/vigil/config.yaml while vigil is running trips fanotify MAYDAY).
+# Must be called BEFORE overwriting ${BIN_PATH} so the existing installed binary still matches
+# the running daemon's /proc/self/exe identity (exempt from fanotify alerts).
+detect_installed_identity() {
+  NODE_ROLE=""
+  NODE_ID=""
+  if [ -x "${BIN_PATH}" ]; then
+    _json_out="$(run_priv "${BIN_PATH}" --config "${CONFIG_PATH}" status --json 2>/dev/null || true)"
+    if [ -n "${_json_out}" ]; then
+      NODE_ROLE="$(printf '%s\n' "${_json_out}" | sed -n 's/.*"role"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+      NODE_ID="$(printf '%s\n' "${_json_out}" | sed -n 's/.*"node_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    fi
+    if [ -z "${NODE_ROLE}" ]; then
+      _status_out="$(run_priv "${BIN_PATH}" --config "${CONFIG_PATH}" status 2>/dev/null | head -n 3 || true)"
+      if [ -n "${_status_out}" ]; then
+        NODE_ROLE="$(printf '%s\n' "${_status_out}" | sed -n 's/.*role=\([a-zA-Z0-9_-]*\).*/\1/p' | head -n 1)"
+        NODE_ID="$(printf '%s\n' "${_status_out}" | sed -n 's/.*node=\([^[:space:]]*\).*/\1/p' | head -n 1)"
+      fi
+    fi
   fi
-  _awk_prog='
-    $0 ~ "^[[:space:]]*" k "[[:space:]]*:" {
-      sub("^[[:space:]]*" k "[[:space:]]*:[[:space:]]*", "")
-      sub(/[[:space:]]*#.*/, "")
-      gsub(/^["'\'']|["'\'']$/, "")
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
-      print
-      exit
-    }
-  '
-  if [ -r "${CONFIG_PATH}" ]; then
-    awk -v k="${_key}" "${_awk_prog}" "${CONFIG_PATH}" 2>/dev/null || true
-  elif [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-    sudo awk -v k="${_key}" "${_awk_prog}" "${CONFIG_PATH}" 2>/dev/null || true
+  # Stat-only fallback (test -e never calls open(2), so FAN_OPEN never fires).
+  if [ -z "${NODE_ROLE}" ]; then
+    if path_exists "/var/lib/vigil/keys/node.key" \
+      || path_exists "/var/lib/vigil/keys/hub_tls_fp" \
+      || path_exists "/var/lib/vigil/hub_tls_fp" \
+      || path_exists "/var/lib/vigil/node_id"; then
+      NODE_ROLE="node"
+    fi
+  fi
+  if [ "${NODE_ROLE}" = "node" ] && [ -z "${NODE_ID}" ]; then
+    NODE_ID="$(hostname 2>/dev/null || true)"
   fi
 }
 
@@ -197,8 +226,11 @@ fi
 
 BACKUP_PATH=""
 IS_UPGRADE=0
+NODE_ROLE=""
+NODE_ID=""
 if [ -f "${BIN_PATH}" ]; then
   IS_UPGRADE=1
+  detect_installed_identity
   BACKUP_PATH="${TMPDIR}/vigil.prev"
   cp -p "${BIN_PATH}" "${BACKUP_PATH}"
   printf '● backed up existing %s for safe upgrade\n' "${BIN_PATH}"
@@ -227,11 +259,9 @@ fi
 # hub re-pin command BEFORE restarting vigil.service so planned upgrades never trigger
 # false BINARY_SHA256_CHANGED tamper alerts.
 if [ "${IS_UPGRADE}" -eq 1 ]; then
-  NODE_ROLE="$(read_config_value role || true)"
   NEW_SHA256=""
   REPIN_CMD=""
   if [ "${NODE_ROLE}" = "node" ]; then
-    NODE_ID="$(read_config_value node_name || true)"
     if [ -z "${NODE_ID}" ]; then
       NODE_ID="<node-id>"
     fi
@@ -257,7 +287,9 @@ if [ "${IS_UPGRADE}" -eq 1 ]; then
   elif command -v systemctl >/dev/null 2>&1 && run_priv systemctl is-active --quiet vigil 2>/dev/null; then
     DO_RESTART=1
     if [ "${NODE_ROLE}" = "node" ]; then
-      if [ -t 0 ]; then
+      if [ "${AUTO_RESTART}" -eq 1 ]; then
+        printf '● auto-restarting remote node (--auto-restart)\n'
+      elif [ -t 0 ]; then
         printf '  Have you run "%s" on the hub? Press Enter to restart vigil (or type "n" to skip restart): ' "${REPIN_CMD}"
         IFS= read -r REPIN_REPLY || REPIN_REPLY="n"
         case "${REPIN_REPLY}" in
@@ -270,7 +302,11 @@ if [ "${IS_UPGRADE}" -eq 1 ]; then
           n|N|no|NO) DO_RESTART=0 ;;
         esac
       else
-        printf '▲ non-interactive shell: pass --no-restart for automated fleet rollouts to re-pin before restarting\n' >&2
+        DO_RESTART=0
+        printf '▲ non-interactive node upgrade: skipping restart until re-pinned on the hub\n' >&2
+        printf '  1) Run on the hub:    %s\n' "${REPIN_CMD}" >&2
+        printf '  2) Run on this node:  sudo systemctl restart vigil\n' >&2
+        printf '  (pass --auto-restart only in pipelines that have already re-pinned the new SHA-256)\n' >&2
       fi
     fi
 

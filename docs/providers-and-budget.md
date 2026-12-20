@@ -43,7 +43,7 @@ Supply the primary API key via environment variable rather than plaintext YAML:
 export VIGIL_API_KEY="sk-or-..."
 ```
 
-Changes made in the Web UI (**Providers**) hot-reload the active `llm.Router` without restarting the daemon.
+Changes made in the Web UI (**Settings → Providers & Budget**) hot-reload the active `llm.Router` without restarting the daemon.
 
 ## Prompt Caching Layout
 
@@ -51,7 +51,7 @@ To maximize prefix cache hits (at `$0.003 / 1M` cached input tokens on DeepSeek 
 
 The client (`internal/llm/`) extracts `prompt_tokens_details.cached_tokens` from provider responses, computes cost against cached vs uncached input rates, and surfaces live cache hit percentage in:
 
-- Web UI **Overview** & **Providers** panels (`CacheHitPct`)
+- Web UI **Overview** & **Settings → Providers & Budget** panels (`CacheHitPct`)
 - Telegram `/cost` command
 - `vigil status` CLI summary
 

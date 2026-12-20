@@ -3,9 +3,12 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"vigil/internal/core"
 )
@@ -180,18 +183,18 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 	}
 }
 
-func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env Envelope, isMayday bool) {
+func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env Envelope, isMayday bool) bool {
 	var ev core.SignedEvent
 	if err := json.Unmarshal(env.Payload, &ev); err != nil {
 		s.sendError(ctx, sess, "bad_event", err.Error())
-		return
+		return false
 	}
 	if ev.NodeID == "" {
 		ev.NodeID = sess.nodeID
 	}
 	if ev.NodeID != sess.nodeID {
 		s.sendError(ctx, sess, "node_id_mismatch", "event node_id does not match authenticated session")
-		return
+		return false
 	}
 
 	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
@@ -208,12 +211,21 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return
+		return false
 	}
 
 	lastSeq, lastHash := node.LastSeq, node.LastHash
 	if s.cfg.Store != nil {
-		if last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, sess.nodeID); err == nil && last != nil {
+		last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, sess.nodeID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			lock.Unlock()
+			dbCancel()
+			s.log.Error("get last signed event failed", "node_id", sess.nodeID, "seq", ev.Seq, "err", err)
+			s.sendError(ctx, sess, "store_error", err.Error())
+			sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+			return true
+		}
+		if err == nil && last != nil {
 			lastSeq, lastHash = last.Seq, last.Hash
 		}
 	}
@@ -223,7 +235,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		lock.Unlock()
 		dbCancel()
 		s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
-		return
+		return false
 	}
 
 	// Enforce strict append-only hash chain continuity.
@@ -235,7 +247,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return
+		return false
 	}
 	if lastSeq == 0 {
 		if ev.PrevHash != "" && ev.PrevHash != GenesisHash {
@@ -246,7 +258,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			s.dispatchCriticalIncident(ctx, createdInc)
 			s.notifyTamper(ctx, tamperedNode, reason)
 			s.sendError(ctx, sess, "log_tampering", reason)
-			return
+			return false
 		}
 	} else if ev.PrevHash != lastHash {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: broken prev_hash at seq %d (expected %s, got %s)", sess.nodeID, ev.Seq, lastHash, ev.PrevHash)
@@ -256,7 +268,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		s.dispatchCriticalIncident(ctx, createdInc)
 		s.notifyTamper(ctx, tamperedNode, reason)
 		s.sendError(ctx, sess, "log_tampering", reason)
-		return
+		return false
 	}
 
 	if s.cfg.Store != nil {
@@ -265,7 +277,8 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			dbCancel()
 			s.log.Error("append signed event failed", "node_id", sess.nodeID, "seq", ev.Seq, "err", err)
 			s.sendError(ctx, sess, "store_error", err.Error())
-			return
+			sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+			return true
 		}
 	}
 
@@ -306,6 +319,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			s.cfg.OnMayday(ctx, node, ev)
 		}
 	}
+	return false
 }
 
 func (s *Server) applyActionRevertedEvent(dbCtx context.Context, ev core.SignedEvent) {
