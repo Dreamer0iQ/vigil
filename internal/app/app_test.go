@@ -134,7 +134,7 @@ func TestBuildRemoteActionRequestUsesOpKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("disable_service: %v", err)
 	}
-	if req.Action != "systemd_action" || req.Params["op"] != "disable" || req.Params["unit"] != "tinyproxy.service" || status != core.IncidentStatusResolved {
+	if req.Action != "systemd_action" || req.Params["op"] != "disable" || req.Params["unit"] != "tinyproxy.service" || status != core.IncidentStatusContained {
 		t.Fatalf("unexpected disable_service req: %+v status=%s", req, status)
 	}
 	if _, hasOld := req.Params["action"]; hasOld {

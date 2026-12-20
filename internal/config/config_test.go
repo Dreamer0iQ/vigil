@@ -784,3 +784,82 @@ hub:
 		t.Fatalf("reloaded edge-2 binding mismatch: %+v", got)
 	}
 }
+
+func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Loopback provider.base_url without an explicit provider.preset must default
+	//    pricing to $0 instead of inheriting DefaultConfig's OpenRouter $0.15/$0.60 rates.
+	for i, rawURL := range []string{
+		"http://127.0.0.1:11434/v1",
+		"http://localhost:8000/v1",
+		"http://[::1]:1234/v1",
+	} {
+		p := filepath.Join(dir, "loopback-nopreset-"+string(rune('a'+i))+".yaml")
+		body := "provider:\n  base_url: " + rawURL + "\n  model: qwen2.5:7b\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write yaml: %v", err)
+		}
+		loaded, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", rawURL, err)
+		}
+		if loaded.Provider.InputCostPerM != 0 || loaded.Provider.OutputCostPerM != 0 || loaded.Provider.CachedInputCostPerM != 0 {
+			t.Fatalf("loopback %s without preset should default to $0 pricing, got %+v", rawURL, loaded.Provider)
+		}
+	}
+
+	// Explicit non-zero pricing on loopback base_url without preset must still be honored.
+	pExplicit := filepath.Join(dir, "loopback-nopreset-explicit.yaml")
+	if err := os.WriteFile(pExplicit, []byte("provider:\n  base_url: http://127.0.0.1:11434/v1\n  model: billed\n  input_cost_per_m: 0.5\n  output_cost_per_m: 1.5\n"), 0o600); err != nil {
+		t.Fatalf("write explicit yaml: %v", err)
+	}
+	loadedExplicit, err := Load(pExplicit)
+	if err != nil {
+		t.Fatalf("Load explicit: %v", err)
+	}
+	if loadedExplicit.Provider.InputCostPerM != 0.5 || loadedExplicit.Provider.OutputCostPerM != 1.5 || loadedExplicit.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("explicit costs on preset-less loopback should be preserved, got %+v", loadedExplicit.Provider)
+	}
+
+	// Remote base_url without preset preserves default OpenRouter pricing.
+	pRemote := filepath.Join(dir, "remote-nopreset.yaml")
+	if err := os.WriteFile(pRemote, []byte("provider:\n  base_url: https://api.example.com/v1\n  model: remote-m\n"), 0o600); err != nil {
+		t.Fatalf("write remote yaml: %v", err)
+	}
+	loadedRemote, err := Load(pRemote)
+	if err != nil {
+		t.Fatalf("Load remote: %v", err)
+	}
+	if loadedRemote.Provider.InputCostPerM != 0.15 || loadedRemote.Provider.OutputCostPerM != 0.60 {
+		t.Fatalf("remote base_url without preset should keep default pricing, got %+v", loadedRemote.Provider)
+	}
+
+	// 2. Tier2Preset resolves defaults and round-trips via Save/Load.
+	pT2 := filepath.Join(dir, "tier2-preset.yaml")
+	t2YAML := "provider:\n  preset: openrouter\n  tier2_enabled: true\n  tier2_preset: ollama\n"
+	if err := os.WriteFile(pT2, []byte(t2YAML), 0o600); err != nil {
+		t.Fatalf("write tier2 preset yaml: %v", err)
+	}
+	loadedT2, err := Load(pT2)
+	if err != nil {
+		t.Fatalf("Load tier2 preset: %v", err)
+	}
+	if loadedT2.Provider.Tier2Preset != "ollama" ||
+		loadedT2.Provider.Tier2BaseURL != Presets["ollama"].BaseURL ||
+		loadedT2.Provider.Tier2Model != Presets["ollama"].Model {
+		t.Fatalf("unexpected Tier2Preset resolution: %+v", loadedT2.Provider)
+	}
+
+	savedPath := filepath.Join(dir, "tier2-preset-saved.yaml")
+	if err := loadedT2.Save(savedPath); err != nil {
+		t.Fatalf("Save tier2 preset: %v", err)
+	}
+	reloadedT2, err := Load(savedPath)
+	if err != nil {
+		t.Fatalf("reload tier2 preset: %v", err)
+	}
+	if reloadedT2.Provider.Tier2Preset != "ollama" {
+		t.Fatalf("reloaded Tier2Preset = %q, want ollama", reloadedT2.Provider.Tier2Preset)
+	}
+}

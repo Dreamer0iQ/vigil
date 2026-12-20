@@ -349,6 +349,7 @@ type ProviderConfig struct {
 	APIKey                   string  `yaml:"api_key" json:"api_key"`
 	Model                    string  `yaml:"model" json:"model"`
 	Tier2Enabled             bool    `yaml:"tier2_enabled" json:"tier2_enabled"`
+	Tier2Preset              string  `yaml:"tier2_preset,omitempty" json:"tier2_preset,omitempty"`
 	Tier2BaseURL             string  `yaml:"tier2_base_url" json:"tier2_base_url"`
 	Tier2APIKey              string  `yaml:"tier2_api_key" json:"tier2_api_key"`
 	Tier2Model               string  `yaml:"tier2_model" json:"tier2_model"`
@@ -522,10 +523,11 @@ func isLoopbackBaseURL(rawURL string) bool {
 	if err != nil || u == nil {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	host := strings.TrimSpace(strings.Trim(strings.ToLower(u.Hostname()), "[]"))
+	host := strings.TrimSuffix(strings.TrimSpace(strings.Trim(strings.ToLower(u.Hostname()), "[]")), ".")
 	if host == "" {
 		return false
 	}
@@ -732,6 +734,28 @@ func Load(path string) (*Config, error) {
 			}
 		}
 		cfg.Provider.Preset = preset
+	} else if explicitPreset.Provider.BaseURL != "" && isLoopbackBaseURL(cfg.Provider.BaseURL) {
+		if explicitPreset.Provider.InputCostPerM == nil {
+			cfg.Provider.InputCostPerM = 0
+		}
+		if explicitPreset.Provider.OutputCostPerM == nil {
+			cfg.Provider.OutputCostPerM = 0
+		}
+		if explicitPreset.Provider.CachedInputCostPerM == nil {
+			cfg.Provider.CachedInputCostPerM = 0
+		}
+	}
+	if cfg.Provider.Tier2Preset != "" {
+		t2p := strings.ToLower(strings.TrimSpace(cfg.Provider.Tier2Preset))
+		if def, ok := Presets[t2p]; ok && t2p != "custom" {
+			if cfg.Provider.Tier2BaseURL == "" {
+				cfg.Provider.Tier2BaseURL = def.BaseURL
+			}
+			if cfg.Provider.Tier2Model == "" {
+				cfg.Provider.Tier2Model = def.Model
+			}
+		}
+		cfg.Provider.Tier2Preset = t2p
 	}
 	if cfg.Provider.FallbackPreset != "" {
 		fp := strings.ToLower(strings.TrimSpace(cfg.Provider.FallbackPreset))

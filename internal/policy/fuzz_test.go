@@ -19,6 +19,9 @@ func FuzzRedactorRedact(f *testing.F) {
 		"padded24=Ab3dEf7gHi9jKlMnOpQrSt== padded44=K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe/Unols=",
 		"/var/lib/vigil/snapshots/act-abcdef123456.json",
 		`{"binary_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`,
+		`password="my secret \"pass\" phrase" user="alice"`,
+		`{\"password\":\"my secret pass\",\"user\":\"bob\"}`,
+		`DB_PASSWORD='correct \'horse\' battery staple'`,
 	}
 	for _, s := range seeds {
 		f.Add(s)

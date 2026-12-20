@@ -655,6 +655,11 @@ func (a *App) buildWebDeps() web.Deps {
 		HubDispatcher:   hubDisp,
 		CloudController: a.cloudCtrl,
 		CloudForNodeFn:  a.cloudForNode,
+		OnNodeCloudBinding: func(nodeID, provider, instanceID string) {
+			if a.hubSrv != nil {
+				a.hubSrv.SyncNodeCloudBinding(nodeID, provider, instanceID)
+			}
+		},
 		LLMStatusFn: func(lCtx context.Context) core.ProviderStatus {
 			return a.router.Status(lCtx)
 		},

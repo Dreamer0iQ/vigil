@@ -436,6 +436,9 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.deps.OnNodeCloudBinding != nil {
+		s.deps.OnNodeCloudBinding(nodeID, provider, instanceID)
+	}
 
 	node := core.NodeInfo{
 		ID:              nodeID,

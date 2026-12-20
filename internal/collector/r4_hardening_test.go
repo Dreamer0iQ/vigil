@@ -172,9 +172,9 @@ func TestSurvivalDynamicProcMountsAndFallback(t *testing.T) {
 		t.Fatalf("expected survival signal for /data, got %+v", sigs)
 	}
 
-	// Fallback check: when /proc/mounts has only pseudo-FSes (empty local block list), fall back to the 6 static paths.
+	// Fallback check: when /proc/mounts has only pseudo-FSes and non-root overlay submounts (empty local block list), fall back to the 6 static paths.
 	emptyMounts := filepath.Join(procDir, "mounts-empty")
-	if err := os.WriteFile(emptyMounts, []byte("tmpfs /run tmpfs rw 0 0\noverlay / overlay rw 0 0\n"), 0o644); err != nil {
+	if err := os.WriteFile(emptyMounts, []byte("tmpfs /run tmpfs rw 0 0\noverlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	scFallback := NewSurvivalCollector("node-fallback", 10*time.Second, nil)

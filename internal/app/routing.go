@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -1215,7 +1216,19 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	if !e.isRemote(inc.NodeID) {
 		if e.llmConfigured(ctx) || e.baseTools == nil {
 			if e.inner != nil {
-				return e.inner.ExecuteResolve(ctx, inc, approvedAction)
+				res, err := e.inner.ExecuteResolve(ctx, inc, approvedAction)
+				if err == nil && !isSkippedResolveResult(res) {
+					return res, nil
+				}
+				if e.baseTools != nil && (err == nil || shouldFallbackToDeterministicResolve(ctx, err)) {
+					slog.Warn("local llm resolve unavailable; falling back to Tier-0 deterministic resolve",
+						"incident", inc.ID, "node", inc.NodeID, "action", approvedAction, "err", err)
+					return e.executeLocalDeterministicResolve(ctx, inc, approvedAction)
+				}
+				return res, err
+			}
+			if e.baseTools != nil {
+				return e.executeLocalDeterministicResolve(ctx, inc, approvedAction)
 			}
 			return inc, errors.New("agent engine unavailable")
 		}
@@ -1224,13 +1237,22 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 
 	// Route through the full agent.Engine PhaseResolve + PhaseVerify loop with remoteNodeRegistry
 	// whenever an LLM provider is configured. Fall back to deterministic direct action dispatch
-	// only when operating in Tier-0 (no LLM API key configured).
+	// when operating in Tier-0 (no LLM API key configured) or when the LLM provider is unavailable
+	// or daily budget is exhausted.
 	if e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
 		eng, err := e.engineForNode(ctx, inc.NodeID)
 		if err != nil {
 			return inc, err
 		}
-		return eng.ExecuteResolve(ctx, inc, approvedAction)
+		res, err := eng.ExecuteResolve(ctx, inc, approvedAction)
+		if err == nil && !isSkippedResolveResult(res) {
+			return res, nil
+		}
+		if err != nil && !shouldFallbackToDeterministicResolve(ctx, err) {
+			return res, err
+		}
+		slog.Warn("remote llm resolve unavailable; falling back to Tier-0 remote action dispatch",
+			"incident", inc.ID, "node", inc.NodeID, "action", approvedAction, "err", err)
 	}
 
 	req, nextStatus, err := BuildRemoteActionRequest(inc, approvedAction)
@@ -1575,6 +1597,73 @@ func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
 	return a.cloudCtrl
 }
 
+func isSkippedResolveResult(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	lower := strings.ToLower(inc.Summary)
+	return strings.Contains(lower, "resolve skipped")
+}
+
+func shouldFallbackToDeterministicResolve(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, agent.ErrPaused) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, llm.ErrBudgetExceeded) {
+		return true
+	}
+	var statusErr *llm.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"budget",
+		"llm",
+		"provider",
+		"http ",
+		"status ",
+		"timeout",
+		"timed out",
+		"connection refused",
+		"no such host",
+		"eof",
+		"unavailable",
+		"unreachable",
+		"network",
+		"tls",
+		"rate limit",
+		"429",
+		"500",
+		"502",
+		"503",
+		"504",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func closePortParams(port int, proto, incidentID string) map[string]any {
+	params := map[string]any{"op": "close_port", "port": port, "incident_id": incidentID}
+	if proto != "" {
+		params["proto"] = proto
+	}
+	return params
+}
+
 // BuildRemoteActionRequest maps a recommended incident action into a typed
 // Hub->Node CommandRequest (using the "op" parameter key) and resulting status.
 func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction) (core.CommandRequest, string, error) {
@@ -1585,13 +1674,18 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 	}
 	switch action {
 	case core.ActionDisableService:
+		if container := extractTargetContainer(inc); container != "" {
+			req.Action = "docker_action"
+			req.Params = map[string]any{"op": "stop", "container": container, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
 		unit, err := ExtractServiceUnit(inc)
 		if err != nil {
 			return req, "", err
 		}
 		req.Action = "systemd_action"
 		req.Params = map[string]any{"op": "disable", "unit": unit, "incident_id": inc.ID}
-		return req, core.IncidentStatusResolved, nil
+		return req, core.IncidentStatusContained, nil
 	case core.ActionFreeze:
 		pid := extractTargetPID(inc)
 		if pid <= 1 {
@@ -1606,9 +1700,19 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
 		}
+		if port, proto := extractTargetPort(inc); port > 0 && isExposureOrPortIncident(inc) {
+			req.Action = "firewall_action"
+			req.Params = closePortParams(port, proto, inc.ID)
+			return req, core.IncidentStatusContained, nil
+		}
 		if pid := extractTargetPID(inc); pid > 1 {
 			req.Action = "freeze_process"
 			req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
+		if container := extractTargetContainer(inc); container != "" {
+			req.Action = "docker_action"
+			req.Params = map[string]any{"op": "stop", "container": container, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
 		}
 		if unit, err := ExtractServiceUnit(inc); err == nil {
@@ -1616,8 +1720,23 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 			req.Params = map[string]any{"op": "stop", "unit": unit, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
 		}
-		return req, "", fmt.Errorf("cannot contain on node %s: no target IP, PID, or systemd unit found in incident %s", inc.NodeID, inc.ID)
+		if port, proto := extractTargetPort(inc); port > 0 {
+			req.Action = "firewall_action"
+			req.Params = closePortParams(port, proto, inc.ID)
+			return req, core.IncidentStatusContained, nil
+		}
+		return req, "", fmt.Errorf("cannot contain on node %s: no target IP, port, PID, container, or systemd unit found in incident %s", inc.NodeID, inc.ID)
 	case core.ActionResolve:
+		if container := extractTargetContainer(inc); container != "" {
+			req.Action = "docker_action"
+			req.Params = map[string]any{"op": "restart", "container": container, "incident_id": inc.ID}
+			return req, core.IncidentStatusResolved, nil
+		}
+		if port, proto := extractTargetPort(inc); port > 0 && isExposureOrPortIncident(inc) {
+			req.Action = "firewall_action"
+			req.Params = closePortParams(port, proto, inc.ID)
+			return req, core.IncidentStatusResolved, nil
+		}
 		if unit, err := ExtractServiceUnit(inc); err == nil {
 			req.Action = "systemd_action"
 			req.Params = map[string]any{"op": "restart", "unit": unit, "incident_id": inc.ID}
@@ -1626,6 +1745,11 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 		if ip := extractTargetIP(inc); ip != "" {
 			req.Action = "firewall_action"
 			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
+			return req, core.IncidentStatusResolved, nil
+		}
+		if port, proto := extractTargetPort(inc); port > 0 {
+			req.Action = "firewall_action"
+			req.Params = closePortParams(port, proto, inc.ID)
 			return req, core.IncidentStatusResolved, nil
 		}
 		if pid := extractTargetPID(inc); pid > 1 {
@@ -1640,14 +1764,243 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 }
 
 var (
-	reUnitToken = regexp.MustCompile(`(?i)\b([a-zA-Z0-9@_.-]+\.(?:service|socket|timer))\b`)
-	reSafeUnit  = regexp.MustCompile(`^[a-zA-Z0-9@_.:-]+$`)
-	rePIDToken  = regexp.MustCompile(`(?i)\bpid[:=\s]+(\d+)\b`)
+	reUnitToken            = regexp.MustCompile(`(?i)\b([a-zA-Z0-9@_.-]+\.(?:service|socket|timer))\b`)
+	reSafeUnit             = regexp.MustCompile(`^[a-zA-Z0-9@_.:-]+$`)
+	reSafeContainer        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+	reDockerContainerToken = regexp.MustCompile(`(?i)\bdocker\s+container\s+([a-zA-Z0-9][a-zA-Z0-9_.-]*)\b`)
+	rePIDToken             = regexp.MustCompile(`(?i)\bpid[:=\s]+(\d+)\b`)
+	rePortToken            = regexp.MustCompile(`(?i)\bport[:=\s]+(\d{1,5})(?:/(tcp|udp))?\b`)
+	rePortProtoToken       = regexp.MustCompile(`(?i)\b(\d{1,5})/(tcp|udp)\b`)
 )
 
 func isSafeUnitName(s string) bool {
 	s = strings.TrimSpace(s)
 	return s != "" && !strings.HasPrefix(s, "-") && len(s) <= 128 && reSafeUnit.MatchString(s)
+}
+
+func isSafeContainerName(s string) bool {
+	s = strings.TrimSpace(s)
+	return s != "" && !strings.HasPrefix(s, "-") && len(s) <= 128 && reSafeContainer.MatchString(s)
+}
+
+func normalizePortProto(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tcp", "tcp4", "tcp6":
+		return "tcp"
+	case "udp", "udp4", "udp6":
+		return "udp"
+	case "both":
+		return "both"
+	default:
+		return ""
+	}
+}
+
+func parseValidPort(v any) int {
+	switch n := v.(type) {
+	case float64:
+		p := int(n)
+		if float64(p) == n && p > 0 && p <= 65535 {
+			return p
+		}
+	case int:
+		if n > 0 && n <= 65535 {
+			return n
+		}
+	case int64:
+		if n > 0 && n <= 65535 {
+			return int(n)
+		}
+	case string:
+		if p, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
+}
+
+func isExposureOrPortIncident(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(inc.Source), "exposure") {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, prefix := range []string{"open_proxy:", "unauth_redis:", "unauth_docker:", "http_exposure:", "proxy_fanout:", "open_port:", "exposed_port:"} {
+		if strings.HasPrefix(fp, prefix) {
+			return true
+		}
+	}
+	title := strings.ToLower(inc.Title)
+	for _, needle := range []string{"open proxy", "open port", "exposed on port", "http exposure", "unauthenticated"} {
+		if strings.Contains(title, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTargetContainer(inc *core.Incident) string {
+	if inc == nil {
+		return ""
+	}
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	isDockerContext := strings.EqualFold(strings.TrimSpace(inc.Source), "docker") ||
+		strings.HasPrefix(fpLower, "docker_risk:") ||
+		strings.Contains(fpLower, ":docker:")
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+		for _, k := range []string{"container", "container_name", "docker_container"} {
+			if v, ok := raw[k].(string); ok && isSafeContainerName(v) {
+				return strings.TrimSpace(v)
+			}
+		}
+		if list, ok := raw["containers"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if isSafeContainerName(v) {
+						return strings.TrimSpace(v)
+					}
+				case map[string]any:
+					for _, k := range []string{"container", "container_name", "name"} {
+						if s, ok := v[k].(string); ok && isSafeContainerName(s) {
+							return strings.TrimSpace(s)
+						}
+					}
+				}
+			}
+		}
+		kindStr, _ := raw["kind"].(string)
+		hasDockerRiskKey := false
+		for _, rk := range []string{"docker_sock_mounted", "host_root_mounted", "privileged"} {
+			if _, exists := raw[rk]; exists {
+				hasDockerRiskKey = true
+				break
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(kindStr), "docker") ||
+			(hasDockerRiskKey && !strings.EqualFold(strings.TrimSpace(kindStr), "systemd") && raw["unit"] == nil && raw["systemd_unit"] == nil) ||
+			isDockerContext {
+			for _, k := range []string{"name", "service"} {
+				if v, ok := raw[k].(string); ok && isSafeContainerName(v) {
+					return strings.TrimSpace(v)
+				}
+			}
+		}
+		if list, ok := raw["services"].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					kStr, _ := m["kind"].(string)
+					if strings.EqualFold(strings.TrimSpace(kStr), "docker") {
+						for _, k := range []string{"container", "name", "service"} {
+							if s, ok := m[k].(string); ok && isSafeContainerName(s) {
+								return strings.TrimSpace(s)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Immutable collector fingerprints: service_down:<node>:docker:<name> or docker_risk:<node>:<name>
+	if idx := strings.Index(fpLower, ":docker:"); idx >= 0 {
+		cand := strings.TrimSpace(fp[idx+len(":docker:"):])
+		if isSafeContainerName(cand) {
+			return cand
+		}
+	}
+	if strings.HasPrefix(fpLower, "docker_risk:") {
+		if parts := strings.SplitN(fp, ":", 3); len(parts) == 3 && isSafeContainerName(parts[2]) {
+			return strings.TrimSpace(parts[2])
+		}
+	}
+
+	for _, field := range []string{inc.Evidence, inc.Title} {
+		if m := reDockerContainerToken.FindStringSubmatch(field); len(m) > 1 && isSafeContainerName(m[1]) {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+func extractTargetPort(inc *core.Incident) (int, string) {
+	if inc == nil {
+		return 0, ""
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+		proto := ""
+		for _, pk := range []string{"proto", "protocol"} {
+			if s, ok := raw[pk].(string); ok {
+				if p := normalizePortProto(s); p != "" {
+					proto = p
+					break
+				}
+			}
+		}
+		for _, k := range []string{"port", "local_port", "exposed_port"} {
+			if port := parseValidPort(raw[k]); port > 0 {
+				return port, proto
+			}
+		}
+		if list, ok := raw["ports"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case map[string]any:
+					pProto := proto
+					for _, pk := range []string{"proto", "protocol"} {
+						if s, ok := v[pk].(string); ok {
+							if np := normalizePortProto(s); np != "" {
+								pProto = np
+								break
+							}
+						}
+					}
+					for _, k := range []string{"port", "local_port", "exposed_port"} {
+						if port := parseValidPort(v[k]); port > 0 {
+							return port, pProto
+						}
+					}
+				default:
+					if port := parseValidPort(v); port > 0 {
+						return port, proto
+					}
+				}
+			}
+		}
+	}
+
+	// Immutable exposure collector fingerprints end in :<port>
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	for _, prefix := range []string{"open_proxy:", "unauth_redis:", "unauth_docker:", "http_exposure:", "proxy_fanout:", "open_port:", "exposed_port:"} {
+		if strings.HasPrefix(fpLower, prefix) {
+			if idx := strings.LastIndexByte(fp, ':'); idx >= 0 {
+				if port := parseValidPort(fp[idx+1:]); port > 0 {
+					return port, ""
+				}
+			}
+		}
+	}
+
+	for _, field := range []string{inc.Evidence, inc.ProposedPlan, inc.Title} {
+		if m := rePortToken.FindStringSubmatch(field); len(m) > 1 {
+			if port := parseValidPort(m[1]); port > 0 {
+				return port, normalizePortProto(m[2])
+			}
+		}
+		if m := rePortProtoToken.FindStringSubmatch(field); len(m) > 1 {
+			if port := parseValidPort(m[1]); port > 0 {
+				return port, normalizePortProto(m[2])
+			}
+		}
+	}
+	return 0, ""
 }
 
 // ExtractServiceUnit extracts and validates a systemd unit name from incident

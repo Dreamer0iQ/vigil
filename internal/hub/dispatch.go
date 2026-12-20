@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"vigil/internal/core"
 )
 
@@ -125,6 +127,22 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 		s.mu.Unlock()
 	}()
 
+	// Wait until handleWS has finished writing MsgHelloAck on the wire so MsgCommand
+	// can never race ahead of MsgHelloAck while fast clients already see sess registered.
+	if sess.readyCh != nil {
+		select {
+		case <-sess.readyCh:
+			if sess.readyErr != nil {
+				return nil, fmt.Errorf("%w: %s", ErrNodeNotConnected, nodeID)
+			}
+		case <-cctx.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("%w: %s (%s)", ErrCommandTimeout, req.ID, nodeID)
+		}
+	}
+
 	cmdTS := time.Now().UTC()
 	sig := SignBytes(s.privKey, canonicalCommandBytes(req, sess.nonce, cmdTS))
 	env, err := marshalEnvelope(MsgCommand, req.ID, nodeID, req, sig)
@@ -151,12 +169,12 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 	}
 }
 
-func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env Envelope) {
+func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env Envelope) bool {
 	var resp core.CommandResponse
 	if err := json.Unmarshal(env.Payload, &resp); err != nil {
 		s.log.Warn("invalid command_ack payload", "node_id", sess.nodeID, "err", err)
 		s.sendError(ctx, sess, "bad_command_ack", err.Error())
-		return
+		return false
 	}
 	if resp.ID == "" {
 		resp.ID = env.ID
@@ -164,28 +182,34 @@ func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env En
 	if env.NodeID != "" && env.NodeID != sess.nodeID {
 		s.log.Warn("command_ack node_id mismatch", "session_node", sess.nodeID, "env_node", env.NodeID)
 		s.sendError(ctx, sess, "node_id_mismatch", "command_ack node_id does not match authenticated session")
-		return
+		return false
 	}
 	if sess.nonce != "" && env.Nonce != sess.nonce {
 		s.log.Warn("command_ack session nonce mismatch", "node_id", sess.nodeID, "cmd_id", resp.ID)
 		s.sendError(ctx, sess, "bad_command_ack_nonce", "command_ack session nonce mismatch")
-		return
+		return false
 	}
 	if env.TS.IsZero() {
 		s.log.Warn("command_ack missing timestamp", "node_id", sess.nodeID, "cmd_id", resp.ID)
 		s.sendError(ctx, sess, "bad_command_ack_ts", "command_ack timestamp is required")
-		return
+		return false
 	}
 	skew := time.Since(env.TS)
 	if skew < -commandMaxSkew || skew > commandMaxSkew {
 		s.log.Warn("command_ack timestamp outside allowed skew window", "node_id", sess.nodeID, "cmd_id", resp.ID, "skew", skew)
 		s.sendError(ctx, sess, "stale_command_ack", "command_ack timestamp outside allowed skew window")
-		return
+		return false
 	}
 	if err := VerifyBytes(sess.pubKey, canonicalCommandAckBytes(resp, env.Nonce, env.TS), env.Signature); err != nil {
 		s.log.Warn("invalid command_ack signature", "node_id", sess.nodeID, "cmd_id", resp.ID, "err", err)
+		evicted := s.evictSession(sess.nodeID, sess)
 		s.sendError(ctx, sess, "invalid_command_ack_signature", "invalid command_ack signature")
-		return
+		if evicted != nil {
+			evicted.close(websocket.StatusPolicyViolation, "invalid command_ack signature")
+		} else {
+			sess.close(websocket.StatusPolicyViolation, "invalid command_ack signature")
+		}
+		return true
 	}
 
 	s.mu.Lock()
@@ -203,4 +227,5 @@ func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env En
 		default:
 		}
 	}
+	return false
 }

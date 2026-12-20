@@ -591,6 +591,18 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.Name != "prod-1" || n.PubKeyFP != "fp123" {
 			t.Fatalf("GetNode after SetNodeCloudBinding: %+v err=%v", n, err)
 		}
+		if _, isPG := s.(*PostgresStore); isPG {
+			// Subsequent UpsertNode with stale empty cloud fields (e.g. heartbeat/event)
+			// MUST preserve non-empty operator-configured cloud_provider & cloud_instance_id.
+			if err := s.UpsertNode(ctx, &core.NodeInfo{
+				ID: "node-a", Name: "prod-1", PubKeyFP: "fp123", Status: core.NodeStatusOnline, LastSeq: 3, LastHash: "h3",
+			}); err != nil {
+				t.Fatalf("UpsertNode after SetNodeCloudBinding: %v", err)
+			}
+			if n, err := s.GetNode(ctx, "node-a"); err != nil || n.CloudProvider != "hetzner" || n.CloudInstanceID != "998877" || n.LastSeq != 3 {
+				t.Fatalf("PostgresStore.UpsertNode clobbered cloud binding: %+v err=%v", n, err)
+			}
+		}
 		if err := s.SetNodeCloudBinding(ctx, "node-a", "", ""); err != nil {
 			t.Fatalf("SetNodeCloudBinding clear: %v", err)
 		}

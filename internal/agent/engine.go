@@ -705,8 +705,10 @@ func injectIncidentIDArg(rawArgs, incidentID string) string {
 			return rawArgs
 		}
 	}
-	if cur, ok := obj["incident_id"].(string); ok && strings.TrimSpace(cur) != "" {
-		return rawArgs
+	for k := range obj {
+		if strings.EqualFold(k, "incident_id") {
+			delete(obj, k)
+		}
 	}
 	obj["incident_id"] = incidentID
 	b, err := json.Marshal(obj)

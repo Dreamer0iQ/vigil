@@ -35,6 +35,7 @@ provider:
 
   # Optional Tier 2 escalation model for complex investigations
   tier2_enabled: false
+  tier2_preset: ""
   tier2_base_url: ""
   tier2_api_key: ""
   tier2_model: ""
@@ -72,7 +73,7 @@ The client (`internal/llm/`) extracts `prompt_tokens_details.cached_tokens` from
 
 By default, every Pass 1 sanitization and Pass 2 triage call runs on **Tier 1** (fast, low-cost DeepSeek V4.1 Flash 1214). When `tier2_enabled: true` and `tier2_model` is configured, escalated requests route to the Tier 2 client (reusing `base_url` and `api_key` when `tier2_base_url` / `tier2_api_key` are left blank).
 
-Configure `tier2_input_cost_per_m`, `tier2_output_cost_per_m`, and optionally `tier2_cached_input_cost_per_m` so Tier 2 escalations are billed accurately against `daily_budget_usd`. If those Tier 2 cost fields are left unset (`0`), Tier 2 calls intentionally leave `Pricing` unset rather than misbilling Tier 2 usage at Tier 1 rates.
+Configure `tier2_input_cost_per_m`, `tier2_output_cost_per_m`, and optionally `tier2_cached_input_cost_per_m` so Tier 2 escalations are billed accurately against `daily_budget_usd`. If those Tier 2 cost fields are left unset (`0`), commercial Tier 2 endpoints use model-aware defaults with a conservative `$3 / $15` per 1M token (input / output) fallback rather than cheap Tier 1 flash rates, while loopback/local presets (`tier2_preset: ollama|vllm|lmstudio|local`, inherited local `preset`, or loopback `tier2_base_url`) default to `$0`.
 
 ## Failover Provider (`fallback_*`)
 

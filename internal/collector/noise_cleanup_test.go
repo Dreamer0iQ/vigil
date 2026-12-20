@@ -378,13 +378,24 @@ func TestAuditSystemdUnitSuppressesStockUserRootOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Symlink to a non-vendor location with a spoofed name must STILL be flagged.
+	// Symlink to a non-vendor location with a spoofed name: AuditSystemdUnit must NOT
+	// treat it as stock, while AuditPostDeployDirs must refuse to follow symlinks escaping etcDir.
 	optDir := t.TempDir()
 	optUnit := filepath.Join(optDir, "systemd-evil.service")
 	if err := os.WriteFile(optUnit, []byte("[Service]\nUser=root\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(optUnit, filepath.Join(etcDir, "systemd-evil.service")); err != nil {
+	evilLink := filepath.Join(etcDir, "systemd-evil.service")
+	if err := os.Symlink(optUnit, evilLink); err != nil {
+		t.Fatal(err)
+	}
+	if fs := AuditSystemdUnit(evilLink, "[Service]\nUser=root\n"); len(fs) != 1 || fs[0].Rule != "systemd_user_root" {
+		t.Fatalf("expected AuditSystemdUnit to flag non-vendor symlink with spoofed name, got %+v", fs)
+	}
+
+	// Regular spoofed-name unit inside etcDir must STILL be audited and flagged.
+	spoofRegular := filepath.Join(etcDir, "systemd-spoof.service")
+	if err := os.WriteFile(spoofRegular, []byte("[Service]\nUser=root\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -397,12 +408,15 @@ func TestAuditSystemdUnitSuppressesStockUserRootOnly(t *testing.T) {
 	if got["systemd_user_root:dbus-org.freedesktop.ModemManager1.service"] {
 		t.Fatalf("vendor symlink should not emit systemd_user_root: %+v", findings)
 	}
+	if got["systemd_user_root:systemd-evil.service"] {
+		t.Fatalf("symlink escaping systemd dir must be rejected by os.OpenRoot: %+v", findings)
+	}
 	for _, want := range []string{
 		"systemd_user_root:obsidian3-verify.service",
 		"systemd_bad_workdir:obsidian3-verify.service",
 		"systemd_user_root:my-app.service",
 		"systemd_user_root:override.conf",
-		"systemd_user_root:systemd-evil.service",
+		"systemd_user_root:systemd-spoof.service",
 	} {
 		if !got[want] {
 			t.Errorf("expected finding %s, got %+v", want, findings)

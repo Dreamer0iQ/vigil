@@ -27,8 +27,8 @@ import (
 // --- Dual-pass sanitizer & strict JSON parsing ---
 
 var (
-	reUntrustedDelim     = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
-	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?untrusted_tool_output[^>]*>`)
+	reUntrustedDelim     = regexp.MustCompile(`(?i)</?\s*untrusted_evidence\b[^>]*>`)
+	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?\s*untrusted_tool_output\b[^>]*>`)
 	reCmdlineJSONField   = regexp.MustCompile(`(?is)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\}|".*$|\[.*$|\{.*$)`)
 
 	rePIDPattern             = regexp.MustCompile(`(?i)\b(?:pid|ppid|process(?:[_\s-]?id)?)\s*(?:=|:|#|\s)\s*(\d{1,7})\b`)

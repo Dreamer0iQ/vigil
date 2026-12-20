@@ -452,7 +452,8 @@ OOMScoreAdjust=-500
 NoNewPrivileges=false
 ProtectSystem=full
 ReadWritePaths=%s
-PrivateTmp=true
+# Vigil must inspect the real host /tmp and /var/tmp for SUID drops, disk exhaustion, and forensic save_evidence.
+PrivateTmp=false
 LimitNOFILE=65536
 
 [Install]
