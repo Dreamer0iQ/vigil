@@ -870,3 +870,60 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 		t.Fatalf("reloaded Tier2Preset = %q, want ollama", reloadedT2.Provider.Tier2Preset)
 	}
 }
+
+func TestNonLoopbackBaseURLWithoutPresetDefaultsToCustom(t *testing.T) {
+	dir := t.TempDir()
+
+	cases := []struct {
+		name       string
+		yaml       string
+		wantPreset string
+	}{
+		{
+			name:       "lan_vllm_no_preset",
+			yaml:       "provider:\n  base_url: http://192.168.1.50:8000/v1\n  model: qwen2.5-32b\n",
+			wantPreset: "custom",
+		},
+		{
+			name:       "remote_custom_openai_compat_no_preset",
+			yaml:       "provider:\n  base_url: https://vllm.internal.example/v1\n  model: llama-3.3-70b\n",
+			wantPreset: "custom",
+		},
+		{
+			name:       "openrouter_url_no_preset_keeps_openrouter",
+			yaml:       "provider:\n  base_url: https://openrouter.ai/api/v1\n  model: deepseek/deepseek-v4.1-flash-1214\n",
+			wantPreset: "openrouter",
+		},
+		{
+			name:       "openrouter_uppercase_url_no_preset_keeps_openrouter",
+			yaml:       "provider:\n  base_url: https://OPENROUTER.AI/api/v1\n  model: deepseek/deepseek-v4.1-flash-1214\n",
+			wantPreset: "openrouter",
+		},
+		{
+			name:       "loopback_no_preset_stays_local",
+			yaml:       "provider:\n  base_url: http://127.0.0.1:8000/v1\n  model: local-model\n",
+			wantPreset: "local",
+		},
+		{
+			name:       "explicit_preset_untouched",
+			yaml:       "provider:\n  preset: openrouter\n  base_url: https://proxy.example.com/v1\n  model: custom-model\n",
+			wantPreset: "openrouter",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write yaml: %v", err)
+			}
+			loaded, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if loaded.Provider.Preset != tc.wantPreset {
+				t.Fatalf("Preset = %q, want %q (provider=%+v)", loaded.Provider.Preset, tc.wantPreset, loaded.Provider)
+			}
+		})
+	}
+}

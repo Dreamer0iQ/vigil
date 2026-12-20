@@ -305,7 +305,7 @@ func (g *Guard) WhitelistOwnerIP(ip string, ttl time.Duration, reason string) {
 	if ttl <= 0 {
 		ttl = 2 * time.Hour
 	}
-	norm := addr.Unmap().String()
+	norm := addr.Unmap().WithZone("").String()
 
 	g.mu.Lock()
 	now := g.nowFn()
@@ -340,7 +340,7 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 	if err != nil {
 		return "", false, false
 	}
-	norm := addr.Unmap().String()
+	norm := addr.Unmap().WithZone("").String()
 	now := g.nowFn()
 	_, seen := g.ownerSeenEver[norm]
 	isNewIP = !seen
@@ -365,8 +365,8 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
 		return true
 	}
 
@@ -386,7 +386,7 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	}
 	if activeFn != nil {
 		for _, sip := range activeFn() {
-			if sa, err := netip.ParseAddr(strings.TrimSpace(sip)); err == nil && sa.Unmap() == addr {
+			if sa, err := netip.ParseAddr(strings.TrimSpace(sip)); err == nil && sa.Unmap().WithZone("") == addr {
 				return true
 			}
 		}
@@ -932,7 +932,7 @@ func (g *Guard) defaultActiveSSHIPs() []string {
 	seen := make(map[string]struct{})
 	add := func(s string) {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
-			norm := addr.Unmap().String()
+			norm := addr.Unmap().WithZone("").String()
 			if hasFPs {
 				if _, ok := confirmed[norm]; !ok {
 					return

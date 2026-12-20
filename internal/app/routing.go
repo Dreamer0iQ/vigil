@@ -1852,7 +1852,8 @@ func extractTargetContainer(inc *core.Incident) string {
 		strings.Contains(fpLower, ":docker:")
 
 	var raw map[string]any
-	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
+	isStructuredJSON := json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil
+	if isStructuredJSON {
 		for _, k := range []string{"container", "container_name", "docker_container"} {
 			if v, ok := raw[k].(string); ok && isSafeContainerName(v) {
 				return strings.TrimSpace(v)
@@ -1920,9 +1921,11 @@ func extractTargetContainer(inc *core.Incident) string {
 		}
 	}
 
-	for _, field := range []string{inc.Evidence, inc.Title} {
-		if m := reDockerContainerToken.FindStringSubmatch(field); len(m) > 1 && isSafeContainerName(m[1]) {
-			return m[1]
+	if !isStructuredJSON {
+		for _, field := range []string{inc.Evidence, inc.Title} {
+			if m := reDockerContainerToken.FindStringSubmatch(field); len(m) > 1 && isSafeContainerName(m[1]) {
+				return m[1]
+			}
 		}
 	}
 	return ""

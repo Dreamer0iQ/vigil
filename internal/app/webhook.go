@@ -36,6 +36,9 @@ var (
 		netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
+		netip.MustParsePrefix("192.0.0.192/32"),     // Oracle Cloud IMDS
+		netip.MustParsePrefix("64:ff9b::/96"),       // IPv4/IPv6 NAT64 translation
+		netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 NAT64 local-use translation
 		netip.MustParsePrefix("0.0.0.0/8"),          // IPv4 "this network" / unspecified
 	}
 )
@@ -44,8 +47,11 @@ func isBlockedWebhookIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsUnspecified() {
+		return true
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return true
 	}
 	for _, pfx := range blockedWebhookPrefixes {

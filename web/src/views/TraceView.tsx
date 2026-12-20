@@ -24,7 +24,15 @@ export function TraceView({ events, paused, onTogglePause, onClear }: TraceViewP
     const t = String(ev.type || "");
     if (filter === "all") return true;
     if (filter === "incident") return t.startsWith("incident");
-    if (filter === "heartbeat") return t === "heartbeat" || t === "node_online" || t === "node_offline";
+    if (filter === "heartbeat") {
+      return (
+        t === "heartbeat" ||
+        t === "node_online" ||
+        t === "node_offline" ||
+        t === "node_updated" ||
+        t === "node_repinned"
+      );
+    }
     return t === filter;
   });
 

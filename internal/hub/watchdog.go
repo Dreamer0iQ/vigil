@@ -22,6 +22,9 @@ var blockedEgressPrefixes = []struct {
 	{netip.MustParsePrefix("fe80::/10"), "IPv6 link-local"},
 	{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 metadata"},
 	{netip.MustParsePrefix("100.100.100.200/32"), "Alibaba Cloud metadata"},
+	{netip.MustParsePrefix("192.0.0.192/32"), "Oracle Cloud metadata"},
+	{netip.MustParsePrefix("64:ff9b::/96"), "IPv4/IPv6 NAT64 translation"},
+	{netip.MustParsePrefix("64:ff9b:1::/48"), "RFC 8215 NAT64 local-use translation"},
 	{netip.MustParsePrefix("0.0.0.0/8"), "unspecified / this-network"},
 }
 
@@ -29,9 +32,12 @@ func isBlockedEgressIP(addr netip.Addr) (string, bool) {
 	if !addr.IsValid() {
 		return "invalid IP", true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsUnspecified() {
 		return "unspecified address", true
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return "link-local address", true
 	}
 	for _, b := range blockedEgressPrefixes {
 		if b.prefix.Contains(addr) {
@@ -53,7 +59,7 @@ func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, 
 		if err != nil {
 			return nil, fmt.Errorf("egress dial invalid address %q: %w", address, err)
 		}
-		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
 			if reason, blocked := isBlockedEgressIP(ip); blocked {
 				return nil, fmt.Errorf("egress SSRF blocked for %s (%s)", ip.Unmap(), reason)
 			}

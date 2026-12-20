@@ -15,7 +15,7 @@ Operational guides and architecture references for **vigil**.
 
 ## Resource Footprint
 
-Typical runtime targets for the single static binary (`CGO_ENABLED=0`) under the default systemd unit limits (`MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`):
+Typical runtime targets for the single static binary (`CGO_ENABLED=0`) under the default systemd unit limits (`MemoryMax=512M` (`192M` for `node`), `CPUQuota=15%`, `OOMScoreAdjust=-500`):
 
 | Role | Binary | Database | LLM Key | Inbound Ports | Typical RAM | Disk State |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

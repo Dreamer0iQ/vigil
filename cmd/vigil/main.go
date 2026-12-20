@@ -104,6 +104,9 @@ func run(args []string) error {
 
 	switch cmd {
 	case "start":
+		if handled, err := checkNoArgsSubcommand("start", "Run daemon in configured role (solo, hub, or node).", cmdArgs); handled {
+			return err
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
@@ -122,12 +125,24 @@ func run(args []string) error {
 	case "status":
 		return runStatus(cfgPath, cmdArgs)
 	case "scan":
+		if handled, err := checkNoArgsSubcommand("scan", "Run immediate deterministic security & survival scan.", cmdArgs); handled {
+			return err
+		}
 		return runScan(cfgPath)
 	case "hunt":
+		if handled, err := checkNoArgsSubcommand("hunt", "Run AI threat hunt (or deterministic summary).", cmdArgs); handled {
+			return err
+		}
 		return runHunt(cfgPath)
 	case "vulns":
+		if handled, err := checkNoArgsSubcommand("vulns", "Inventory packages/binaries and check OSV.dev + CISA KEV.", cmdArgs); handled {
+			return err
+		}
 		return runVulns(cfgPath)
 	case "doctor":
+		if handled, err := checkNoArgsSubcommand("doctor", "Verify host capabilities, config perms, and integrations.", cmdArgs); handled {
+			return err
+		}
 		return runDoctor(cfgPath)
 	case "work":
 		return runWork(cfgPath, cmdArgs)
@@ -147,6 +162,19 @@ func run(args []string) error {
 		printUsage(os.Stderr)
 		return fmt.Errorf("unknown command %q", cmd)
 	}
+}
+
+func checkNoArgsSubcommand(cmd, summary string, args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	for _, a := range args {
+		if isHelpFlag(a) {
+			fmt.Fprintf(os.Stdout, "Usage: vigil %s [global flags]\n\n%s\n", cmd, summary)
+			return true, nil
+		}
+	}
+	return true, fmt.Errorf("unknown argument %q (usage: vigil %s [global flags])", args[0], cmd)
 }
 
 // extractGlobalFlags pulls --config / -c, --log-level, and --log-format out
