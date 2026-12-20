@@ -410,3 +410,29 @@ func TestCalculateCostZeroCachedRateAndTemperatureZero(t *testing.T) {
 		t.Fatalf("expected explicit temperature=0 in request JSON, got %#v", gotBody["temperature"])
 	}
 }
+
+func TestOpenCodeHeadersAttached(t *testing.T) {
+	var sessions, reqIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessions = append(sessions, r.Header.Get("x-opencode-session"))
+		reqIDs = append(reqIDs, r.Header.Get("x-opencode-request"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"deepseek-v4.1-flash-fast","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{Provider: "opencode", BaseURL: srv.URL, Model: "deepseek-v4.1-flash-fast"})
+	for i := 0; i < 2; i++ {
+		if _, err := c.Chat(context.Background(), core.LLMRequest{
+			Messages: []core.ChatMessage{{Role: "user", Content: "ping"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sessions) != 2 || !strings.HasPrefix(sessions[0], "vigil-") || sessions[0] != sessions[1] {
+		t.Fatalf("expected stable vigil-* x-opencode-session across requests, got %v", sessions)
+	}
+	if reqIDs[0] != "req-1" || reqIDs[1] != "req-2" {
+		t.Fatalf("expected incrementing x-opencode-request headers, got %v", reqIDs)
+	}
+}

@@ -5,6 +5,8 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"vigil/internal/core"
@@ -113,9 +116,19 @@ type Client struct {
 	httpReferer string
 	xTitle      string
 	httpClient  *http.Client
+	sessionID   string
+	reqSeq      atomic.Uint64
 }
 
 var _ core.LLMClient = (*Client)(nil)
+
+func newSessionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "vigil-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("vigil-%d", time.Now().UnixNano())
+}
 
 // NewClient constructs a Client from cfg and optional overrides.
 func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
@@ -161,6 +174,7 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 		httpReferer: referer,
 		xTitle:      title,
 		httpClient:  hc,
+		sessionID:   newSessionID(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -556,10 +570,18 @@ func (c *Client) setHeaders(req *http.Request) {
 		req.Header.Set("HTTP-Referer", c.httpReferer)
 		req.Header.Set("X-Title", c.xTitle)
 	}
+	if c.isOpenCode() {
+		req.Header.Set("x-opencode-session", c.sessionID)
+		req.Header.Set("x-opencode-request", fmt.Sprintf("req-%d", c.reqSeq.Add(1)))
+	}
 }
 
 func (c *Client) isOpenRouter() bool {
 	return c.provider == "openrouter" || strings.Contains(strings.ToLower(c.baseURL), "openrouter.ai")
+}
+
+func (c *Client) isOpenCode() bool {
+	return c.provider == "opencode" || strings.Contains(strings.ToLower(c.baseURL), "opencode.ai")
 }
 
 func (c *Client) endpointURL() string {
@@ -644,6 +666,8 @@ func detectProvider(baseURL string) string {
 		return "openrouter"
 	case strings.Contains(lower, "deepseek.com"):
 		return "deepseek"
+	case strings.Contains(lower, "opencode.ai"):
+		return "opencode"
 	default:
 		return "custom"
 	}

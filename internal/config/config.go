@@ -41,6 +41,13 @@ var Presets = map[string]PresetDef{
 		OutputCostPerM:      0.60,
 		CachedInputCostPerM: 0.003,
 	},
+	"opencode": {
+		BaseURL:             "https://opencode.ai/zen/go/v1",
+		Model:               "deepseek-v4.1-flash-fast",
+		InputCostPerM:       0.15,
+		OutputCostPerM:      0.60,
+		CachedInputCostPerM: 0.003,
+	},
 	"custom": {},
 }
 

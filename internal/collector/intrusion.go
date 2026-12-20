@@ -733,6 +733,7 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	slog.Info("canary watcher active", "backend", "fanotify", "paths", marked)
 
 	selfPID := os.Getpid()
+	selfExe, _ := os.Readlink("/proc/self/exe")
 	c.mu.Lock()
 	procRoot := c.procRoot
 	c.mu.Unlock()
@@ -769,8 +770,14 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 					}
 					_ = syscall.Close(evFD)
 				}
-				// Ignore vigil's own accesses so /etc/vigil never triggers self-inflicted MAYDAY storms.
+				// Ignore vigil's own accesses (and read-only CLI opens from the same binary) so /etc/vigil never triggers self-inflicted MAYDAY storms.
 				if meta.Vers == fanMetadataVer && evPID != selfPID && path != "" {
+					if strings.HasPrefix(path, "/etc/vigil") && meta.Mask&fanModify == 0 && selfExe != "" && evPID > 0 {
+						if exe, eerr := os.Readlink(filepath.Join(procRoot, strconv.Itoa(evPID), "exe")); eerr == nil && exe == selfExe {
+							offset += evLen
+							continue
+						}
+					}
 					comm := "unknown"
 					if evPID > 0 {
 						if data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm")); rerr == nil {
