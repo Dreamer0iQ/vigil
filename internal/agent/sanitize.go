@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -156,9 +157,16 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 		s.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 	}
 
-	// 2. Pass-1 tool-free sanitized facts ONLY when zero prompt-injection signals were detected.
-	//    When InjectionSignals is non-empty, drop all LLM-extracted entities/facts and lock
-	//    the action allowlist strictly to immutable collector metadata above.
+	// 2. When immutable collector metadata already identified concrete targets
+	//    (services, IPs, ports, or PIDs), lock the allowlist strictly to those
+	//    collector-verified targets and NEVER widen it via free-text sanitized.Summary
+	//    or LLM-extracted entities — even if Pass-1 failed to report InjectionSignals.
+	if s.hasCollectorTargets() {
+		return s
+	}
+
+	// 3. Fallback to Pass-1 tool-free sanitized facts ONLY when immutable collector
+	//    metadata yielded no concrete targets AND zero prompt-injection signals were detected.
 	if len(sanitized.InjectionSignals) > 0 {
 		return s
 	}
@@ -199,6 +207,10 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 	s.rawLower = strings.ToLower(trustedText)
 	s.extractStructuredTargets(trustedText)
 	return s
+}
+
+func (s *actionTargetScope) hasCollectorTargets() bool {
+	return len(s.services) > 0 || len(s.ips) > 0 || len(s.ports) > 0 || len(s.pids) > 0
 }
 
 func (s *actionTargetScope) extractFingerprintTargets(fp string) {
@@ -264,7 +276,8 @@ func (s *actionTargetScope) extractFingerprintTargets(fp string) {
 }
 
 // extractCollectorJSONTargets extracts strictly typed top-level collector fields from
-// JSON-serialized sig.RawData (produced by upsertSignalIncident). Free-text evidence
+// JSON-serialized sig.RawData (produced by upsertSignalIncident) or structured
+// collector evidence JSON produced by AssessVulns/RunThreatHunt. Free-text evidence
 // and untrusted prose keys (e.g. detail/warnings/findings/cmdline/message) are ignored.
 func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string) {
 	trimmed := strings.TrimSpace(evidence)
@@ -279,6 +292,15 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 		if raw, ok := obj[key].(string); ok {
 			if norm, ok := normalizeIPToken(raw); ok {
 				s.ips[norm] = struct{}{}
+			}
+		}
+	}
+	if list, ok := obj["ips"].([]any); ok {
+		for _, item := range list {
+			if raw, ok := item.(string); ok {
+				if norm, ok := normalizeIPToken(raw); ok {
+					s.ips[norm] = struct{}{}
+				}
 			}
 		}
 	}
@@ -303,8 +325,22 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 	if port, ok := jsonIntValue(obj["port"]); ok && port >= 1 && port <= 65535 {
 		s.ports[port] = struct{}{}
 	}
+	if list, ok := obj["ports"].([]any); ok {
+		for _, item := range list {
+			if port, ok := jsonIntValue(item); ok && port >= 1 && port <= 65535 {
+				s.ports[port] = struct{}{}
+			}
+		}
+	}
 	if pid, ok := jsonIntValue(obj["pid"]); ok && pid > 1 {
 		s.pids[pid] = struct{}{}
+	}
+	if list, ok := obj["pids"].([]any); ok {
+		for _, item := range list {
+			if pid, ok := jsonIntValue(item); ok && pid > 1 {
+				s.pids[pid] = struct{}{}
+			}
+		}
 	}
 	svcKeys := []string{"unit", "service", "container"}
 	if strings.EqualFold(strings.TrimSpace(source), "services") {
@@ -314,6 +350,24 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 		if raw, ok := obj[key].(string); ok && isValidCollectorTargetIdent(raw) {
 			if norm := normalizeServiceToken(raw); norm != "" {
 				s.services[norm] = struct{}{}
+			}
+		}
+	}
+	if list, ok := obj["services"].([]any); ok {
+		for _, item := range list {
+			if raw, ok := item.(string); ok && isValidCollectorTargetIdent(raw) {
+				if norm := normalizeServiceToken(raw); norm != "" {
+					s.services[norm] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, entKey := range []string{"packages", "cves"} {
+		if list, ok := obj[entKey].([]any); ok {
+			for _, item := range list {
+				if raw, ok := item.(string); ok && isValidCollectorTargetIdent(raw) {
+					s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1282,4 +1336,404 @@ func compactVulnsPayload(vulns []core.VulnFinding, maxBytes int) string {
 		}
 		items = items[:len(items)-1]
 	}
+}
+
+const (
+	maxVulnEvidenceItems = 256
+	maxHuntEvidenceItems = 128
+)
+
+var reProcExePID = regexp.MustCompile(`^/proc/([1-9][0-9]{0,6})/exe$`)
+
+type vulnCollectorEvidence struct {
+	TotalFindings int      `json:"total_findings"`
+	Services      []string `json:"services"`
+	Packages      []string `json:"packages"`
+	Ports         []int    `json:"ports"`
+	CVEs          []string `json:"cves"`
+}
+
+func extractVulnServiceTokens(raw string) ([]string, []int) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var svcs []string
+	var ports []int
+	for _, part := range strings.Split(raw, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		if idx := strings.LastIndexByte(tok, ':'); idx > 0 {
+			if port, err := strconv.Atoi(strings.TrimSpace(tok[idx+1:])); err == nil && port >= 1 && port <= 65535 {
+				ports = append(ports, port)
+				tok = strings.TrimSpace(tok[:idx])
+			}
+		}
+		if isValidCollectorTargetIdent(tok) {
+			if norm := normalizeServiceToken(tok); norm != "" {
+				svcs = append(svcs, norm)
+			}
+		}
+	}
+	return svcs, ports
+}
+
+// buildVulnCollectorEvidence builds an immutable structured collector JSON summary directly
+// from vuln scanner findings (never LLM prose) so ExecuteResolve has collector-verified
+// services, packages, ports, and CVEs for operator-approved remediation.
+func buildVulnCollectorEvidence(vulns []core.VulnFinding, extraPorts map[int]struct{}) string {
+	sorted := make([]core.VulnFinding, len(vulns))
+	copy(sorted, vulns)
+	sort.Slice(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		ta, tb := vulnPriorityTier(a), vulnPriorityTier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		if a.CVSS != b.CVSS {
+			return a.CVSS > b.CVSS
+		}
+		if a.CVE != b.CVE {
+			return a.CVE < b.CVE
+		}
+		return a.Pkg < b.Pkg
+	})
+
+	svcSet := make(map[string]struct{})
+	pkgSet := make(map[string]struct{})
+	portSet := make(map[int]struct{})
+	cveSet := make(map[string]struct{})
+
+	for _, v := range sorted {
+		svcs, ports := extractVulnServiceTokens(v.Service)
+		for _, svc := range svcs {
+			if len(svcSet) < maxVulnEvidenceItems {
+				svcSet[svc] = struct{}{}
+			}
+		}
+		for _, p := range ports {
+			if len(portSet) < maxVulnEvidenceItems {
+				portSet[p] = struct{}{}
+			}
+		}
+		if pkg := strings.ToLower(strings.TrimSpace(v.Pkg)); isValidCollectorTargetIdent(pkg) && len(pkgSet) < maxVulnEvidenceItems {
+			pkgSet[pkg] = struct{}{}
+		}
+		if cve := strings.ToUpper(strings.TrimSpace(v.CVE)); isValidCollectorTargetIdent(cve) && len(cveSet) < maxVulnEvidenceItems {
+			cveSet[cve] = struct{}{}
+		}
+	}
+	for p := range extraPorts {
+		if p >= 1 && p <= 65535 && len(portSet) < maxVulnEvidenceItems {
+			portSet[p] = struct{}{}
+		}
+	}
+
+	services := sortedMapKeys(svcSet)
+	if services == nil {
+		services = []string{}
+	}
+	packages := sortedMapKeys(pkgSet)
+	if packages == nil {
+		packages = []string{}
+	}
+	ports := sortedIntKeys(portSet)
+	if ports == nil {
+		ports = []int{}
+	}
+	cves := sortedMapKeys(cveSet)
+	if cves == nil {
+		cves = []string{}
+	}
+
+	return mustMarshalJSON(vulnCollectorEvidence{
+		TotalFindings: len(vulns),
+		Services:      services,
+		Packages:      packages,
+		Ports:         ports,
+		CVEs:          cves,
+	})
+}
+
+type huntCollectorEvidence struct {
+	Source   string   `json:"source"`
+	IPs      []string `json:"ips"`
+	Services []string `json:"services"`
+	PIDs     []int    `json:"pids"`
+	Ports    []int    `json:"ports"`
+}
+
+// collectorEvidenceAccumulator captures strictly typed target identifiers observed in
+// trusted read-only collector tool JSON outputs during RunThreatHunt / AssessVulns.
+// It ignores LLM prose and attacker-controlled free-text fields (cmdline, warnings,
+// cwd, detail, working_dir, image, logs, HTTP bodies, config snippets).
+type collectorEvidenceAccumulator struct {
+	mu           sync.Mutex
+	ips          map[string]struct{}
+	services     map[string]struct{}
+	pids         map[int]struct{}
+	ports        map[int]struct{}
+	servicePorts map[string]map[int]struct{}
+}
+
+func newCollectorEvidenceAccumulator() *collectorEvidenceAccumulator {
+	return &collectorEvidenceAccumulator{
+		ips:          make(map[string]struct{}),
+		services:     make(map[string]struct{}),
+		pids:         make(map[int]struct{}),
+		ports:        make(map[int]struct{}),
+		servicePorts: make(map[string]map[int]struct{}),
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addIP(raw string) {
+	norm, ok := normalizeIPToken(raw)
+	if !ok {
+		return
+	}
+	addr, err := netip.ParseAddr(norm)
+	if err != nil || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+		return
+	}
+	if len(a.ips) < maxHuntEvidenceItems {
+		a.ips[norm] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addService(raw string) {
+	if !isValidCollectorTargetIdent(raw) {
+		return
+	}
+	if norm := normalizeServiceToken(raw); norm != "" && len(a.services) < maxHuntEvidenceItems {
+		a.services[norm] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addPID(pid int) {
+	if pid > 1 && len(a.pids) < maxHuntEvidenceItems {
+		a.pids[pid] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addPort(port int) {
+	if port >= 1 && port <= 65535 && len(a.ports) < maxHuntEvidenceItems {
+		a.ports[port] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addServicePort(rawSvc string, port int) {
+	if port < 1 || port > 65535 || !isValidCollectorTargetIdent(rawSvc) {
+		return
+	}
+	norm := normalizeServiceToken(rawSvc)
+	if norm == "" {
+		return
+	}
+	if a.servicePorts[norm] == nil {
+		a.servicePorts[norm] = make(map[int]struct{})
+	}
+	if len(a.servicePorts[norm]) < maxHuntEvidenceItems {
+		a.servicePorts[norm][port] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput string) {
+	if a == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawOutput)
+	if trimmed == "" {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	switch toolName {
+	case "net_connections":
+		var rows []struct {
+			LocalPort  int    `json:"local_port"`
+			RemoteAddr string `json:"remote_addr"`
+			PID        int    `json:"pid"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+			for _, r := range rows {
+				a.addIP(r.RemoteAddr)
+				a.addPort(r.LocalPort)
+				a.addPID(r.PID)
+			}
+		}
+	case "list_ports":
+		var rows []struct {
+			Port        int    `json:"port"`
+			PID         int    `json:"pid"`
+			Service     string `json:"service"`
+			ProcessName string `json:"process_name"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+			for _, r := range rows {
+				a.addPort(r.Port)
+				a.addPID(r.PID)
+				a.addService(r.Service)
+				a.addServicePort(r.Service, r.Port)
+				a.addServicePort(r.ProcessName, r.Port)
+			}
+		}
+	case "list_services":
+		var env struct {
+			Services []struct {
+				Name string `json:"name"`
+			} `json:"services"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil && len(env.Services) > 0 {
+			for _, s := range env.Services {
+				a.addService(s.Name)
+			}
+			return
+		}
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+			for _, s := range rows {
+				a.addService(s.Name)
+			}
+		}
+	case "get_survival":
+		var surv struct {
+			TopCPU []struct {
+				PID         int  `json:"pid"`
+				IsProtected bool `json:"is_protected"`
+			} `json:"top_cpu"`
+			TopMem []struct {
+				PID         int  `json:"pid"`
+				IsProtected bool `json:"is_protected"`
+			} `json:"top_mem"`
+			TopIO []struct {
+				PID         int  `json:"pid"`
+				IsProtected bool `json:"is_protected"`
+			} `json:"top_io"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &surv); err == nil {
+			for _, list := range [][]struct {
+				PID         int  `json:"pid"`
+				IsProtected bool `json:"is_protected"`
+			}{surv.TopCPU, surv.TopMem, surv.TopIO} {
+				for _, p := range list {
+					if !p.IsProtected {
+						a.addPID(p.PID)
+					}
+				}
+			}
+		}
+	case "inspect_process":
+		var proc struct {
+			PID         int  `json:"pid"`
+			IsProtected bool `json:"is_protected"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &proc); err == nil && !proc.IsProtected {
+			a.addPID(proc.PID)
+		}
+	case "check_proxy":
+		var px struct {
+			Port int `json:"port"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &px); err == nil {
+			a.addPort(px.Port)
+		}
+	case "list_vulns":
+		var rows []struct {
+			Service string `json:"service"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+			for _, r := range rows {
+				svcs, ports := extractVulnServiceTokens(r.Service)
+				for _, svc := range svcs {
+					a.addService(svc)
+				}
+				for _, p := range ports {
+					a.addPort(p)
+				}
+			}
+		}
+	case "check_persistence":
+		var rows []struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
+			for _, r := range rows {
+				if m := reProcExePID.FindStringSubmatch(strings.TrimSpace(r.File)); len(m) == 2 {
+					if pid, err := strconv.Atoi(m[1]); err == nil {
+						a.addPID(pid)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) HasTargets() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.ips) > 0 || len(a.services) > 0 || len(a.pids) > 0 || len(a.ports) > 0
+}
+
+func (a *collectorEvidenceAccumulator) PortsForVulns(vulns []core.VulnFinding) map[int]struct{} {
+	if a == nil || len(vulns) == 0 {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.servicePorts) == 0 {
+		return nil
+	}
+	out := make(map[int]struct{})
+	for _, v := range vulns {
+		svcs, _ := extractVulnServiceTokens(v.Service)
+		for _, svc := range svcs {
+			for p := range a.servicePorts[svc] {
+				out[p] = struct{}{}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (a *collectorEvidenceAccumulator) EncodeJSON(source string) string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ips := sortedMapKeys(a.ips)
+	if ips == nil {
+		ips = []string{}
+	}
+	services := sortedMapKeys(a.services)
+	if services == nil {
+		services = []string{}
+	}
+	pids := sortedIntKeys(a.pids)
+	if pids == nil {
+		pids = []int{}
+	}
+	ports := sortedIntKeys(a.ports)
+	if ports == nil {
+		ports = []int{}
+	}
+	return mustMarshalJSON(huntCollectorEvidence{
+		Source:   source,
+		IPs:      ips,
+		Services: services,
+		PIDs:     pids,
+		Ports:    ports,
+	})
 }

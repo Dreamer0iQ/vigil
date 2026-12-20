@@ -15,16 +15,14 @@ import (
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store != nil {
-		if pinger, ok := s.deps.Store.(interface{ Ping(context.Context) error }); ok {
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			defer cancel()
-			if err := pinger.Ping(ctx); err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-					"ok": false,
-					"db": "unreachable",
-				})
-				return
-			}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.deps.Store.Ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok": false,
+				"db": "unreachable",
+			})
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -77,16 +75,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if vulns, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
-			openVulns = len(vulns)
-			for _, v := range vulns {
-				if v.KEV {
-					kevVulns++
-				}
-				if v.KEV || v.Exposed || v.CVSS >= 7.0 {
-					actionableVulns++
-				}
-			}
+		if vCounts, err := s.deps.Store.CountOpenVulnsBySeverity(ctx); err == nil {
+			openVulns = vCounts["open"]
+			kevVulns = vCounts["kev"]
+			actionableVulns = vCounts["actionable"]
 		}
 		if spend, err := s.deps.Store.GetDailySpend(ctx, time.Now().UTC().Format("2006-01-02")); err == nil && spend != nil {
 			dailySpendUSD = spend.TotalUSD

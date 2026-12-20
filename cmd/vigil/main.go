@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -44,26 +45,52 @@ func parseLogLevel(raw string) (slog.Level, error) {
 	}
 }
 
-func configureLogger(flagLevel string) error {
-	raw := strings.TrimSpace(flagLevel)
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("VIGIL_LOG_LEVEL"))
+func parseLogFormat(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "text":
+		return "text", nil
+	case "json":
+		return "json", nil
+	default:
+		return "", fmt.Errorf("invalid log format %q (expected text or json)", raw)
 	}
-	lvl, err := parseLogLevel(raw)
+}
+
+func newLogHandler(w io.Writer, lvl slog.Level, format string) slog.Handler {
+	opts := &slog.HandlerOptions{Level: lvl}
+	if format == "json" {
+		return slog.NewJSONHandler(w, opts)
+	}
+	return slog.NewTextHandler(w, opts)
+}
+
+func configureLogger(flagLevel, flagFormat string) error {
+	rawLevel := strings.TrimSpace(flagLevel)
+	if rawLevel == "" {
+		rawLevel = strings.TrimSpace(os.Getenv("VIGIL_LOG_LEVEL"))
+	}
+	lvl, err := parseLogLevel(rawLevel)
 	if err != nil {
 		return err
 	}
-	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})
-	slog.SetDefault(slog.New(handler))
+	rawFormat := strings.TrimSpace(flagFormat)
+	if rawFormat == "" {
+		rawFormat = strings.TrimSpace(os.Getenv("VIGIL_LOG_FORMAT"))
+	}
+	format, err := parseLogFormat(rawFormat)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(slog.New(newLogHandler(os.Stderr, lvl, format)))
 	return nil
 }
 
 func run(args []string) error {
-	cfgFlag, logLevelFlag, rest, err := extractGlobalFlags(args)
+	cfgFlag, logLevelFlag, logFormatFlag, rest, err := extractGlobalFlags(args)
 	if err != nil {
 		return err
 	}
-	if err := configureLogger(logLevelFlag); err != nil {
+	if err := configureLogger(logLevelFlag, logFormatFlag); err != nil {
 		return err
 	}
 	if len(rest) == 0 {
@@ -122,55 +149,60 @@ func run(args []string) error {
 	}
 }
 
-// extractGlobalConfigFlag pulls --config / -c out regardless of whether it
-// precedes or follows the subcommand.
-func extractGlobalConfigFlag(args []string) (string, []string, error) {
-	cfgPath, _, rest, err := extractGlobalFlags(args)
-	return cfgPath, rest, err
-}
-
-// extractGlobalFlags pulls --config / -c and --log-level out regardless of whether
-// they precede or follow the subcommand.
-func extractGlobalFlags(args []string) (cfgPath, logLevel string, rest []string, err error) {
+// extractGlobalFlags pulls --config / -c, --log-level, and --log-format out
+// regardless of whether they precede or follow the subcommand.
+func extractGlobalFlags(args []string) (cfgPath, logLevel, logFormat string, rest []string, err error) {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--config" || a == "-c":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
-				return "", "", nil, fmt.Errorf("flag %s requires a config file path", a)
+				return "", "", "", nil, fmt.Errorf("flag %s requires a config file path", a)
 			}
 			cfgPath = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--config="):
 			val := strings.TrimSpace(strings.TrimPrefix(a, "--config="))
 			if val == "" {
-				return "", "", nil, fmt.Errorf("flag --config requires a non-empty config file path")
+				return "", "", "", nil, fmt.Errorf("flag --config requires a non-empty config file path")
 			}
 			cfgPath = val
 		case strings.HasPrefix(a, "-c="):
 			val := strings.TrimSpace(strings.TrimPrefix(a, "-c="))
 			if val == "" {
-				return "", "", nil, fmt.Errorf("flag -c requires a non-empty config file path")
+				return "", "", "", nil, fmt.Errorf("flag -c requires a non-empty config file path")
 			}
 			cfgPath = val
 		case a == "--log-level":
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
-				return "", "", nil, fmt.Errorf("flag --log-level requires a level (debug, info, warn, error)")
+				return "", "", "", nil, fmt.Errorf("flag --log-level requires a level (debug, info, warn, error)")
 			}
 			logLevel = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--log-level="):
 			val := strings.TrimSpace(strings.TrimPrefix(a, "--log-level="))
 			if val == "" {
-				return "", "", nil, fmt.Errorf("flag --log-level requires a non-empty level (debug, info, warn, error)")
+				return "", "", "", nil, fmt.Errorf("flag --log-level requires a non-empty level (debug, info, warn, error)")
 			}
 			logLevel = val
+		case a == "--log-format":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
+				return "", "", "", nil, fmt.Errorf("flag --log-format requires a format (text or json)")
+			}
+			logFormat = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--log-format="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--log-format="))
+			if val == "" {
+				return "", "", "", nil, fmt.Errorf("flag --log-format requires a non-empty format (text or json)")
+			}
+			logFormat = val
 		default:
 			out = append(out, a)
 		}
 	}
-	return cfgPath, logLevel, out, nil
+	return cfgPath, logLevel, logFormat, out, nil
 }
 
 func printUsage(w *os.File) {
@@ -202,6 +234,7 @@ func printUsage(w *os.File) {
 	_ = tw.Flush()
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Global flags:")
-	fmt.Fprintln(w, "  -c, --config <path>     Config file path (default /etc/vigil/config.yaml)")
-	fmt.Fprintln(w, "      --log-level <lvl>   Structured log level: debug, info, warn, error (env VIGIL_LOG_LEVEL)")
+	fmt.Fprintln(w, "  -c, --config <path>      Config file path (default /etc/vigil/config.yaml)")
+	fmt.Fprintln(w, "      --log-level <lvl>    Structured log level: debug, info, warn, error (env VIGIL_LOG_LEVEL)")
+	fmt.Fprintln(w, "      --log-format <fmt>   Structured log format: text, json (env VIGIL_LOG_FORMAT)")
 }

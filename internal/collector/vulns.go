@@ -1207,7 +1207,23 @@ func stubMatchesKEV(v osvVuln, kevSet map[string]struct{}) bool {
 			return true
 		}
 	}
+	for _, u := range v.Upstream {
+		if _, ok := kevSet[normalizeCVEID(u)]; ok {
+			return true
+		}
+	}
 	return false
+}
+
+// isPriorityOSVAdvisoryID reports whether an OSV querybatch stub ID is a GHSA-*, GO-*, or CVE-*
+// advisory whose detail record should be fetched ahead of unexposed distro-only stubs (e.g.,
+// UBUNTU-CVE-*, DEBIAN-CVE-*, USN-*, DSA-*) because querybatch stubs omit aliases and can hide
+// CISA KEV mappings behind GHSA-*/GO-* IDs.
+func isPriorityOSVAdvisoryID(id string) bool {
+	up := strings.ToUpper(strings.TrimSpace(id))
+	return strings.HasPrefix(up, "GHSA-") ||
+		strings.HasPrefix(up, "GO-") ||
+		strings.HasPrefix(up, "CVE-")
 }
 
 func deriveOSVVulnBaseURL(batchURL string) string {
@@ -1304,13 +1320,16 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 	}
 	c.mu.RUnlock()
 
-	// Pass 2: collect remaining uncached/stale stubs up to maxVulnDetailFetch,
-	// prioritizing: (0) KEV+Exposed, (1) KEV, (2) Exposed, (3) High-value system/runtime packages, (4) Rest.
+	// Pass 2: collect remaining uncached/stale stubs up to maxVulnDetailFetch, prioritizing:
+	// (0) KEV+Exposed, (1) KEV, (2) Exposed+GHSA/GO/CVE, (3) Exposed, (4) Listening+GHSA/GO/CVE,
+	// (5) Listening, (6) GHSA/GO/CVE+High-value, (7) GHSA/GO/CVE, (8) High-value distro, (9) Rest.
+	// Placing exposed/listening findings and GHSA-*/GO-*/CVE-* stubs ahead of unexposed distro-only
+	// stubs prevents querybatch stubs (which omit aliases) from starving GHSA/GO KEV resolution.
 	type stubReq struct {
 		id       string
 		modified string
 	}
-	const numTiers = 5
+	const numTiers = 10
 	tiers := make([][]stubReq, numTiers)
 	bestTier := make(map[string]int)
 	modifiedByID := make(map[string]string)
@@ -1320,22 +1339,34 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 		for ri, res := range b.Results {
 			pkgIdx := baseIdx + ri
 			exposed := pkgIdx < len(pkgs) && pkgs[pkgIdx].Exposed
+			listening := pkgIdx < len(pkgs) && strings.TrimSpace(pkgs[pkgIdx].Service) != ""
 			highVal := pkgIdx < len(pkgs) && isHighValuePackage(pkgs[pkgIdx].Name)
 			for _, v := range res.Vulns {
 				if v.ID == "" || !v.isStub() {
 					continue
 				}
 				isKEV := stubMatchesKEV(v, kevSet)
-				tier := 4
+				priorityID := isPriorityOSVAdvisoryID(v.ID)
+				tier := 9
 				switch {
 				case isKEV && exposed:
 					tier = 0
 				case isKEV:
 					tier = 1
-				case exposed:
+				case exposed && priorityID:
 					tier = 2
-				case highVal:
+				case exposed:
 					tier = 3
+				case listening && priorityID:
+					tier = 4
+				case listening:
+					tier = 5
+				case priorityID && highVal:
+					tier = 6
+				case priorityID:
+					tier = 7
+				case highVal:
+					tier = 8
 				}
 				if prev, ok := bestTier[v.ID]; !ok || tier < prev {
 					bestTier[v.ID] = tier

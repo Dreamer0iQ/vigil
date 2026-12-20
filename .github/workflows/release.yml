@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
   id-token: write
   attestations: write
 
@@ -52,18 +51,18 @@ jobs:
 
       - name: Verify web UI bundle sync & zero external CDNs
         run: |
-          (cd web && npm ci && npm run typecheck && npm run build)
+          (cd web && npm ci && npm run typecheck && npm run build && npm test)
           if [ -n "$(git status --porcelain internal/web/static/)" ]; then
             echo "ERROR: internal/web/static/ is out of sync with web/src/"
             git status --short internal/web/static/
             exit 1
           fi
-          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/app.css; then
+          if grep -rnE 'https?://' internal/web/static/index.html internal/web/static/*.css; then
             echo "ERROR: External URL detected in HTML/CSS"
             exit 1
           fi
-          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/app.js; then
-            echo "ERROR: External CDN/font URL detected in app.js"
+          if grep -rniE 'unpkg\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com' internal/web/static/*.js; then
+            echo "ERROR: External CDN/font URL detected in embedded JS"
             exit 1
           fi
 
@@ -186,11 +185,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute lowercase GHCR image name
+        id: image
+        run: |
+          IMAGE_LOWER="$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -236,7 +241,7 @@ jobs:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          IMAGE_REF="ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}"
+          IMAGE_REF="${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}"
           for arch in amd64 arm64; do
             trivy image \
               --platform "linux/${arch}" \
@@ -250,6 +255,6 @@ jobs:
       - name: Attest container image provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true

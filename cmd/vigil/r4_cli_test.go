@@ -228,25 +228,28 @@ func TestHealthcheckRoleAwareNodeAndDB503(t *testing.T) {
 }
 
 func TestGlobalLogLevelFlagAndEnv(t *testing.T) {
-	cfgPath, lvl, rest, err := extractGlobalFlags([]string{"--log-level", "debug", "-c", "/tmp/a.yaml", "start"})
+	cfgPath, lvl, logFmt, rest, err := extractGlobalFlags([]string{"--log-level", "debug", "--log-format", "json", "-c", "/tmp/a.yaml", "start"})
 	if err != nil {
 		t.Fatalf("extractGlobalFlags: %v", err)
 	}
-	if cfgPath != "/tmp/a.yaml" || lvl != "debug" || len(rest) != 1 || rest[0] != "start" {
-		t.Fatalf("unexpected extracted flags: cfg=%q lvl=%q rest=%v", cfgPath, lvl, rest)
+	if cfgPath != "/tmp/a.yaml" || lvl != "debug" || logFmt != "json" || len(rest) != 1 || rest[0] != "start" {
+		t.Fatalf("unexpected extracted flags: cfg=%q lvl=%q fmt=%q rest=%v", cfgPath, lvl, logFmt, rest)
 	}
 
-	_, lvl, rest, err = extractGlobalFlags([]string{"start", "--log-level=warn"})
-	if err != nil || lvl != "warn" || len(rest) != 1 || rest[0] != "start" {
-		t.Fatalf("unexpected --log-level=warn result: lvl=%q rest=%v err=%v", lvl, rest, err)
+	_, lvl, logFmt, rest, err = extractGlobalFlags([]string{"start", "--log-level=warn", "--log-format=text"})
+	if err != nil || lvl != "warn" || logFmt != "text" || len(rest) != 1 || rest[0] != "start" {
+		t.Fatalf("unexpected --log-level=warn result: lvl=%q fmt=%q rest=%v err=%v", lvl, logFmt, rest, err)
 	}
 
-	if _, _, _, err := extractGlobalFlags([]string{"--log-level"}); err == nil {
+	if _, _, _, _, err := extractGlobalFlags([]string{"--log-level"}); err == nil {
 		t.Fatalf("expected error for dangling --log-level")
+	}
+	if _, _, _, _, err := extractGlobalFlags([]string{"--log-format"}); err == nil {
+		t.Fatalf("expected error for dangling --log-format")
 	}
 
 	t.Setenv("VIGIL_LOG_LEVEL", "error")
-	if err := configureLogger(""); err != nil {
+	if err := configureLogger("", ""); err != nil {
 		t.Fatalf("configureLogger env error: %v", err)
 	}
 	if slog.Default().Enabled(context.Background(), slog.LevelWarn) || !slog.Default().Enabled(context.Background(), slog.LevelError) {
@@ -254,19 +257,22 @@ func TestGlobalLogLevelFlagAndEnv(t *testing.T) {
 	}
 
 	// Flag overrides env.
-	if err := configureLogger("debug"); err != nil {
-		t.Fatalf("configureLogger flag debug: %v", err)
+	if err := configureLogger("debug", "json"); err != nil {
+		t.Fatalf("configureLogger flag debug/json: %v", err)
 	}
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		t.Fatalf("expected slog level=debug from flag")
 	}
 
-	// Restore default info level.
-	if err := configureLogger("info"); err != nil {
+	// Restore default info/text level.
+	if err := configureLogger("info", "text"); err != nil {
 		t.Fatalf("configureLogger info: %v", err)
 	}
-	if err := configureLogger("verbose"); err == nil {
+	if err := configureLogger("verbose", ""); err == nil {
 		t.Fatalf("expected error for invalid log level")
+	}
+	if err := configureLogger("info", "xml"); err == nil {
+		t.Fatalf("expected error for invalid log format")
 	}
 }
 
@@ -298,11 +304,16 @@ func TestStatusJSONOutput(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("runStatus --json failed: %v", runErr)
 	}
-	var out map[string]string
+	var out map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
 		t.Fatalf("invalid json output %q: %v", buf.String(), err)
 	}
-	if out["role"] != "node" || out["node_name"] != "edge-json-1" {
-		t.Fatalf("unexpected status --json output: %v", out)
+	if out["role"] != "node" || out["node_name"] != "edge-json-1" || out["data_dir"] != cfg.DataDir {
+		t.Fatalf("unexpected status --json identity fields: %v", out)
+	}
+	for _, key := range []string{"status", "cpu_pct", "mem_pct", "disk_pct", "listening_ports"} {
+		if _, ok := out[key]; !ok {
+			t.Fatalf("status --json missing %q key: %v", key, out)
+		}
 	}
 }

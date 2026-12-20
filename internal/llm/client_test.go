@@ -1714,3 +1714,205 @@ func TestClaudeMultiTurnCacheControlBreakpoints(t *testing.T) {
 		t.Fatalf("non-Claude multi-turn request must not emit cache_control: %s", string(rawDS))
 	}
 }
+
+func TestRouterFailoverEscalateWithoutTier2AndFallbackBudgetReservation(t *testing.T) {
+	t.Run("escalate_true_without_tier2_still_fails_over_to_fallback", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		defer st.Close()
+
+		var primaryHits, fallbackHits atomic.Int32
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
+		}))
+		defer primarySrv.Close()
+
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "claude-3.7-sonnet",
+				"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"fallback-ok"}}],
+				"usage": {"prompt_tokens": 1000, "completion_tokens": 500}
+			}`))
+		}))
+		defer fallbackSrv.Close()
+
+		router := NewRouter(config.ProviderConfig{
+			Preset:          "custom",
+			BaseURL:         primarySrv.URL,
+			Model:           "primary-local",
+			FallbackBaseURL: fallbackSrv.URL,
+			FallbackModel:   "claude-3.7-sonnet",
+			FallbackAPIKey:  "fb-key",
+			DailyBudgetUSD:  10.0,
+			// Tier2Enabled is false (t2 == nil), so escalate=true resolves to Tier 1 (!useTier2).
+		}, st, WithMaxRetries(0))
+
+		resp, err := router.Complete(context.Background(), core.LLMRequest{
+			Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
+		}, "triage", true)
+		if err != nil {
+			t.Fatalf("expected failover when escalate=true and Tier2 is unconfigured, got err=%v", err)
+		}
+		if resp.Content != "fallback-ok" || primaryHits.Load() != 1 || fallbackHits.Load() != 1 {
+			t.Fatalf("unexpected failover result: resp=%+v primary=%d fallback=%d", resp, primaryHits.Load(), fallbackHits.Load())
+		}
+	})
+
+	t.Run("failover_re_reserves_budget_at_fallback_pricing_and_releases_cleanly", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		defer st.Close()
+
+		inFallback := make(chan struct{})
+		releaseFallback := make(chan struct{})
+
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
+		}))
+		defer primarySrv.Close()
+
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(inFallback)
+			<-releaseFallback
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "claude-3.7-sonnet",
+				"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"paid-fallback-ok"}}],
+				"usage": {"prompt_tokens": 2000, "completion_tokens": 1000}
+			}`))
+		}))
+		defer fallbackSrv.Close()
+
+		// Primary is $0 (free local model), fallback is claude-3.7-sonnet ($3/$15 per M tokens).
+		router := NewRouter(config.ProviderConfig{
+			Preset:          "custom",
+			BaseURL:         primarySrv.URL,
+			Model:           "local-free",
+			InputCostPerM:   0,
+			OutputCostPerM:  0,
+			FallbackBaseURL: fallbackSrv.URL,
+			FallbackModel:   "claude-3.7-sonnet",
+			FallbackAPIKey:  "fb-key",
+			DailyBudgetUSD:  1.0,
+		}, st, WithMaxRetries(0))
+
+		req := core.LLMRequest{
+			Messages:  []core.ChatMessage{{Role: "user", Content: "check fallback reservation"}},
+			MaxTokens: 2000,
+		}
+		wantFBEst := estimateRequestCost(req, router.fallback.Pricing())
+		if wantFBEst <= 0 {
+			t.Fatalf("expected positive fallback cost estimate, got %v", wantFBEst)
+		}
+
+		doneCh := make(chan error, 1)
+		var gotResp *core.LLMResponse
+		go func() {
+			var err error
+			gotResp, err = router.Complete(context.Background(), req, "triage", false)
+			doneCh <- err
+		}()
+
+		select {
+		case <-inFallback:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for fallback call to start")
+		}
+
+		today := time.Now().UTC().Format("2006-01-02")
+		router.budgetMu.Lock()
+		gotReserved := router.reservedUSD[today]
+		gotInFlight := router.inFlightCalls[today]
+		router.budgetMu.Unlock()
+
+		if gotInFlight != 1 {
+			close(releaseFallback)
+			t.Fatalf("inFlightCalls during fallback = %d, want 1", gotInFlight)
+		}
+		if diff := gotReserved - wantFBEst; diff < -1e-9 || diff > 1e-9 {
+			close(releaseFallback)
+			t.Fatalf("reservedUSD during fallback = %.8f, want fallback estimate %.8f", gotReserved, wantFBEst)
+		}
+
+		close(releaseFallback)
+		if err := <-doneCh; err != nil {
+			t.Fatalf("Complete failed: %v", err)
+		}
+
+		router.budgetMu.Lock()
+		remReserved := router.reservedUSD[today]
+		remInFlight := router.inFlightCalls[today]
+		router.budgetMu.Unlock()
+		if remInFlight != 0 || remReserved != 0 {
+			t.Fatalf("budget reservation leaked after fallback completion: inFlight=%d reserved=%v", remInFlight, remReserved)
+		}
+
+		wantActualCost := CalculateCost(2000, 1000, 0, router.fallback.Pricing())
+		if diff := gotResp.CostUSD - wantActualCost; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("resp.CostUSD = %.8f, want fallback actual cost %.8f", gotResp.CostUSD, wantActualCost)
+		}
+		usage, _ := st.ListLLMUsage(context.Background(), today, 10)
+		if len(usage) != 1 || usage[0].Tier != "tier1_fallback" {
+			t.Fatalf("expected 1 tier1_fallback usage record, got %+v", usage)
+		}
+		if diff := usage[0].CostUSD - wantActualCost; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("recorded usage CostUSD = %.8f, want %.8f", usage[0].CostUSD, wantActualCost)
+		}
+	})
+
+	t.Run("failover_enforces_budget_cap_when_exhausted_before_fallback", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		defer st.Close()
+
+		today := time.Now().UTC().Format("2006-01-02")
+		var fallbackCalled atomic.Bool
+
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Simulate concurrent spend exhausting the daily cap while primary is failing.
+			_ = st.RecordLLMUsage(context.Background(), &core.LLMUsage{
+				ID:        "exhaust_1",
+				Date:      today,
+				Provider:  "custom",
+				Model:     "other",
+				Tier:      "tier1",
+				CostUSD:   1.50,
+				Task:      "other",
+				CreatedAt: time.Now().UTC(),
+			})
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
+		}))
+		defer primarySrv.Close()
+
+		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer fallbackSrv.Close()
+
+		router := NewRouter(config.ProviderConfig{
+			Preset:          "custom",
+			BaseURL:         primarySrv.URL,
+			Model:           "primary-cheap",
+			InputCostPerM:   0.15,
+			OutputCostPerM:  0.60,
+			FallbackBaseURL: fallbackSrv.URL,
+			FallbackModel:   "claude-3.7-sonnet",
+			FallbackAPIKey:  "fb-key",
+			DailyBudgetUSD:  1.0,
+		}, st, WithMaxRetries(0))
+
+		_, err := router.Complete(context.Background(), core.LLMRequest{
+			Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
+		}, "triage", false)
+		if !errors.Is(err, ErrBudgetExceeded) {
+			t.Fatalf("expected ErrBudgetExceeded on failover after cap exhausted, got %v", err)
+		}
+		if fallbackCalled.Load() {
+			t.Fatal("fallback provider should not be called once daily budget is exceeded")
+		}
+	})
+}

@@ -261,7 +261,9 @@ func (a *App) initHub(ctx context.Context) error {
 		hubNotifiers = append(hubNotifiers, a.lazyNotif)
 	}
 	if a.alertWebhook != nil {
-		hubNotifiers = append(hubNotifiers, a.alertWebhook)
+		// OnTamper and OnMayday already deliver dedicated "tamper"/"mayday" webhooks;
+		// dedupHubWebhookNotifier suppresses duplicate "incident" webhooks for those events.
+		hubNotifiers = append(hubNotifiers, &dedupHubWebhookNotifier{inner: a.alertWebhook})
 	}
 	hubNotifier := newMultiNotifier(hubNotifiers...)
 
@@ -275,8 +277,10 @@ func (a *App) initHub(ctx context.Context) error {
 		OnTamper: func(tCtx context.Context, node core.NodeInfo, reason string) {
 			title := "CRITICAL: NODE_TAMPERED"
 			summary := fmt.Sprintf("Node %s tampered — %s", node.Name, reason)
-			if err := a.lazyNotif.notifyTamperAlert(tCtx, node.ID, title, summary); err != nil {
-				slog.Warn("telegram tamper alert failed", "node", node.ID, "err", err)
+			if a.lazyNotif != nil {
+				if err := a.lazyNotif.notifyTamperAlert(tCtx, node.ID, title, summary); err != nil {
+					slog.Warn("telegram tamper alert failed", "node", node.ID, "err", err)
+				}
 			}
 			if a.alertWebhook != nil {
 				if err := a.alertWebhook.NotifyTamper(tCtx, node.ID, title, summary); err != nil {
@@ -287,8 +291,10 @@ func (a *App) initHub(ctx context.Context) error {
 		OnMayday: func(mCtx context.Context, node core.NodeInfo, ev core.SignedEvent) {
 			title := "MAYDAY: " + ev.EventType
 			summary := fmt.Sprintf("MAYDAY from node %s (seq=%d): %s", node.Name, ev.Seq, ev.EventType)
-			if err := a.lazyNotif.notifyTamperAlert(mCtx, node.ID, title, summary); err != nil {
-				slog.Warn("telegram mayday alert failed", "node", node.ID, "err", err)
+			if a.lazyNotif != nil {
+				if err := a.lazyNotif.notifyTamperAlert(mCtx, node.ID, title, summary); err != nil {
+					slog.Warn("telegram mayday alert failed", "node", node.ID, "err", err)
+				}
 			}
 			if a.alertWebhook != nil {
 				if err := a.alertWebhook.NotifyMayday(mCtx, node.ID, title, summary); err != nil {
@@ -307,6 +313,9 @@ func (a *App) initHub(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("init hub server: %w", err)
 	}
+	if caFP != "" {
+		hubSrv.SetTLSFingerprint(caFP)
+	}
 	hubSrv.Start(ctx)
 	a.hubSrv = hubSrv
 	a.hubFP = hubSrv.Fingerprint()
@@ -321,6 +330,7 @@ func (a *App) initHub(ctx context.Context) error {
 	a.hubTLSCAFP = caFP
 	a.hubTLSCert = certPath
 	a.hubTLSKey = keyPath
+	a.wireDeadmanNotifier(ctx)
 
 	slog.Info("hub identity ready", "fingerprint", a.hubFP)
 	if a.hubTLSConfig != nil {
@@ -329,6 +339,50 @@ func (a *App) initHub(ctx context.Context) error {
 		slog.Warn("hub listening plaintext WS (hub.allow_insecure_ws=true); configure TLS for production", "addr", listenAddr)
 	}
 	return nil
+}
+
+// wireDeadmanNotifier connects deadmanWrapper to both lazyNotif (Telegram, when
+// enabled) and alertWebhook so headless webhook-only deployments also receive
+// Dead-Man's Switch armed alerts.
+func (a *App) wireDeadmanNotifier(ctx context.Context) {
+	if a == nil || a.sub == nil || a.sub.deadmanWrapper == nil {
+		return
+	}
+	if a.sub.deadmanWrapper.hasNotifier() && !a.deadmanWired {
+		return
+	}
+	var notifiers []core.Notifier
+	if a.lazyNotif != nil {
+		notifiers = append(notifiers, a.lazyNotif)
+	}
+	if a.alertWebhook != nil {
+		notifiers = append(notifiers, a.alertWebhook)
+	}
+	notifier := newMultiNotifier(notifiers...)
+	if notifier == nil {
+		return
+	}
+	a.deadmanWired = true
+	a.sub.deadmanWrapper.setNotifier(func(nCtx context.Context, rec *core.ActionRecord) {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = nCtx
+		}
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		dCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		defer cancel()
+		if dn, ok := notifier.(deadmanActionNotifier); ok {
+			if err := dn.NotifyDeadmanAction(dCtx, rec); err != nil {
+				slog.Warn("deadman notify failed", "action", rec.ID, "err", err)
+			}
+			return
+		}
+		if err := notifier.NotifyText(dCtx, fmt.Sprintf("Dead-Man's Switch armed: %s %s on %s (action=%s)", rec.ActionType, rec.Target, rec.NodeID, rec.ID)); err != nil {
+			slog.Warn("deadman text notify failed", "action", rec.ID, "err", err)
+		}
+	})
 }
 
 func (a *App) buildTelegramCallbacks() telegram.Callbacks {
@@ -437,36 +491,46 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 		slog.Info("telegram bot disabled (no bot_token configured)")
 		return nil
 	}
-	tgClient := telegram.NewClient(a.cfg.Telegram.BotToken)
+	return a.initTelegramWithClient(ctx, telegram.NewClient(a.cfg.Telegram.BotToken))
+}
+
+func (a *App) initTelegramWithClient(ctx context.Context, tgClient *telegram.Client) *telegram.Bot {
 	var hubDisp core.HubDispatcher
 	if a.hubSrv != nil {
 		hubDisp = a.hubSrv
 	}
-	bot := telegram.New(telegram.Options{
-		Config:         a.cfg.Telegram,
-		Client:         tgClient,
-		Store:          a.sub.Store,
-		Agent:          a.routedEngine,
-		Router:         a.router,
-		Hub:            hubDisp,
-		HubFingerprint: a.hubFP,
-		Bus:            a.sub.Bus,
-		HubURL:         a.cfg.Hub.URL,
-		NodeID:         a.cfg.NodeName,
-		DailyBudget:    a.cfg.Provider.DailyBudgetUSD,
-		Logger:         slog.Default(),
-		Callbacks:      a.buildTelegramCallbacks(),
-	})
-	a.lazyNotif.set(bot)
-	if a.sub.deadmanWrapper != nil {
-		a.sub.deadmanWrapper.setNotifier(func(_ context.Context, rec *core.ActionRecord) {
-			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if err := bot.NotifyDeadmanAction(dCtx, rec); err != nil {
-				slog.Warn("telegram deadman notify failed", "action", rec.ID, "err", err)
-			}
-		})
+	var hubTLSCertPath string
+	if strings.TrimSpace(a.cfg.Hub.TLSCertPath) == "" && strings.TrimSpace(a.cfg.DataDir) != "" {
+		hubTLSCertPath = filepath.Join(a.cfg.DataDir, "tls", "ca.crt")
 	}
+	var st core.Store
+	var evBus core.EventBus
+	if a.sub != nil {
+		st = a.sub.Store
+		evBus = a.sub.Bus
+	}
+	bot := telegram.New(telegram.Options{
+		Config:            a.cfg.Telegram,
+		Client:            tgClient,
+		Store:             st,
+		Agent:             a.routedEngine,
+		Router:            a.router,
+		Hub:               hubDisp,
+		HubFingerprint:    a.hubFP,
+		HubTLSFingerprint: a.hubTLSCAFP,
+		HubTLSCertPath:    hubTLSCertPath,
+		Bus:               evBus,
+		HubURL:            a.cfg.Hub.URL,
+		NodeID:            a.cfg.NodeName,
+		DailyBudget:       a.cfg.Provider.DailyBudgetUSD,
+		Logger:            slog.Default(),
+		Callbacks:         a.buildTelegramCallbacks(),
+	})
+	if a.lazyNotif == nil {
+		a.lazyNotif = &lazyNotifier{}
+	}
+	a.lazyNotif.set(bot)
+	a.wireDeadmanNotifier(ctx)
 	a.notifierFn = func(nCtx context.Context, inc *core.Incident) {
 		if err := bot.NotifyIncident(nCtx, inc); err != nil {
 			slog.Warn("telegram incident notify failed", "err", err)
@@ -477,14 +541,16 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 			}
 		}
 	}
-	a.sub.DDOSLogs.SetOwnerNewIPCallback(func(ev collector.OwnerLoginEvent) {
-		nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		user, fp := parseOwnerSSHLine(ev.Line)
-		if err := bot.NotifyOwnerSSHLogin(nCtx, a.localNodeName(), user, ev.IP, fp); err != nil {
-			slog.Warn("telegram owner SSH notify failed", "err", err)
-		}
-	})
+	if a.sub != nil && a.sub.DDOSLogs != nil {
+		a.sub.DDOSLogs.SetOwnerNewIPCallback(func(ev collector.OwnerLoginEvent) {
+			nCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			user, fp := parseOwnerSSHLine(ev.Line)
+			if err := bot.NotifyOwnerSSHLogin(nCtx, a.localNodeName(), user, ev.IP, fp); err != nil {
+				slog.Warn("telegram owner SSH notify failed", "err", err)
+			}
+		})
+	}
 	slog.Info("telegram bot enabled", "allowed_chats", len(a.cfg.Telegram.AllowedChatIDs))
 	return bot
 }

@@ -78,6 +78,7 @@ type IntrusionCollector struct {
 	persistenceInitialized bool
 	persistenceGlobs       []string
 	logStates              map[string]LogState
+	selfWriteUntil         map[string]time.Time
 	journaldCheckFn        func(ctx context.Context) bool
 	freezePIDFn            func(pid int) error
 }
@@ -116,6 +117,7 @@ func NewIntrusionCollector(
 		watchLogPaths:     append([]string(nil), watchLogPaths...),
 		persistenceHashes: make(map[string]string),
 		logStates:         make(map[string]LogState),
+		selfWriteUntil:    make(map[string]time.Time),
 		journaldCheckFn:   defaultJournaldActive,
 		freezePIDFn:       defaultFreezePID,
 	}
@@ -1553,8 +1555,9 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	}
 	slog.Info("canary watcher active", "backend", "fanotify", "paths", marked)
 
-	// Run auxiliary metadata-only inotify watcher alongside fanotify so create/delete/rename/attrib
-	// events on /etc/vigil, key directories, and canary paths are caught in addition to fanotify open/modify.
+	// Run auxiliary tamper/evasion-only inotify watcher (IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF)
+	// alongside fanotify so deletions and watch-target evictions on /etc/vigil, key directories,
+	// and canary paths are caught without false MAYDAYs from vigil's own atomic config/TLS writes.
 	var auxWG sync.WaitGroup
 	auxWG.Add(1)
 	go func() {
@@ -1620,6 +1623,199 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	}
 }
 
+// SuppressSelfWrite temporarily suppresses inotify MAYDAY alerts for path (and its atomic
+// temp-file siblings) for window while vigil performs self-initiated atomic writes such as
+// config.Save() or Auto-TLS rotations. Safe for concurrent use.
+func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || window <= 0 {
+		return
+	}
+	clean := filepath.Clean(trimmed)
+	now := time.Now()
+	exp := now.Add(window)
+
+	c.mu.Lock()
+	if c.selfWriteUntil == nil {
+		c.selfWriteUntil = make(map[string]time.Time)
+	}
+	for k, v := range c.selfWriteUntil {
+		if now.After(v) {
+			delete(c.selfWriteUntil, k)
+		}
+	}
+	if prev, ok := c.selfWriteUntil[clean]; !ok || exp.After(prev) {
+		c.selfWriteUntil[clean] = exp
+	}
+	c.mu.Unlock()
+}
+
+func isAtomicTempFileName(base string) bool {
+	lower := strings.ToLower(strings.TrimSpace(base))
+	if lower == "" {
+		return false
+	}
+	return strings.Index(lower, ".tmp") > 0
+}
+
+func (c *IntrusionCollector) isSelfWriteSuppressed(path string, now time.Time) bool {
+	if path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.selfWriteUntil) == 0 {
+		return false
+	}
+	if exp, ok := c.selfWriteUntil[clean]; ok {
+		if !now.After(exp) {
+			return true
+		}
+		delete(c.selfWriteUntil, clean)
+	}
+	base := filepath.Base(clean)
+	if !isAtomicTempFileName(base) {
+		return false
+	}
+	lowerBase := strings.ToLower(base)
+	dir := filepath.Dir(clean)
+	for target, exp := range c.selfWriteUntil {
+		if now.After(exp) {
+			delete(c.selfWriteUntil, target)
+			continue
+		}
+		if strings.HasPrefix(clean, target+".tmp") {
+			return true
+		}
+		if filepath.Dir(target) == dir &&
+			(strings.HasPrefix(lowerBase, ".vigil-config-") || strings.HasPrefix(lowerBase, ".vigil-key-")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *IntrusionCollector) isWatchedConfigReadSafePath(p string) bool {
+	if isVigilConfigReadSafePath(p) {
+		return true
+	}
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	c.mu.Lock()
+	vigilDir := c.vigilConfigDir
+	c.mu.Unlock()
+	if vigilDir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(vigilDir)
+	return clean == cleanDir || clean == filepath.Join(cleanDir, "config.yaml")
+}
+
+func (c *IntrusionCollector) isPrivateKeyOrKeysDirPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	base := strings.ToLower(filepath.Base(clean))
+	if strings.Contains(base, ".key") || strings.Contains(base, ".pem") {
+		return true
+	}
+	if pathWithinDir(clean, "/var/lib/vigil/keys") {
+		return true
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+		if strings.EqualFold(seg, "keys") {
+			return true
+		}
+	}
+	c.mu.Lock()
+	defaultKeyDir := c.defaultKeyDir
+	keyPaths := append([]string(nil), c.keyPaths...)
+	c.mu.Unlock()
+	if defaultKeyDir != "" && pathWithinDir(clean, defaultKeyDir) {
+		return true
+	}
+	for _, kp := range keyPaths {
+		kp = strings.TrimSpace(kp)
+		if kp == "" {
+			continue
+		}
+		cleanKP := filepath.Clean(kp)
+		if strings.EqualFold(filepath.Base(cleanKP), "tls") {
+			continue
+		}
+		if pathWithinDir(clean, cleanKP) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBenignAtomicTempPath reports whether p is a benign atomic temp file (*.tmp*)
+// for a watched vigil config file or public TLS certificate (*.crt.tmp*),
+// NEVER matching private key files (*.key, *.pem) or anything under keys/*.
+func (c *IntrusionCollector) isBenignAtomicTempPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if c.isPrivateKeyOrKeysDirPath(clean) {
+		return false
+	}
+	base := filepath.Base(clean)
+	if !isAtomicTempFileName(base) {
+		return false
+	}
+	if c.isWatchedConfigPath(clean) {
+		return true
+	}
+	if c.isProtectedTLSPath(clean) && strings.Contains(strings.ToLower(base), ".crt") {
+		return true
+	}
+	return false
+}
+
+const (
+	inotifyWriteOrMetaMask = syscall.IN_MODIFY | syscall.IN_ATTRIB | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
+		syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO
+	inotifyAuxTamperMask = syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF
+)
+
+func inotifyWatchMask(metadataOnly bool) uint32 {
+	if metadataOnly {
+		// When fanotify is active (providing kernel PID-attributed OPEN/MODIFY), restrict
+		// auxiliary inotify to genuine tamper/evasion events so vigil's own atomic config.Save()
+		// and Auto-TLS rotations never trigger self-inflicted MAYDAY alerts.
+		return inotifyAuxTamperMask
+	}
+	return syscall.IN_MODIFY | syscall.IN_OPEN | inotifyWriteOrMetaMask
+}
+
+func (c *IntrusionCollector) shouldIgnoreInotifyEvent(full string, mask uint32, metadataOnly bool, now time.Time) bool {
+	if full == "" {
+		return true
+	}
+	if c.isSelfWriteSuppressed(full, now) {
+		return true
+	}
+	if metadataOnly && mask&inotifyAuxTamperMask == 0 {
+		return true
+	}
+	if c.isBenignAtomicTempPath(full) {
+		return true
+	}
+	// inotify cannot attribute PIDs; avoid false MAYDAY storms on read-only opens of
+	// /etc/vigil/config.yaml or public *.crt certs, while ALWAYS alerting on private
+	// key reads (keys/*, tls/*.key) and any modify/create/delete/move/attrib event.
+	if (c.isWatchedConfigReadSafePath(full) || c.isPublicTLSCertPath(full)) && mask&syscall.IN_OPEN != 0 && mask&inotifyWriteOrMetaMask == 0 {
+		return true
+	}
+	return false
+}
+
 func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []string, metadataOnly bool) error {
 	fd, err := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
 	if err != nil {
@@ -1629,11 +1825,7 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 	defer syscall.Close(fd)
 
 	wdToPath := make(map[int]string)
-	mask := uint32(syscall.IN_ATTRIB | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
-		syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO)
-	if !metadataOnly {
-		mask |= syscall.IN_MODIFY | syscall.IN_OPEN
-	}
+	mask := inotifyWatchMask(metadataOnly)
 	for _, p := range existing {
 		wd, err := syscall.InotifyAddWatch(fd, p, mask)
 		if err != nil {
@@ -1647,9 +1839,6 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 	if !metadataOnly {
 		slog.Info("canary watcher active", "backend", "inotify", "paths", len(wdToPath))
 	}
-
-	const writeOrMetaMask = syscall.IN_MODIFY | syscall.IN_ATTRIB | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
-		syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO
 
 	buf := make([]byte, 4096)
 	const pollTimeout = 250 * time.Millisecond
@@ -1684,14 +1873,7 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 				if name != "" {
 					full = filepath.Join(full, name)
 				}
-				if full != "" {
-					// inotify cannot attribute PIDs; avoid false MAYDAY storms on read-only opens of
-					// /etc/vigil/config.yaml or public *.crt certs, while ALWAYS alerting on private
-					// key reads (keys/*, tls/*.key) and any modify/create/delete/move/attrib event.
-					if (isVigilConfigReadSafePath(full) || c.isPublicTLSCertPath(full)) && ev.Mask&syscall.IN_OPEN != 0 && ev.Mask&writeOrMetaMask == 0 {
-						offset = end
-						continue
-					}
+				if full != "" && !c.shouldIgnoreInotifyEvent(full, ev.Mask, metadataOnly, time.Now()) {
 					_ = c.CheckCanaryEvent(full, 0, "unknown")
 				}
 				offset = end

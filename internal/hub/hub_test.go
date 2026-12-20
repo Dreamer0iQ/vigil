@@ -313,7 +313,8 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 		t.Fatal("expected reused join token to be rejected")
 	}
 
-	// 4. Reconnect with DIFFERENT key for node-a triggers NODE_IDENTITY_TAMPERED.
+	// 4. Unauthenticated reconnect with DIFFERENT key for node-a is rejected and raises
+	// NODE_IDENTITY_SPOOF_ATTEMPT audit alert WITHOUT DoS-tainting node status to tampered.
 	_, attackerPriv, _ := GenerateKeyPair()
 	err = doSingleHello(ctx, wsURL, "node-a", "", attackerPriv, "bin-v1")
 	if err == nil || !strings.Contains(err.Error(), "node_identity_tampered") {
@@ -324,20 +325,20 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nodeAfter.Status != core.NodeStatusTampered {
-		t.Fatalf("node status = %s, want %s", nodeAfter.Status, core.NodeStatusTampered)
+	if nodeAfter.Status == core.NodeStatusTampered {
+		t.Fatalf("unauthenticated spoof attempt must not taint node status to tampered: got %s", nodeAfter.Status)
 	}
 
 	incs := notif.getIncidents()
 	found := false
 	for _, inc := range incs {
-		if inc.Title == "NODE_IDENTITY_TAMPERED" && inc.Severity == core.SeverityCritical {
+		if inc.Title == "NODE_IDENTITY_SPOOF_ATTEMPT" && inc.Severity == core.SeverityCritical {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("expected critical NODE_IDENTITY_TAMPERED incident, got %+v", incs)
+		t.Fatalf("expected critical NODE_IDENTITY_SPOOF_ATTEMPT incident, got %+v", incs)
 	}
 
 	tamperMu.Lock()
@@ -1428,12 +1429,23 @@ func TestHubSecurityHardening(t *testing.T) {
 		t.Fatalf("RePinNode did not resolve resolving binary_sha256 incident: status=%q", binIncAfter.Status)
 	}
 
-	// Dead-Man's CheckHeartbeats must still monitor a tampered node with an active session.
+	// Dead-Man's CheckHeartbeats must still monitor a tampered node with an active session:
+	// it must fire NODE_HEARTBEAT_TIMEOUT and close the session while keeping NodeStatusTampered sticky.
 	time.Sleep(150 * time.Millisecond)
 	srv.CheckHeartbeats(ctx, time.Now().UTC())
 	alphaAfterTimeout, _ := st.GetNode(ctx, "alpha")
-	if alphaAfterTimeout.Status != core.NodeStatusOffline {
-		t.Fatalf("CheckHeartbeats skipped active tampered node: status=%q", alphaAfterTimeout.Status)
+	if alphaAfterTimeout.Status != core.NodeStatusTampered {
+		t.Fatalf("CheckHeartbeats overwrote sticky tampered status: status=%q, want %q", alphaAfterTimeout.Status, core.NodeStatusTampered)
+	}
+	srv.mu.RLock()
+	_, stillConnected := srv.conns["alpha"]
+	srv.mu.RUnlock()
+	if stillConnected {
+		t.Fatal("CheckHeartbeats did not disconnect timed-out active tampered node session")
+	}
+	hbInc, hbErr := st.GetIncidentByFingerprint(ctx, "alpha", "heartbeat_timeout:alpha")
+	if hbErr != nil || hbInc == nil {
+		t.Fatalf("CheckHeartbeats did not emit NODE_HEARTBEAT_TIMEOUT incident for active tampered node: inc=%v err=%v", hbInc, hbErr)
 	}
 
 	// ProbeNodeExternal must NOT follow HTTP redirects.

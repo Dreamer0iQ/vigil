@@ -32,7 +32,7 @@ import {
   SpeakerSlash,
   Wrench,
 } from "@phosphor-icons/react";
-import { fmtAgo, fmtUSD, sevColor } from "../api";
+import { fmtAgo, fmtUSD, handleKeyboardActivate, sevColor } from "../api";
 
 interface IncidentsViewProps {
   incidents: any[];
@@ -240,8 +240,11 @@ export function IncidentsView({
                   return (
                     <Table.Tr
                       key={key}
+                      role="button"
+                      tabIndex={0}
                       style={{ cursor: "pointer" }}
                       onClick={() => onOpenIncident(row.id)}
+                      onKeyDown={(e) => handleKeyboardActivate(e, () => onOpenIncident(row.id), { selfOnly: true })}
                     >
                       <Table.Td>
                         <Group gap={6} wrap="nowrap">

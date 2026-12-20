@@ -1636,3 +1636,5 @@ export function GraphView({
     </Stack>
   );
 }
+
+export default GraphView;

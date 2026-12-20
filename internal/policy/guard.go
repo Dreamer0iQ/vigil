@@ -123,19 +123,21 @@ type whitelistEntry struct {
 // Guard implements core.PolicyGuard with hard-coded anti-lockout invariants,
 // owner SSH key fingerprint whitelisting, and TTY/PPID lineage protection.
 type Guard struct {
-	mu             sync.RWMutex
-	cfg            *config.Config
-	ownerIPs       map[string]whitelistEntry
-	ownerSeenEver  map[string]time.Time
-	ownerFPs       map[string]struct{}
-	activeSSHIPsFn func() []string
-	wgSubnetsFn    func() []netip.Prefix
-	sshPort        int
-	procRoot       string
-	nowFn          func() time.Time
-	selfPID        int
-	selfUID        int
-	selfExe        string
+	mu               sync.RWMutex
+	cfg              *config.Config
+	ownerIPs         map[string]whitelistEntry
+	ownerSeenEver    map[string]time.Time
+	ownerKeyLoginIPs map[string]struct{}
+	ownerFPs         map[string]struct{}
+	activeSSHIPsFn   func() []string
+	whoOutputFn      func() (string, error)
+	wgSubnetsFn      func() []netip.Prefix
+	sshPort          int
+	procRoot         string
+	nowFn            func() time.Time
+	selfPID          int
+	selfUID          int
+	selfExe          string
 }
 
 var _ core.PolicyGuard = (*Guard)(nil)
@@ -143,16 +145,18 @@ var _ core.PolicyGuard = (*Guard)(nil)
 // NewGuard initializes a PolicyGuard from configuration.
 func NewGuard(cfg *config.Config) *Guard {
 	g := &Guard{
-		cfg:           cfg,
-		ownerIPs:      make(map[string]whitelistEntry),
-		ownerSeenEver: make(map[string]time.Time),
-		ownerFPs:      make(map[string]struct{}),
-		procRoot:      "/proc",
-		nowFn:         time.Now,
-		selfPID:       os.Getpid(),
-		selfUID:       os.Getuid(),
-		selfExe:       resolveSelfExe(),
-		sshPort:       detectSSHPort(),
+		cfg:              cfg,
+		ownerIPs:         make(map[string]whitelistEntry),
+		ownerSeenEver:    make(map[string]time.Time),
+		ownerKeyLoginIPs: make(map[string]struct{}),
+		ownerFPs:         make(map[string]struct{}),
+		procRoot:         "/proc",
+		nowFn:            time.Now,
+		selfPID:          os.Getpid(),
+		selfUID:          os.Getuid(),
+		selfExe:          resolveSelfExe(),
+		sshPort:          detectSSHPort(),
+		whoOutputFn:      defaultWhoOutput,
 	}
 	if cfg != nil {
 		for _, fp := range cfg.Security.OwnerSSHFingerprints {
@@ -331,6 +335,7 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 	_, seen := g.ownerSeenEver[norm]
 	isNewIP = !seen
 	g.ownerSeenEver[norm] = now
+	g.ownerKeyLoginIPs[norm] = struct{}{}
 	g.ownerIPs[norm] = whitelistEntry{
 		expiresAt: now.Add(2 * time.Hour),
 		reason:    fmt.Sprintf("owner ssh key %s user=%s", fp, user),
@@ -665,26 +670,19 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 		return false
 	}
 	visited := map[int]struct{}{pid: {}}
+	chain := []int{pid}
 	cur := ppid
+	foundTrustedSSHD := false
 	for depth := 1; depth <= 16 && cur > 1; depth++ {
 		if _, seen := visited[cur]; seen {
 			break
 		}
 		visited[cur] = struct{}{}
+		chain = append(chain, cur)
 
 		if isTrustedRootSSHD(procRoot, cur) {
-			// A genuine root-owned trusted system sshd ancestor was verified.
-			// If SSH_CONNECTION/SSH_CLIENT is present on this trusted ancestor, check owner IP policy.
-			if envIP := readSSHClientIP(procRoot, cur); envIP != "" {
-				if g.IsOwnerIP(envIP) {
-					return true
-				}
-				g.mu.RLock()
-				hasFPs := len(g.ownerFPs) > 0
-				g.mu.RUnlock()
-				return !hasFPs
-			}
-			return true
+			foundTrustedSSHD = true
+			break
 		}
 
 		nextPPID, err := readProcPPID(procRoot, cur)
@@ -693,7 +691,25 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 		}
 		cur = nextPPID
 	}
-	return false
+	if !foundTrustedSSHD {
+		return false
+	}
+
+	// Real OpenSSH root `sshd: user [priv]` lacks SSH_CONNECTION; inspect SSH_CONNECTION /
+	// SSH_CLIENT from the highest verified ancestor (closest to root sshd) down to pid so
+	// intermediate user/shell ancestors are checked and a child cannot override its shell's IP.
+	for i := len(chain) - 1; i >= 0; i-- {
+		if envIP := readSSHClientIP(procRoot, chain[i]); envIP != "" {
+			return g.IsOwnerIP(envIP)
+		}
+	}
+
+	// No SSH_CONNECTION/SSH_CLIENT found anywhere in the verified sshd lineage:
+	// protect only when ownerFPs is empty (fail-closed when owner key fingerprints are configured).
+	g.mu.RLock()
+	hasFPs := len(g.ownerFPs) > 0
+	g.mu.RUnlock()
+	return !hasFPs
 }
 
 func readProcPPID(procRoot string, pid int) (int, error) {
@@ -767,12 +783,45 @@ func readSSHClientIP(procRoot string, pid int) string {
 	return ""
 }
 
+var reWhoParenIP = regexp.MustCompile(`\(([0-9a-fA-F.:]+)\)`)
+
+func defaultWhoOutput() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "who").Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
 func (g *Guard) defaultActiveSSHIPs() []string {
+	g.mu.RLock()
+	hasFPs := len(g.ownerFPs) > 0
+	var confirmed map[string]struct{}
+	if hasFPs {
+		confirmed = make(map[string]struct{}, len(g.ownerKeyLoginIPs))
+		for ip := range g.ownerKeyLoginIPs {
+			confirmed[ip] = struct{}{}
+		}
+	}
+	whoFn := g.whoOutputFn
+	g.mu.RUnlock()
+
+	if hasFPs && len(confirmed) == 0 {
+		return nil
+	}
+
 	var ips []string
 	seen := make(map[string]struct{})
 	add := func(s string) {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
 			norm := addr.Unmap().String()
+			if hasFPs {
+				if _, ok := confirmed[norm]; !ok {
+					return
+				}
+			}
 			if _, ok := seen[norm]; !ok {
 				seen[norm] = struct{}{}
 				ips = append(ips, norm)
@@ -790,13 +839,12 @@ func (g *Guard) defaultActiveSSHIPs() []string {
 		}
 	}
 	// Best-effort check of `who` output for active ssh sessions.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "who").Output(); err == nil {
-		reParen := regexp.MustCompile(`\(([0-9a-fA-F.:]+)\)`)
-		for _, m := range reParen.FindAllStringSubmatch(string(out), -1) {
-			if len(m) > 1 {
-				add(m[1])
+	if whoFn != nil {
+		if out, err := whoFn(); err == nil {
+			for _, m := range reWhoParenIP.FindAllStringSubmatch(out, -1) {
+				if len(m) > 1 {
+					add(m[1])
+				}
 			}
 		}
 	}

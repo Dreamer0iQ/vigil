@@ -45,6 +45,32 @@ func scrubCmdlineFromContext(ctx context.Context) bool {
 	return v
 }
 
+type freshCollectCtxKey struct{}
+
+// WithFreshCollect returns a context instructing read-only collector tools
+// (get_survival, list_ports, list_services) to perform an immediate live Collect(ctx)
+// rather than returning cached Latest*() snapshots (e.g. during post-action PhaseVerify).
+func WithFreshCollect(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, freshCollectCtxKey{}, true)
+}
+
+// IsFreshCollect reports whether ctx requests immediate live collector execution
+// (set via WithFreshCollect).
+func IsFreshCollect(ctx context.Context) bool {
+	return freshCollectFromContext(ctx)
+}
+
+func freshCollectFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(freshCollectCtxKey{}).(bool)
+	return v
+}
+
 // Deps bundles subsystem dependencies injected into the default tool set.
 type Deps struct {
 	NodeID    string

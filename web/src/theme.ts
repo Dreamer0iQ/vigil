@@ -1,12 +1,13 @@
 import { createTheme, CSSVariablesResolver, MantineColorsTuple } from "@mantine/core";
+import { VIGIL_WCAG_TOKENS } from "./tokens";
 
 export const vigilCssVariablesResolver: CSSVariablesResolver = () => ({
   variables: {},
   light: {
-    "--mantine-color-dimmed": "#52525b",
+    "--mantine-color-dimmed": VIGIL_WCAG_TOKENS.light.dimmed,
   },
   dark: {
-    "--mantine-color-dimmed": "#a1a1aa",
+    "--mantine-color-dimmed": VIGIL_WCAG_TOKENS.dark.dimmed,
   },
 });
 

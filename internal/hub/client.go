@@ -179,16 +179,23 @@ func (r *eventRing) len() int {
 	return r.count
 }
 
+type persistedChainState struct {
+	NodeID   string `json:"node_id,omitempty"`
+	LastSeq  int64  `json:"last_seq"`
+	LastHash string `json:"last_hash"`
+}
+
 // NodeClient maintains an outbound WebSocket connection to a vigil witness hub
 // (requiring zero inbound listening ports on the monitored node).
 type NodeClient struct {
-	cfg           ClientConfig
-	pubKey        ed25519.PublicKey
-	privKey       ed25519.PrivateKey
-	wsURL         string
-	tlsCertFPPath string
-	systemRoots   *x509.CertPool // nil uses system roots; overridable in tests
-	log           *slog.Logger
+	cfg            ClientConfig
+	pubKey         ed25519.PublicKey
+	privKey        ed25519.PrivateKey
+	wsURL          string
+	tlsCertFPPath  string
+	chainStatePath string
+	systemRoots    *x509.CertPool // nil uses system roots; overridable in tests
+	log            *slog.Logger
 
 	// Lock ordering: eventMu -> mu, eventMu -> writeMu. Never acquire eventMu while holding mu or writeMu.
 	eventMu sync.Mutex
@@ -202,8 +209,10 @@ type NodeClient struct {
 	lastAck                HelloAckPayload
 	connected              bool
 	replaying              bool
+	hasSyncedHub           bool
 	lastSeq                int64
 	ackedSeq               int64
+	ackedHash              string
 	ackCh                  chan struct{}
 	ackWaitTimeout         time.Duration
 	lastHash               string
@@ -216,6 +225,9 @@ type NodeClient struct {
 	seenCmdOrder           []string
 	cmdSem                 chan struct{}
 	writeMu                sync.Mutex
+
+	chainStateMu sync.Mutex
+	persistedSeq int64
 }
 
 // NewNodeClient creates a new outbound NodeClient.
@@ -279,6 +291,11 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		tlsFPPath = filepath.Join(filepath.Dir(strings.TrimSpace(cfg.KeyPath)), "hub_tls_fp")
 	}
 
+	var chainStatePath string
+	if strings.TrimSpace(cfg.KeyPath) != "" {
+		chainStatePath = filepath.Join(filepath.Dir(strings.TrimSpace(cfg.KeyPath)), "chain_state.json")
+	}
+
 	var tlsCertFP string
 	if strings.TrimSpace(cfg.TLSCertFP) != "" {
 		fp, fpErr := NormalizeCertFingerprint(cfg.TLSCertFP)
@@ -300,23 +317,37 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		}
 	}
 
+	initSeq := int64(0)
+	initHash := GenesisHash
+	if chainStatePath != "" {
+		if st, ok := loadPersistedChainState(chainStatePath, cfg.NodeID, cfg.Logger); ok {
+			initSeq = st.LastSeq
+			initHash = st.LastHash
+		}
+	}
+
 	return &NodeClient{
 		cfg:                    cfg,
 		pubKey:                 pub,
 		privKey:                priv,
 		wsURL:                  wsURL,
 		tlsCertFPPath:          tlsFPPath,
+		chainStatePath:         chainStatePath,
 		log:                    cfg.Logger,
 		joinToken:              cfg.JoinToken,
 		tlsCertFP:              tlsCertFP,
+		lastSeq:                initSeq,
+		ackedSeq:               initSeq,
+		ackedHash:              initHash,
 		ackCh:                  make(chan struct{}),
 		ackWaitTimeout:         defaultAckWaitTimeout,
-		lastHash:               GenesisHash,
+		lastHash:               initHash,
 		ring:                   newEventRing(cfg.BufferSize),
 		maydaySeqs:             make(map[int64]struct{}),
 		healthySessionDuration: defaultHealthySessionDuration,
 		seenCmds:               make(map[string]struct{}),
 		cmdSem:                 make(chan struct{}, maxConcurrentCommands),
+		persistedSeq:           initSeq,
 	}, nil
 }
 
@@ -809,6 +840,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	var onTLSPinned func(string)
 	var newlyPinnedTLSFP string
 	var onEnrolled func()
+	var persistSeq int64
+	var persistHash string
 	c.eventMu.Lock()
 	c.mu.Lock()
 	c.hubPubKey = hubPub
@@ -829,8 +862,15 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		c.joinToken = ""
 		onEnrolled = c.cfg.OnEnrolled
 	}
-	// If hub is ahead of our in-memory chain state (e.g. client restarted), sync chain head.
-	if ack.LastSeq > c.lastSeq {
+	// Sync chain head with Hub's authoritative LastSeq/LastHash.
+	// On the first authenticated handshake of this process, if local events were buffered
+	// before HelloAck arrived while chain_state.json was absent or stale, re-sequence,
+	// re-chain from ack.LastHash, and re-sign them starting at ack.LastSeq+1 so none are
+	// silently dropped or cause false LOG_TAMPERING.
+	if !c.hasSyncedHub {
+		c.rechainPreHandshakeLocked(ack.LastSeq, ack.LastHash)
+		c.hasSyncedHub = true
+	} else if ack.LastSeq > c.lastSeq {
 		c.lastSeq = ack.LastSeq
 		if ack.LastHash != "" {
 			c.lastHash = ack.LastHash
@@ -838,11 +878,20 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	}
 	if ack.LastSeq > c.ackedSeq {
 		c.ackedSeq = ack.LastSeq
+		if ack.LastHash != "" {
+			c.ackedHash = ack.LastHash
+		}
+		persistSeq = c.ackedSeq
+		persistHash = c.ackedHash
 		c.notifyAckLocked()
 	}
 	c.replaying = true
 	c.mu.Unlock()
 	c.eventMu.Unlock()
+
+	if persistSeq > 0 && persistHash != "" {
+		c.persistChainState(persistSeq, persistHash)
+	}
 
 	replayErr := c.replayUnacked(ctx, conn, ch.Nonce, ack.LastSeq, ack.LastHash)
 	if replayErr == nil {
@@ -1110,6 +1159,109 @@ func (c *NodeClient) promoteMaydaysLocked(baseSeq int64, baseHash string) (promo
 	return len(batch), false
 }
 
+// rechainPreHandshakeLocked reconciles local events buffered before this process's first
+// HelloAck against the hub's authoritative (hubSeq, hubHash). Caller must hold c.eventMu and c.mu.
+func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
+	baseHash := hubHash
+	if hubSeq == 0 || baseHash == "" {
+		baseHash = GenesisHash
+	}
+
+	all := c.ring.all()
+	if len(all) == 0 {
+		if hubSeq > c.lastSeq || (hubSeq == c.lastSeq && hubHash != "" && c.lastHash != hubHash) {
+			c.lastSeq = hubSeq
+			c.lastHash = baseHash
+		}
+		return
+	}
+
+	// If buffered pre-handshake events already start at hubSeq+1 chained off baseHash
+	// (e.g. initialized from up-to-date chain_state.json), keep them as-is.
+	first := all[0]
+	if first.Seq == hubSeq+1 && (first.PrevHash == baseHash || (hubSeq == 0 && first.PrevHash == "")) {
+		return
+	}
+
+	// Otherwise re-sequence, re-chain from baseHash, and re-sign all unsent pre-handshake events.
+	curSeq := hubSeq
+	curHash := baseHash
+	newMaydaySeqs := make(map[int64]struct{}, len(c.maydaySeqs))
+	rebuilt := make([]core.SignedEvent, 0, len(all))
+	for _, oldEv := range all {
+		_, wasMayday := c.maydaySeqs[oldEv.Seq]
+		curSeq++
+		ev := core.SignedEvent{
+			Seq:         curSeq,
+			NodeID:      oldEv.NodeID,
+			EventType:   oldEv.EventType,
+			PrevHash:    curHash,
+			PayloadJSON: oldEv.PayloadJSON,
+			TS:          oldEv.TS,
+		}
+		if err := SignEvent(c.privKey, &ev); err != nil {
+			continue
+		}
+		curHash = ev.Hash
+		if wasMayday || isMaydayEventType(ev.EventType) {
+			newMaydaySeqs[ev.Seq] = struct{}{}
+		}
+		rebuilt = append(rebuilt, ev)
+	}
+	c.ring.reset(rebuilt)
+	c.maydaySeqs = newMaydaySeqs
+	c.lastSeq = curSeq
+	c.lastHash = curHash
+}
+
+func loadPersistedChainState(path, nodeID string, log *slog.Logger) (persistedChainState, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && log != nil {
+			log.Warn("failed to read persisted node chain state", "path", path, "err", err)
+		}
+		return persistedChainState{}, false
+	}
+	var st persistedChainState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		if log != nil {
+			log.Warn("ignoring invalid persisted node chain state", "path", path, "err", err)
+		}
+		return persistedChainState{}, false
+	}
+	if st.NodeID != "" && nodeID != "" && st.NodeID != nodeID {
+		return persistedChainState{}, false
+	}
+	if st.LastSeq <= 0 || strings.TrimSpace(st.LastHash) == "" {
+		return persistedChainState{}, false
+	}
+	return st, true
+}
+
+func (c *NodeClient) persistChainState(seq int64, hash string) {
+	if c.chainStatePath == "" || seq <= 0 || strings.TrimSpace(hash) == "" {
+		return
+	}
+	c.chainStateMu.Lock()
+	defer c.chainStateMu.Unlock()
+	if seq <= c.persistedSeq {
+		return
+	}
+	data, err := json.Marshal(persistedChainState{
+		NodeID:   c.cfg.NodeID,
+		LastSeq:  seq,
+		LastHash: hash,
+	})
+	if err != nil {
+		return
+	}
+	if err := writeFileAtomic(c.chainStatePath, append(data, '\n'), 0o600); err != nil {
+		c.log.Warn("failed to persist node chain state", "path", c.chainStatePath, "seq", seq, "err", err)
+		return
+	}
+	c.persistedSeq = seq
+}
+
 func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
 	var ack EventAckPayload
 	if err := json.Unmarshal(env.Payload, &ack); err != nil {
@@ -1142,19 +1294,33 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 	}
 	seq := int64(ack.AckSeq)
 
+	var persistSeq int64
+	var persistHash string
 	c.mu.Lock()
 	if seq <= c.lastSeq {
-		if ev, ok := c.ring.find(seq); ok && ack.AckHash != "" && ev.Hash != ack.AckHash {
+		ev, inRing := c.ring.find(seq)
+		if inRing && ack.AckHash != "" && ev.Hash != ack.AckHash {
 			c.mu.Unlock()
 			c.log.Warn("event_ack hash mismatch", "seq", seq, "got", ack.AckHash, "want", ev.Hash)
 			return
 		}
 		if seq > c.ackedSeq {
 			c.ackedSeq = seq
+			if ack.AckHash != "" {
+				c.ackedHash = ack.AckHash
+			} else if inRing {
+				c.ackedHash = ev.Hash
+			}
+			persistSeq = c.ackedSeq
+			persistHash = c.ackedHash
 			c.notifyAckLocked()
 		}
 	}
 	c.mu.Unlock()
+
+	if persistSeq > 0 && persistHash != "" {
+		c.persistChainState(persistSeq, persistHash)
+	}
 }
 
 func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, sessionNonce string) {

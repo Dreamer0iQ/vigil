@@ -140,6 +140,10 @@ func tier2PricingFor(cfg config.ProviderConfig, t2Model string, override *Pricin
 }
 
 func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbModel string) Pricing {
+	switch fbProvider {
+	case "ollama", "vllm", "lmstudio", "local":
+		return Pricing{}
+	}
 	if def, ok := config.Presets[fbProvider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
 		if strings.EqualFold(strings.TrimSpace(fbModel), def.Model) || strings.Contains(strings.ToLower(fbModel), "flash") {
 			return Pricing{
@@ -475,7 +479,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 				r.recordPrimaryFailure(ctx, err, halfOpenProbe)
 			}
 		}
-		if err != nil && !escalate && fb != nil && isFailoverEligible(ctx, err) {
+		if err != nil && !useTier2 && fb != nil && isFailoverEligible(ctx, err) {
 			slog.Warn("llm router: primary tier1 failed, failing over to secondary provider",
 				"task", task,
 				"primary_provider", client.ProviderName(),
@@ -485,14 +489,39 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			)
 			fbReq := req
 			fbReq.Model = fb.ModelName()
-			fbResp, fbErr := fb.Chat(ctx, fbReq)
-			if fbErr == nil {
-				resp = fbResp
-				err = nil
-				tier = "tier1_fallback"
-				usedFallback = true
+			if budgetEnforced {
+				if reservedSlot {
+					r.releaseBudget(budgetDay, reservedAmt)
+					reservedSlot = false
+					reservedAmt = 0
+				}
+				budgetDay = time.Now().UTC().Format("2006-01-02")
+				fbEst := estimateRequestCost(fbReq, fb.Pricing())
+				if fbBudgetErr := r.reserveBudget(ctx, budgetDay, cfg.DailyBudgetUSD, fbEst); fbBudgetErr != nil {
+					err = fbBudgetErr
+				} else {
+					reservedAmt = fbEst
+					reservedSlot = fbEst > 0
+					fbResp, fbErr := fb.Chat(ctx, fbReq)
+					if fbErr == nil {
+						resp = fbResp
+						err = nil
+						tier = "tier1_fallback"
+						usedFallback = true
+					} else {
+						err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+					}
+				}
 			} else {
-				err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+				fbResp, fbErr := fb.Chat(ctx, fbReq)
+				if fbErr == nil {
+					resp = fbResp
+					err = nil
+					tier = "tier1_fallback"
+					usedFallback = true
+				} else {
+					err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+				}
 			}
 		}
 	}

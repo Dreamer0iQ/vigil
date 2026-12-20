@@ -431,6 +431,49 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 	})
 
+	t.Run("count_open_vulns_by_severity", func(t *testing.T) {
+		seed := []core.VulnFinding{
+			// Open: critical + KEV + exposed (actionable)
+			{ID: "cv-crit-kev", NodeID: "node-c", CVE: "CVE-2026-0001", KEV: true, CVSS: 9.8, Pkg: "openssl", Exposed: true, Status: core.VulnStatusOpen},
+			// Open: high (actionable via CVSS >= 7.0)
+			{ID: "cv-high", NodeID: "node-c", CVE: "CVE-2026-0002", KEV: false, CVSS: 7.5, Pkg: "curl", Exposed: false, Status: core.VulnStatusOpen},
+			// Open: medium + exposed (actionable via exposed)
+			{ID: "cv-med-exp", NodeID: "node-c", CVE: "CVE-2026-0003", KEV: false, CVSS: 5.3, Pkg: "nginx", Exposed: true, Status: core.VulnStatusOpen},
+			// Open: medium not exposed (not actionable)
+			{ID: "cv-med", NodeID: "node-c", CVE: "CVE-2026-0004", KEV: false, CVSS: 4.0, Pkg: "zlib", Exposed: false, Status: core.VulnStatusOpen},
+			// Open: low (not actionable)
+			{ID: "cv-low", NodeID: "node-c", CVE: "CVE-2026-0005", KEV: false, CVSS: 2.5, Pkg: "gzip", Exposed: false, Status: core.VulnStatusOpen},
+			// Non-open statuses must be excluded from all counts.
+			{ID: "cv-fixed", NodeID: "node-c", CVE: "CVE-2026-0006", KEV: true, CVSS: 9.9, Pkg: "openssh", Exposed: true, Status: core.VulnStatusFixed},
+			{ID: "cv-accepted", NodeID: "node-c", CVE: "CVE-2026-0007", KEV: false, CVSS: 8.1, Pkg: "sudo", Exposed: true, Status: core.VulnStatusAccepted},
+			{ID: "cv-quarantined", NodeID: "node-c", CVE: "CVE-2026-0008", KEV: true, CVSS: 9.1, Pkg: "docker", Exposed: true, Status: core.VulnStatusQuarantined},
+		}
+		if err := s.UpsertVulnsBatch(ctx, seed); err != nil {
+			t.Fatalf("UpsertVulnsBatch: %v", err)
+		}
+		counts, err := s.CountOpenVulnsBySeverity(ctx)
+		if err != nil {
+			t.Fatalf("CountOpenVulnsBySeverity: %v", err)
+		}
+		want := map[string]int{
+			"open":       5,
+			"kev":        1,
+			"actionable": 3,
+			"critical":   1,
+			"high":       1,
+			"medium":     2,
+			"low":        1,
+		}
+		for k, w := range want {
+			if counts[k] != w {
+				t.Errorf("CountOpenVulnsBySeverity[%q] = %d, want %d (full=%v)", k, counts[k], w, counts)
+			}
+		}
+		for _, v := range seed {
+			_ = s.DeleteVuln(ctx, v.ID)
+		}
+	})
+
 	t.Run("incident_fingerprint_ordering_and_signal_upsert", func(t *testing.T) {
 		t1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
 		t2 := t1.Add(time.Minute)

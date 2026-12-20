@@ -243,6 +243,12 @@ body {
   border-color: var(--vigil-border-strong);
 }
 
+.vigil-kpi-interactive:focus-visible,
+.mantine-Table-tr[role="button"]:focus-visible {
+  outline: 2px solid var(--vigil-info);
+  outline-offset: -2px;
+}
+
 .vigil-graph-canvas {
   background-color: var(--vigil-canvas);
   background-image: radial-gradient(var(--vigil-dot) 1px, transparent 1px);

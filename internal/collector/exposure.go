@@ -957,24 +957,58 @@ func probeRedisUnauth(ctx context.Context, host string, port int) bool {
 	return strings.HasPrefix(string(buf[:n]), "+PONG")
 }
 
+func dockerProbeSchemes(port int) []string {
+	if port == 2376 {
+		return []string{"https", "http"}
+	}
+	return []string{"http", "https"}
+}
+
+func probeDockerUnauthWithScheme(ctx context.Context, client *http.Client, scheme, host string, port int) (unauth bool, status int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+net.JoinHostPort(host, strconv.Itoa(port))+"/version", nil)
+	if err != nil {
+		return false, 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, 0, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return resp.StatusCode == http.StatusOK && strings.Contains(string(body), "ApiVersion"), resp.StatusCode, nil
+}
+
 func probeDockerUnauth(ctx context.Context, host string, port int) bool {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // #nosec G402 -- read-only local Docker daemon exposure probe against self-signed TLS listener
+		},
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Timeout: 500 * time.Millisecond,
+		Timeout:   500 * time.Millisecond,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, strconv.Itoa(port))+"/version", nil)
-	if err != nil {
+
+	schemes := dockerProbeSchemes(port)
+	unauth, status, err := probeDockerUnauthWithScheme(ctx, client, schemes[0], host, port)
+	if unauth {
+		return true
+	}
+	if ctx.Err() != nil {
 		return false
 	}
-	resp, err := client.Do(req)
-	if err != nil {
+	shouldFallback := isLikelyTLSTransportError(err) || (schemes[0] == "http" && status == http.StatusBadRequest)
+	if !shouldFallback {
 		return false
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return resp.StatusCode == http.StatusOK && strings.Contains(string(body), "ApiVersion")
+	unauth, _, _ = probeDockerUnauthWithScheme(ctx, client, schemes[1], host, port)
+	return unauth
 }
 
 // DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED sockets,

@@ -49,6 +49,34 @@ var Presets = map[string]PresetDef{
 		OutputCostPerM:      0.60,
 		CachedInputCostPerM: 0.003,
 	},
+	"ollama": {
+		BaseURL:             "http://127.0.0.1:11434/v1",
+		Model:               "qwen2.5:7b",
+		InputCostPerM:       0,
+		OutputCostPerM:      0,
+		CachedInputCostPerM: 0,
+	},
+	"vllm": {
+		BaseURL:             "http://127.0.0.1:8000/v1",
+		Model:               "default",
+		InputCostPerM:       0,
+		OutputCostPerM:      0,
+		CachedInputCostPerM: 0,
+	},
+	"lmstudio": {
+		BaseURL:             "http://127.0.0.1:1234/v1",
+		Model:               "local-model",
+		InputCostPerM:       0,
+		OutputCostPerM:      0,
+		CachedInputCostPerM: 0,
+	},
+	"local": {
+		BaseURL:             "http://127.0.0.1:8080/v1",
+		Model:               "local-model",
+		InputCostPerM:       0,
+		OutputCostPerM:      0,
+		CachedInputCostPerM: 0,
+	},
 	"custom": {},
 }
 
@@ -481,8 +509,29 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
-// ApplyPreset updates Provider settings from a named preset (openrouter, deepseek, opencode, custom).
-// Unknown presets return an error.
+func isLoopbackBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.TrimSpace(strings.Trim(strings.ToLower(u.Hostname()), "[]"))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// ApplyPreset updates Provider settings from a named preset (openrouter, deepseek,
+// opencode, ollama, vllm, lmstudio, local, custom). Unknown presets return an error.
 func (c *Config) ApplyPreset(preset string) error {
 	name := strings.ToLower(strings.TrimSpace(preset))
 	def, ok := Presets[name]
@@ -491,6 +540,16 @@ func (c *Config) ApplyPreset(preset string) error {
 	}
 	c.Provider.Preset = name
 	if name == "custom" {
+		if isLoopbackBaseURL(c.Provider.BaseURL) {
+			openrouterDef := Presets["openrouter"]
+			if c.Provider.InputCostPerM == openrouterDef.InputCostPerM &&
+				c.Provider.OutputCostPerM == openrouterDef.OutputCostPerM &&
+				c.Provider.CachedInputCostPerM == openrouterDef.CachedInputCostPerM {
+				c.Provider.InputCostPerM = 0
+				c.Provider.OutputCostPerM = 0
+				c.Provider.CachedInputCostPerM = 0
+			}
+		}
 		return nil
 	}
 	c.Provider.BaseURL = def.BaseURL
@@ -616,12 +675,17 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg := DefaultConfig()
-	// Clear preset-populated URL/model before unmarshaling so explicit preset overrides work cleanly.
+	// Track explicitly configured provider fields before unmarshaling so preset
+	// URLs, models, and pricing (including $0 local presets and loopback custom
+	// endpoints) override DefaultConfig's OpenRouter defaults cleanly.
 	explicitPreset := struct {
 		Provider struct {
-			Preset  string `yaml:"preset"`
-			BaseURL string `yaml:"base_url"`
-			Model   string `yaml:"model"`
+			Preset              string   `yaml:"preset"`
+			BaseURL             string   `yaml:"base_url"`
+			Model               string   `yaml:"model"`
+			InputCostPerM       *float64 `yaml:"input_cost_per_m"`
+			OutputCostPerM      *float64 `yaml:"output_cost_per_m"`
+			CachedInputCostPerM *float64 `yaml:"cached_input_cost_per_m"`
 		} `yaml:"provider"`
 	}{}
 	_ = yaml.Unmarshal(data, &explicitPreset)
@@ -638,6 +702,25 @@ func Load(path string) (*Config, error) {
 			}
 			if explicitPreset.Provider.Model == "" {
 				cfg.Provider.Model = def.Model
+			}
+			if explicitPreset.Provider.InputCostPerM == nil {
+				cfg.Provider.InputCostPerM = def.InputCostPerM
+			}
+			if explicitPreset.Provider.OutputCostPerM == nil {
+				cfg.Provider.OutputCostPerM = def.OutputCostPerM
+			}
+			if explicitPreset.Provider.CachedInputCostPerM == nil {
+				cfg.Provider.CachedInputCostPerM = def.CachedInputCostPerM
+			}
+		} else if preset == "custom" && isLoopbackBaseURL(cfg.Provider.BaseURL) {
+			if explicitPreset.Provider.InputCostPerM == nil {
+				cfg.Provider.InputCostPerM = 0
+			}
+			if explicitPreset.Provider.OutputCostPerM == nil {
+				cfg.Provider.OutputCostPerM = 0
+			}
+			if explicitPreset.Provider.CachedInputCostPerM == nil {
+				cfg.Provider.CachedInputCostPerM = 0
 			}
 		}
 		cfg.Provider.Preset = preset

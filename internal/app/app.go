@@ -208,7 +208,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	var dmWrapper *deadmanNotifyStore
 	var journalStore core.Store
 	if openStore && cfg.Role != core.RoleNode {
-		openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		openCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		maxConns := cfg.Database.MaxConns
 		if maxConns < 0 {
 			maxConns = 0
@@ -346,6 +346,7 @@ type App struct {
 	alertWebhook *AlertWebhookNotifier
 	lazyNotif    *lazyNotifier
 	notifierFn   func(ctx context.Context, inc *core.Incident)
+	deadmanWired bool
 
 	workMu        sync.RWMutex
 	workUntil     time.Time
@@ -654,6 +655,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 			}
 		}
 	}
+	a.wireDeadmanNotifier(runCtx)
 
 	if enableHub {
 		if err := a.initHub(runCtx); err != nil {

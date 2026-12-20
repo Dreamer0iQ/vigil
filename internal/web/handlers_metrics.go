@@ -42,13 +42,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	dbUp := 1
 	if s.deps.Store != nil {
-		if pinger, ok := s.deps.Store.(interface{ Ping(context.Context) error }); ok {
-			pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
-			if err := pinger.Ping(pCtx); err != nil {
-				dbUp = 0
-			}
-			pCancel()
+		pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := s.deps.Store.Ping(pCtx); err != nil {
+			dbUp = 0
 		}
+		pCancel()
 	}
 	vigilUp := 1
 	if dbUp == 0 {
@@ -72,16 +70,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		if counts, err := s.deps.Store.CountIncidentsByStatus(ctx); err == nil {
 			incidentsOpen = counts[core.IncidentStatusOpen] + counts[core.IncidentStatusResolving]
 		}
-		if vulns, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
-			vulnsOpen = len(vulns)
-			for _, v := range vulns {
-				if v.KEV {
-					vulnsKEV++
-				}
-				if v.KEV || v.Exposed || v.CVSS >= 7.0 {
-					vulnsActionable++
-				}
-			}
+		if vCounts, err := s.deps.Store.CountOpenVulnsBySeverity(ctx); err == nil {
+			vulnsOpen = vCounts["open"]
+			vulnsKEV = vCounts["kev"]
+			vulnsActionable = vCounts["actionable"]
 		}
 		if spend, err := s.deps.Store.GetDailySpend(ctx, time.Now().UTC().Format("2006-01-02")); err == nil && spend != nil {
 			spendTodayUSD = spend.TotalUSD

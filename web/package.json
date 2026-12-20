@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/__tests__/*.test.mjs"
   },
   "dependencies": {
     "@mantine/core": "^8.3.0",

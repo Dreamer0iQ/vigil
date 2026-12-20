@@ -33,6 +33,31 @@ import (
 	"vigil/internal/telegram"
 )
 
+type statusStore interface {
+	CountIncidentsByStatus(ctx context.Context) (map[string]int, error)
+	GetDailySpend(ctx context.Context, date string) (*core.DailySpend, error)
+	Close() error
+}
+
+var statusStoreOpenFn = func(ctx context.Context, dsn string) (statusStore, error) {
+	return store.Open(ctx, dsn, 2)
+}
+
+type statusJSONReport struct {
+	Role           core.Role `json:"role"`
+	NodeName       string    `json:"node_name"`
+	DataDir        string    `json:"data_dir"`
+	Status         string    `json:"status"`
+	CPUPct         float64   `json:"cpu_pct"`
+	MemPct         float64   `json:"mem_pct"`
+	DiskPct        float64   `json:"disk_pct"`
+	ListeningPorts int       `json:"listening_ports"`
+	Services       int       `json:"services"`
+	OpenIncidents  *int      `json:"open_incidents,omitempty"`
+	DailySpendUSD  *float64  `json:"daily_spend_usd,omitempty"`
+	DailyBudgetUSD float64   `json:"daily_budget_usd,omitempty"`
+}
+
 func runStatus(cfgPath string, args []string) error {
 	jsonOut := false
 	for _, a := range args {
@@ -47,16 +72,6 @@ func runStatus(cfgPath string, args []string) error {
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
-	}
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetEscapeHTML(false)
-		return enc.Encode(map[string]any{
-			"role":      cfg.Role,
-			"node_name": cfg.NodeName,
-			"data_dir":  cfg.DataDir,
-		})
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -74,6 +89,58 @@ func runStatus(cfgPath string, args []string) error {
 	m := survival.Latest()
 	ports := exposure.LatestPorts()
 	svcs := services.LatestServices()
+
+	var (
+		openIncidents *int
+		dailySpend    *core.DailySpend
+	)
+	// Best-effort read of open incidents and today's LLM spend from PostgreSQL for solo/hub roles.
+	if cfg.Role != core.RoleNode {
+		stCtx, stCancel := context.WithTimeout(ctx, 3*time.Second)
+		if pgStore, oErr := statusStoreOpenFn(stCtx, cfg.Database.EffectiveDSN()); oErr == nil {
+			if counts, cErr := pgStore.CountIncidentsByStatus(stCtx); cErr == nil {
+				n := counts[core.IncidentStatusOpen] + counts[core.IncidentStatusResolving]
+				openIncidents = &n
+			}
+			today := time.Now().UTC().Format("2006-01-02")
+			if spend, sErr := pgStore.GetDailySpend(stCtx, today); sErr == nil && spend != nil {
+				dailySpend = spend
+			}
+			_ = pgStore.Close()
+		}
+		stCancel()
+	}
+
+	if jsonOut {
+		statusStr := string(m.Status)
+		if statusStr == "" {
+			statusStr = string(core.SurvivalOK)
+		}
+		var memPct float64
+		if m.MemTotalBytes > 0 && m.MemAvailBytes < m.MemTotalBytes {
+			memPct = math.Round(float64(m.MemTotalBytes-m.MemAvailBytes)/float64(m.MemTotalBytes)*10000) / 100
+		}
+		report := statusJSONReport{
+			Role:           cfg.Role,
+			NodeName:       cfg.NodeName,
+			DataDir:        cfg.DataDir,
+			Status:         statusStr,
+			CPUPct:         math.Round(m.CPUPct*100) / 100,
+			MemPct:         memPct,
+			DiskPct:        math.Round(m.DiskPct*100) / 100,
+			ListeningPorts: len(ports),
+			Services:       len(svcs),
+			OpenIncidents:  openIncidents,
+		}
+		if dailySpend != nil {
+			usd := dailySpend.TotalUSD
+			report.DailySpendUSD = &usd
+			report.DailyBudgetUSD = cfg.Provider.DailyBudgetUSD
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(report)
+	}
 
 	st.header(os.Stdout, fmt.Sprintf("status  role=%s  node=%s", cfg.Role, cfg.NodeName))
 
@@ -170,19 +237,10 @@ func runStatus(cfgPath string, args []string) error {
 		_ = tw.Flush()
 	}
 
-	// Today's LLM spend (best-effort read from PostgreSQL for solo/hub roles).
-	if cfg.Role != core.RoleNode {
-		stCtx, stCancel := context.WithTimeout(ctx, 3*time.Second)
-		if pgStore, oErr := store.Open(stCtx, cfg.Database.EffectiveDSN(), 2); oErr == nil {
-			today := time.Now().UTC().Format("2006-01-02")
-			if spend, sErr := pgStore.GetDailySpend(stCtx, today); sErr == nil && spend != nil {
-				st.section(os.Stdout, "LLM Spend (UTC Today)")
-				fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
-					spend.TotalUSD, cfg.Provider.DailyBudgetUSD, spend.Calls, spend.TokensIn, spend.TokensOut, spend.CachedTokens)
-			}
-			_ = pgStore.Close()
-		}
-		stCancel()
+	if dailySpend != nil {
+		st.section(os.Stdout, "LLM Spend (UTC Today)")
+		fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
+			dailySpend.TotalUSD, cfg.Provider.DailyBudgetUSD, dailySpend.Calls, dailySpend.TokensIn, dailySpend.TokensOut, dailySpend.CachedTokens)
 	}
 
 	return nil
@@ -986,6 +1044,106 @@ func runNodes(cfgPath string, args []string) error {
 	}
 }
 
+type rePinStore interface {
+	GetNode(ctx context.Context, id string) (*core.NodeInfo, error)
+	UpsertNode(ctx context.Context, node *core.NodeInfo) error
+	ListIncidents(ctx context.Context, filter core.IncidentFilter) ([]core.Incident, error)
+	UpdateIncidentStatus(ctx context.Context, id, status string) error
+	Close() error
+}
+
+var rePinStoreOpenFn = func(ctx context.Context, dsn string) (rePinStore, error) {
+	return store.Open(ctx, dsn, 2)
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonBinaryTamperIncident(inc core.Incident, nodeID string) bool {
+	fp := strings.TrimSpace(inc.Fingerprint)
+	if fp == "log_tampering:"+nodeID || fp == "node_identity_tampered:"+nodeID {
+		return true
+	}
+	return strings.HasPrefix(fp, "log_tampering:") || strings.HasPrefix(fp, "node_identity_tampered:")
+}
+
+// rePinNodeOffline updates a node's binary pin directly in PostgreSQL when the
+// hub daemon is unreachable. It strictly validates 64-hex SHA-256 values,
+// resolves both open and resolving binary_sha256 incidents, preserves
+// NodeStatusTampered whenever any non-binary tamper incident (log_tampering or
+// node_identity_tampered) is open/resolving, and fails closed on any DB error.
+func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex string) (*core.NodeInfo, int, bool, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, 0, false, fmt.Errorf("node_id is required")
+	}
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if sha256Hex != "" && !isValidSHA256Hex(sha256Hex) {
+		return nil, 0, false, fmt.Errorf("invalid --sha256 %q: expected 64-character hex string", sha256Hex)
+	}
+
+	node, err := pgStore.GetNode(ctx, nodeID)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("load node %s: %w", nodeID, err)
+	}
+
+	binFP := "binary_sha256:" + nodeID
+	var binaryIncidentIDs []string
+	seenInc := make(map[string]struct{})
+	hasNonBinaryTamper := false
+
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+		incs, lErr := pgStore.ListIncidents(ctx, core.IncidentFilter{
+			NodeID: nodeID,
+			Status: status,
+		})
+		if lErr != nil {
+			// Fail closed: never clear NodeStatusTampered when incident lookup fails.
+			return nil, 0, false, fmt.Errorf("refusing to re-pin node %s: list %s incidents failed: %w", nodeID, status, lErr)
+		}
+		for _, inc := range incs {
+			if isNonBinaryTamperIncident(inc, nodeID) {
+				hasNonBinaryTamper = true
+			}
+			if inc.Fingerprint == binFP {
+				if _, dup := seenInc[inc.ID]; !dup {
+					seenInc[inc.ID] = struct{}{}
+					binaryIncidentIDs = append(binaryIncidentIDs, inc.ID)
+				}
+			}
+		}
+	}
+
+	resolved := 0
+	for _, incID := range binaryIncidentIDs {
+		if uErr := pgStore.UpdateIncidentStatus(ctx, incID, core.IncidentStatusResolved); uErr != nil {
+			// Fail closed: keep NodeStatusTampered intact if resolving a binary tamper incident fails.
+			return nil, resolved, hasNonBinaryTamper, fmt.Errorf("refusing to clear tamper status for node %s: resolve incident %s: %w", nodeID, incID, uErr)
+		}
+		resolved++
+	}
+
+	node.BinarySHA256 = sha256Hex
+	if node.Status == core.NodeStatusTampered && !hasNonBinaryTamper {
+		node.Status = core.NodeStatusOffline
+	}
+	node.UpdatedAt = time.Now().UTC()
+	if err := pgStore.UpsertNode(ctx, node); err != nil {
+		return nil, resolved, hasNonBinaryTamper, fmt.Errorf("update node %s: %w", nodeID, err)
+	}
+	return node, resolved, hasNonBinaryTamper, nil
+}
+
 func runNodesRePin(cfgPath string, args []string) error {
 	var nodeID, sha256Hex string
 	for i := 0; i < len(args); i++ {
@@ -1008,6 +1166,10 @@ func runNodesRePin(cfgPath string, args []string) error {
 	}
 	if nodeID == "" {
 		return fmt.Errorf("usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+	}
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if sha256Hex != "" && !isValidSHA256Hex(sha256Hex) {
+		return fmt.Errorf("invalid --sha256 %q: expected 64-character hex string", sha256Hex)
 	}
 
 	st := newStyler(os.Stdout)
@@ -1069,40 +1231,20 @@ func runNodesRePin(cfgPath string, args []string) error {
 
 	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly.
 	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
-	pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2)
+	pgStore, pErr := rePinStoreOpenFn(ctx, cfg.Database.EffectiveDSN())
 	if pErr != nil {
 		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
 	}
 	defer func() { _ = pgStore.Close() }()
 
-	node, err := pgStore.GetNode(ctx, nodeID)
+	node, resolved, keptTampered, err := rePinNodeOffline(ctx, pgStore, nodeID, sha256Hex)
 	if err != nil {
-		return fmt.Errorf("load node %s: %w", nodeID, err)
-	}
-	node.BinarySHA256 = sha256Hex
-	if node.Status == core.NodeStatusTampered {
-		node.Status = core.NodeStatusOffline
-	}
-	node.UpdatedAt = time.Now().UTC()
-	if err := pgStore.UpsertNode(ctx, node); err != nil {
-		return fmt.Errorf("update node %s: %w", nodeID, err)
+		return err
 	}
 
-	resolved := 0
-	fp := "binary_sha256:" + nodeID
-	if incs, lErr := pgStore.ListIncidents(ctx, core.IncidentFilter{
-		NodeID: nodeID,
-		Status: core.IncidentStatusOpen,
-	}); lErr == nil {
-		for _, inc := range incs {
-			if inc.Fingerprint == fp {
-				if uErr := pgStore.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr == nil {
-					resolved++
-				}
-			}
-		}
+	if keptTampered && node.Status == core.NodeStatusTampered {
+		st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident (log_tampering / node_identity_tampered)", nodeID)
 	}
-
 	if node.BinarySHA256 != "" {
 		st.ok(os.Stdout, "node %s re-pinned in PostgreSQL to sha256=%s (status=%s, resolved %d incident(s))",
 			nodeID, node.BinarySHA256, node.Status, resolved)

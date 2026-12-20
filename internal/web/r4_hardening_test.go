@@ -24,6 +24,8 @@ type spyMetricsStore struct {
 	pingErr               error
 	listIncidentsCalls    atomic.Int32
 	countByStatusCalls    atomic.Int32
+	listVulnsCalls        atomic.Int32
+	countOpenVulnsCalls   atomic.Int32
 	listMetricsCalls      atomic.Int32
 	latestMetricsAllCalls atomic.Int32
 }
@@ -43,6 +45,16 @@ func (s *spyMetricsStore) ListIncidents(ctx context.Context, filter core.Inciden
 func (s *spyMetricsStore) CountIncidentsByStatus(ctx context.Context) (map[string]int, error) {
 	s.countByStatusCalls.Add(1)
 	return s.MemoryStore.CountIncidentsByStatus(ctx)
+}
+
+func (s *spyMetricsStore) ListVulns(ctx context.Context, nodeID, status string) ([]core.VulnFinding, error) {
+	s.listVulnsCalls.Add(1)
+	return s.MemoryStore.ListVulns(ctx, nodeID, status)
+}
+
+func (s *spyMetricsStore) CountOpenVulnsBySeverity(ctx context.Context) (map[string]int, error) {
+	s.countOpenVulnsCalls.Add(1)
+	return s.MemoryStore.CountOpenVulnsBySeverity(ctx)
 }
 
 func (s *spyMetricsStore) ListMetrics(ctx context.Context, nodeID string, since time.Time, limit int) ([]core.SurvivalMetrics, error) {
@@ -118,6 +130,19 @@ func TestMetricsDBUpAndNoNPlusOneOrFullRowIncidentFetch(t *testing.T) {
 		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	})
 
+	_ = spy.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-kev", NodeID: "edge-1", CVE: "CVE-2026-0001", KEV: true, CVSS: 9.8, Status: core.VulnStatusOpen,
+	})
+	_ = spy.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-exp", NodeID: "edge-1", CVE: "CVE-2026-0002", Exposed: true, CVSS: 5.5, Status: core.VulnStatusOpen,
+	})
+	_ = spy.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-low", NodeID: "edge-1", CVE: "CVE-2026-0003", CVSS: 3.1, Status: core.VulnStatusOpen,
+	})
+	_ = spy.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-fixed", NodeID: "edge-1", CVE: "CVE-2026-0004", KEV: true, CVSS: 9.0, Status: core.VulnStatusFixed,
+	})
+
 	for _, id := range []string{"edge-1", "edge-2", "edge-3"} {
 		_ = spy.UpsertNode(ctx, &core.NodeInfo{
 			ID: id, Name: id, Status: core.NodeStatusOnline, LastHeartbeat: time.Now().UTC(),
@@ -151,6 +176,9 @@ func TestMetricsDBUpAndNoNPlusOneOrFullRowIncidentFetch(t *testing.T) {
 		"vigil_up 1",
 		"vigil_db_up 1",
 		"vigil_incidents_open 2",
+		"vigil_vulns_open 3",
+		"vigil_vulns_kev 1",
+		"vigil_vulns_actionable 2",
 		`vigil_node_cpu_percent{node="edge-1"} 25.00`,
 		`vigil_node_cpu_percent{node="edge-2"} 25.00`,
 		`vigil_node_cpu_percent{node="edge-3"} 25.00`,
@@ -166,6 +194,12 @@ func TestMetricsDBUpAndNoNPlusOneOrFullRowIncidentFetch(t *testing.T) {
 	}
 	if got := spy.countByStatusCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 CountIncidentsByStatus call, got %d", got)
+	}
+	if got := spy.listVulnsCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 ListVulns full-row calls during /metrics scrape, got %d", got)
+	}
+	if got := spy.countOpenVulnsCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 CountOpenVulnsBySeverity call, got %d", got)
 	}
 	if got := spy.listMetricsCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 per-node ListMetrics N+1 calls during /metrics scrape, got %d", got)

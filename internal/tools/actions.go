@@ -175,7 +175,7 @@ func registerActionTools(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "firewall_action",
-			Description: "Block/unblock an IP (IPv4/IPv6) or close a port via ufw, nftables, or iptables/ip6tables (plus DOCKER-USER). Automatically arms the Dead-Man's Switch rollback timer on blocking ops.",
+			Description: "Block/unblock an IP (IPv4/IPv6) or close a port (tcp/udp/both) via ufw, nftables (input + vigil_forward), or iptables/ip6tables (plus DOCKER-USER). Automatically arms the Dead-Man's Switch rollback timer on blocking ops.",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -183,6 +183,7 @@ func registerActionTools(r *Registry, deps Deps) {
 					"op":{"type":"string","enum":["block_ip","unblock_ip","close_port"]},
 					"ip":{"type":"string"},
 					"port":{"type":"integer"},
+					"proto":{"type":"string","enum":["tcp","udp","both"],"description":"transport protocol for close_port (default tcp)"},
 					"incident_id":{"type":"string"}
 				},
 				"required":["op"]
@@ -193,6 +194,7 @@ func registerActionTools(r *Registry, deps Deps) {
 				Op         string `json:"op"`
 				IP         string `json:"ip"`
 				Port       int    `json:"port"`
+				Proto      string `json:"proto"`
 				IncidentID string `json:"incident_id"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
@@ -202,9 +204,15 @@ func registerActionTools(r *Registry, deps Deps) {
 				return "", fmt.Errorf("unsupported firewall op %q", p.Op)
 			}
 			var target string
+			var proto string
 			if p.Op == "close_port" {
 				if p.Port <= 0 || p.Port > 65535 {
 					return "", fmt.Errorf("invalid port %d", p.Port)
+				}
+				var protoErr error
+				proto, protoErr = normalizeFirewallProto(p.Proto)
+				if protoErr != nil {
+					return "", protoErr
 				}
 				target = strconv.Itoa(p.Port)
 			} else if addr, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
@@ -218,16 +226,20 @@ func registerActionTools(r *Registry, deps Deps) {
 			var rec *core.ActionRecord
 			if deps.Journal != nil {
 				var jErr error
+				meta := map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port}
+				if proto != "" {
+					meta["proto"] = proto
+				}
 				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "firewall_action", target,
-					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
-					map[string]any{"op": p.Op, "ip": p.IP, "port": p.Port},
+					meta,
+					meta,
 					armDeadman,
 				)
 				if jErr != nil {
 					return "", fmt.Errorf("record action journal (refusing firewall_action without rollback protection): %w", jErr)
 				}
 			}
-			out, err := applyFirewall(ctx, p.Op, p.IP, p.Port)
+			out, err := applyFirewallProto(ctx, p.Op, p.IP, p.Port, proto)
 			if err != nil {
 				if deps.Journal != nil && rec != nil {
 					_ = deps.Journal.MarkFailed(ctx, rec.ID)
@@ -236,14 +248,18 @@ func registerActionTools(r *Registry, deps Deps) {
 				}
 				return out, err
 			}
-			return mustJSON(map[string]any{
+			resp := map[string]any{
 				"action_id":     recordID(rec),
 				"action_record": rec,
 				"op":            p.Op,
 				"target":        target,
 				"deadman_armed": armDeadman && rec != nil,
 				"output":        out,
-			}), nil
+			}
+			if proto != "" {
+				resp["proto"] = proto
+			}
+			return mustJSON(resp), nil
 		},
 	})
 
@@ -576,22 +592,27 @@ func registerActionTools(r *Registry, deps Deps) {
 func registerDefaultReverters(j *policy.Journal) {
 	j.RegisterReverter("firewall_action", func(ctx context.Context, rec core.ActionRecord) error {
 		var snap struct {
-			Op   string `json:"op"`
-			IP   string `json:"ip"`
-			Port int    `json:"port"`
+			Op    string `json:"op"`
+			IP    string `json:"ip"`
+			Port  int    `json:"port"`
+			Proto string `json:"proto"`
 		}
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
 		switch snap.Op {
 		case "block_ip":
-			_, err := applyFirewall(ctx, "unblock_ip", snap.IP, 0)
+			_, err := applyFirewallProto(ctx, "unblock_ip", snap.IP, 0, "")
 			return err
 		case "unblock_ip":
-			_, err := applyFirewall(ctx, "block_ip", snap.IP, 0)
+			_, err := applyFirewallProto(ctx, "block_ip", snap.IP, 0, "")
 			return err
 		case "close_port":
-			_, err := applyFirewall(ctx, "open_port", "", snap.Port)
+			proto, err := normalizeFirewallProto(snap.Proto)
+			if err != nil {
+				proto = "tcp"
+			}
+			_, err = applyFirewallProto(ctx, "open_port", "", snap.Port, proto)
 			return err
 		}
 		return nil
@@ -719,27 +740,67 @@ func isUFWActive(ctx context.Context) bool {
 	return strings.Contains(string(out), "Status: active")
 }
 
-// applyFirewall enforces block_ip, unblock_ip, close_port, and open_port across:
+func normalizeFirewallProto(proto string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(proto))
+	if p == "" {
+		return "tcp", nil
+	}
+	switch p {
+	case "tcp", "udp", "both":
+		return p, nil
+	default:
+		return "", fmt.Errorf("unsupported firewall proto %q (expected tcp, udp, or both)", proto)
+	}
+}
+
+func expandFirewallProtos(proto string) []string {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "udp":
+		return []string{"udp"}
+	case "both":
+		return []string{"tcp", "udp"}
+	default:
+		return []string{"tcp"}
+	}
+}
+
+// applyFirewall enforces block_ip, unblock_ip, close_port, and open_port (defaulting to tcp) across:
 //  1. ufw (ONLY when installed AND active; uses `insert 1` so deny rules precede ALLOW 22/80/443)
-//  2. nftables (when nft is installed and ufw is absent or inactive)
+//  2. nftables (when nft is installed and ufw is absent or inactive; blocks both input and vigil_forward hooks)
 //  3. iptables / ip6tables (IPv4/IPv6 aware)
 //
 // In addition, whenever Docker's DOCKER-USER chain exists in iptables/ip6tables, the matching
 // rule is applied or removed there as well so published Docker containers cannot bypass host blocks.
 func applyFirewall(ctx context.Context, op, ip string, port int) (string, error) {
+	return applyFirewallProto(ctx, op, ip, port, "tcp")
+}
+
+func applyFirewallProto(ctx context.Context, op, ip string, port int, proto string) (string, error) {
 	isV6 := isIPv6Target(ip)
+	normProto := "tcp"
+	if op == "close_port" || op == "open_port" {
+		var err error
+		normProto, err = normalizeFirewallProto(proto)
+		if err != nil {
+			return "", err
+		}
+	}
 
 	if isUFWActive(ctx) {
 		var args []string
+		ufwPortSpec := strconv.Itoa(port)
+		if normProto == "tcp" || normProto == "udp" {
+			ufwPortSpec = fmt.Sprintf("%d/%s", port, normProto)
+		}
 		switch op {
 		case "block_ip":
 			args = []string{"insert", "1", "deny", "from", ip, "to", "any"}
 		case "unblock_ip":
 			args = []string{"delete", "deny", "from", ip, "to", "any"}
 		case "close_port":
-			args = []string{"insert", "1", "deny", strconv.Itoa(port)}
+			args = []string{"insert", "1", "deny", ufwPortSpec}
 		case "open_port":
-			args = []string{"delete", "deny", strconv.Itoa(port)}
+			args = []string{"delete", "deny", ufwPortSpec}
 		default:
 			return "", fmt.Errorf("unsupported firewall op %q", op)
 		}
@@ -751,81 +812,121 @@ func applyFirewall(ctx context.Context, op, ip string, port int) (string, error)
 		if err != nil {
 			return strings.TrimSpace(string(out)), err
 		}
-		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6)
+		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6, normProto)
 		return combineOutputs(string(out), dockerNote), nil
 	}
 
 	if _, err := lookPathFn("nft"); err == nil {
-		out, err := applyNFTables(ctx, op, ip, port, isV6)
+		out, err := applyNFTables(ctx, op, ip, port, isV6, normProto)
 		if err != nil {
 			return out, err
 		}
-		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6)
+		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6, normProto)
 		return combineOutputs(out, dockerNote), nil
 	}
 
-	return applyIPTables(ctx, op, ip, port, isV6)
+	return applyIPTables(ctx, op, ip, port, isV6, normProto)
 }
 
-func applyNFTables(ctx context.Context, op, ip string, port int, isV6 bool) (string, error) {
-	// Ensure table inet vigil and input hook chain exist (idempotent).
+type nftSetTarget struct {
+	setName   string
+	setType   string
+	matchExpr string
+	elem      string
+}
+
+func applyNFTables(ctx context.Context, op, ip string, port int, isV6 bool, proto string) (string, error) {
+	// Ensure table inet vigil and both input and vigil_forward hook chains exist (idempotent)
+	// so both host-bound and routed/Docker-forwarded traffic are enforced by nftables.
 	if out, err := runCmdFn(ctx, "nft", "add", "table", "inet", "vigil"); err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("nft add table: %w", err)
 	}
 	if out, err := runCmdFn(ctx, "nft", "add", "chain", "inet", "vigil", "input", "{ type filter hook input priority 0; policy accept; }"); err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("nft add chain: %w", err)
+		return strings.TrimSpace(string(out)), fmt.Errorf("nft add chain input: %w", err)
+	}
+	if out, err := runCmdFn(ctx, "nft", "add", "chain", "inet", "vigil", "vigil_forward", "{ type filter hook forward priority 0; policy accept; }"); err != nil {
+		return strings.TrimSpace(string(out)), fmt.Errorf("nft add chain vigil_forward: %w", err)
 	}
 
-	var setName, setType, matchExpr, elem, nftOp string
+	var nftOp string
+	var targets []nftSetTarget
 	switch op {
-	case "block_ip":
+	case "block_ip", "unblock_ip":
 		nftOp = "add"
-		elem = ip
-		if isV6 {
-			setName, setType, matchExpr = "blocked_v6", "ipv6_addr", "ip6 saddr @blocked_v6 drop"
-		} else {
-			setName, setType, matchExpr = "blocked_v4", "ipv4_addr", "ip saddr @blocked_v4 drop"
+		if op == "unblock_ip" {
+			nftOp = "delete"
 		}
-	case "unblock_ip":
-		nftOp = "delete"
-		elem = ip
 		if isV6 {
-			setName, setType, matchExpr = "blocked_v6", "ipv6_addr", "ip6 saddr @blocked_v6 drop"
+			targets = append(targets, nftSetTarget{
+				setName:   "blocked_v6",
+				setType:   "ipv6_addr",
+				matchExpr: "ip6 saddr @blocked_v6 drop",
+				elem:      ip,
+			})
 		} else {
-			setName, setType, matchExpr = "blocked_v4", "ipv4_addr", "ip saddr @blocked_v4 drop"
+			targets = append(targets, nftSetTarget{
+				setName:   "blocked_v4",
+				setType:   "ipv4_addr",
+				matchExpr: "ip saddr @blocked_v4 drop",
+				elem:      ip,
+			})
 		}
-	case "close_port":
+	case "close_port", "open_port":
 		nftOp = "add"
-		elem = strconv.Itoa(port)
-		setName, setType, matchExpr = "blocked_ports", "inet_service", "tcp dport @blocked_ports drop"
-	case "open_port":
-		nftOp = "delete"
-		elem = strconv.Itoa(port)
-		setName, setType, matchExpr = "blocked_ports", "inet_service", "tcp dport @blocked_ports drop"
+		if op == "open_port" {
+			nftOp = "delete"
+		}
+		portStr := strconv.Itoa(port)
+		for _, pr := range expandFirewallProtos(proto) {
+			if pr == "udp" {
+				targets = append(targets, nftSetTarget{
+					setName:   "blocked_udp_ports",
+					setType:   "inet_service",
+					matchExpr: "udp dport @blocked_udp_ports drop",
+					elem:      portStr,
+				})
+			} else {
+				targets = append(targets, nftSetTarget{
+					setName:   "blocked_ports",
+					setType:   "inet_service",
+					matchExpr: "tcp dport @blocked_ports drop",
+					elem:      portStr,
+				})
+			}
+		}
 	default:
 		return "", fmt.Errorf("unsupported firewall op %q", op)
 	}
 
-	if out, err := runCmdFn(ctx, "nft", "add", "set", "inet", "vigil", setName, fmt.Sprintf("{ type %s; }", setType)); err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("nft add set %s: %w", setName, err)
-	}
-
-	if nftOp == "add" {
-		// Ensure jump/drop rule references the set once.
-		chainOut, _ := runCmdFn(ctx, "nft", "list", "chain", "inet", "vigil", "input")
-		if !strings.Contains(string(chainOut), "@"+setName) {
-			ruleArgs := append([]string{"add", "rule", "inet", "vigil", "input"}, strings.Fields(matchExpr)...)
-			if out, err := runCmdFn(ctx, "nft", ruleArgs...); err != nil {
-				return strings.TrimSpace(string(out)), fmt.Errorf("nft add rule for %s: %w", setName, err)
+	var outputs []string
+	for _, tgt := range targets {
+		if out, err := runCmdFn(ctx, "nft", "add", "set", "inet", "vigil", tgt.setName, fmt.Sprintf("{ type %s; }", tgt.setType)); err != nil {
+			return strings.TrimSpace(string(out)), fmt.Errorf("nft add set %s: %w", tgt.setName, err)
+		}
+		if nftOp == "add" {
+			// Ensure drop rule references the set once in both input and vigil_forward chains.
+			for _, chain := range []string{"input", "vigil_forward"} {
+				chainOut, _ := runCmdFn(ctx, "nft", "list", "chain", "inet", "vigil", chain)
+				if !strings.Contains(string(chainOut), "@"+tgt.setName) {
+					ruleArgs := append([]string{"add", "rule", "inet", "vigil", chain}, strings.Fields(tgt.matchExpr)...)
+					if out, err := runCmdFn(ctx, "nft", ruleArgs...); err != nil {
+						return strings.TrimSpace(string(out)), fmt.Errorf("nft add rule for %s in %s: %w", tgt.setName, chain, err)
+					}
+				}
 			}
 		}
+		out, err := runCmdFn(ctx, "nft", nftOp, "element", "inet", "vigil", tgt.setName, fmt.Sprintf("{ %s }", tgt.elem))
+		if err != nil {
+			return strings.TrimSpace(string(out)), err
+		}
+		if s := strings.TrimSpace(string(out)); s != "" {
+			outputs = append(outputs, s)
+		}
 	}
-
-	out, err := runCmdFn(ctx, "nft", nftOp, "element", "inet", "vigil", setName, fmt.Sprintf("{ %s }", elem))
-	return strings.TrimSpace(string(out)), err
+	return strings.Join(outputs, "\n"), nil
 }
 
-func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool) (string, error) {
+func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool, proto string) (string, error) {
 	switch op {
 	case "block_ip", "unblock_ip":
 		bin := "iptables"
@@ -843,7 +944,7 @@ func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool) (str
 		if err != nil {
 			return strings.TrimSpace(string(out)), err
 		}
-		dockerNote := applyDockerUserForBin(ctx, bin, op, ip, port)
+		dockerNote := applyDockerUserForBin(ctx, bin, op, ip, port, proto)
 		return combineOutputs(string(out), dockerNote), nil
 
 	case "close_port", "open_port":
@@ -851,29 +952,35 @@ func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool) (str
 		if op == "open_port" {
 			flag = "-D"
 		}
+		protos := expandFirewallProtos(proto)
 		var outputs []string
 		applied := 0
 		for _, bin := range []string{"iptables", "ip6tables"} {
 			if _, err := lookPathFn(bin); err != nil {
 				continue
 			}
-			out, err := runCmdFn(ctx, bin, flag, "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP")
-			if err != nil {
-				if applied == 0 && bin == "iptables" {
-					return strings.TrimSpace(string(out)), err
+			binApplied := false
+			for _, pr := range protos {
+				out, err := runCmdFn(ctx, bin, flag, "INPUT", "-p", pr, "--dport", strconv.Itoa(port), "-j", "DROP")
+				if err != nil {
+					if applied == 0 && bin == "iptables" {
+						return strings.TrimSpace(string(out)), err
+					}
+					if applied == 0 {
+						return strings.TrimSpace(string(out)), err
+					}
+					continue
 				}
-				// On open_port or optional ip6tables, keep going if primary succeeded.
-				if applied == 0 {
-					return strings.TrimSpace(string(out)), err
+				applied++
+				binApplied = true
+				if s := strings.TrimSpace(string(out)); s != "" {
+					outputs = append(outputs, s)
 				}
-				continue
 			}
-			applied++
-			if s := strings.TrimSpace(string(out)); s != "" {
-				outputs = append(outputs, s)
-			}
-			if dn := applyDockerUserForBin(ctx, bin, op, "", port); dn != "" {
-				outputs = append(outputs, dn)
+			if binApplied {
+				if dn := applyDockerUserForBin(ctx, bin, op, "", port, proto); dn != "" {
+					outputs = append(outputs, dn)
+				}
 			}
 		}
 		if applied == 0 {
@@ -885,7 +992,7 @@ func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool) (str
 	}
 }
 
-func applyDockerUserBestEffort(ctx context.Context, op, ip string, port int, isV6 bool) string {
+func applyDockerUserBestEffort(ctx context.Context, op, ip string, port int, isV6 bool, proto string) string {
 	var notes []string
 	switch op {
 	case "block_ip", "unblock_ip":
@@ -893,12 +1000,12 @@ func applyDockerUserBestEffort(ctx context.Context, op, ip string, port int, isV
 		if isV6 {
 			bin = "ip6tables"
 		}
-		if n := applyDockerUserForBin(ctx, bin, op, ip, port); n != "" {
+		if n := applyDockerUserForBin(ctx, bin, op, ip, port, proto); n != "" {
 			notes = append(notes, n)
 		}
 	case "close_port", "open_port":
 		for _, bin := range []string{"iptables", "ip6tables"} {
-			if n := applyDockerUserForBin(ctx, bin, op, "", port); n != "" {
+			if n := applyDockerUserForBin(ctx, bin, op, "", port, proto); n != "" {
 				notes = append(notes, n)
 			}
 		}
@@ -906,7 +1013,7 @@ func applyDockerUserBestEffort(ctx context.Context, op, ip string, port int, isV
 	return strings.Join(notes, "\n")
 }
 
-func applyDockerUserForBin(ctx context.Context, bin, op, ip string, port int) string {
+func applyDockerUserForBin(ctx context.Context, bin, op, ip string, port int, proto string) string {
 	if _, err := lookPathFn(bin); err != nil {
 		return ""
 	}
@@ -914,21 +1021,31 @@ func applyDockerUserForBin(ctx context.Context, bin, op, ip string, port int) st
 	if _, err := runCmdFn(ctx, bin, "-L", "DOCKER-USER", "-n"); err != nil {
 		return ""
 	}
-	var args []string
 	switch op {
 	case "block_ip":
-		args = []string{"-I", "DOCKER-USER", "1", "-s", ip, "-j", "DROP"}
+		if _, err := runCmdFn(ctx, bin, "-I", "DOCKER-USER", "1", "-s", ip, "-j", "DROP"); err == nil {
+			return fmt.Sprintf("%s DOCKER-USER %s ok", bin, op)
+		}
 	case "unblock_ip":
-		args = []string{"-D", "DOCKER-USER", "-s", ip, "-j", "DROP"}
-	case "close_port":
-		args = []string{"-I", "DOCKER-USER", "1", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP"}
-	case "open_port":
-		args = []string{"-D", "DOCKER-USER", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP"}
-	default:
-		return ""
-	}
-	if _, err := runCmdFn(ctx, bin, args...); err == nil {
-		return fmt.Sprintf("%s DOCKER-USER %s ok", bin, op)
+		if _, err := runCmdFn(ctx, bin, "-D", "DOCKER-USER", "-s", ip, "-j", "DROP"); err == nil {
+			return fmt.Sprintf("%s DOCKER-USER %s ok", bin, op)
+		}
+	case "close_port", "open_port":
+		okCount := 0
+		for _, pr := range expandFirewallProtos(proto) {
+			var args []string
+			if op == "close_port" {
+				args = []string{"-I", "DOCKER-USER", "1", "-p", pr, "--dport", strconv.Itoa(port), "-j", "DROP"}
+			} else {
+				args = []string{"-D", "DOCKER-USER", "-p", pr, "--dport", strconv.Itoa(port), "-j", "DROP"}
+			}
+			if _, err := runCmdFn(ctx, bin, args...); err == nil {
+				okCount++
+			}
+		}
+		if okCount > 0 {
+			return fmt.Sprintf("%s DOCKER-USER %s ok", bin, op)
+		}
 	}
 	return ""
 }

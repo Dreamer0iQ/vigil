@@ -32,8 +32,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Survival == nil {
 				return "", fmt.Errorf("survival collector unavailable")
 			}
+			fresh := freshCollectFromContext(ctx)
 			m := deps.Survival.Latest()
-			if m.Timestamp.IsZero() {
+			if fresh || m.Timestamp.IsZero() {
 				_, _ = deps.Survival.Collect(ctx)
 				m = deps.Survival.Latest()
 			}
@@ -53,8 +54,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Exposure == nil {
 				return "", fmt.Errorf("exposure collector unavailable")
 			}
+			fresh := freshCollectFromContext(ctx)
 			ports := deps.Exposure.LatestPorts()
-			if len(ports) == 0 {
+			if fresh || len(ports) == 0 {
 				_, _ = deps.Exposure.Collect(ctx)
 				ports = deps.Exposure.LatestPorts()
 			}
@@ -87,8 +89,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Services == nil {
 				return "", fmt.Errorf("services collector unavailable")
 			}
+			fresh := freshCollectFromContext(ctx)
 			svcs := deps.Services.LatestServices()
-			if len(svcs) == 0 {
+			if fresh || len(svcs) == 0 {
 				_, _ = deps.Services.Collect(ctx)
 				svcs = deps.Services.LatestServices()
 			}

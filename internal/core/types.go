@@ -583,6 +583,9 @@ type Store interface {
 	UpsertVulnsBatch(ctx context.Context, vulns []VulnFinding) error
 	GetVuln(ctx context.Context, id string) (*VulnFinding, error)
 	ListVulns(ctx context.Context, nodeID, status string) ([]VulnFinding, error)
+	// CountOpenVulnsBySeverity aggregates open vulnerabilities into counts keyed by
+	// "open", "kev", "actionable", "critical", "high", "medium", and "low".
+	CountOpenVulnsBySeverity(ctx context.Context) (map[string]int, error)
 	UpdateVulnStatus(ctx context.Context, id, status string) error
 	DeleteVuln(ctx context.Context, id string) error
 

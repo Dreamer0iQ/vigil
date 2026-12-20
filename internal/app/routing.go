@@ -39,6 +39,13 @@ func (d *deadmanNotifyStore) setNotifier(fn func(ctx context.Context, rec *core.
 	d.mu.Unlock()
 }
 
+func (d *deadmanNotifyStore) hasNotifier() bool {
+	d.mu.RLock()
+	ok := d.notify != nil
+	d.mu.RUnlock()
+	return ok
+}
+
 func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRecord) error {
 	if err := d.Store.SaveAction(ctx, rec); err != nil {
 		return err
@@ -62,6 +69,17 @@ func (d *deadmanNotifyStore) SaveAction(ctx context.Context, rec *core.ActionRec
 
 func (d *deadmanNotifyStore) ListExpiredDeadmanActionsForNode(ctx context.Context, nodeID string, now time.Time) ([]core.ActionRecord, error) {
 	return d.Store.ListExpiredDeadmanActionsForNode(ctx, nodeID, now)
+}
+
+func (d *deadmanNotifyStore) CountOpenVulnsBySeverity(ctx context.Context) (map[string]int, error) {
+	return d.Store.CountOpenVulnsBySeverity(ctx)
+}
+
+// deadmanActionNotifier is an optional capability implemented by notifiers that
+// deliver structured Dead-Man's Switch armed alerts (Telegram interactive cards
+// and AlertWebhookNotifier).
+type deadmanActionNotifier interface {
+	NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) error
 }
 
 // lazyNotifier breaks the circular dependency between hub.Server (needs Notifier)
@@ -97,6 +115,16 @@ func (n *lazyNotifier) NotifyText(ctx context.Context, text string) error {
 	return b.NotifyText(ctx, text)
 }
 
+func (n *lazyNotifier) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) error {
+	n.mu.RLock()
+	b := n.bot
+	n.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	return b.NotifyDeadmanAction(ctx, rec)
+}
+
 func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, summary string) error {
 	n.mu.RLock()
 	b := n.bot
@@ -107,8 +135,8 @@ func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, sum
 	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
 }
 
-// multiNotifier fans out hub alerts (such as NODE_HEARTBEAT_TIMEOUT, tamper, and MAYDAY
-// incidents) across multiple core.Notifier backends (e.g. Telegram and AlertWebhookNotifier).
+// multiNotifier fans out hub alerts (such as NODE_HEARTBEAT_TIMEOUT, deadman, and text alerts)
+// across multiple core.Notifier backends (e.g. Telegram and AlertWebhookNotifier).
 type multiNotifier struct {
 	notifiers []core.Notifier
 }
@@ -149,6 +177,72 @@ func (m *multiNotifier) NotifyText(ctx context.Context, text string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (m *multiNotifier) NotifyDeadmanAction(ctx context.Context, rec *core.ActionRecord) error {
+	if rec == nil {
+		return nil
+	}
+	var errs []error
+	for _, n := range m.notifiers {
+		if dn, ok := n.(deadmanActionNotifier); ok {
+			if err := dn.NotifyDeadmanAction(ctx, rec); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := n.NotifyText(ctx, fmt.Sprintf("Dead-Man's Switch armed: %s %s on %s (action=%s)", rec.ActionType, rec.Target, rec.NodeID, rec.ID)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// isHubTamperOrMaydayIncident reports whether inc is a hub-generated tamper or
+// MAYDAY incident that is already delivered via dedicated OnTamper / OnMayday
+// webhook callbacks, preventing duplicate "incident" + "tamper"/"mayday" delivery.
+func isHubTamperOrMaydayIncident(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if strings.HasPrefix(fp, "mayday:") ||
+		strings.HasPrefix(fp, "log_tampering:") ||
+		strings.HasPrefix(fp, "binary_sha256:") ||
+		strings.HasPrefix(fp, "node_identity_tampered:") {
+		return true
+	}
+	title := strings.ToUpper(strings.TrimSpace(inc.Title))
+	if strings.HasPrefix(title, "MAYDAY:") ||
+		strings.Contains(title, "LOG_TAMPERING") ||
+		title == "BINARY_SHA256_CHANGED" ||
+		title == "NODE_IDENTITY_TAMPERED" {
+		return true
+	}
+	return false
+}
+
+// dedupHubWebhookNotifier wraps AlertWebhookNotifier for hub.Server.Notifier so
+// non-tamper/non-MAYDAY hub incidents (e.g. NODE_HEARTBEAT_TIMEOUT) deliver
+// normally while tamper/MAYDAY events are emitted exclusively by OnTamper/OnMayday.
+type dedupHubWebhookNotifier struct {
+	inner *AlertWebhookNotifier
+}
+
+var _ core.Notifier = (*dedupHubWebhookNotifier)(nil)
+
+func (d *dedupHubWebhookNotifier) NotifyIncident(ctx context.Context, inc *core.Incident) error {
+	if d == nil || d.inner == nil || isHubTamperOrMaydayIncident(inc) {
+		return nil
+	}
+	return d.inner.NotifyIncident(ctx, inc)
+}
+
+func (d *dedupHubWebhookNotifier) NotifyText(ctx context.Context, text string) error {
+	if d == nil || d.inner == nil {
+		return nil
+	}
+	return d.inner.NotifyText(ctx, text)
 }
 
 // extractRemoteActionRecord extracts a mirrored ActionRecord either from the
@@ -194,6 +288,81 @@ func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID string,
 	}
 	if err := st.SaveAction(ctx, rec); err != nil {
 		slog.Warn("mirror remote action record failed", "action", rec.ID, "node", rec.NodeID, "err", err)
+	}
+}
+
+// mirrorRemoteEvidenceItem parses the JSON output returned by a remote node's
+// save_evidence tool and mirrors the forensic EvidenceItem into Hub storage.
+func mirrorRemoteEvidenceItem(ctx context.Context, st core.Store, nodeID string, args map[string]any, resp *core.CommandResponse) {
+	if st == nil || resp == nil || !resp.OK {
+		return
+	}
+	raw := strings.TrimSpace(resp.Output)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return
+	}
+	var out struct {
+		EvidenceID string `json:"evidence_id"`
+		ID         string `json:"id"`
+		IncidentID string `json:"incident_id"`
+		Kind       string `json:"kind"`
+		Path       string `json:"path"`
+		Summary    string `json:"summary"`
+		Sockets    int    `json:"sockets"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		slog.Warn("mirror remote evidence: parse response failed", "node", nodeID, "err", err)
+		return
+	}
+	evID := firstNonEmpty(out.EvidenceID, out.ID)
+	evPath := strings.TrimSpace(out.Path)
+	if evID == "" && evPath == "" {
+		return
+	}
+	if evID == "" {
+		evID = "ev-" + strings.TrimPrefix(newIncidentID(), "inc-")
+	}
+	incidentID := strings.TrimSpace(out.IncidentID)
+	var pid int
+	var pathArg string
+	if args != nil {
+		if incidentID == "" {
+			if s, ok := args["incident_id"].(string); ok {
+				incidentID = strings.TrimSpace(s)
+			}
+		}
+		switch v := args["pid"].(type) {
+		case float64:
+			pid = int(v)
+		case int:
+			pid = v
+		case int64:
+			pid = int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				pid = int(n)
+			}
+		}
+		if s, ok := args["path"].(string); ok {
+			pathArg = strings.TrimSpace(s)
+		}
+	}
+	kind := firstNonEmpty(out.Kind, "forensic_bundle")
+	summary := strings.TrimSpace(out.Summary)
+	if summary == "" {
+		summary = fmt.Sprintf("captured pid=%d path=%s sockets=%d", pid, pathArg, out.Sockets)
+	}
+	item := &core.EvidenceItem{
+		ID:         evID,
+		IncidentID: incidentID,
+		NodeID:     strings.TrimSpace(nodeID),
+		Kind:       kind,
+		Path:       evPath,
+		Summary:    summary,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := st.SaveEvidence(ctx, item); err != nil {
+		slog.Warn("mirror remote evidence failed", "evidence_id", evID, "node", nodeID, "err", err)
 	}
 }
 
@@ -351,6 +520,9 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 	}
 	if allowAction && spec.Mode == core.ToolModeAction {
 		mirrorRemoteActionRecord(ctx, r.actionStore, r.nodeID, resp)
+		if call.Name == "save_evidence" {
+			mirrorRemoteEvidenceItem(ctx, r.actionStore, r.nodeID, argsMap, resp)
+		}
 	}
 	return core.ToolResult{
 		CallID:     call.ID,
@@ -1124,6 +1296,9 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 		}
 		if toolName != "confirm_action" && toolName != "undo_action" {
 			mirrorRemoteActionRecord(ctx, a.actionStore(), nodeID, resp)
+			if toolName == "save_evidence" {
+				mirrorRemoteEvidenceItem(ctx, a.actionStore(), nodeID, args, resp)
+			}
 		}
 		return resp.Output, nil
 	}
