@@ -123,6 +123,108 @@ body {
   stroke: var(--vigil-text);
 }
 
+/* React Flow — Vercel / Geist monochrome surface overrides */
+.vigil-flow-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: clamp(540px, calc(100vh - 280px), 680px);
+  background: var(--vigil-canvas);
+  border: 1px solid var(--vigil-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.vigil-flow-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.vigil-flow-wrap .react-flow__node {
+  font-family: inherit;
+}
+
+.vigil-flow-card {
+  background: var(--vigil-surface);
+  border: 1px solid var(--vigil-border-strong);
+  border-radius: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+  box-sizing: border-box;
+}
+
+.vigil-flow-card:hover,
+.vigil-flow-card[data-selected="true"] {
+  border-color: var(--vigil-text);
+}
+
+.vigil-flow-card[data-danger="true"] {
+  border-color: var(--vigil-crit);
+  box-shadow: 0 0 0 1px rgba(255, 69, 69, 0.2);
+}
+
+.vigil-flow-wrap .react-flow__handle {
+  width: 7px;
+  height: 7px;
+  background: var(--vigil-surface);
+  border: 1.5px solid var(--vigil-border-strong);
+}
+
+.vigil-flow-wrap .react-flow__handle-right {
+  right: -4px;
+}
+
+.vigil-flow-wrap .react-flow__handle-left {
+  left: -4px;
+}
+
+.vigil-flow-wrap .react-flow__controls {
+  background: var(--vigil-surface);
+  border: 1px solid var(--vigil-border);
+  border-radius: 6px;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.vigil-flow-wrap .react-flow__controls-button {
+  background: var(--vigil-surface);
+  border-bottom: 1px solid var(--vigil-border);
+  fill: var(--vigil-muted);
+  color: var(--vigil-muted);
+  width: 26px;
+  height: 26px;
+}
+
+.vigil-flow-wrap .react-flow__controls-button:hover {
+  background: var(--vigil-surface-2);
+  fill: var(--vigil-text);
+  color: var(--vigil-text);
+}
+
+.vigil-flow-wrap .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.vigil-flow-wrap .react-flow__edge-text {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.vigil-flow-col-label {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--vigil-subtle);
+  text-transform: uppercase;
+  pointer-events: none;
+  user-select: none;
+}
+
 .vigil-sparkline {
   width: 100%;
   height: 76px;
