@@ -167,6 +167,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/nodes/token", s.requireAuth(s.handleCreateNodeToken))
 	mux.HandleFunc("POST /api/nodes/{id}/cloud", s.requireAuth(s.handleNodeCloudAction))
 
+	mux.HandleFunc("GET /api/graph", s.requireAuth(s.handleGraphOverview))
+	mux.HandleFunc("GET /api/graph/{id}", s.requireAuth(s.handleGraphNode))
+
 	mux.HandleFunc("GET /api/trust", s.requireAuth(s.handleListTrust))
 	mux.HandleFunc("POST /api/trust", s.requireAuth(s.handleCreateTrust))
 	mux.HandleFunc("DELETE /api/trust/{id}", s.requireAuth(s.handleDeleteTrust))

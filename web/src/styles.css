@@ -1,0 +1,192 @@
+/* vigil — Mantine + Geist overrides (zero external assets) */
+
+:root {
+  --vigil-canvas: #ffffff;
+  --vigil-surface: #fafafa;
+  --vigil-surface-2: #f4f4f5;
+  --vigil-border: #e4e4e7;
+  --vigil-border-strong: #d4d4d8;
+  --vigil-text: #111113;
+  --vigil-muted: #52525b;
+  --vigil-subtle: #71717a;
+  --vigil-dot: rgba(0, 0, 0, 0.08);
+  --vigil-ok: #16a34a;
+  --vigil-warn: #d97706;
+  --vigil-crit: #dc2626;
+  --vigil-info: #0070f3;
+}
+
+[data-mantine-color-scheme="dark"] {
+  --vigil-canvas: #000000;
+  --vigil-surface: #0a0a0c;
+  --vigil-surface-2: #121215;
+  --vigil-border: #222226;
+  --vigil-border-strong: #323238;
+  --vigil-text: #ededed;
+  --vigil-muted: #a1a1aa;
+  --vigil-subtle: #71717a;
+  --vigil-dot: rgba(255, 255, 255, 0.08);
+  --vigil-ok: #22c55e;
+  --vigil-warn: #f5a623;
+  --vigil-crit: #ff4545;
+  --vigil-info: #3b82f6;
+}
+
+html,
+body {
+  background: var(--vigil-canvas);
+  color: var(--vigil-text);
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--mantine-font-family-monospace);
+}
+
+.mantine-Paper-root {
+  background: var(--vigil-surface);
+  border-color: var(--vigil-border);
+}
+
+.mantine-Table-table {
+  font-size: 13px;
+}
+
+.mantine-Table-th {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vigil-subtle) !important;
+  border-bottom: 1px solid var(--vigil-border) !important;
+}
+
+.mantine-Table-td {
+  border-bottom: 1px solid var(--vigil-border) !important;
+}
+
+.mantine-Tabs-list::before {
+  border-bottom-color: var(--vigil-border) !important;
+}
+
+.mantine-Tabs-tab {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vigil-muted);
+  padding: 10px 14px;
+  border-radius: 0;
+}
+
+.mantine-Tabs-tab[data-active] {
+  color: var(--vigil-text);
+  border-bottom-color: var(--vigil-text) !important;
+}
+
+.vigil-topbar {
+  background: var(--vigil-canvas);
+  border-bottom: 1px solid var(--vigil-border);
+}
+
+.vigil-tabbar {
+  background: var(--vigil-canvas);
+  border-bottom: 1px solid var(--vigil-border);
+  overflow-x: auto;
+}
+
+.vigil-tabbar .mantine-Tabs-list {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.vigil-graph-canvas {
+  background-color: var(--vigil-canvas);
+  background-image: radial-gradient(var(--vigil-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  border: 1px solid var(--vigil-border);
+  border-radius: 6px;
+  overflow-x: auto;
+}
+
+.vigil-graph-node {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.vigil-graph-node:hover rect.node-frame {
+  stroke: var(--vigil-text);
+}
+
+.vigil-sparkline {
+  width: 100%;
+  height: 76px;
+  display: block;
+}
+
+.vigil-login-wrap {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--vigil-canvas);
+  background-image: radial-gradient(var(--vigil-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+  padding: 20px;
+}
+
+.vigil-trace-scroll {
+  max-height: 600px;
+  overflow-y: auto;
+  background: var(--vigil-canvas);
+  border: 1px solid var(--vigil-border);
+  border-radius: 6px;
+}
+
+.vigil-trace-row {
+  display: grid;
+  grid-template-columns: 76px 132px 110px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--vigil-border);
+  font-size: 12px;
+  font-family: var(--mantine-font-family-monospace);
+}
+
+.vigil-trace-row:last-child {
+  border-bottom: none;
+}
+
+@media (max-width: 780px) {
+  .vigil-trace-row {
+    grid-template-columns: 68px 110px minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+
+.vigil-code-block {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--vigil-canvas);
+  border: 1px solid var(--vigil-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+.vigil-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
