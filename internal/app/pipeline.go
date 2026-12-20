@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"vigil/internal/agent"
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/hub"
 	"vigil/internal/policy"
 )
 
@@ -121,29 +123,48 @@ func (p *triagePool) wait() {
 	p.wg.Wait()
 }
 
+func (a *App) activeEngine() core.AgentEngine {
+	if a.routedEngine != nil {
+		return a.routedEngine
+	}
+	if a.engine != nil {
+		return a.engine
+	}
+	return nil
+}
+
+func (a *App) hasLLMKey() bool {
+	a.cfgMu.RLock()
+	hasKey := a.cfg != nil && strings.TrimSpace(a.cfg.Provider.APIKey) != ""
+	a.cfgMu.RUnlock()
+	return hasKey
+}
+
 func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
-	tCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	timeout := a.triageTimeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	tCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	a.cfgMu.RLock()
-	hasKey := strings.TrimSpace(a.cfg.Provider.APIKey) != ""
-	a.cfgMu.RUnlock()
-
-	if hasKey && !a.engine.IsPaused() {
-		if triaged, err := a.engine.TriageIncident(tCtx, inc); err == nil && triaged != nil {
+	eng := a.activeEngine()
+	if eng != nil && a.hasLLMKey() && !eng.IsPaused() {
+		if triaged, err := eng.TriageIncident(tCtx, inc); err == nil && triaged != nil {
 			inc = triaged
 		} else if err != nil && !errors.Is(err, agent.ErrPaused) {
 			slog.Warn("agent triage failed", "incident", inc.ID, "err", err)
 		}
 	}
-	a.notifierFn(tCtx, inc)
+	if a.notifierFn != nil {
+		// Detach from expired triage context so operator alerts are never dropped on timeout.
+		nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer nCancel()
+		a.notifierFn(nCtx, inc)
+	}
 }
 
 const defaultSignedEventBufSize = 1024
-
-type signalIncidentUpserter interface {
-	UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error)
-}
 
 func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 	if st == nil {
@@ -175,19 +196,27 @@ func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 
 // ingestSignal persists signals as incidents and dispatches eligible items to the bounded triage pool.
 func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDeploy bool) {
-	if checkLocalDeploy && ShouldSuppressInDeployPhase(a.sub.Services.Phase(), sig) {
-		return
-	}
-	if !checkLocalDeploy && isSignalTrusted(sCtx, a.sub.Store, sig) {
-		return
+	if checkLocalDeploy {
+		if ShouldSuppressInDeployPhase(a.deployPhaseForNode(sig.NodeID), sig) {
+			return
+		}
+	} else {
+		if ShouldSuppressInDeployPhase(a.remoteWorkPhase(sig.NodeID), sig) {
+			return
+		}
+		if isSignalTrusted(sCtx, a.sub.Store, sig) {
+			return
+		}
 	}
 	if sig.Source == "vulns" && a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
-		for _, f := range a.sub.Vulns.LatestVulns() {
+		findings := a.sub.Vulns.LatestVulns()
+		for _, f := range findings {
 			fc := f
 			if err := a.sub.Store.UpsertVuln(sCtx, &fc); err != nil {
 				slog.Warn("upsert vuln failed", "vuln", fc.ID, "cve", fc.CVE, "err", err)
 			}
 		}
+		a.maybeAssessVulns(sCtx, firstNonEmpty(sig.NodeID, a.localNodeName()), findings)
 	}
 	inc, isNew := upsertSignalIncident(sCtx, a.sub.Store, a.sub.Redactor, sig)
 	if inc == nil {
@@ -239,37 +268,12 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 		UpdatedAt:   now,
 	}
 
-	if upserter, ok := st.(signalIncidentUpserter); ok {
-		saved, isNew, err := upserter.UpsertSignalIncident(ctx, inc)
-		if err != nil {
-			slog.Warn("upsert signal incident failed", "node", sig.NodeID, "fingerprint", sig.Fingerprint, "err", err)
-			return nil, false
-		}
-		return saved, isNew
-	}
-
-	if sig.Fingerprint != "" {
-		if existing, err := st.GetIncidentByFingerprint(ctx, sig.NodeID, sig.Fingerprint); err == nil && existing != nil {
-			if existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving {
-				existing.Evidence = evidence
-				existing.UpdatedAt = now
-				if sig.Severity == core.SeverityCritical {
-					existing.Severity = core.SeverityCritical
-				}
-				if err := st.SaveIncident(ctx, existing); err != nil {
-					slog.Warn("update existing incident failed", "incident", existing.ID, "err", err)
-					return nil, false
-				}
-				return existing, false
-			}
-		}
-	}
-
-	if err := st.SaveIncident(ctx, inc); err != nil {
-		slog.Warn("save incident failed", "err", err)
+	saved, isNew, err := st.UpsertSignalIncident(ctx, inc)
+	if err != nil {
+		slog.Warn("upsert signal incident failed", "node", sig.NodeID, "fingerprint", sig.Fingerprint, "err", err)
 		return nil, false
 	}
-	return inc, true
+	return saved, isNew
 }
 
 // signedEventBus wraps the shared UI EventBus for hub.Server so remote signal
@@ -430,4 +434,271 @@ func parseOwnerSSHLine(line string) (user, fingerprint string) {
 		user = "unknown"
 	}
 	return user, fingerprint
+}
+
+// telemetrySender abstracts NodeClient.SendTelemetry for periodic remote node
+// telemetry push (services/ports snapshot, survival metrics, and vulnerability findings).
+type telemetrySender interface {
+	SendTelemetry(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) error
+}
+
+// qualifyingVulnsForAssess filters open vulnerability findings that warrant AI assessment
+// (CISA KEV, high/critical CVSS >= 7.0, or network-exposed services).
+func qualifyingVulnsForAssess(findings []core.VulnFinding) []core.VulnFinding {
+	var out []core.VulnFinding
+	for _, f := range findings {
+		if f.Status != "" && f.Status != core.VulnStatusOpen {
+			continue
+		}
+		if f.KEV || f.CVSS >= 7.0 || f.Exposed {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func vulnDigest(findings []core.VulnFinding) string {
+	keys := make([]string, 0, len(findings))
+	for _, f := range findings {
+		keys = append(keys, fmt.Sprintf("%s:%s:%s:%v:%.1f:%v", f.ID, f.CVE, f.Pkg, f.KEV, f.CVSS, f.Exposed))
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "|")
+}
+
+// maybeAssessVulns dispatches an asynchronous AI AssessVulns run when findings include
+// high/critical/KEV/exposed vulnerabilities and LLM + budget are available.
+func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []core.VulnFinding) {
+	qualifying := qualifyingVulnsForAssess(findings)
+	if len(qualifying) == 0 {
+		return
+	}
+	eng := a.activeEngine()
+	if eng == nil || eng.IsPaused() || !a.hasLLMKey() {
+		return
+	}
+	if a.router != nil {
+		st := a.router.Status(ctx)
+		if st.DailyBudgetUSD > 0 && st.TodaySpendUSD >= st.DailyBudgetUSD {
+			slog.Debug("skipping AssessVulns: daily LLM budget exhausted", "node", nodeID, "spend", st.TodaySpendUSD, "budget", st.DailyBudgetUSD)
+			return
+		}
+	}
+
+	if nodeID == "" {
+		nodeID = a.localNodeName()
+	}
+	digest := vulnDigest(qualifying)
+	a.vulnAssessMu.Lock()
+	if a.vulnAssessSeen == nil {
+		a.vulnAssessSeen = make(map[string]string)
+	}
+	if a.vulnAssessSeen[nodeID] == digest {
+		a.vulnAssessMu.Unlock()
+		return
+	}
+	a.vulnAssessSeen[nodeID] = digest
+	a.vulnAssessMu.Unlock()
+
+	copied := make([]core.VulnFinding, len(qualifying))
+	copy(copied, qualifying)
+
+	a.vulnAssessWG.Add(1)
+	go func() {
+		defer a.vulnAssessWG.Done()
+		aCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+		defer cancel()
+		inc, err := eng.AssessVulns(aCtx, nodeID, copied)
+		if err != nil {
+			if !errors.Is(err, agent.ErrPaused) {
+				slog.Warn("vuln assessment failed", "node", nodeID, "count", len(copied), "err", err)
+			}
+			// Clear digest on failure so a future scan can retry.
+			a.vulnAssessMu.Lock()
+			if a.vulnAssessSeen[nodeID] == digest {
+				delete(a.vulnAssessSeen, nodeID)
+			}
+			a.vulnAssessMu.Unlock()
+			return
+		}
+		if inc != nil && a.notifierFn != nil {
+			nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer nCancel()
+			a.notifierFn(nCtx, inc)
+		}
+	}()
+}
+
+// handleNodeTelemetry persists remote node snapshots, survival metrics, and vulnerability
+// findings delivered from enrolled nodes, publishing updates and triggering AssessVulns.
+func (a *App) handleNodeTelemetry(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) {
+	if a.sub == nil || a.sub.Store == nil {
+		return
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if snap != nil {
+		cp := *snap
+		if cp.NodeID == "" {
+			cp.NodeID = nodeID
+		}
+		if cp.NodeID != "" {
+			if err := a.sub.Store.SaveNodeSnapshot(ctx, &cp); err != nil {
+				slog.Warn("save remote node snapshot failed", "node", cp.NodeID, "err", err)
+			}
+		}
+	}
+	if metrics != nil {
+		mc := *metrics
+		if mc.NodeID == "" {
+			mc.NodeID = nodeID
+		}
+		if err := a.sub.Store.SaveMetrics(ctx, &mc); err != nil {
+			slog.Warn("save remote node metrics failed", "node", mc.NodeID, "err", err)
+		}
+	}
+	if len(vulns) > 0 {
+		normalized := make([]core.VulnFinding, 0, len(vulns))
+		for _, v := range vulns {
+			vc := v
+			if vc.NodeID == "" {
+				vc.NodeID = nodeID
+			}
+			if err := a.sub.Store.UpsertVuln(ctx, &vc); err != nil {
+				slog.Warn("upsert remote vuln failed", "node", vc.NodeID, "cve", vc.CVE, "err", err)
+			}
+			normalized = append(normalized, vc)
+		}
+		a.maybeAssessVulns(ctx, nodeID, normalized)
+	}
+	if a.sub.Bus != nil && nodeID != "" {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:   "node_telemetry",
+			NodeID: nodeID,
+			TS:     time.Now().UTC(),
+		})
+	}
+}
+
+// retentionLoop prunes expired metrics, agent steps, LLM usage, and closed incidents
+// after initialDelay on startup and every interval thereafter (default 1m / 24h).
+func retentionLoop(ctx context.Context, st core.Store, policy core.RetentionPolicy, initialDelay, interval time.Duration) {
+	if st == nil {
+		return
+	}
+	if policy.MetricsDays <= 0 && policy.AgentStepsDays <= 0 && policy.LLMUsageDays <= 0 && policy.ResolvedIncidentsDays <= 0 {
+		return
+	}
+	if initialDelay <= 0 {
+		initialDelay = time.Minute
+	}
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+
+	runOnce := func() {
+		rCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		stats, err := st.PruneOldData(rCtx, policy)
+		if err != nil {
+			slog.Warn("database retention prune failed", "err", err)
+			return
+		}
+		if stats.Total() > 0 {
+			slog.Info("database retention prune completed",
+				"metrics", stats.Metrics,
+				"agent_steps", stats.AgentSteps,
+				"llm_usage", stats.LLMUsage,
+				"resolved_incidents", stats.ResolvedIncidents,
+			)
+		}
+	}
+
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		runOnce()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runOnce()
+		}
+	}
+}
+
+// telemetrySyncLoop runs on RoleNode to periodically push services/ports snapshots,
+// survival metrics, and vulnerability findings to the Hub.
+func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySender, sub *Subsystems, initialDelay, interval time.Duration) {
+	if sender == nil || sub == nil {
+		return
+	}
+	if initialDelay <= 0 {
+		initialDelay = 5 * time.Second
+	}
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+
+	pushOnce := func() {
+		now := time.Now().UTC()
+		snap := &core.NodeSnapshot{
+			NodeID:      nodeID,
+			CollectedAt: now,
+		}
+		if sub.Services != nil {
+			snap.Services = sub.Services.LatestServices()
+		}
+		if sub.Exposure != nil {
+			snap.Ports = sub.Exposure.LatestPorts()
+		}
+		var metrics *core.SurvivalMetrics
+		if sub.Survival != nil {
+			if m := sub.Survival.Latest(); !m.Timestamp.IsZero() {
+				mc := m
+				metrics = &mc
+			}
+		}
+		var vulns []core.VulnFinding
+		if sub.Vulns != nil {
+			vulns = sub.Vulns.LatestVulns()
+		}
+
+		tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := sender.SendTelemetry(tCtx, snap, metrics, vulns); err != nil {
+			if errors.Is(err, hub.ErrNotConnected) {
+				slog.Debug("node telemetry push deferred (hub disconnected)", "node", nodeID)
+			} else {
+				slog.Warn("node telemetry push failed", "node", nodeID, "err", err)
+			}
+		}
+	}
+
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		pushOnce()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pushOnce()
+		}
+	}
 }

@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -775,8 +775,8 @@ func callbackData(verb, arg string) string {
 		return prefix + arg
 	}
 	token := shortCallbackToken(arg)
-	log.Printf("telegram: callback_data for verb=%q exceeds %d bytes (len=%d); using hashed alias %s instead of truncating",
-		verb, MaxCallbackDataBytes, len(prefix)+len(arg), token)
+	slog.Warn("telegram: callback_data exceeds max bytes; using hashed alias",
+		"verb", verb, "max_bytes", MaxCallbackDataBytes, "len", len(prefix)+len(arg), "alias", token)
 	if len(prefix)+len(token) <= MaxCallbackDataBytes {
 		return prefix + token
 	}

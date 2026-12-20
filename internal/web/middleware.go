@@ -9,12 +9,153 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const (
+	loginRateLimitMax        = 10
+	loginRateLimitWindow     = 5 * time.Minute
+	loginRateLimitMaxEntries = 4096
+)
+
+type loginRateLimiter struct {
+	mu         sync.Mutex
+	maxFails   int
+	window     time.Duration
+	maxEntries int
+	entries    map[string][]time.Time
+}
+
+func newLoginRateLimiter(maxFails int, window time.Duration, maxEntries int) *loginRateLimiter {
+	if maxFails <= 0 {
+		maxFails = loginRateLimitMax
+	}
+	if window <= 0 {
+		window = loginRateLimitWindow
+	}
+	if maxEntries <= 0 {
+		maxEntries = loginRateLimitMaxEntries
+	}
+	return &loginRateLimiter{
+		maxFails:   maxFails,
+		window:     window,
+		maxEntries: maxEntries,
+		entries:    make(map[string][]time.Time),
+	}
+}
+
+func (l *loginRateLimiter) pruneLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-l.window)
+	ts := l.entries[ip]
+	if len(ts) == 0 {
+		return nil
+	}
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.entries, ip)
+		return nil
+	}
+	l.entries[ip] = kept
+	return kept
+}
+
+func (l *loginRateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
+	if l == nil {
+		return true, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := l.pruneLocked(ip, now)
+	if len(kept) < l.maxFails {
+		return true, 0
+	}
+	oldest := kept[0]
+	retryAfter := oldest.Add(l.window).Sub(now)
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	return false, retryAfter
+}
+
+func (l *loginRateLimiter) recordFailure(ip string, now time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.entries[ip]; !exists && len(l.entries) >= l.maxEntries {
+		// Sweep expired entries first to reclaim space.
+		for k := range l.entries {
+			l.pruneLocked(k, now)
+		}
+		// If still at capacity, evict the entry with the oldest last failure timestamp.
+		if len(l.entries) >= l.maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, ts := range l.entries {
+				last := ts[len(ts)-1]
+				if oldestKey == "" || last.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = last
+				}
+			}
+			if oldestKey != "" {
+				delete(l.entries, oldestKey)
+			}
+		}
+	}
+	kept := l.pruneLocked(ip, now)
+	if len(kept) < l.maxFails {
+		kept = append(kept, now)
+		l.entries[ip] = kept
+	}
+}
+
+func (l *loginRateLimiter) reset(ip string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+func clientIP(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	// Trust forwarded client headers only when the immediate peer is loopback (reverse proxy).
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if parsed := net.ParseIP(xri); parsed != nil {
+				return parsed.String()
+			}
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if parsed := net.ParseIP(first); parsed != nil {
+				return parsed.String()
+			}
+		}
+	}
+	if host == "" {
+		return "unknown"
+	}
+	return host
+}
 
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,18 +258,34 @@ func isHTTPS(r *http.Request) bool {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	now := time.Now()
+	if allowed, retryAfter := s.loginLimiter.allow(ip, now); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; retry later")
+		return
+	}
+
 	var req struct {
 		Token string `json:"token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
+		s.loginLimiter.recordFailure(ip, now)
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	expected := s.currentAuthToken()
 	if !constantTimeEqual(strings.TrimSpace(req.Token), expected) {
+		s.loginLimiter.recordFailure(ip, now)
 		writeError(w, http.StatusUnauthorized, "invalid token")
 		return
 	}
+	s.loginLimiter.reset(ip)
+	// #nosec G124 -- Secure is enabled dynamically via isHTTPS(r) so loopback HTTP dashboard login works
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
 		Value:    expected,
@@ -142,6 +299,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// #nosec G124 -- Secure is enabled dynamically via isHTTPS(r) to match login cookie attributes
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
 		Value:    "",

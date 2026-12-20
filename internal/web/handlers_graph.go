@@ -239,6 +239,19 @@ func (s *Server) buildNodeSummary(
 			m := s.deps.SurvivalFn(ctx)
 			sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, m.Timestamp)
 		}
+	} else if s.deps.Store != nil {
+		if snap, err := s.deps.Store.GetNodeSnapshot(ctx, n.ID); err == nil && snap != nil {
+			sum.ServicesCount = len(snap.Services)
+			sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, snap.CollectedAt)
+			for _, sv := range snap.Services {
+				sum.LastMonitoredAt = latestTime(sum.LastMonitoredAt, sv.UpdatedAt)
+			}
+			for _, p := range snap.Ports {
+				if p.Public {
+					sum.ExposedPortsCount++
+				}
+			}
+		}
 	}
 
 	svcSet := make(map[string]struct{})
@@ -460,38 +473,46 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 		return idx
 	}
 
+	var nodeServices []core.ServiceStatus
 	var nodePorts []core.PortExposure
 	if isLocal {
+		nodeServices = localServices
 		nodePorts = localPorts
-		for _, sv := range localServices {
-			idx := addOrGetSvc(sv.Name, sv.Kind, sv.State, sv.Active, sv.Healthy, sv.UpdatedAt)
-			if idx >= 0 {
-				services[idx].Restarts = sv.Restarts
-				services[idx].User = sv.User
-				services[idx].WorkingDir = sv.WorkingDir
-				services[idx].Image = sv.Image
-			}
+	} else if s.deps.Store != nil {
+		if snap, err := s.deps.Store.GetNodeSnapshot(ctx, id); err == nil && snap != nil {
+			nodeServices = snap.Services
+			nodePorts = snap.Ports
 		}
-		for _, p := range localPorts {
-			svcName := p.Service
-			if svcName == "" {
-				svcName = p.ProcessName
+	}
+
+	for _, sv := range nodeServices {
+		idx := addOrGetSvc(sv.Name, sv.Kind, sv.State, sv.Active, sv.Healthy, sv.UpdatedAt)
+		if idx >= 0 {
+			services[idx].Restarts = sv.Restarts
+			services[idx].User = sv.User
+			services[idx].WorkingDir = sv.WorkingDir
+			services[idx].Image = sv.Image
+		}
+	}
+	for _, p := range nodePorts {
+		svcName := p.Service
+		if svcName == "" {
+			svcName = p.ProcessName
+		}
+		idx := addOrGetSvc(svcName, "process", "listening", true, true, summary.LastMonitoredAt)
+		if idx >= 0 {
+			if p.Public {
+				services[idx].Exposed = true
 			}
-			idx := addOrGetSvc(svcName, "process", "listening", true, true, summary.LastMonitoredAt)
-			if idx >= 0 {
-				if p.Public {
-					services[idx].Exposed = true
-				}
-				services[idx].Ports = append(services[idx].Ports, p.Port)
-				if p.IsProxy {
-					services[idx].ProxyFlags = append(services[idx].ProxyFlags, "PROXY")
-				}
-				if p.OpenProxy {
-					services[idx].ProxyFlags = append(services[idx].ProxyFlags, "OPEN")
-				}
-				if p.LoopbackSSRF {
-					services[idx].ProxyFlags = append(services[idx].ProxyFlags, "SSRF")
-				}
+			services[idx].Ports = append(services[idx].Ports, p.Port)
+			if p.IsProxy {
+				services[idx].ProxyFlags = append(services[idx].ProxyFlags, "PROXY")
+			}
+			if p.OpenProxy {
+				services[idx].ProxyFlags = append(services[idx].ProxyFlags, "OPEN")
+			}
+			if p.LoopbackSSRF {
+				services[idx].ProxyFlags = append(services[idx].ProxyFlags, "SSRF")
 			}
 		}
 	}

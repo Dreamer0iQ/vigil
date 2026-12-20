@@ -55,6 +55,7 @@ type ServerConfig struct {
 	ProbeTimeout     time.Duration
 	OnTamper         func(ctx context.Context, node core.NodeInfo, reason string)
 	OnMayday         func(ctx context.Context, node core.NodeInfo, ev core.SignedEvent)
+	OnNodeTelemetry  func(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding)
 	Logger           *slog.Logger
 }
 
@@ -101,6 +102,7 @@ func (s *nodeSession) close(code websocket.StatusCode, reason string) {
 
 type pendingCommand struct {
 	nodeID string
+	sessID string
 	ch     chan core.CommandResponse
 }
 
@@ -486,7 +488,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case MsgMayday:
 			s.handleSignedEvent(ctx, sess, env, true)
 		case MsgCommandAck:
-			s.handleCommandAck(sess, env)
+			s.handleCommandAck(ctx, sess, env)
+		case MsgNodeTelemetry:
+			s.handleNodeTelemetry(ctx, sess, env)
 		default:
 			s.sendError(ctx, sess, "unknown_type", fmt.Sprintf("unsupported message type %q", env.Type))
 		}
@@ -528,9 +532,10 @@ func (s *Server) authenticateOrEnroll(
 			s.mu.RUnlock()
 
 			notify := s.shouldAlertIdentityTamper(nodeID, now)
+			var createdInc *core.Incident
 			if hasActiveSession {
 				// Do NOT overwrite an active authenticated session's online status or chain head.
-				s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
+				createdInc = s.saveCriticalIncidentLocked(ctx, node, "NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason, map[string]any{
 					"node_id":     node.ID,
 					"pubkey_fp":   node.PubKeyFP,
 					"got_fp":      fp,
@@ -541,7 +546,7 @@ func (s *Server) authenticateOrEnroll(
 				node.Status = core.NodeStatusTampered
 				node.UpdatedAt = now
 				s.saveNode(ctx, node)
-				s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
+				createdInc = s.saveCriticalIncidentLocked(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
 					"node_id":     node.ID,
 					"pubkey_fp":   node.PubKeyFP,
 					"got_fp":      fp,
@@ -551,6 +556,7 @@ func (s *Server) authenticateOrEnroll(
 			}
 			lock.Unlock()
 
+			s.dispatchCriticalIncident(ctx, createdInc)
 			if notify && s.cfg.OnTamper != nil {
 				s.cfg.OnTamper(ctx, node, reason)
 			}
@@ -569,11 +575,22 @@ func (s *Server) authenticateOrEnroll(
 		if hello.NodeName != "" {
 			node.Name = hello.NodeName
 		}
-		if hello.CloudProvider != "" {
-			node.CloudProvider = hello.CloudProvider
+		// Never allow a reconnecting node to overwrite an already-pinned CloudProvider or CloudInstanceID.
+		if reqProv := strings.TrimSpace(hello.CloudProvider); reqProv != "" {
+			if strings.TrimSpace(node.CloudProvider) == "" {
+				node.CloudProvider = reqProv
+			} else if !strings.EqualFold(strings.TrimSpace(node.CloudProvider), reqProv) {
+				s.log.Warn("ignoring reconnecting node attempt to overwrite cloud_provider",
+					"node_id", nodeID, "pinned", node.CloudProvider, "attempted", reqProv, "remote_addr", remoteAddr)
+			}
 		}
-		if hello.CloudInstanceID != "" {
-			node.CloudInstanceID = hello.CloudInstanceID
+		if reqInst := strings.TrimSpace(hello.CloudInstanceID); reqInst != "" {
+			if strings.TrimSpace(node.CloudInstanceID) == "" {
+				node.CloudInstanceID = reqInst
+			} else if strings.TrimSpace(node.CloudInstanceID) != reqInst {
+				s.log.Warn("ignoring reconnecting node attempt to overwrite cloud_instance_id",
+					"node_id", nodeID, "pinned", node.CloudInstanceID, "attempted", reqInst, "remote_addr", remoteAddr)
+			}
 		}
 		node.RemoteAddr = remoteAddr
 		node.LastHeartbeat = now
@@ -587,8 +604,9 @@ func (s *Server) authenticateOrEnroll(
 		}
 		s.saveNode(ctx, node)
 
+		var createdInc *core.Incident
 		if binaryMismatch {
-			s.emitCriticalIncident(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, binaryTamperReason, map[string]any{
+			createdInc = s.saveCriticalIncidentLocked(ctx, node, "BINARY_SHA256_CHANGED", "binary_sha256:"+nodeID, binaryTamperReason, map[string]any{
 				"old_binary_sha256": node.BinarySHA256,
 				"new_binary_sha256": hello.BinarySHA256,
 				"remote_addr":       remoteAddr,
@@ -596,6 +614,7 @@ func (s *Server) authenticateOrEnroll(
 		}
 		lock.Unlock()
 
+		s.dispatchCriticalIncident(ctx, createdInc)
 		if notifyBinaryTamper && s.cfg.OnTamper != nil {
 			s.cfg.OnTamper(ctx, node, binaryTamperReason)
 		}
@@ -632,8 +651,8 @@ func (s *Server) authenticateOrEnroll(
 		LastHeartbeat:   now,
 		BinarySHA256:    strings.ToLower(strings.TrimSpace(hello.BinarySHA256)),
 		RemoteAddr:      remoteAddr,
-		CloudProvider:   hello.CloudProvider,
-		CloudInstanceID: hello.CloudInstanceID,
+		CloudProvider:   strings.TrimSpace(hello.CloudProvider),
+		CloudInstanceID: strings.TrimSpace(hello.CloudInstanceID),
 		BootID:          hello.BootID,
 		UptimeSec:       hello.UptimeSec,
 		UpdatedAt:       now,
@@ -718,7 +737,6 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 
 	lock := s.getNodeLock(nodeID)
 	lock.Lock()
-	defer lock.Unlock()
 
 	s.mu.RLock()
 	node, ok := s.nodes[nodeID]
@@ -727,10 +745,12 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 
 	if !ok {
 		if s.cfg.Store == nil {
+			lock.Unlock()
 			return core.NodeInfo{}, fmt.Errorf("%w: node %s", core.ErrNotFound, nodeID)
 		}
 		stored, err := s.cfg.Store.GetNode(ctx, nodeID)
 		if err != nil {
+			lock.Unlock()
 			return core.NodeInfo{}, err
 		}
 		node = *stored
@@ -768,6 +788,7 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 
 	if s.cfg.Store != nil {
 		if err := s.cfg.Store.UpsertNode(ctx, &node); err != nil {
+			lock.Unlock()
 			return core.NodeInfo{}, fmt.Errorf("persist re-pinned node %s: %w", nodeID, err)
 		}
 	}
@@ -776,6 +797,7 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 	s.nodes[nodeID] = node
 	delete(s.alertedBinaryMismatch, nodeID)
 	s.mu.Unlock()
+	lock.Unlock()
 
 	s.publishBus(core.BusEvent{
 		Type:   "node_repinned",
@@ -902,7 +924,7 @@ func (s *Server) flagIdentityTampered(ctx context.Context, nodeID, reason string
 	node.UpdatedAt = now
 	s.saveNode(ctx, node)
 
-	s.emitCriticalIncident(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
+	createdInc := s.saveCriticalIncidentLocked(ctx, node, "NODE_IDENTITY_TAMPERED", "node_identity_tampered:"+node.ID, reason, map[string]any{
 		"node_id":   node.ID,
 		"pubkey_fp": node.PubKeyFP,
 		"reason":    reason,
@@ -910,12 +932,16 @@ func (s *Server) flagIdentityTampered(ctx context.Context, nodeID, reason string
 	notify := s.shouldAlertIdentityTamper(node.ID, now)
 	lock.Unlock()
 
+	s.dispatchCriticalIncident(ctx, createdInc)
 	if notify && s.cfg.OnTamper != nil {
 		s.cfg.OnTamper(ctx, node, reason)
 	}
 }
 
-func (s *Server) emitCriticalIncident(ctx context.Context, node core.NodeInfo, title, fingerprint, summary string, evidence any) {
+// saveCriticalIncidentLocked deduplicates or persists a critical hub incident while holding nodeLocks.
+// It performs NO external I/O (bus publish or outbound notification); callers MUST pass the returned
+// incident (when non-nil) to dispatchCriticalIncident AFTER releasing nodeLocks.
+func (s *Server) saveCriticalIncidentLocked(ctx context.Context, node core.NodeInfo, title, fingerprint, summary string, evidence any) *core.Incident {
 	now := time.Now().UTC()
 	evBytes, _ := json.Marshal(evidence)
 
@@ -928,7 +954,7 @@ func (s *Server) emitCriticalIncident(ctx context.Context, node core.NodeInfo, t
 				if err := s.cfg.Store.SaveIncident(ctx, existing); err != nil {
 					s.log.Error("failed to update critical hub incident", "title", title, "node_id", node.ID, "incident_id", existing.ID, "err", err)
 				}
-				return
+				return nil
 			}
 		}
 	}
@@ -957,13 +983,21 @@ func (s *Server) emitCriticalIncident(ctx context.Context, node core.NodeInfo, t
 			s.log.Error("failed to save critical hub incident", "title", title, "node_id", node.ID, "err", err)
 		}
 	}
+	return inc
+}
 
+// dispatchCriticalIncident publishes incident_created on the bus and calls Notifier.NotifyIncident.
+// Must NEVER be called while holding nodeLocks.
+func (s *Server) dispatchCriticalIncident(ctx context.Context, inc *core.Incident) {
+	if inc == nil {
+		return
+	}
 	s.publishBus(core.BusEvent{
 		Type:       "incident_created",
-		NodeID:     node.ID,
+		NodeID:     inc.NodeID,
 		IncidentID: inc.ID,
 		Payload:    *inc,
-		TS:         now,
+		TS:         inc.CreatedAt,
 	})
 
 	if s.cfg.Notifier != nil {
@@ -989,7 +1023,7 @@ func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 		delete(s.conns, nodeID)
 	}
 	for id, p := range s.pending {
-		if p.nodeID == nodeID {
+		if p.nodeID == nodeID && p.sessID == sess.id {
 			close(p.ch)
 			delete(s.pending, id)
 		}

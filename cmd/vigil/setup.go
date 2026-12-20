@@ -8,7 +8,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,6 +34,7 @@ func runSetup(cfgPath string, args []string) error {
 
 	roleFlag := fs.String("role", "", "Operating role: solo, hub, or node")
 	joinURL := fs.String("join", "", "Hub URL to join (implies --role node)")
+	hubURL := fs.String("hub", "", "Alias for --join (Hub URL to join; implies --role node)")
 	joinToken := fs.String("token", "", "One-time node join token")
 	hubFP := fs.String("hub-fp", "", "Pinned Hub Ed25519 SHA256 fingerprint (optional; TOFU if empty)")
 	nodeName := fs.String("node-name", "", "Node display name/ID (defaults to hostname)")
@@ -64,6 +67,7 @@ func runSetup(cfgPath string, args []string) error {
 
 	autoFreeze := fs.Bool("auto-freeze", false, "Allow SIGSTOP auto-freeze of non-interactive canary triggers")
 	noSystemd := fs.Bool("no-systemd", false, "Skip writing /etc/systemd/system/vigil.service")
+	nonInteractive := fs.Bool("non-interactive", false, "Skip all interactive prompts (use flags and defaults)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -75,7 +79,11 @@ func runSetup(cfgPath string, args []string) error {
 	})
 	autoFreezeSet := visited["auto-freeze"]
 
-	interactive := isStdinTTY()
+	if strings.TrimSpace(*joinURL) == "" && strings.TrimSpace(*hubURL) != "" {
+		*joinURL = strings.TrimSpace(*hubURL)
+	}
+
+	interactive := shouldRunInteractive(isStdinTTY(), *nonInteractive, visited)
 	var reader *bufio.Reader
 	if interactive {
 		reader = bufio.NewReader(os.Stdin)
@@ -156,13 +164,15 @@ func runSetup(cfgPath string, args []string) error {
 		// Persist join token atomically with 0600 permissions if supplied.
 		tok := strings.TrimSpace(*joinToken)
 		if tok == "" && interactive {
-			tok = promptDefault(reader, "One-time join token (optional if already enrolled)", "")
+			tok = promptSecret(reader, os.Stdout, "One-time join token (optional if already enrolled)", false)
 		}
 		if tok != "" {
-			tPath := app.JoinTokenPath(cfg)
+			tPath := filepath.Clean(app.JoinTokenPath(cfg))
+			// #nosec G703 -- join token path derived from operator-configured DataDir
 			if err := os.MkdirAll(filepath.Dir(tPath), 0o700); err != nil {
 				return fmt.Errorf("create keys dir: %w", err)
 			}
+			// #nosec G703 -- join token file written with strict 0600 permissions inside DataDir
 			if err := os.WriteFile(tPath, []byte(tok+"\n"), 0o600); err != nil {
 				return fmt.Errorf("save join token: %w", err)
 			}
@@ -211,12 +221,8 @@ func runSetup(cfgPath string, args []string) error {
 					cfg.Database.Port = p
 				}
 				cfg.Database.User = promptDefault(reader, "PostgreSQL user", nonEmpty(cfg.Database.User, "vigil"))
-				passDefault := ""
-				if cfg.Database.Password != "" {
-					passDefault = "*** (enter to keep)"
-				}
-				passInput := promptDefault(reader, "PostgreSQL password", passDefault)
-				if passInput != "" && passInput != "*** (enter to keep)" {
+				passInput := promptSecret(reader, os.Stdout, "PostgreSQL password", cfg.Database.Password != "")
+				if passInput != "" {
 					cfg.Database.Password = passInput
 				}
 				cfg.Database.Name = promptDefault(reader, "PostgreSQL database", nonEmpty(cfg.Database.Name, "vigil"))
@@ -264,7 +270,7 @@ func runSetup(cfgPath string, args []string) error {
 		if *apiKey != "" {
 			cfg.Provider.APIKey = strings.TrimSpace(*apiKey)
 		} else if interactive && cfg.Provider.APIKey == "" {
-			k := promptDefault(reader, fmt.Sprintf("LLM API key for %s (enter to skip)", cfg.Provider.Preset), "")
+			k := promptSecret(reader, os.Stdout, fmt.Sprintf("LLM API key for %s (enter to skip)", cfg.Provider.Preset), false)
 			if k != "" {
 				cfg.Provider.APIKey = k
 			}
@@ -274,7 +280,7 @@ func runSetup(cfgPath string, args []string) error {
 		if *tgToken != "" {
 			cfg.Telegram.BotToken = strings.TrimSpace(*tgToken)
 		} else if interactive && cfg.Telegram.BotToken == "" {
-			t := promptDefault(reader, "Telegram bot token (enter to skip)", "")
+			t := promptSecret(reader, os.Stdout, "Telegram bot token (enter to skip)", false)
 			if t != "" {
 				cfg.Telegram.BotToken = t
 			}
@@ -358,6 +364,7 @@ func runSetup(cfgPath string, args []string) error {
 			binPath = "/usr/local/bin/vigil"
 		}
 		unit := renderSystemdUnit(binPath, cfgPath)
+		// #nosec G306 -- systemd unit files in /etc/systemd/system require 0644 permissions
 		if err := os.WriteFile(systemdUnitPath, []byte(unit), 0o644); err != nil {
 			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
 		} else {
@@ -548,6 +555,23 @@ func isStdinTTY() bool {
 	return errno == 0
 }
 
+// shouldRunInteractive returns true only when stdin is a TTY, --non-interactive
+// was not passed, and the invocation is not already driven by explicit setup flags.
+func shouldRunInteractive(stdinTTY, nonInteractive bool, visited map[string]bool) bool {
+	if !stdinTTY || nonInteractive {
+		return false
+	}
+	if visited["join"] || visited["hub"] {
+		return false
+	}
+	anyDBFlag := visited["db-url"] || visited["db-host"] || visited["db-port"] ||
+		visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
+	if visited["role"] && (anyDBFlag || visited["hub-listen"] || visited["provider"] || visited["api-key"] || visited["tg-token"]) {
+		return false
+	}
+	return true
+}
+
 func promptDefault(r *bufio.Reader, label, def string) string {
 	if def != "" {
 		fmt.Printf("  %s [%s]: ", label, def)
@@ -563,6 +587,56 @@ func promptDefault(r *bufio.Reader, label, def string) string {
 		return def
 	}
 	return line
+}
+
+// promptSecret reads a secret without echoing keystrokes when attached to a TTY
+// by toggling `stty -echo` on /dev/tty and restoring `stty echo` in defer.
+// In non-TTY pipes or when /dev/tty is unavailable, it falls back to reading r cleanly.
+func promptSecret(r *bufio.Reader, out io.Writer, label string, hasExisting bool) string {
+	if out == nil {
+		out = os.Stdout
+	}
+	if hasExisting {
+		fmt.Fprintf(out, "  %s [*** (enter to keep)]: ", label)
+	} else {
+		fmt.Fprintf(out, "  %s: ", label)
+	}
+
+	restore, noEcho := disableTTYEcho()
+	if restore != nil {
+		defer restore()
+	}
+
+	line, err := r.ReadString('\n')
+	if noEcho {
+		fmt.Fprintln(out)
+	}
+	if err != nil && line == "" {
+		return ""
+	}
+	return strings.TrimSpace(line)
+}
+
+func disableTTYEcho() (restore func(), disabled bool) {
+	if !isStdinTTY() {
+		return nil, false
+	}
+	tty, err := os.Open("/dev/tty")
+	if err != nil {
+		return nil, false
+	}
+	off := exec.Command("stty", "-echo")
+	off.Stdin = tty
+	if err := off.Run(); err != nil {
+		_ = tty.Close()
+		return nil, false
+	}
+	return func() {
+		on := exec.Command("stty", "echo")
+		on.Stdin = tty
+		_ = on.Run()
+		_ = tty.Close()
+	}, true
 }
 
 func nonEmpty(val, fallback string) string {

@@ -1218,3 +1218,333 @@ func TestTrustRuleTTLDaysAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginRateLimiting429AndBoundedMap(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "real-secret-tok"
+	srv := New(Deps{Config: cfg})
+	defer srv.Close()
+
+	// Test bounded map capacity on loginRateLimiter directly.
+	lim := newLoginRateLimiter(3, 5*time.Minute, 2)
+	base := time.Now()
+	lim.recordFailure("10.0.0.1", base)
+	lim.recordFailure("10.0.0.2", base.Add(time.Second))
+	lim.recordFailure("10.0.0.3", base.Add(2*time.Second))
+	if len(lim.entries) > 2 {
+		t.Fatalf("expected bounded limiter map <= 2, got %d", len(lim.entries))
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 10 failed login attempts from the same IP should return 401.
+	for i := 0; i < loginRateLimitMax; i++ {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/login", strings.NewReader(`{"token":"wrong"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Real-IP", "198.51.100.10")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+
+	// 11th attempt must be rate-limited with 429 and Retry-After header.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/login", strings.NewReader(`{"token":"real-secret-tok"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Real-IP", "198.51.100.10")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests after %d failures, got %d", loginRateLimitMax, resp.StatusCode)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra == "" {
+		t.Fatalf("expected non-empty Retry-After header on 429 response")
+	}
+
+	// A different IP must still succeed and not be affected.
+	req2, err := http.NewRequest(http.MethodPost, ts.URL+"/api/login", strings.NewReader(`{"token":"real-secret-tok"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Real-IP", "198.51.100.11")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for separate IP, got %d", resp2.StatusCode)
+	}
+}
+
+func TestPrometheusMetricsEndpoint(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	now := time.Now().UTC()
+	_ = st.SaveIncident(ctx, &core.Incident{
+		ID:        "inc-open-1",
+		NodeID:    "edge-1",
+		Severity:  core.SeverityHigh,
+		Status:    core.IncidentStatusOpen,
+		Title:     "Suspicious login",
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+	_ = st.SaveIncident(ctx, &core.Incident{
+		ID:        "inc-closed-1",
+		NodeID:    "edge-1",
+		Severity:  core.SeverityWarn,
+		Status:    core.IncidentStatusResolved,
+		Title:     "Old warning",
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-1", NodeID: "edge-1", CVE: "CVE-2026-1111", Pkg: "openssl",
+		CVSS: 9.8, KEV: true, Exposed: true, Status: core.VulnStatusOpen,
+	})
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-2", NodeID: "edge-1", CVE: "CVE-2026-2222", Pkg: "curl",
+		CVSS: 4.3, KEV: false, Exposed: false, Status: core.VulnStatusOpen,
+	})
+	_ = st.UpsertNode(ctx, &core.NodeInfo{ID: "edge-1", Name: "edge-1", Status: core.NodeStatusOnline, LastHeartbeat: now})
+	_ = st.UpsertNode(ctx, &core.NodeInfo{ID: "edge-2", Name: "edge-2", Status: core.NodeStatusTampered, LastHeartbeat: now})
+	_ = st.RecordLLMUsage(ctx, &core.LLMUsage{
+		ID:        "u-metrics-1",
+		Date:      now.Format("2006-01-02"),
+		Provider:  "openrouter",
+		Model:     "deepseek-flash",
+		TokensIn:  1000,
+		TokensOut: 200,
+		CostUSD:   0.125,
+		CreatedAt: now,
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "metrics-tok"
+	cfg.Web.MetricsPublic = false
+
+	srv := New(Deps{
+		Config: cfg,
+		Store:  st,
+		SurvivalFn: func(context.Context) core.SurvivalMetrics {
+			return core.SurvivalMetrics{
+				CPUPct:        42.5,
+				MemAvailBytes: 1073741824,
+				DiskPct:       61.25,
+				Timestamp:     now,
+			}
+		},
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated must be rejected when MetricsPublic is false.
+	r := doReq(t, http.MethodGet, ts.URL+"/metrics", "", nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on private /metrics without auth, got %d", r.StatusCode)
+	}
+
+	// Authenticated scrape must return Prometheus text format with all required metrics.
+	r = doReq(t, http.MethodGet, ts.URL+"/metrics", "metrics-tok", nil)
+	bodyBytes, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated /metrics, got %d", r.StatusCode)
+	}
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain; version=0.0.4") {
+		t.Fatalf("expected Prometheus content-type, got %q", ct)
+	}
+	body := string(bodyBytes)
+	for _, want := range []string{
+		"vigil_up 1",
+		"vigil_cpu_pct 42.50",
+		"vigil_mem_avail_bytes 1073741824",
+		"vigil_disk_pct 61.25",
+		"vigil_incidents_open 1",
+		"vigil_vulns_open 2",
+		"vigil_vulns_kev 1",
+		"vigil_vulns_actionable 1",
+		"vigil_nodes_total 2",
+		"vigil_nodes_online 1",
+		"vigil_nodes_tampered 1",
+		"vigil_llm_spend_usd_today 0.125000",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing %q\nfull output:\n%s", want, body)
+		}
+	}
+
+	// Flipping MetricsPublic=true must permit unauthenticated scrapes.
+	srv.cfgMu.Lock()
+	srv.deps.Config.Web.MetricsPublic = true
+	srv.cfgMu.Unlock()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/metrics", "", nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on public /metrics without auth, got %d", r.StatusCode)
+	}
+}
+
+func TestGraphRemoteNodeSnapshotVisibility(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	now := time.Now().UTC()
+	_ = st.UpsertNode(ctx, &core.NodeInfo{
+		ID:            "remote-eu-1",
+		Name:          "remote-eu-1",
+		Status:        core.NodeStatusOnline,
+		LastHeartbeat: now,
+		UpdatedAt:     now,
+	})
+	if err := st.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
+		NodeID: "remote-eu-1",
+		Services: []core.ServiceStatus{
+			{Name: "nginx.service", Kind: "systemd", State: "running", Active: true, Healthy: true, User: "www-data", UpdatedAt: now},
+			{Name: "postgres.service", Kind: "systemd", State: "running", Active: true, Healthy: true, User: "postgres", UpdatedAt: now},
+		},
+		Ports: []core.PortExposure{
+			{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, Public: true, ProcessName: "nginx", Service: "nginx.service"},
+			{Proto: "tcp", LocalAddr: "127.0.0.1", Port: 5432, Public: false, ProcessName: "postgres", Service: "postgres.service"},
+		},
+		CollectedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveNodeSnapshot: %v", err)
+	}
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID: "v-remote-1", NodeID: "remote-eu-1", CVE: "CVE-2026-9999",
+		Pkg: "nginx", Service: "nginx.service", CVSS: 8.6, Exposed: true,
+		Status: core.VulnStatusOpen, DetectedAt: now, UpdatedAt: now,
+	})
+	_ = st.SaveIncident(ctx, &core.Incident{
+		ID: "inc-remote-1", NodeID: "remote-eu-1", Severity: core.SeverityHigh,
+		Status: core.IncidentStatusOpen, Title: "HTTP flood against nginx",
+		Source: "ddos_logs", CreatedAt: now, UpdatedAt: now,
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-local"
+	cfg.Web.AuthToken = "graph-remote-tok"
+
+	srv := New(Deps{
+		Config:   cfg,
+		Store:    st,
+		EventBus: bus.New(),
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Overview must report real services_count and exposed_ports_count from snapshot.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/graph", "graph-remote-tok", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph status = %d", r.StatusCode)
+	}
+	var ov graphOverviewResponse
+	if err := json.NewDecoder(r.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode graph overview: %v", err)
+	}
+	r.Body.Close()
+
+	var remoteSum *graphNodeSummary
+	for i := range ov.Nodes {
+		if ov.Nodes[i].ID == "remote-eu-1" {
+			remoteSum = &ov.Nodes[i]
+			break
+		}
+	}
+	if remoteSum == nil {
+		t.Fatalf("remote-eu-1 missing from graph overview")
+	}
+	if remoteSum.ServicesCount != 2 || remoteSum.ExposedPortsCount != 1 {
+		t.Fatalf("expected services_count=2 exposed_ports_count=1, got %+v", remoteSum)
+	}
+
+	// Node detail must include snapshot services, ports, and edges attached to nginx.service.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/graph/remote-eu-1", "graph-remote-tok", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/graph/remote-eu-1 status = %d", r.StatusCode)
+	}
+	var detail graphNodeDetailResponse
+	if err := json.NewDecoder(r.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode graph detail: %v", err)
+	}
+	r.Body.Close()
+
+	if len(detail.Services) != 2 {
+		t.Fatalf("expected 2 remote services, got %d (%+v)", len(detail.Services), detail.Services)
+	}
+	if len(detail.Ports) != 2 {
+		t.Fatalf("expected 2 remote ports, got %d", len(detail.Ports))
+	}
+
+	var nginxSvc *graphServiceItem
+	for i := range detail.Services {
+		if detail.Services[i].Name == "nginx.service" {
+			nginxSvc = &detail.Services[i]
+			break
+		}
+	}
+	if nginxSvc == nil || !nginxSvc.Exposed || len(nginxSvc.Ports) != 1 || nginxSvc.Ports[0] != 443 {
+		t.Fatalf("expected exposed nginx.service with port 443, got %+v", nginxSvc)
+	}
+
+	attachedVulnEdge := false
+	attachedIncEdge := false
+	for _, e := range detail.Edges {
+		if e.From == nginxSvc.ID && e.To == "vrisk:v-remote-1" {
+			attachedVulnEdge = true
+		}
+		if e.From == nginxSvc.ID && e.To == "risk:inc-remote-1" {
+			attachedIncEdge = true
+		}
+	}
+	if !attachedVulnEdge || !attachedIncEdge {
+		t.Fatalf("expected remote CVE and incident edges attached to %s, got edges=%+v", nginxSvc.ID, detail.Edges)
+	}
+}
+
+func TestWebServerTLSConfigHelper(t *testing.T) {
+	cfg := config.DefaultConfig()
+	srv := New(Deps{Config: cfg})
+	defer srv.Close()
+
+	if _, _, ok := srv.TLSConfigured(); ok {
+		t.Fatalf("expected TLSConfigured=false by default")
+	}
+	if err := srv.ListenAndServeWithTLS(nil); err == nil {
+		t.Fatalf("expected error for nil http.Server")
+	}
+
+	srv.cfgMu.Lock()
+	srv.deps.Config.Web.TLSCertPath = "/etc/vigil/web.crt"
+	srv.deps.Config.Web.TLSKeyPath = "/etc/vigil/web.key"
+	srv.cfgMu.Unlock()
+
+	cert, key, ok := srv.TLSConfigured()
+	if !ok || cert != "/etc/vigil/web.crt" || key != "/etc/vigil/web.key" {
+		t.Fatalf("unexpected TLSConfigured: cert=%q key=%q ok=%v", cert, key, ok)
+	}
+}

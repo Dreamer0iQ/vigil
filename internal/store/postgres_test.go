@@ -38,21 +38,30 @@ func TestPostgresStoreContract(t *testing.T) {
 	}
 
 	// Reset tables cleanly before running the contract suite.
-	// Note: event_chain has an append-only trigger on UPDATE/DELETE, so TRUNCATE resets it cleanly.
+	// Temporarily disable the BEFORE TRUNCATE trigger only for test setup, then re-enable it.
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE event_chain DISABLE TRIGGER trg_event_chain_no_truncate`); err != nil {
+		t.Fatalf("disable truncate trigger for test reset: %v", err)
+	}
 	_, err = st.pool.Exec(ctx, `
 		TRUNCATE TABLE
 			incidents, agent_steps, audit_actions, trust_rules,
-			baselines, vulns, nodes, event_chain, llm_usage,
+			baselines, vulns, nodes, node_snapshots, event_chain, llm_usage,
 			evidence, metrics_history
 		RESTART IDENTITY
 	`)
+	if enableErr := func() error {
+		_, e := st.pool.Exec(ctx, `ALTER TABLE event_chain ENABLE TRIGGER trg_event_chain_no_truncate`)
+		return e
+	}(); enableErr != nil {
+		t.Fatalf("re-enable truncate trigger: %v", enableErr)
+	}
 	if err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
 	runStoreContractTests(t, st)
 
-	// Explicitly assert DB-level append-only trigger forbids UPDATE and DELETE on event_chain.
+	// Explicitly assert DB-level append-only triggers forbid UPDATE, DELETE, and TRUNCATE on event_chain.
 	if _, err := st.pool.Exec(ctx,
 		`UPDATE event_chain SET event_type = 'tampered' WHERE node_id = 'node-a' AND seq = 1`,
 	); err == nil {
@@ -62,6 +71,9 @@ func TestPostgresStoreContract(t *testing.T) {
 		`DELETE FROM event_chain WHERE node_id = 'node-a' AND seq = 1`,
 	); err == nil {
 		t.Fatal("expected DELETE on event_chain to fail due to append-only trigger")
+	}
+	if _, err := st.pool.Exec(ctx, `TRUNCATE TABLE event_chain`); err == nil {
+		t.Fatal("expected TRUNCATE on event_chain to fail due to BEFORE TRUNCATE trigger")
 	}
 
 	// Verify row was untouched.

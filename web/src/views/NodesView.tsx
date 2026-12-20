@@ -68,112 +68,114 @@ export function NodesView({
             Add Node
           </Button>
         </Group>
-        <Table>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>Node</Table.Th>
-              <Table.Th w={110}>Status</Table.Th>
-              <Table.Th>Ed25519 Pin</Table.Th>
-              <Table.Th w={110}>Heartbeat</Table.Th>
-              <Table.Th>Cloud</Table.Th>
-              <Table.Th w={110} style={{ textAlign: "right" }} />
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {nodes.length === 0 ? (
+        <Table.ScrollContainer minWidth={640}>
+          <Table>
+            <Table.Thead>
               <Table.Tr>
-                <Table.Td colSpan={6}>
-                  <Text size="xs" c="dimmed" ta="center" py="lg">No nodes enrolled.</Text>
-                </Table.Td>
+                <Table.Th>Node</Table.Th>
+                <Table.Th w={110}>Status</Table.Th>
+                <Table.Th>Ed25519 Pin</Table.Th>
+                <Table.Th w={110}>Heartbeat</Table.Th>
+                <Table.Th>Cloud</Table.Th>
+                <Table.Th w={110} style={{ textAlign: "right" }} />
               </Table.Tr>
-            ) : (
-              nodes.map((n) => {
-                const isDanger = n.status === "tampered" || n.status === "offline";
-                return (
-                  <Table.Tr key={n.id}>
-                    <Table.Td>
-                      <Text size="sm" fw={500} className="mono">{n.name}</Text>
-                      <Text size="xs" c="dimmed" className="mono">{n.remote_addr || "local"}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={6} wrap="nowrap">
-                        <span className="vigil-inline-dot" style={{ background: nodeDotColor(n.status) }} />
-                        <Text
-                          size="xs"
-                          fw={isDanger ? 500 : 400}
-                          c={isDanger ? undefined : "dimmed"}
-                          style={isDanger ? { color: "var(--vigil-crit)" } : undefined}
-                        >
-                          {n.status}
+            </Table.Thead>
+            <Table.Tbody>
+              {nodes.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={6}>
+                    <Text size="xs" c="dimmed" ta="center" py="lg">No nodes enrolled.</Text>
+                  </Table.Td>
+                </Table.Tr>
+              ) : (
+                nodes.map((n) => {
+                  const isDanger = n.status === "tampered" || n.status === "offline";
+                  return (
+                    <Table.Tr key={n.id}>
+                      <Table.Td>
+                        <Text size="sm" fw={500} className="mono">{n.name}</Text>
+                        <Text size="xs" c="dimmed" className="mono">{n.remote_addr || "local"}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={6} wrap="nowrap">
+                          <span className="vigil-inline-dot" style={{ background: nodeDotColor(n.status) }} />
+                          <Text
+                            size="xs"
+                            fw={isDanger ? 500 : 400}
+                            c={isDanger ? undefined : "dimmed"}
+                            style={isDanger ? { color: "var(--vigil-crit)" } : undefined}
+                          >
+                            {n.status}
+                          </Text>
+                        </Group>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" className="mono" c="dimmed" title={n.pubkey_fp || "local"}>
+                          {(n.pubkey_fp || "local").slice(0, 22)}
                         </Text>
-                      </Group>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" className="mono" c="dimmed" title={n.pubkey_fp || "local"}>
-                        {(n.pubkey_fp || "local").slice(0, 22)}
-                      </Text>
-                    </Table.Td>
-                    <Table.Td className="mono num" c="dimmed">
-                      <Text size="xs" c="dimmed" className="mono num">{fmtAgo(n.last_heartbeat)}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" className="mono" c="dimmed">
-                        {n.cloud_provider ? `${n.cloud_provider}:${n.cloud_instance_id || "—"}` : "—"}
-                      </Text>
-                    </Table.Td>
-                    <Table.Td style={{ textAlign: "right" }}>
-                      <Group gap={4} justify="flex-end" wrap="nowrap">
-                        <Button
-                          variant="subtle"
-                          color="gray"
-                          size="xs"
-                          leftSection={<Graph size={13} />}
-                          onClick={() => onOpenInGraph(n.id)}
-                        >
-                          Graph
-                        </Button>
-                        <Menu position="bottom-end" width={190}>
-                          <Menu.Target>
-                            <ActionIcon variant="subtle" color="gray" size="sm" aria-label={`Actions for ${n.name}`}>
-                              <DotsThree size={16} weight="bold" />
-                            </ActionIcon>
-                          </Menu.Target>
-                          <Menu.Dropdown>
-                            {onRepinNode && (
-                              <>
-                                <Menu.Item
-                                  leftSection={<Key size={14} />}
-                                  onClick={() => onRepinNode(n.id)}
-                                >
-                                  Re-pin binary hash
-                                </Menu.Item>
-                                <Menu.Divider />
-                              </>
-                            )}
-                            <Menu.Item
-                              color="red"
-                              leftSection={<Lock size={14} />}
-                              onClick={() => onCloudAction(n.id, "firewall_lock")}
-                            >
-                              Cloud Firewall Lock
-                            </Menu.Item>
-                            <Menu.Item
-                              color="red"
-                              leftSection={<Power size={14} />}
-                              onClick={() => onCloudAction(n.id, "snap_off")}
-                            >
-                              Snapshot + Power Off
-                            </Menu.Item>
-                          </Menu.Dropdown>
-                        </Menu>
-                      </Group>
-                    </Table.Td>
-                  </Table.Tr>
-                );
-              })
-            )}
-          </Table.Tbody>
-        </Table>
+                      </Table.Td>
+                      <Table.Td className="mono num" c="dimmed">
+                        <Text size="xs" c="dimmed" className="mono num">{fmtAgo(n.last_heartbeat)}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" className="mono" c="dimmed">
+                          {n.cloud_provider ? `${n.cloud_provider}:${n.cloud_instance_id || "—"}` : "—"}
+                        </Text>
+                      </Table.Td>
+                      <Table.Td style={{ textAlign: "right" }}>
+                        <Group gap={4} justify="flex-end" wrap="nowrap">
+                          <Button
+                            variant="subtle"
+                            color="gray"
+                            size="xs"
+                            leftSection={<Graph size={13} />}
+                            onClick={() => onOpenInGraph(n.id)}
+                          >
+                            Graph
+                          </Button>
+                          <Menu position="bottom-end" width={190}>
+                            <Menu.Target>
+                              <ActionIcon variant="subtle" color="gray" size="sm" aria-label={`Actions for ${n.name}`}>
+                                <DotsThree size={16} weight="bold" />
+                              </ActionIcon>
+                            </Menu.Target>
+                            <Menu.Dropdown>
+                              {onRepinNode && (
+                                <>
+                                  <Menu.Item
+                                    leftSection={<Key size={14} />}
+                                    onClick={() => onRepinNode(n.id)}
+                                  >
+                                    Re-pin binary hash
+                                  </Menu.Item>
+                                  <Menu.Divider />
+                                </>
+                              )}
+                              <Menu.Item
+                                color="red"
+                                leftSection={<Lock size={14} />}
+                                onClick={() => onCloudAction(n.id, "firewall_lock")}
+                              >
+                                Cloud Firewall Lock
+                              </Menu.Item>
+                              <Menu.Item
+                                color="red"
+                                leftSection={<Power size={14} />}
+                                onClick={() => onCloudAction(n.id, "snap_off")}
+                              >
+                                Snapshot + Power Off
+                              </Menu.Item>
+                            </Menu.Dropdown>
+                          </Menu>
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })
+              )}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
       </Paper>
 
       <Paper p={0} style={{ overflow: "hidden" }}>
@@ -186,48 +188,50 @@ export function NodesView({
             Add Rule
           </Button>
         </Group>
-        <Table>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th w={110}>Scope</Table.Th>
-              <Table.Th>Match</Table.Th>
-              <Table.Th>Note</Table.Th>
-              <Table.Th w={110}>Expires</Table.Th>
-              <Table.Th w={48} style={{ textAlign: "right" }} />
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {trustRules.length === 0 ? (
+        <Table.ScrollContainer minWidth={640}>
+          <Table>
+            <Table.Thead>
               <Table.Tr>
-                <Table.Td colSpan={5}>
-                  <Text size="xs" c="dimmed" ta="center" py="lg">No active trust rules.</Text>
-                </Table.Td>
+                <Table.Th w={110}>Scope</Table.Th>
+                <Table.Th>Match</Table.Th>
+                <Table.Th>Note</Table.Th>
+                <Table.Th w={110}>Expires</Table.Th>
+                <Table.Th w={48} style={{ textAlign: "right" }} />
               </Table.Tr>
-            ) : (
-              trustRules.map((r) => (
-                <Table.Tr key={r.id}>
-                  <Table.Td>
-                    <Text size="xs" className="mono" c="dimmed">{r.scope}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="xs" className="mono" fw={500}>{r.match_expr}</Text>
-                  </Table.Td>
-                  <Table.Td><Text size="xs" c="dimmed">{r.note || "—"}</Text></Table.Td>
-                  <Table.Td className="mono num" c="dimmed">
-                    <Text size="xs" c="dimmed" className="mono num">
-                      {r.expires_at ? fmtRemaining(r.expires_at) : "never"}
-                    </Text>
-                  </Table.Td>
-                  <Table.Td style={{ textAlign: "right" }}>
-                    <ActionIcon variant="subtle" color="gray" size="sm" onClick={() => onDeleteTrust(r.id)} title="Delete rule">
-                      <Trash size={14} />
-                    </ActionIcon>
+            </Table.Thead>
+            <Table.Tbody>
+              {trustRules.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={5}>
+                    <Text size="xs" c="dimmed" ta="center" py="lg">No active trust rules.</Text>
                   </Table.Td>
                 </Table.Tr>
-              ))
-            )}
-          </Table.Tbody>
-        </Table>
+              ) : (
+                trustRules.map((r) => (
+                  <Table.Tr key={r.id}>
+                    <Table.Td>
+                      <Text size="xs" className="mono" c="dimmed">{r.scope}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="xs" className="mono" fw={500}>{r.match_expr}</Text>
+                    </Table.Td>
+                    <Table.Td><Text size="xs" c="dimmed">{r.note || "—"}</Text></Table.Td>
+                    <Table.Td className="mono num" c="dimmed">
+                      <Text size="xs" c="dimmed" className="mono num">
+                        {r.expires_at ? fmtRemaining(r.expires_at) : "never"}
+                      </Text>
+                    </Table.Td>
+                    <Table.Td style={{ textAlign: "right" }}>
+                      <ActionIcon variant="subtle" color="gray" size="sm" onClick={() => onDeleteTrust(r.id)} title="Delete rule">
+                        <Trash size={14} />
+                      </ActionIcon>
+                    </Table.Td>
+                  </Table.Tr>
+                ))
+              )}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
       </Paper>
     </Stack>
   );

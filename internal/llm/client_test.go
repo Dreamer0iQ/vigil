@@ -362,20 +362,20 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 		t.Fatalf("after hot-reload Complete: %v", err)
 	}
 
-	// Verify Tier-2 client preserves non-zero pricing instead of zeroing out cost.
+	// Verify Tier-2 client uses conservative default pricing ($3/$15) for unknown models rather than Tier-1 rates.
 	router.mu.RLock()
 	t2Pricing := router.tier2.Pricing()
 	router.mu.RUnlock()
-	if t2Pricing.InputCostPerM != 10.0 || t2Pricing.OutputCostPerM != 10.0 {
-		t.Errorf("expected Tier-2 pricing inherited (10/10), got %+v", t2Pricing)
+	if t2Pricing.InputCostPerM != 3.0 || t2Pricing.OutputCostPerM != 15.0 {
+		t.Errorf("expected conservative Tier-2 default pricing (3/15), got %+v", t2Pricing)
 	}
 	// Verify SetTier2Pricing overrides Tier-2 pricing cleanly.
-	router.SetTier2Pricing(Pricing{InputCostPerM: 3.0, OutputCostPerM: 15.0, CachedInputCostPerM: 0.3})
+	router.SetTier2Pricing(Pricing{InputCostPerM: 5.0, OutputCostPerM: 25.0, CachedInputCostPerM: 0.5})
 	router.mu.RLock()
 	t2Pricing = router.tier2.Pricing()
 	router.mu.RUnlock()
-	if t2Pricing.InputCostPerM != 3.0 || t2Pricing.OutputCostPerM != 15.0 {
-		t.Errorf("expected overridden Tier-2 pricing (3/15), got %+v", t2Pricing)
+	if t2Pricing.InputCostPerM != 5.0 || t2Pricing.OutputCostPerM != 25.0 {
+		t.Errorf("expected overridden Tier-2 pricing (5/25), got %+v", t2Pricing)
 	}
 }
 
@@ -612,5 +612,263 @@ func TestRouterConcurrentBudgetEnforcement(t *testing.T) {
 	}
 	if budgetErrs.Load() != workers-1 {
 		t.Fatalf("expected %d ErrBudgetExceeded errors, got %d", workers-1, budgetErrs.Load())
+	}
+}
+
+func TestUsageCostZeroFallsBackToCalculatedPricing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Simulate OpenCode Go returning usage.cost = 0 alongside real token counts.
+		_, _ = w.Write([]byte(`{
+			"model": "deepseek-v4.1-flash-fast",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+			"usage": {"prompt_tokens": 1000000, "completion_tokens": 500000, "cost": 0}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{
+		Provider: "opencode",
+		BaseURL:  srv.URL,
+		Model:    "deepseek-v4.1-flash-fast",
+		Pricing:  Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.003},
+	})
+	resp, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	want := 0.15 + 0.30 // 1M * 0.15 + 0.5M * 0.60 = $0.45
+	if math.Abs(resp.CostUSD-want) > 1e-9 {
+		t.Fatalf("CostUSD = %.9f, want %.9f (must not under-bill when usage.cost == 0)", resp.CostUSD, want)
+	}
+}
+
+func TestTier2ExplicitConfigAndModelAwareDefaultPricing(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	// 1) Explicit Tier2*CostPerM fields win over model defaults and Tier-1 flash rates.
+	rExplicit := NewRouter(config.ProviderConfig{
+		Preset:                   "openrouter",
+		BaseURL:                  "http://example.invalid",
+		Model:                    "deepseek/deepseek-v4.1-flash-1214",
+		InputCostPerM:            0.15,
+		OutputCostPerM:           0.60,
+		Tier2Enabled:             true,
+		Tier2Model:               "anthropic/claude-3.7-sonnet",
+		Tier2InputCostPerM:       4.5,
+		Tier2OutputCostPerM:      18.0,
+		Tier2CachedInputCostPerM: 0.45,
+	}, st)
+	rExplicit.mu.RLock()
+	pExp := rExplicit.tier2.Pricing()
+	rExplicit.mu.RUnlock()
+	if pExp.InputCostPerM != 4.5 || pExp.OutputCostPerM != 18.0 || pExp.CachedInputCostPerM != 0.45 {
+		t.Fatalf("explicit Tier-2 pricing = %+v, want 4.5/18.0/0.45", pExp)
+	}
+
+	// 2) Model-aware defaults when Tier2*CostPerM are unset (must NEVER inherit Tier-1 $0.15/$0.60).
+	cases := []struct {
+		model   string
+		wantIn  float64
+		wantOut float64
+	}{
+		{"anthropic/claude-3.7-sonnet", 3.0, 15.0},
+		{"anthropic/claude-4-opus", 15.0, 75.0},
+		{"openai/gpt-4o", 2.50, 10.0},
+		{"openai/o3", 10.0, 40.0},
+		{"openai/o3-mini", 1.10, 4.40},
+		{"deepseek/deepseek-reasoner", 0.55, 2.19},
+		{"deepseek/deepseek-r1", 0.55, 2.19},
+		{"google/gemini-2.5-pro", 1.25, 10.0},
+		{"custom/unknown-heavy-model", 3.0, 15.0},
+	}
+	for _, tc := range cases {
+		r := NewRouter(config.ProviderConfig{
+			Preset:         "openrouter",
+			BaseURL:        "http://example.invalid",
+			Model:          "deepseek/deepseek-v4.1-flash-1214",
+			InputCostPerM:  0.15,
+			OutputCostPerM: 0.60,
+			Tier2Enabled:   true,
+			Tier2Model:     tc.model,
+		}, st)
+		r.mu.RLock()
+		p := r.tier2.Pricing()
+		r.mu.RUnlock()
+		if p.InputCostPerM != tc.wantIn || p.OutputCostPerM != tc.wantOut {
+			t.Errorf("model %q pricing = %+v, want %.2f/%.2f", tc.model, p, tc.wantIn, tc.wantOut)
+		}
+	}
+}
+
+func TestReasoningModelOmitsTemperature(t *testing.T) {
+	seen := make(map[string]bool)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		model, _ := body["model"].(string)
+		_, hasTemp := body["temperature"]
+		seen[model] = hasTemp
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer srv.Close()
+
+	reasoningModels := []string{
+		"o1", "openai/o1-preview", "o3", "o3-mini", "o4-mini",
+		"deepseek-reasoner", "deepseek/deepseek-r1", "deepseek-r1-0528",
+		"anthropic/claude-3.7-sonnet:thinking", "gemini-2.5-flash-thinking",
+	}
+	for _, m := range reasoningModels {
+		c := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, Model: m})
+		if _, err := c.Chat(context.Background(), core.LLMRequest{
+			Messages:    []core.ChatMessage{{Role: "user", Content: "hi"}},
+			Temperature: 0,
+		}); err != nil {
+			t.Fatalf("model %q Chat: %v", m, err)
+		}
+		if seen[m] {
+			t.Errorf("reasoning model %q must omit temperature, but temperature was sent", m)
+		}
+	}
+
+	normalModel := "deepseek-flash"
+	c := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, Model: normalModel})
+	if _, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages:    []core.ChatMessage{{Role: "user", Content: "hi"}},
+		Temperature: 0,
+	}); err != nil {
+		t.Fatalf("normal Chat: %v", err)
+	}
+	if !seen[normalModel] {
+		t.Errorf("non-reasoning model %q should include temperature=0", normalModel)
+	}
+}
+
+func TestResponseFormatJSONObjectAndFallbackOn400(t *testing.T) {
+	var attempts atomic.Int32
+	var firstHasRF, secondHasRF bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := attempts.Add(1)
+		if n == 1 {
+			if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_object" {
+				firstHasRF = true
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"response_format not supported"}}`))
+			return
+		}
+		_, secondHasRF = body["response_format"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(ClientConfig{Provider: "custom", BaseURL: srv.URL, Model: "m", MaxRetries: 0})
+	ctx := WithJSONObjectFormat(context.Background())
+	resp, err := c.Chat(ctx, core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "return json"}},
+	})
+	if err != nil {
+		t.Fatalf("expected clean fallback when response_format rejected, got %v", err)
+	}
+	if !firstHasRF {
+		t.Error("expected first request to include response_format=json_object")
+	}
+	if secondHasRF {
+		t.Error("expected fallback retry to omit response_format")
+	}
+	if attempts.Load() != 2 || resp.Content != `{"ok":true}` {
+		t.Fatalf("attempts=%d content=%q, want 2 / {\"ok\":true}", attempts.Load(), resp.Content)
+	}
+}
+
+func TestRouterMultiProviderFailover(t *testing.T) {
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var primaryHits, fallbackHits atomic.Int32
+	primaryStatus := atomic.Int32{}
+	primaryStatus.Store(http.StatusServiceUnavailable)
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		w.WriteHeader(int(primaryStatus.Load()))
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "fb-model",
+			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fallback"}}],
+			"usage": {"prompt_tokens": 100, "completion_tokens": 50}
+		}`))
+	}))
+	defer fallbackSrv.Close()
+
+	router := NewRouter(config.ProviderConfig{
+		Preset:          "custom",
+		BaseURL:         primarySrv.URL,
+		APIKey:          "k1",
+		Model:           "primary-model",
+		FallbackBaseURL: fallbackSrv.URL,
+		FallbackModel:   "fb-model",
+		FallbackAPIKey:  "k2",
+		DailyBudgetUSD:  5.0,
+		InputCostPerM:   0.15,
+		OutputCostPerM:  0.60,
+	}, st, WithMaxRetries(1), WithBaseBackoff(2*time.Millisecond))
+
+	if !router.HasFallback() {
+		t.Fatal("expected HasFallback() == true")
+	}
+
+	// 1) Persistent 503 fails over cleanly to fallback provider.
+	resp, err := router.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
+	}, "triage", false)
+	if err != nil {
+		t.Fatalf("expected failover success on 503, got %v", err)
+	}
+	if resp.Content != "from-fallback" || resp.Model != "fb-model" {
+		t.Fatalf("unexpected failover response: %+v", resp)
+	}
+	if primaryHits.Load() != 2 || fallbackHits.Load() != 1 {
+		t.Fatalf("expected 2 primary attempts + 1 fallback, got primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
+	}
+	usage, _ := st.ListLLMUsage(context.Background(), time.Now().UTC().Format("2006-01-02"), 10)
+	if len(usage) != 1 || usage[0].Tier != "tier1_fallback" {
+		t.Fatalf("expected tier1_fallback usage recorded, got %+v", usage)
+	}
+
+	// 2) Persistent 429 also fails over cleanly.
+	primaryStatus.Store(http.StatusTooManyRequests)
+	resp, err = router.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "check 429"}},
+	}, "triage", false)
+	if err != nil || resp.Content != "from-fallback" {
+		t.Fatalf("expected failover success on 429, got resp=%+v err=%v", resp, err)
+	}
+
+	// 3) HTTP 400 (bad request) must NOT fail over.
+	primaryStatus.Store(http.StatusBadRequest)
+	fbBefore := fallbackHits.Load()
+	_, err = router.Complete(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "bad req"}},
+	}, "triage", false)
+	if err == nil {
+		t.Fatal("expected error on HTTP 400 without failover")
+	}
+	if fallbackHits.Load() != fbBefore {
+		t.Fatal("HTTP 400 should not trigger failover")
 	}
 }

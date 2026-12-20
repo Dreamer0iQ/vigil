@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -18,14 +18,15 @@ import (
 // ErrBudgetExceeded is returned when daily LLM spend has reached DailyBudgetUSD.
 var ErrBudgetExceeded = errors.New("daily LLM budget exceeded")
 
-// Router dispatches LLM requests between Tier 1 (cheap default) and optional Tier 2
-// (escalation) clients while enforcing the daily USD budget and recording usage.
+// Router dispatches LLM requests between Tier 1 (cheap default), optional failover,
+// and optional Tier 2 (escalation) clients while enforcing the daily USD budget and recording usage.
 type Router struct {
 	mu           sync.RWMutex
 	cfg          config.ProviderConfig
 	store        core.Store
 	opts         []ClientOption
 	tier1        *Client
+	fallback     *Client
 	tier2        *Client
 	tier2Pricing *Pricing
 	lastOK       bool
@@ -60,28 +61,86 @@ func (r *Router) SetTier2Pricing(p Pricing) {
 	r.UpdateConfig(cfg)
 }
 
-func tier2PricingFor(cfg config.ProviderConfig, t2Provider string, override *Pricing) Pricing {
+// defaultPricingForModel returns conservative per-million-token USD pricing for a model
+// when explicit pricing is not configured, preventing Tier-2 models from being under-billed
+// at Tier-1 flash rates.
+func defaultPricingForModel(model string) Pricing {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(m, "claude") && strings.Contains(m, "opus"):
+		return Pricing{InputCostPerM: 15.0, OutputCostPerM: 75.0, CachedInputCostPerM: 1.50}
+	case strings.Contains(m, "claude") && strings.Contains(m, "sonnet"):
+		return Pricing{InputCostPerM: 3.0, OutputCostPerM: 15.0, CachedInputCostPerM: 0.30}
+	case strings.Contains(m, "claude") && strings.Contains(m, "haiku"):
+		return Pricing{InputCostPerM: 0.80, OutputCostPerM: 4.0, CachedInputCostPerM: 0.08}
+	case strings.Contains(m, "o3-pro") || strings.Contains(m, "o1-pro"):
+		return Pricing{InputCostPerM: 20.0, OutputCostPerM: 80.0, CachedInputCostPerM: 5.0}
+	case strings.Contains(m, "o1-mini") || strings.Contains(m, "o3-mini") || strings.Contains(m, "o4-mini"):
+		return Pricing{InputCostPerM: 1.10, OutputCostPerM: 4.40, CachedInputCostPerM: 0.55}
+	case isOpenAIOSeries(m):
+		return Pricing{InputCostPerM: 10.0, OutputCostPerM: 40.0, CachedInputCostPerM: 2.50}
+	case strings.Contains(m, "gpt-4o-mini") || strings.Contains(m, "gpt-4.1-mini"):
+		return Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.075}
+	case strings.Contains(m, "gpt-4o") || strings.Contains(m, "gpt-4.1"):
+		return Pricing{InputCostPerM: 2.50, OutputCostPerM: 10.0, CachedInputCostPerM: 1.25}
+	case strings.Contains(m, "deepseek-reasoner") || strings.Contains(m, "deepseek-r1") || strings.HasSuffix(m, "-r1"):
+		return Pricing{InputCostPerM: 0.55, OutputCostPerM: 2.19, CachedInputCostPerM: 0.14}
+	case strings.Contains(m, "deepseek-chat") || strings.Contains(m, "deepseek-v3"):
+		return Pricing{InputCostPerM: 0.27, OutputCostPerM: 1.10, CachedInputCostPerM: 0.07}
+	case strings.Contains(m, "gemini-2.5-pro") || strings.Contains(m, "gemini-pro"):
+		return Pricing{InputCostPerM: 1.25, OutputCostPerM: 10.0, CachedInputCostPerM: 0.31}
+	case strings.Contains(m, "gemini") && strings.Contains(m, "flash"):
+		return Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.0375}
+	default:
+		// Conservative Tier-2 default rather than cheap flash rates ($0.15/$0.60).
+		return Pricing{InputCostPerM: 3.0, OutputCostPerM: 15.0, CachedInputCostPerM: 0.30}
+	}
+}
+
+func isOpenAIOSeries(lowerModel string) bool {
+	base := lowerModel
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return base == "o1" || strings.HasPrefix(base, "o1-") ||
+		base == "o3" || strings.HasPrefix(base, "o3-")
+}
+
+func tier2PricingFor(cfg config.ProviderConfig, t2Model string, override *Pricing) Pricing {
 	if override != nil {
 		return *override
 	}
-	if cfg.InputCostPerM > 0 || cfg.OutputCostPerM > 0 || cfg.CachedInputCostPerM > 0 {
+	if cfg.Tier2InputCostPerM > 0 || cfg.Tier2OutputCostPerM > 0 || cfg.Tier2CachedInputCostPerM > 0 {
+		return Pricing{
+			InputCostPerM:       cfg.Tier2InputCostPerM,
+			OutputCostPerM:      cfg.Tier2OutputCostPerM,
+			CachedInputCostPerM: cfg.Tier2CachedInputCostPerM,
+		}
+	}
+	return defaultPricingForModel(t2Model)
+}
+
+func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbModel string) Pricing {
+	if def, ok := config.Presets[fbProvider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
+		if strings.EqualFold(strings.TrimSpace(fbModel), def.Model) || strings.Contains(strings.ToLower(fbModel), "flash") {
+			return Pricing{
+				InputCostPerM:       def.InputCostPerM,
+				OutputCostPerM:      def.OutputCostPerM,
+				CachedInputCostPerM: def.CachedInputCostPerM,
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(fbModel), strings.TrimSpace(cfg.Model)) && (cfg.InputCostPerM > 0 || cfg.OutputCostPerM > 0) {
 		return Pricing{
 			InputCostPerM:       cfg.InputCostPerM,
 			OutputCostPerM:      cfg.OutputCostPerM,
 			CachedInputCostPerM: cfg.CachedInputCostPerM,
 		}
 	}
-	if def, ok := config.Presets[t2Provider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
-		return Pricing{
-			InputCostPerM:       def.InputCostPerM,
-			OutputCostPerM:      def.OutputCostPerM,
-			CachedInputCostPerM: def.CachedInputCostPerM,
-		}
-	}
-	return Pricing{}
+	return defaultPricingForModel(fbModel)
 }
 
-// UpdateConfig hot-reloads the provider configuration and rebuilds Tier 1 / Tier 2 clients.
+// UpdateConfig hot-reloads the provider configuration and rebuilds Tier 1, failover, and Tier 2 clients.
 func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	r.mu.RLock()
 	t2Override := r.tier2Pricing
@@ -104,6 +163,39 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 		MaxRetries: defaultMaxRetries,
 	}, r.opts...)
 
+	var fb *Client
+	fbPreset := strings.ToLower(strings.TrimSpace(cfg.FallbackPreset))
+	fbBase := strings.TrimSpace(cfg.FallbackBaseURL)
+	fbModel := strings.TrimSpace(cfg.FallbackModel)
+	if fbPreset != "" && fbPreset != "custom" {
+		if def, ok := config.Presets[fbPreset]; ok {
+			if fbBase == "" {
+				fbBase = def.BaseURL
+			}
+			if fbModel == "" {
+				fbModel = def.Model
+			}
+		}
+	}
+	if fbBase != "" && fbModel != "" {
+		fbProvider := fbPreset
+		if fbProvider == "" {
+			fbProvider = detectProvider(fbBase)
+		}
+		fbKey := cfg.FallbackAPIKey
+		if fbKey == "" && fbBase == strings.TrimSpace(cfg.BaseURL) {
+			fbKey = cfg.APIKey
+		}
+		fb = NewClient(ClientConfig{
+			Provider:   fbProvider,
+			BaseURL:    fbBase,
+			APIKey:     fbKey,
+			Model:      fbModel,
+			Pricing:    fallbackPricingFor(cfg, fbProvider, fbModel),
+			MaxRetries: defaultMaxRetries,
+		}, r.opts...)
+	}
+
 	var t2 *Client
 	if cfg.Tier2Enabled && strings.TrimSpace(cfg.Tier2Model) != "" {
 		explicitT2Base := strings.TrimSpace(cfg.Tier2BaseURL)
@@ -124,7 +216,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			BaseURL:    t2Base,
 			APIKey:     t2Key,
 			Model:      cfg.Tier2Model,
-			Pricing:    tier2PricingFor(cfg, t2Provider, t2Override),
+			Pricing:    tier2PricingFor(cfg, cfg.Tier2Model, t2Override),
 			MaxRetries: defaultMaxRetries,
 		}, r.opts...)
 	}
@@ -132,6 +224,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	r.mu.Lock()
 	r.cfg = cfg
 	r.tier1 = t1
+	r.fallback = fb
 	r.tier2 = t2
 	r.lastMsg = "configured"
 	r.mu.Unlock()
@@ -151,12 +244,35 @@ func (r *Router) HasTier2() bool {
 	return r.tier2 != nil
 }
 
-// Complete enforces the daily USD budget, routes to Tier 1 or Tier 2 (when escalate && configured),
-// and persists token/cost usage to the store.
+// HasFallback reports whether a secondary failover client is configured for Tier 1.
+func (r *Router) HasFallback() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fallback != nil
+}
+
+func isFailoverEligible(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrBudgetExceeded) {
+		return false
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return isRetryableStatus(statusErr.StatusCode) || statusErr.StatusCode >= 500
+	}
+	// Network / transport / read errors after retries are failover-eligible.
+	return true
+}
+
+// Complete enforces the daily USD budget, routes to Tier 1 (with automatic failover on persistent
+// 5xx/429/network errors) or Tier 2 (when escalate && configured), and persists token/cost usage.
 func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string, escalate bool) (*core.LLMResponse, error) {
 	r.mu.RLock()
 	cfg := r.cfg
 	t1 := r.tier1
+	fb := r.fallback
 	t2 := r.tier2
 	r.mu.RUnlock()
 
@@ -194,10 +310,35 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 	}()
 
 	resp, err := client.Chat(ctx, req)
+	usedFallback := false
+	if err != nil && !escalate && fb != nil && isFailoverEligible(ctx, err) {
+		slog.Warn("llm router: primary tier1 failed, failing over to secondary provider",
+			"task", task,
+			"primary_provider", client.ProviderName(),
+			"fallback_provider", fb.ProviderName(),
+			"fallback_model", fb.ModelName(),
+			"err", err,
+		)
+		fbReq := req
+		fbReq.Model = fb.ModelName()
+		fbResp, fbErr := fb.Chat(ctx, fbReq)
+		if fbErr == nil {
+			resp = fbResp
+			err = nil
+			tier = "tier1_fallback"
+			usedFallback = true
+		} else {
+			err = fmt.Errorf("primary failed (%w); fallback failed (%v)", err, fbErr)
+		}
+	}
+
 	r.mu.Lock()
 	if err != nil {
 		r.lastOK = false
 		r.lastMsg = err.Error()
+	} else if usedFallback {
+		r.lastOK = true
+		r.lastMsg = "ok (fallback)"
 	} else {
 		r.lastOK = true
 		r.lastMsg = "ok"
@@ -226,7 +367,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			r.recordAndReleaseBudget(ctx, budgetDay, reservedAmt, usage, task, tier)
 			released = true
 		} else if err := r.store.RecordLLMUsage(ctx, usage); err != nil {
-			log.Printf("llm router: record usage failed (task=%s tier=%s): %v", task, tier, err)
+			slog.Warn("llm router: record usage failed", "task", task, "tier", tier, "err", err)
 		}
 	}
 
@@ -284,7 +425,7 @@ func (r *Router) recordAndReleaseBudget(ctx context.Context, day string, estUSD 
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := r.store.RecordLLMUsage(recCtx, usage); err != nil {
-		log.Printf("llm router: record usage failed (task=%s tier=%s): %v", task, tier, err)
+		slog.Warn("llm router: record usage failed", "task", task, "tier", tier, "err", err)
 	}
 	r.releaseBudgetLocked(day, estUSD)
 }

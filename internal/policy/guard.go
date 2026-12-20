@@ -94,6 +94,19 @@ var (
 		"tailscaled.service":      {},
 		"networking":              {},
 		"networkmanager":          {},
+		"ufw":                     {},
+		"ufw.service":             {},
+		"crowdsec":                {},
+		"crowdsec.service":        {},
+		"fail2ban":                {},
+		"fail2ban.service":        {},
+		"docker":                  {},
+		"docker.service":          {},
+		"docker.socket":           {},
+		"dockerd":                 {},
+		"dockerd.service":         {},
+		"containerd":              {},
+		"containerd.service":      {},
 	}
 )
 
@@ -572,10 +585,7 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 				g.mu.RLock()
 				hasFPs := len(g.ownerFPs) > 0
 				g.mu.RUnlock()
-				if !hasFPs {
-					return true
-				}
-				return false
+				return !hasFPs
 			}
 			return true
 		}

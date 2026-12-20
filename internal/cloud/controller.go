@@ -5,11 +5,15 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +26,11 @@ const (
 	defaultHetznerEndpoint = "https://api.hetzner.cloud/v1"
 	defaultHTTPTimeout     = 15 * time.Second
 	maxResponseBodyBytes   = 1 << 20 // 1 MiB
+)
+
+var (
+	reNumericID   = regexp.MustCompile(`^[0-9]+$`)
+	reProxmoxNode = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // ErrNotConfigured is returned by the noop controller when no cloud provider is configured.
@@ -115,6 +124,9 @@ func (h *hetznerController) instanceID(node core.NodeInfo) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("hetzner: missing instance ID for node %q", node.Name)
 	}
+	if !reNumericID.MatchString(id) {
+		return "", fmt.Errorf("hetzner: invalid numeric server ID %q", id)
+	}
 	return id, nil
 }
 
@@ -162,10 +174,11 @@ func (h *hetznerController) FirewallLock(ctx context.Context, node core.NodeInfo
 	}
 	serverID, serverIDErr := strconv.ParseInt(id, 10, 64)
 	if fwID := strings.TrimSpace(h.cfg.FirewallID); fwID != "" {
-		explicitlyScoped := strings.TrimSpace(h.cfg.InstanceID) != "" &&
-			strings.TrimSpace(node.CloudInstanceID) == strings.TrimSpace(h.cfg.InstanceID)
-		if explicitlyScoped || strings.TrimSpace(node.CloudInstanceID) == "" {
-			// Setting an empty rules list drops all inbound/outbound traffic on Hetzner Cloud firewalls.
+		if !reNumericID.MatchString(fwID) {
+			return fmt.Errorf("hetzner: invalid numeric firewall ID %q", fwID)
+		}
+		if h.cfg.FirewallScopedOverride {
+			// Operator explicitly attested FirewallID is dedicated to this server.
 			_, err = h.doJSON(ctx, http.MethodPost, "/firewalls/"+fwID+"/actions/set_rules", map[string]any{
 				"rules": []any{},
 			})
@@ -302,8 +315,14 @@ func (p *proxmoxController) parseTarget(node core.NodeInfo) (pveNode, kind, vmid
 	default:
 		return "", "", "", fmt.Errorf("proxmox: invalid instance ID %q (expected node/vmid or node/qemu|lxc/vmid)", raw)
 	}
-	if pveNode == "" || vmid == "" || (kind != "qemu" && kind != "lxc") {
-		return "", "", "", fmt.Errorf("proxmox: invalid instance ID %q", raw)
+	if pveNode == "" || pveNode == "." || pveNode == ".." || !reProxmoxNode.MatchString(pveNode) {
+		return "", "", "", fmt.Errorf("proxmox: invalid node name %q in instance ID %q", pveNode, raw)
+	}
+	if kind != "qemu" && kind != "lxc" {
+		return "", "", "", fmt.Errorf("proxmox: invalid guest kind %q in instance ID %q", kind, raw)
+	}
+	if !reNumericID.MatchString(vmid) {
+		return "", "", "", fmt.Errorf("proxmox: invalid numeric vmid %q in instance ID %q", vmid, raw)
 	}
 	return pveNode, kind, vmid, nil
 }
@@ -449,6 +468,11 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 	if !hasAuth && strings.TrimSpace(w.cfg.APIToken) != "" {
 		req.Header.Set("Authorization", "Bearer "+w.cfg.APIToken)
 	}
+	if secret := strings.TrimSpace(w.cfg.WebhookSecret); secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write(b)
+		req.Header.Set("X-Vigil-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
 
 	resp, err := w.client.Do(req)
 	if err != nil {
@@ -461,7 +485,11 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 		return nil, fmt.Errorf("webhook %s: read response: %w", action, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("webhook %s: HTTP %d: %s", action, resp.StatusCode, sanitizeBody(respBody, w.cfg.APIToken))
+		msg := sanitizeBody(respBody, w.cfg.APIToken)
+		if secret := strings.TrimSpace(w.cfg.WebhookSecret); secret != "" {
+			msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
+		}
+		return nil, fmt.Errorf("webhook %s: HTTP %d: %s", action, resp.StatusCode, msg)
 	}
 	return respBody, nil
 }

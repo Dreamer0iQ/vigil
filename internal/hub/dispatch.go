@@ -97,12 +97,14 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrNodeNotConnected, nodeID)
 	}
-	s.pending[req.ID] = pendingCommand{nodeID: nodeID, ch: ch}
+	s.pending[req.ID] = pendingCommand{nodeID: nodeID, sessID: sess.id, ch: ch}
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		delete(s.pending, req.ID)
+		if cur, exists := s.pending[req.ID]; exists && cur.sessID == sess.id {
+			delete(s.pending, req.ID)
+		}
 		s.mu.Unlock()
 	}()
 
@@ -132,19 +134,46 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 	}
 }
 
-func (s *Server) handleCommandAck(sess *nodeSession, env Envelope) {
+func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env Envelope) {
 	var resp core.CommandResponse
 	if err := json.Unmarshal(env.Payload, &resp); err != nil {
 		s.log.Warn("invalid command_ack payload", "node_id", sess.nodeID, "err", err)
+		s.sendError(ctx, sess, "bad_command_ack", err.Error())
 		return
 	}
 	if resp.ID == "" {
 		resp.ID = env.ID
 	}
+	if env.NodeID != "" && env.NodeID != sess.nodeID {
+		s.log.Warn("command_ack node_id mismatch", "session_node", sess.nodeID, "env_node", env.NodeID)
+		s.sendError(ctx, sess, "node_id_mismatch", "command_ack node_id does not match authenticated session")
+		return
+	}
+	if sess.nonce != "" && env.Nonce != sess.nonce {
+		s.log.Warn("command_ack session nonce mismatch", "node_id", sess.nodeID, "cmd_id", resp.ID)
+		s.sendError(ctx, sess, "bad_command_ack_nonce", "command_ack session nonce mismatch")
+		return
+	}
+	if env.TS.IsZero() {
+		s.log.Warn("command_ack missing timestamp", "node_id", sess.nodeID, "cmd_id", resp.ID)
+		s.sendError(ctx, sess, "bad_command_ack_ts", "command_ack timestamp is required")
+		return
+	}
+	skew := time.Since(env.TS)
+	if skew < -commandMaxSkew || skew > commandMaxSkew {
+		s.log.Warn("command_ack timestamp outside allowed skew window", "node_id", sess.nodeID, "cmd_id", resp.ID, "skew", skew)
+		s.sendError(ctx, sess, "stale_command_ack", "command_ack timestamp outside allowed skew window")
+		return
+	}
+	if err := VerifyBytes(sess.pubKey, canonicalCommandAckBytes(resp, env.Nonce, env.TS), env.Signature); err != nil {
+		s.log.Warn("invalid command_ack signature", "node_id", sess.nodeID, "cmd_id", resp.ID, "err", err)
+		s.sendError(ctx, sess, "invalid_command_ack_signature", "invalid command_ack signature")
+		return
+	}
 
 	s.mu.Lock()
 	pending, ok := s.pending[resp.ID]
-	if ok && pending.nodeID == sess.nodeID {
+	if ok && pending.nodeID == sess.nodeID && pending.sessID == sess.id {
 		delete(s.pending, resp.ID)
 	} else {
 		ok = false

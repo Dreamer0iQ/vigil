@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -242,10 +243,16 @@ func (s *PostgresStore) SaveMetrics(ctx context.Context, m *core.SurvivalMetrics
 	if err != nil {
 		return fmt.Errorf("marshal metrics: %w", err)
 	}
+	var memAvail int64
+	if m.MemAvailBytes > math.MaxInt64 {
+		memAvail = math.MaxInt64
+	} else {
+		memAvail = int64(m.MemAvailBytes)
+	}
 	_, err = s.pool.Exec(ctx, `
 		INSERT INTO metrics_history (node_id, ts, status, cpu_pct, mem_avail_bytes, disk_pct, payload_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, m.NodeID, m.Timestamp.UTC(), string(m.Status), m.CPUPct, int64(m.MemAvailBytes), m.DiskPct, string(payload))
+	`, m.NodeID, m.Timestamp.UTC(), string(m.Status), m.CPUPct, memAvail, m.DiskPct, string(payload))
 	return err
 }
 
@@ -289,4 +296,127 @@ func (s *PostgresStore) ListMetrics(ctx context.Context, nodeID string, since ti
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// --- Node snapshots ---
+
+// SaveNodeSnapshot persists the latest services/ports snapshot for a node.
+func (s *PostgresStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSnapshot) error {
+	if snap == nil {
+		return fmt.Errorf("nil node snapshot")
+	}
+	nodeID := strings.TrimSpace(snap.NodeID)
+	if nodeID == "" {
+		return fmt.Errorf("empty node_id in node snapshot")
+	}
+	now := time.Now().UTC()
+	if snap.CollectedAt.IsZero() {
+		snap.CollectedAt = now
+	}
+
+	services := snap.Services
+	if services == nil {
+		services = []core.ServiceStatus{}
+	}
+	ports := snap.Ports
+	if ports == nil {
+		ports = []core.PortExposure{}
+	}
+
+	servicesJSON, err := json.Marshal(services)
+	if err != nil {
+		return fmt.Errorf("marshal node snapshot services: %w", err)
+	}
+	portsJSON, err := json.Marshal(ports)
+	if err != nil {
+		return fmt.Errorf("marshal node snapshot ports: %w", err)
+	}
+
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO node_snapshots (node_id, services_json, ports_json, collected_at, updated_at)
+		VALUES ($1, $2::jsonb, $3::jsonb, $4, $5)
+		ON CONFLICT (node_id) DO UPDATE SET
+			services_json = EXCLUDED.services_json,
+			ports_json = EXCLUDED.ports_json,
+			collected_at = EXCLUDED.collected_at,
+			updated_at = EXCLUDED.updated_at
+	`, nodeID, string(servicesJSON), string(portsJSON), snap.CollectedAt.UTC(), now)
+	return err
+}
+
+// GetNodeSnapshot loads the latest services/ports snapshot for a node.
+func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*core.NodeSnapshot, error) {
+	var snap core.NodeSnapshot
+	var servicesRaw, portsRaw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT node_id, services_json, ports_json, collected_at
+		FROM node_snapshots
+		WHERE node_id = $1
+	`, nodeID).Scan(&snap.NodeID, &servicesRaw, &portsRaw, &snap.CollectedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if len(servicesRaw) > 0 {
+		if err := json.Unmarshal(servicesRaw, &snap.Services); err != nil {
+			return nil, fmt.Errorf("unmarshal node snapshot services: %w", err)
+		}
+	}
+	if len(portsRaw) > 0 {
+		if err := json.Unmarshal(portsRaw, &snap.Ports); err != nil {
+			return nil, fmt.Errorf("unmarshal node snapshot ports: %w", err)
+		}
+	}
+	snap.CollectedAt = utcTime(snap.CollectedAt)
+	return &snap, nil
+}
+
+// --- Retention / pruning ---
+
+// PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
+// and closed incidents according to policy. It NEVER modifies event_chain.
+func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
+	now := time.Now().UTC()
+	var stats core.PruneStats
+
+	if policy.MetricsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.MetricsDays)
+		tag, err := s.pool.Exec(ctx, `DELETE FROM metrics_history WHERE ts < $1`, cutoff)
+		if err != nil {
+			return stats, fmt.Errorf("prune metrics_history: %w", err)
+		}
+		stats.Metrics = tag.RowsAffected()
+	}
+
+	if policy.AgentStepsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.AgentStepsDays)
+		tag, err := s.pool.Exec(ctx, `DELETE FROM agent_steps WHERE created_at < $1`, cutoff)
+		if err != nil {
+			return stats, fmt.Errorf("prune agent_steps: %w", err)
+		}
+		stats.AgentSteps = tag.RowsAffected()
+	}
+
+	if policy.LLMUsageDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.LLMUsageDays)
+		tag, err := s.pool.Exec(ctx, `DELETE FROM llm_usage WHERE created_at < $1`, cutoff)
+		if err != nil {
+			return stats, fmt.Errorf("prune llm_usage: %w", err)
+		}
+		stats.LLMUsage = tag.RowsAffected()
+	}
+
+	if policy.ResolvedIncidentsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.ResolvedIncidentsDays)
+		tag, err := s.pool.Exec(ctx, `
+			DELETE FROM incidents
+			WHERE status IN ('resolved', 'false_positive', 'contained')
+			  AND updated_at < $1
+		`, cutoff)
+		if err != nil {
+			return stats, fmt.Errorf("prune incidents: %w", err)
+		}
+		stats.ResolvedIncidents = tag.RowsAffected()
+	}
+
+	return stats, nil
 }

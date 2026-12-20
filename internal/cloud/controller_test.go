@@ -2,6 +2,9 @@ package cloud
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -289,5 +292,217 @@ func TestWebhookController(t *testing.T) {
 	want := strings.Join([]string{"firewall_lock", "snapshot", "power_off", "suspend"}, ",")
 	if got := strings.Join(actions, ","); got != want {
 		t.Fatalf("actions = %s, want %s", got, want)
+	}
+}
+
+func TestHetznerFirewallScopedOverrideAndStrictValidation(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if r.Method == http.MethodGet && r.URL.Path == "/firewalls/42" {
+			// Shared firewall covering two servers.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"firewall":{"id":42,"apply_to":[{"type":"server","server":{"id":12345}},{"type":"server","server":{"id":67890}}]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"action":{"id":1}}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Even when cfg.InstanceID == node.CloudInstanceID, FirewallScopedOverride==false MUST check
+	// isFirewallScopedToServer and refuse to wipe the shared firewall (falling back to POST /firewalls).
+	ctrlNoOverride := New(config.CloudConfig{
+		Provider:               "hetzner",
+		APIToken:               "tok",
+		Endpoint:               srv.URL,
+		InstanceID:             "12345",
+		FirewallID:             "42",
+		FirewallScopedOverride: false,
+	})
+	if err := ctrlNoOverride.FirewallLock(ctx, core.NodeInfo{ID: "n1", CloudInstanceID: "12345"}); err != nil {
+		t.Fatalf("FirewallLock(no override, matching instance): %v", err)
+	}
+	// Empty node.CloudInstanceID must ALSO check isFirewallScopedToServer.
+	if err := ctrlNoOverride.FirewallLock(ctx, core.NodeInfo{ID: "n1", CloudInstanceID: ""}); err != nil {
+		t.Fatalf("FirewallLock(no override, empty node instance): %v", err)
+	}
+
+	// 2. Explicit FirewallScopedOverride==true bypasses GET /firewalls/42 and calls set_rules directly.
+	ctrlOverride := New(config.CloudConfig{
+		Provider:               "hetzner",
+		APIToken:               "tok",
+		Endpoint:               srv.URL,
+		InstanceID:             "12345",
+		FirewallID:             "42",
+		FirewallScopedOverride: true,
+	})
+	if err := ctrlOverride.FirewallLock(ctx, core.NodeInfo{ID: "n1", CloudInstanceID: "12345"}); err != nil {
+		t.Fatalf("FirewallLock(explicit override): %v", err)
+	}
+
+	mu.Lock()
+	wantPaths := []string{
+		"GET /firewalls/42",
+		"POST /firewalls",
+		"GET /firewalls/42",
+		"POST /firewalls",
+		"POST /firewalls/42/actions/set_rules",
+	}
+	if strings.Join(paths, ",") != strings.Join(wantPaths, ",") {
+		mu.Unlock()
+		t.Fatalf("paths = %v, want %v", paths, wantPaths)
+	}
+	pathsBeforeInvalid := len(paths)
+	mu.Unlock()
+
+	// 3. Invalid server/firewall IDs must be rejected BEFORE any HTTP call.
+	for _, badInst := range []string{"123/../999", "abc", "123?foo=bar", "123 456", "-1"} {
+		badNode := core.NodeInfo{ID: "n-bad", CloudInstanceID: badInst}
+		if err := ctrlNoOverride.PowerOff(ctx, badNode); err == nil {
+			t.Fatalf("expected PowerOff(%q) rejected", badInst)
+		}
+		if _, err := ctrlNoOverride.Snapshot(ctx, badNode); err == nil {
+			t.Fatalf("expected Snapshot(%q) rejected", badInst)
+		}
+		if err := ctrlNoOverride.FirewallLock(ctx, badNode); err == nil {
+			t.Fatalf("expected FirewallLock(%q) rejected", badInst)
+		}
+	}
+	ctrlBadFW := New(config.CloudConfig{
+		Provider:   "hetzner",
+		APIToken:   "tok",
+		Endpoint:   srv.URL,
+		FirewallID: "42/../99",
+	})
+	if err := ctrlBadFW.FirewallLock(ctx, core.NodeInfo{ID: "n1", CloudInstanceID: "12345"}); err == nil {
+		t.Fatal("expected invalid FirewallID rejected")
+	}
+	mu.Lock()
+	if len(paths) != pathsBeforeInvalid {
+		mu.Unlock()
+		t.Fatalf("invalid IDs triggered unexpected HTTP calls: %v", paths[pathsBeforeInvalid:])
+	}
+	mu.Unlock()
+}
+
+func TestProxmoxStrictValidation(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"ok"}`))
+	}))
+	defer srv.Close()
+
+	ctrl := New(config.CloudConfig{
+		Provider: "proxmox",
+		APIToken: "root@pam!vigil=secret",
+		Endpoint: srv.URL,
+	})
+	ctx := context.Background()
+
+	for _, bad := range []string{
+		"../evil/qemu/100",
+		"../100",
+		"./100",
+		"pve1/qemu/100?x=1",
+		"pve1/qemu/abc",
+		"pve1;id/qemu/100",
+		"pve1/unknown/100",
+		"pve 1/qemu/100",
+		"pve1/qemu/-100",
+	} {
+		if err := ctrl.PowerOff(ctx, core.NodeInfo{ID: "n", CloudInstanceID: bad}); err == nil {
+			t.Fatalf("expected proxmox target %q rejected", bad)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid proxmox targets triggered %d HTTP calls, want 0", calls)
+	}
+
+	// Valid LXC and shorthand 2-part target must succeed.
+	if err := ctrl.PowerOff(ctx, core.NodeInfo{ID: "n", CloudInstanceID: "pve-node_1.local/lxc/205"}); err != nil {
+		t.Fatalf("valid lxc target failed: %v", err)
+	}
+	if err := ctrl.Suspend(ctx, core.NodeInfo{ID: "n", CloudInstanceID: "pve1/105"}); err != nil {
+		t.Fatalf("valid shorthand target failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("valid proxmox calls = %d, want 2", calls)
+	}
+}
+
+func TestWebhookHMACSignature(t *testing.T) {
+	const secret = "webhook-hmac-top-secret"
+	var mu sync.Mutex
+	var gotSig string
+	var gotBody []byte
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotSig = r.Header.Get("X-Vigil-Signature-256")
+		gotBody = b
+		mu.Unlock()
+		if r.URL.Path == "/err" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("leaked " + secret))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctrl := New(config.CloudConfig{
+		Provider:      "webhook",
+		WebhookURL:    srv.URL + "/hook",
+		WebhookSecret: secret,
+	})
+	if err := ctrl.FirewallLock(context.Background(), core.NodeInfo{ID: "n1", Name: "edge"}); err != nil {
+		t.Fatalf("FirewallLock: %v", err)
+	}
+
+	mu.Lock()
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(gotBody)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotSig != wantSig {
+		mu.Unlock()
+		t.Fatalf("X-Vigil-Signature-256 = %q, want %q", gotSig, wantSig)
+	}
+	mu.Unlock()
+
+	// Without WebhookSecret, signature header must be absent.
+	ctrlUnsigned := New(config.CloudConfig{
+		Provider:   "webhook",
+		WebhookURL: srv.URL + "/hook",
+	})
+	if err := ctrlUnsigned.PowerOff(context.Background(), core.NodeInfo{ID: "n1"}); err != nil {
+		t.Fatalf("unsigned PowerOff: %v", err)
+	}
+	mu.Lock()
+	if gotSig != "" {
+		mu.Unlock()
+		t.Fatalf("expected empty X-Vigil-Signature-256 when WebhookSecret is empty, got %q", gotSig)
+	}
+	mu.Unlock()
+
+	// Error response must redact WebhookSecret.
+	ctrlErr := New(config.CloudConfig{
+		Provider:      "webhook",
+		WebhookURL:    srv.URL + "/err",
+		WebhookSecret: secret,
+	})
+	err := ctrlErr.PowerOff(context.Background(), core.NodeInfo{ID: "n1"})
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected error with redacted webhook secret, got %v", err)
 	}
 }

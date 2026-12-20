@@ -26,11 +26,16 @@ const (
 	MsgMayday = "mayday"
 	// MsgCommand carries a hub-signed remote CommandRequest to execute via the node's ToolRegistry.
 	MsgCommand = "command"
-	// MsgCommandAck returns a correlated CommandResponse from node to hub.
+	// MsgCommandAck returns a correlated signed CommandResponse from node to hub.
 	MsgCommandAck = "command_ack"
+	// MsgNodeTelemetry carries periodic signed host telemetry (services, ports, metrics, vulns) from node to hub.
+	MsgNodeTelemetry = "node_telemetry"
 	// MsgError reports protocol, authentication, or integrity validation failures.
 	MsgError = "error"
 )
+
+// CommandAck is the payload carried in MsgCommandAck frames.
+type CommandAck = core.CommandResponse
 
 // Envelope is the top-level JSON frame exchanged over the hub/node WebSocket.
 type Envelope struct {
@@ -88,6 +93,17 @@ type HeartbeatPayload struct {
 	BinarySHA256 string    `json:"binary_sha256"`
 	LastSeq      int64     `json:"last_seq"`
 	TS           time.Time `json:"ts"`
+}
+
+// TelemetryPayload is sent by a node in MsgNodeTelemetry frames with periodic
+// host snapshots, survival metrics, and vulnerability findings.
+type TelemetryPayload struct {
+	NodeID       string                `json:"node_id"`
+	SessionNonce string                `json:"session_nonce,omitempty"`
+	TS           time.Time             `json:"ts"`
+	Snapshot     *core.NodeSnapshot    `json:"snapshot,omitempty"`
+	Metrics      *core.SurvivalMetrics `json:"metrics,omitempty"`
+	Vulns        []core.VulnFinding    `json:"vulns,omitempty"`
 }
 
 // ErrorPayload is carried in MsgError frames.
@@ -160,6 +176,39 @@ func canonicalCommandBytes(req core.CommandRequest, sessionNonce string, ts time
 	writeLP(req.ID)
 	writeLP(sessionNonce)
 	writeLP(ts.UTC().Format(time.RFC3339Nano))
+	writeLP(string(raw))
+	return h.Sum(nil)
+}
+
+func canonicalCommandAckBytes(ack CommandAck, sessionNonce string, ts time.Time) []byte {
+	raw, _ := json.Marshal(ack)
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("command_ack")
+	writeLP(ack.ID)
+	writeLP(sessionNonce)
+	writeLP(ts.UTC().Format(time.RFC3339Nano))
+	writeLP(string(raw))
+	return h.Sum(nil)
+}
+
+func canonicalTelemetryBytes(p TelemetryPayload) []byte {
+	norm := p
+	norm.TS = time.Time{}
+	if len(norm.Vulns) == 0 {
+		norm.Vulns = nil
+	}
+	raw, _ := json.Marshal(norm)
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("node_telemetry")
+	writeLP(p.NodeID)
+	writeLP(p.SessionNonce)
+	writeLP(p.TS.UTC().Format(time.RFC3339Nano))
 	writeLP(string(raw))
 	return h.Sum(nil)
 }

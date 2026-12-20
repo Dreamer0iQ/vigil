@@ -398,6 +398,10 @@ func (f *failingSaveStore) SaveIncident(context.Context, *core.Incident) error {
 	return f.saveErr
 }
 
+func (f *failingSaveStore) UpsertSignalIncident(context.Context, *core.Incident) (*core.Incident, bool, error) {
+	return nil, false, f.saveErr
+}
+
 func TestIngestSignalPublishesValueCopyAndChecksSaveError(t *testing.T) {
 	mem := store.NewMemoryStore()
 	evBus := bus.New()

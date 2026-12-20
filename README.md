@@ -70,7 +70,7 @@ cp .env.example .env
 docker compose up -d postgres
 ```
 
-Install and configure `vigil` in `solo` mode:
+Install and configure `vigil` in `solo` mode (`install.sh` verifies SHA-256 checksums, backs up and verifies upgrades with automatic rollback, and elevates `vigil setup` via `sudo` so `/etc/vigil/config.yaml` and `/etc/systemd/system/vigil.service` are written cleanly; passing flags automatically skips interactive prompts):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
@@ -102,6 +102,8 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
   --tg-token "$TELEGRAM_BOT_TOKEN" \
   --tg-chat-id 123456789
 ```
+
+> **Transport security:** Hub transport supports out-of-the-box Auto-TLS (`hub.auto_tls: true`, self-signed Ed25519/ECDSA cert verified alongside `hub.pinned_hub_fp`) or explicit certificates (`hub.tls_cert_path` / `hub.tls_key_path`). Plaintext WebSocket is disabled unless `hub.allow_insecure_ws: true` is explicitly opted in (for example, behind a local TLS reverse proxy or Tailscale).
 
 Mint a one-time enrollment token via Telegram (`/addnode prod-eu-1`) or the Web UI (**Nodes → Add Node**), then enroll each **node** (no PostgreSQL, no LLM key, no inbound ports):
 
@@ -136,13 +138,14 @@ Built-in presets are defined in `internal/config/` (`openrouter`, `deepseek`, `c
 | DeepInfra | `custom` | `https://api.deepinfra.com/v1/openai` | provider-specific DeepSeek model ID | custom |
 | Ollama / vLLM | `custom` | `http://127.0.0.1:11434/v1` | local model ID | `$0.00 / $0.00 / $0.00` |
 
-Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_JOIN_TOKEN`. See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
+Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_API_KEY`, `VIGIL_FALLBACK_API_KEY`, `VIGIL_TG_TOKEN`, `VIGIL_LANG` (`en` default or `ru`), `VIGIL_WEB_TOKEN`, `VIGIL_CLOUD_TOKEN`, `VIGIL_WEBHOOK_SECRET`, `VIGIL_ALERT_WEBHOOK_SECRET`, `VIGIL_JOIN_TOKEN`. See [docs/providers-and-budget.md](docs/providers-and-budget.md) for Tier 2 escalation, prompt caching, and daily USD budget caps.
 
 ## Security & Guardrails
 
 | Component | Implementation |
 | :--- | :--- |
-| Witness Identity | Ed25519 challenge-response, one-time join token, pinned hub fingerprint (`hub.pinned_hub_fp`) |
+| Witness Identity | Ed25519 challenge-response, one-time join token, pinned hub fingerprint (`hub.pinned_hub_fp`), planned-upgrade binary re-pinning (`vigil nodes re-pin`) |
+| Transport TLS | Hub Auto-TLS (`hub.auto_tls`) or custom certs (`hub.tls_cert_path`/`tls_key_path`); native Web UI HTTPS (`web.tls_cert_path`/`tls_key_path`) |
 | Tamper-Evident Ledger | Append-only `event_chain` table protected by PostgreSQL trigger `trg_event_chain_append_only` |
 | Canary Watcher | Linux `fanotify` with kernel PID attribution on canary paths and `/etc/vigil` (`inotify` fallback) |
 | Tool Sandboxing | 15 typed read-only tools + 8 guarded action tools; intentionally zero arbitrary shell execution |
@@ -150,24 +153,25 @@ Environment overrides: `VIGIL_DATABASE_URL` (fallback `DATABASE_URL`), `VIGIL_AP
 | Secret Redaction | Automatic masking of keys, JWTs, bearer tokens, PEM blocks, and DSN passwords (`[REDACTED:<class>:<hash8>]`) |
 | Anti-Lockout | `PolicyGuard` protects loopback, active SSH IPs, Tailscale `100.64.0.0/10`, critical units, and owner SSH keys |
 | Rollback Safety | `0600` rollback snapshots, 24h Undo journal, and Dead-Man's Switch auto-revert (`deadman_minutes`) |
-| Control Plane Auth | Fail-closed Telegram `allowed_chat_ids`; ephemeral random Web UI token when `VIGIL_WEB_TOKEN` is unset |
+| Control Plane Auth | Fail-closed Telegram `allowed_chat_ids` (`telegram.lang`: `en`/`ru`); ephemeral random Web UI token when `VIGIL_WEB_TOKEN` is unset; per-IP login rate limiting (`429` + `Retry-After`) |
 
 Full threat model and private disclosure instructions: [SECURITY.md](SECURITY.md).
 
 ## CLI & Telegram
 
 ```sh
-vigil setup              # Interactive or flag-driven configuration + systemd unit
-vigil doctor             # Verify host capabilities, config perms, DB, and integrations
-vigil status             # Live survival snapshot, ports, services, and daily LLM spend
-vigil scan               # Run immediate deterministic security & survival scan
-vigil hunt               # On-demand AI threat hunt (or deterministic summary)
-vigil vulns              # Inventory packages + Go buildinfo against OSV.dev & CISA KEV
-vigil work 30m           # Open quiet deploy/maintenance window (never mutes critical/tamper)
-vigil undo <id>          # Revert a journaled remediation action
+vigil setup                      # Interactive (no-echo secrets) or flag-driven (--non-interactive) setup + systemd unit
+vigil doctor                     # Verify fanotify/inotify, PSI, config perms, DB, and integrations
+vigil status                     # Live survival snapshot, ports, services, and daily LLM spend
+vigil scan                       # Run immediate deterministic security & survival scan
+vigil hunt                       # On-demand AI threat hunt (or deterministic summary)
+vigil vulns                      # Inventory packages + Go buildinfo against OSV.dev & CISA KEV
+vigil work 30m                   # Open quiet deploy/maintenance window (never mutes critical/tamper)
+vigil undo <id>                  # Revert a journaled remediation action
+vigil nodes re-pin <id> [--sha256 <hex>]  # Authorize a planned node binary upgrade on the hub
 ```
 
-Telegram commands (fail-closed to `telegram.allowed_chat_ids`):
+Telegram commands (fail-closed to `telegram.allowed_chat_ids`; set `telegram.lang: en` (default) or `ru`, or `VIGIL_LANG`):
 
 | Command | Action |
 | :--- | :--- |
@@ -185,7 +189,7 @@ Telegram commands (fail-closed to `telegram.allowed_chat_ids`):
 flowchart LR
     P["Layer 1: Perimeter<br/>UFW / nftables · CrowdSec"] --> N["Layer 2: vigil-node<br/>0-Token Collectors · fanotify<br/>Typed Action Runner"]
     N -->|"Outbound TLS/WS<br/>Pinned Ed25519 Hash-Chain"| H["Layer 3: vigil-hub<br/>Witness · PostgreSQL 16<br/>Dual-Pass DeepSeek 1214"]
-    H --> UI["Telegram Bot<br/>Embedded Web UI (SSE)"]
+    H --> UI["Telegram Bot · /metrics<br/>Embedded Web UI (SSE)"]
     H --> K["Layer 4: Cloud Kill-Switch<br/>Hetzner · Proxmox · Webhook"]
 ```
 
@@ -202,18 +206,21 @@ Repository layout:
 - [internal/hub/](internal/hub/) — Ed25519 WebSocket witness server, node client, and wire protocol
 - [internal/llm/](internal/llm/) — OpenAI-compatible client, caching metrics, Tier 1/Tier 2 router, and daily USD budget cap
 - [internal/policy/](internal/policy/) — `PolicyGuard` anti-lockout rules, secret redactor, and undo journal
-- [internal/store/](internal/store/) — PostgreSQL 16 (`pgx/v5`) store, migrations, append-only `event_chain` trigger, and memory test store
-- [internal/telegram/](internal/telegram/) — Fail-closed Telegram bot client, alerts, inline buttons, and commands
+- [internal/store/](internal/store/) — PostgreSQL 16 (`pgx/v5`) store, migrations, append-only `event_chain` trigger, retention pruning, and memory test store
+- [internal/telegram/](internal/telegram/) — Fail-closed Telegram bot client, localized alerts (`en`/`ru`), inline buttons, and commands
 - [internal/tools/](internal/tools/) — 15 typed read-only tools and 8 guarded action tools (no shell tool)
-- [internal/web/](internal/web/) — REST API, SSE live stream, Defense Graph endpoints, and embedded zero-external-URL dashboard bundle (`static/`)
+- [internal/web/](internal/web/) — REST API, Prometheus `/metrics`, SSE live stream, Defense Graph endpoints, native TLS, and embedded zero-external-URL dashboard bundle (`static/`)
 - [web/](web/) — React 19 + TypeScript + Mantine v8 + Phosphor Icons frontend source compiled into `internal/web/static/`
-- [scripts/](scripts/) — Cross-arch Linux release installer (`install.sh`)
+- [scripts/](scripts/) — Cross-arch Linux release installer (`install.sh`) with checksum verification and upgrade rollback
 - [docs/](docs/) — Architecture, deployment, provider, and troubleshooting documentation
 
 ## Operations
 
 - **Health probe** — `GET /api/health` on the Web UI listener (`127.0.0.1:9090`), and `GET /health` on the Hub WebSocket listener (`:8443`).
+- **Prometheus `/metrics`** — `GET /metrics` exposes `text/plain; version=0.0.4` gauges (`vigil_up`, `vigil_cpu_pct`, `vigil_mem_avail_bytes`, `vigil_disk_pct`, `vigil_incidents_open`, `vigil_vulns_open`, `vigil_vulns_kev`, `vigil_vulns_actionable`, `vigil_nodes_total`, `vigil_nodes_online`, `vigil_nodes_tampered`, `vigil_llm_spend_usd_today`). Authenticated by bearer/cookie by default; set `web.metrics_public: true` only on private scrape networks.
 - **Live event stream** — `GET /api/stream` (Server-Sent Events; disable proxy buffering when fronting with Nginx or Caddy).
+- **Database retention** — Automatic periodic pruning keeps PostgreSQL disk usage bounded with configurable windows (`database.retention_metrics_days`: 14, `retention_steps_days`: 30, `retention_usage_days`: 90, `retention_incidents_days`: 90) while preserving the append-only `event_chain` witness ledger.
+- **Planned node upgrades** — `install.sh` backs up the existing binary and rolls back if `vigil version` fails. Before restarting an upgraded remote `node`, authorize its new binary on the hub with `vigil nodes re-pin <node-id>` (or **Nodes → Re-pin binary hash** in the Web UI).
 - **systemd limits** — Default unit sets `MemoryMax=128M`, `CPUQuota=15%`, `OOMScoreAdjust=-500`, `ProtectSystem=full`, `PrivateTmp=true`.
 - **PostgreSQL backups** — Run `pg_dump --format=custom` on a schedule and verify with `pg_restore --list` (see [docs/deployment.md](docs/deployment.md)).
 - **Diagnostics** — Run `vigil doctor` after installs, upgrades, or firewall changes to verify permissions, `fanotify`/`inotify`, database connectivity, and integrations.
@@ -222,7 +229,7 @@ Repository layout:
 
 - [docs/README.md](docs/README.md) — Documentation index, resource footprint table, and troubleshooting FAQ
 - [docs/architecture.md](docs/architecture.md) — 4-layer defense model, wire protocol, Ed25519 pinning, `event_chain`, and Cloud Kill-Switch
-- [docs/deployment.md](docs/deployment.md) — PostgreSQL 16 backups, Caddy & Nginx reverse proxies, Tailscale, systemd, and Docker
+- [docs/deployment.md](docs/deployment.md) — PostgreSQL 16 retention & backups, Auto-TLS, Web UI TLS, Prometheus `/metrics`, Caddy & Nginx proxies, Tailscale, and systemd
 - [docs/providers-and-budget.md](docs/providers-and-budget.md) — LLM presets, custom endpoints, prompt caching, Tier 2 escalation, and daily budget cap
 
 ---

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -17,12 +19,268 @@ import (
 
 // --- Dual-pass sanitizer & strict JSON parsing ---
 
-var reUntrustedDelim = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
+var (
+	reUntrustedDelim     = regexp.MustCompile(`(?i)</?untrusted_evidence>`)
+	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?untrusted_tool_output[^>]*>`)
+)
 
 func escapeUntrustedDelimiters(s string) string {
 	return reUntrustedDelim.ReplaceAllStringFunc(s, func(tag string) string {
 		return strings.ReplaceAll(strings.ReplaceAll(tag, "<", "&lt;"), ">", "&gt;")
 	})
+}
+
+func escapeUntrustedToolDelimiters(s string) string {
+	return reUntrustedToolDelim.ReplaceAllStringFunc(s, func(tag string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(tag, "<", "&lt;"), ">", "&gt;")
+	})
+}
+
+// wrapUntrustedToolOutput isolates attacker-controlled tool outputs (logs, HTTP bodies,
+// arbitrary config snippets, process argv) inside escaped <untrusted_tool_output> tags.
+func wrapUntrustedToolOutput(toolName, content string) string {
+	cleaned := escapeUntrustedToolDelimiters(sanitizeControlChars(content))
+	return "<untrusted_tool_output tool=\"" + toolName + "\">\n" + cleaned + "\n</untrusted_tool_output>"
+}
+
+// stripCmdlineFromJSON recursively removes attacker-controlled "cmdline" fields from
+// JSON tool outputs during action-capable phases (e.g. get_survival top process lists).
+func stripCmdlineFromJSON(content string) string {
+	if !strings.Contains(strings.ToLower(content), "cmdline") {
+		return content
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
+		return content
+	}
+	if !scrubCmdlineValue(parsed) {
+		return content
+	}
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		return content
+	}
+	return string(out)
+}
+
+func scrubCmdlineValue(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			if strings.EqualFold(k, "cmdline") {
+				delete(node, k)
+				changed = true
+				continue
+			}
+			if scrubCmdlineValue(val) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, item := range node {
+			if scrubCmdlineValue(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// actionTargetScope binds destructive/mutating PhaseResolve actions to entities
+// explicitly referenced in the incident's evidence, title, summary, plan, or Pass-1 facts.
+type actionTargetScope struct {
+	rawLower string
+	services map[string]struct{}
+	ips      map[string]struct{}
+	ports    map[int]struct{}
+	entities map[string]struct{}
+}
+
+func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence) *actionTargetScope {
+	s := &actionTargetScope{
+		services: make(map[string]struct{}),
+		ips:      make(map[string]struct{}),
+		ports:    make(map[int]struct{}),
+		entities: make(map[string]struct{}),
+	}
+	var parts []string
+	if inc != nil {
+		parts = append(parts, inc.Title, inc.Summary, inc.Evidence, inc.ProposedPlan)
+	}
+	parts = append(parts, sanitized.Summary)
+	for _, svc := range sanitized.ObservedServices {
+		if norm := normalizeServiceToken(svc); norm != "" {
+			s.services[norm] = struct{}{}
+			parts = append(parts, svc)
+		}
+	}
+	for _, ip := range sanitized.ObservedIPs {
+		if norm := strings.ToLower(strings.TrimSpace(ip)); norm != "" {
+			s.ips[norm] = struct{}{}
+			parts = append(parts, ip)
+		}
+	}
+	for _, p := range sanitized.ObservedPorts {
+		if p > 0 {
+			s.ports[p] = struct{}{}
+			parts = append(parts, strconv.Itoa(p))
+		}
+	}
+	for _, ent := range sanitized.ObservedEntities {
+		if norm := strings.ToLower(strings.TrimSpace(ent)); norm != "" {
+			s.entities[norm] = struct{}{}
+			parts = append(parts, ent)
+		}
+	}
+	for _, path := range sanitized.ObservedPaths {
+		if strings.TrimSpace(path) != "" {
+			parts = append(parts, path)
+		}
+	}
+	s.rawLower = strings.ToLower(strings.Join(parts, "\n"))
+	return s
+}
+
+func normalizeServiceToken(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimSuffix(n, ".service")
+	return n
+}
+
+func (s *actionTargetScope) containsToken(token string) bool {
+	tok := strings.ToLower(strings.TrimSpace(token))
+	if tok == "" || s == nil {
+		return false
+	}
+	if _, ok := s.entities[tok]; ok {
+		return true
+	}
+	return containsBoundaryMatch(s.rawLower, tok)
+}
+
+func (s *actionTargetScope) hasService(name string) bool {
+	raw := strings.ToLower(strings.TrimSpace(name))
+	base := normalizeServiceToken(raw)
+	if base == "" || s == nil {
+		return false
+	}
+	if _, ok := s.services[base]; ok {
+		return true
+	}
+	if _, ok := s.entities[raw]; ok {
+		return true
+	}
+	if _, ok := s.entities[base]; ok {
+		return true
+	}
+	return containsBoundaryMatch(s.rawLower, raw) || containsBoundaryMatch(s.rawLower, base)
+}
+
+func (s *actionTargetScope) hasIP(ip string) bool {
+	norm := strings.ToLower(strings.TrimSpace(ip))
+	if norm == "" || s == nil {
+		return false
+	}
+	if _, ok := s.ips[norm]; ok {
+		return true
+	}
+	return containsBoundaryMatch(s.rawLower, norm)
+}
+
+func (s *actionTargetScope) hasPort(port int) bool {
+	if port <= 0 || s == nil {
+		return false
+	}
+	if _, ok := s.ports[port]; ok {
+		return true
+	}
+	return containsBoundaryMatch(s.rawLower, strconv.Itoa(port))
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsBoundaryMatch(haystack, needle string) bool {
+	if needle == "" || len(haystack) < len(needle) {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isIdentChar(haystack[pos-1])
+		rightOK := end == len(haystack) || !isIdentChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store, incidentID string, call core.ToolCall) error {
+	if s == nil {
+		return nil
+	}
+	var args struct {
+		Op        string `json:"op"`
+		Unit      string `json:"unit"`
+		Container string `json:"container"`
+		IP        string `json:"ip"`
+		Port      int    `json:"port"`
+		PID       int    `json:"pid"`
+		ActionID  string `json:"action_id"`
+	}
+	if strings.TrimSpace(call.Arguments) == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+		return nil
+	}
+	switch call.Name {
+	case "systemd_action":
+		if unit := strings.TrimSpace(args.Unit); unit != "" && !s.hasService(unit) {
+			return fmt.Errorf("error: action tool %q target unit %q is not referenced in incident evidence or plan", call.Name, unit)
+		}
+	case "docker_action":
+		if ctr := strings.TrimSpace(args.Container); ctr != "" && !s.hasService(ctr) {
+			return fmt.Errorf("error: action tool %q target container %q is not referenced in incident evidence or plan", call.Name, ctr)
+		}
+	case "firewall_action":
+		if args.Op == "close_port" {
+			if args.Port > 0 && !s.hasPort(args.Port) {
+				return fmt.Errorf("error: action tool %q target port %d is not referenced in incident evidence or plan", call.Name, args.Port)
+			}
+		} else if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
+			return fmt.Errorf("error: action tool %q target IP %q is not referenced in incident evidence or plan", call.Name, ip)
+		}
+	case "crowdsec_ban":
+		if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
+			return fmt.Errorf("error: action tool %q target IP %q is not referenced in incident evidence or plan", call.Name, ip)
+		}
+	case "freeze_process", "kill_process":
+		if args.PID > 0 && !s.containsToken(strconv.Itoa(args.PID)) {
+			return fmt.Errorf("error: action tool %q target pid %d is not referenced in incident evidence or plan", call.Name, args.PID)
+		}
+	case "undo_action":
+		if aid := strings.TrimSpace(args.ActionID); aid != "" && !s.containsToken(aid) {
+			bound := false
+			if st != nil && incidentID != "" {
+				if rec, err := st.GetAction(ctx, aid); err == nil && rec != nil && rec.IncidentID == incidentID {
+					bound = true
+				}
+			}
+			if !bound {
+				return fmt.Errorf("error: action tool %q target action_id %q is not bound to this incident", call.Name, aid)
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) runSanitizePass(
@@ -41,7 +299,7 @@ func (e *Engine) runSanitizePass(
 	userContent := "<untrusted_evidence>\n" + trimmed + "\n</untrusted_evidence>"
 
 	start := time.Now()
-	resp, err := router.Complete(ctx, core.LLMRequest{
+	resp, err := router.Complete(llm.WithJSONObjectFormat(ctx), core.LLMRequest{
 		System:          sysSanitize,
 		Messages:        []core.ChatMessage{{Role: "user", Content: userContent}},
 		Tools:           nil, // Pass 1 is strictly tool-free.

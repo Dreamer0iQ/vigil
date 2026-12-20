@@ -21,12 +21,20 @@ import (
 	"vigil/internal/policy"
 )
 
+var (
+	lookPathFn = exec.LookPath
+	runCmdFn   = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	}
+	killFn = syscall.Kill
+)
+
 func registerActionTools(r *Registry, deps Deps) {
 	// 1. systemd_action
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "systemd_action",
-			Description: "Control a systemd unit (restart/stop/start/disable/enable). Protected services (sshd, systemd, vigil, tailscaled) cannot be stopped/disabled.",
+			Description: "Control a systemd unit (restart/stop/start/disable/enable). Protected services (sshd, systemd, vigil, tailscaled, ufw, crowdsec, fail2ban, docker, containerd) cannot be stopped/disabled.",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -55,11 +63,11 @@ func registerActionTools(r *Registry, deps Deps) {
 				return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
 			}
 			prevState := "unknown"
-			if out, err := exec.CommandContext(ctx, "systemctl", "is-active", unit).Output(); err == nil {
+			if out, err := runCmdFn(ctx, "systemctl", "is-active", unit); err == nil {
 				prevState = strings.TrimSpace(string(out))
 			}
 			prevEnabled := "unknown"
-			if out, err := exec.CommandContext(ctx, "systemctl", "is-enabled", unit).Output(); err == nil {
+			if out, err := runCmdFn(ctx, "systemctl", "is-enabled", unit); err == nil {
 				prevEnabled = strings.TrimSpace(string(out))
 			}
 			var rec *core.ActionRecord
@@ -70,9 +78,11 @@ func registerActionTools(r *Registry, deps Deps) {
 					false,
 				)
 			}
-			out, err := exec.CommandContext(ctx, "systemctl", p.Op, unit).CombinedOutput()
+			out, err := runCmdFn(ctx, "systemctl", p.Op, unit)
 			if err != nil {
-				if deps.Store != nil && rec != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
 					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
 				}
 				return string(out), fmt.Errorf("systemctl %s %s failed: %w", p.Op, unit, err)
@@ -121,9 +131,11 @@ func registerActionTools(r *Registry, deps Deps) {
 					false,
 				)
 			}
-			out, err := exec.CommandContext(ctx, "docker", p.Op, container).CombinedOutput()
+			out, err := runCmdFn(ctx, "docker", p.Op, container)
 			if err != nil {
-				if deps.Store != nil && rec != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
 					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
 				}
 				return string(out), fmt.Errorf("docker %s %s failed: %w", p.Op, container, err)
@@ -136,7 +148,7 @@ func registerActionTools(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "firewall_action",
-			Description: "Block/unblock an IP or close a port via ufw/iptables. Automatically arms the Dead-Man's Switch rollback timer on blocking ops.",
+			Description: "Block/unblock an IP (IPv4/IPv6) or close a port via ufw, nftables, or iptables/ip6tables (plus DOCKER-USER). Automatically arms the Dead-Man's Switch rollback timer on blocking ops.",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -162,7 +174,7 @@ func registerActionTools(r *Registry, deps Deps) {
 			if !isOneOf(p.Op, "block_ip", "unblock_ip", "close_port") {
 				return "", fmt.Errorf("unsupported firewall op %q", p.Op)
 			}
-			target := p.IP
+			var target string
 			if p.Op == "close_port" {
 				if p.Port <= 0 || p.Port > 65535 {
 					return "", fmt.Errorf("invalid port %d", p.Port)
@@ -171,7 +183,7 @@ func registerActionTools(r *Registry, deps Deps) {
 			} else if addr, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
 				return "", fmt.Errorf("invalid IP %q", p.IP)
 			} else {
-				p.IP = addr.String()
+				p.IP = addr.Unmap().String()
 				target = p.IP
 			}
 
@@ -187,9 +199,8 @@ func registerActionTools(r *Registry, deps Deps) {
 			out, err := applyFirewall(ctx, p.Op, p.IP, p.Port)
 			if err != nil {
 				if deps.Journal != nil && rec != nil {
-					_ = deps.Journal.ConfirmAction(ctx, rec.ID)
-				}
-				if deps.Store != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
 					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
 				}
 				return out, err
@@ -252,7 +263,10 @@ func registerActionTools(r *Registry, deps Deps) {
 			if p.Op == "resume" {
 				sig = syscall.SIGCONT
 			}
-			if err := syscall.Kill(p.PID, sig); err != nil {
+			if err := killFn(p.PID, sig); err != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				}
 				return "", err
 			}
 			return mustJSON(map[string]any{"action_id": recordID(rec), "pid": p.PID, "op": p.Op}), nil
@@ -263,7 +277,7 @@ func registerActionTools(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "kill_process",
-			Description: "Send SIGTERM or SIGKILL to a non-protected process.",
+			Description: "Send SIGTERM or SIGKILL to a non-protected process (recorded in action audit journal).",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -293,10 +307,23 @@ func registerActionTools(r *Registry, deps Deps) {
 			if p.Force {
 				sig = syscall.SIGKILL
 			}
-			if err := syscall.Kill(p.PID, sig); err != nil {
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "kill_process", strconv.Itoa(p.PID),
+					map[string]any{"pid": p.PID, "force": p.Force, "name": p.Name, "signal": sig.String()},
+					map[string]any{"pid": p.PID, "force": p.Force, "name": p.Name, "signal": sig.String()},
+					false,
+				)
+			}
+			if err := killFn(p.PID, sig); err != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
 				return "", err
 			}
-			return mustJSON(map[string]any{"pid": p.PID, "signal": sig.String()}), nil
+			return mustJSON(map[string]any{"action_id": recordID(rec), "pid": p.PID, "signal": sig.String()}), nil
 		},
 	})
 
@@ -304,7 +331,7 @@ func registerActionTools(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "save_evidence",
-			Description: "Preserve forensic snapshot (cmdline, open sockets, bounded file sample) into <dataDir>/evidence/.",
+			Description: "Preserve forensic snapshot (cmdline, open sockets, bounded file sample from allowlisted forensic paths) into <dataDir>/evidence/.",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
@@ -394,23 +421,25 @@ func registerActionTools(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "crowdsec_ban",
-			Description: "Add a CrowdSec IP ban decision if cscli is installed (respects owner IP anti-lockout).",
+			Description: "Add a CrowdSec IP ban decision if cscli is installed (respects owner IP anti-lockout and records in action journal).",
 			Mode:        core.ToolModeAction,
 			ParametersJSON: json.RawMessage(`{
 				"type":"object",
 				"properties":{
 					"ip":{"type":"string"},
 					"duration":{"type":"string","description":"e.g. 4h"},
-					"reason":{"type":"string"}
+					"reason":{"type":"string"},
+					"incident_id":{"type":"string"}
 				},
 				"required":["ip"]
 			}`),
 		},
 		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var p struct {
-				IP       string `json:"ip"`
-				Duration string `json:"duration"`
-				Reason   string `json:"reason"`
+				IP         string `json:"ip"`
+				Duration   string `json:"duration"`
+				Reason     string `json:"reason"`
+				IncidentID string `json:"incident_id"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return "", err
@@ -419,8 +448,8 @@ func registerActionTools(r *Registry, deps Deps) {
 			if err != nil {
 				return "", fmt.Errorf("invalid IP %q", p.IP)
 			}
-			p.IP = addr.String()
-			if !collector.CrowdSecAvailable() {
+			p.IP = addr.Unmap().String()
+			if _, err := lookPathFn("cscli"); err != nil {
 				return "", fmt.Errorf("cscli not installed")
 			}
 			if p.Duration == "" {
@@ -432,11 +461,29 @@ func registerActionTools(r *Registry, deps Deps) {
 			if p.Reason == "" {
 				p.Reason = "vigil containment"
 			}
-			out, err := exec.CommandContext(ctx, "cscli", "decisions", "add", "--ip", p.IP, "--duration", p.Duration, "--reason", p.Reason).CombinedOutput()
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				rec, _ = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "crowdsec_ban", p.IP,
+					map[string]any{"ip": p.IP, "duration": p.Duration, "reason": p.Reason},
+					map[string]any{"ip": p.IP, "duration": p.Duration, "reason": p.Reason},
+					false,
+				)
+			}
+			out, err := runCmdFn(ctx, "cscli", "decisions", "add", "--ip", p.IP, "--duration", p.Duration, "--reason", p.Reason)
 			if err != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
 				return string(out), fmt.Errorf("cscli ban failed: %w", err)
 			}
-			return strings.TrimSpace(string(out)), nil
+			return mustJSON(map[string]any{
+				"action_id": recordID(rec),
+				"ip":        p.IP,
+				"duration":  p.Duration,
+				"output":    strings.TrimSpace(string(out)),
+			}), nil
 		},
 	})
 
@@ -485,13 +532,8 @@ func registerDefaultReverters(j *policy.Journal) {
 			_, err := applyFirewall(ctx, "block_ip", snap.IP, 0)
 			return err
 		case "close_port":
-			if _, err := exec.LookPath("ufw"); err == nil {
-				return exec.CommandContext(ctx, "ufw", "delete", "deny", strconv.Itoa(snap.Port)).Run()
-			}
-			if _, err := exec.LookPath("iptables"); err == nil {
-				return exec.CommandContext(ctx, "iptables", "-D", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(snap.Port), "-j", "DROP").Run()
-			}
-			return fmt.Errorf("no supported firewall CLI (ufw/iptables) available to reopen port %d", snap.Port)
+			_, err := applyFirewall(ctx, "open_port", "", snap.Port)
+			return err
 		}
 		return nil
 	})
@@ -505,7 +547,7 @@ func registerDefaultReverters(j *policy.Journal) {
 			return err
 		}
 		if snap.Op == "freeze" && snap.PID > 1 {
-			return syscall.Kill(snap.PID, syscall.SIGCONT)
+			return killFn(snap.PID, syscall.SIGCONT)
 		}
 		return nil
 	})
@@ -527,19 +569,23 @@ func registerDefaultReverters(j *policy.Journal) {
 		switch snap.Op {
 		case "stop":
 			if snap.PrevState == "active" {
-				return exec.CommandContext(ctx, "systemctl", "start", unit).Run()
+				_, err := runCmdFn(ctx, "systemctl", "start", unit)
+				return err
 			}
 		case "start":
 			if snap.PrevState != "active" && snap.PrevState != "unknown" {
-				return exec.CommandContext(ctx, "systemctl", "stop", unit).Run()
+				_, err := runCmdFn(ctx, "systemctl", "stop", unit)
+				return err
 			}
 		case "disable":
 			if snap.PrevEnabled == "" || snap.PrevEnabled == "unknown" || snap.PrevEnabled == "enabled" {
-				return exec.CommandContext(ctx, "systemctl", "enable", unit).Run()
+				_, err := runCmdFn(ctx, "systemctl", "enable", unit)
+				return err
 			}
 		case "enable":
 			if snap.PrevEnabled == "disabled" {
-				return exec.CommandContext(ctx, "systemctl", "disable", unit).Run()
+				_, err := runCmdFn(ctx, "systemctl", "disable", unit)
+				return err
 			}
 		}
 		return nil
@@ -559,54 +605,297 @@ func registerDefaultReverters(j *policy.Journal) {
 		}
 		switch snap.Op {
 		case "stop":
-			return exec.CommandContext(ctx, "docker", "start", container).Run()
+			_, err := runCmdFn(ctx, "docker", "start", container)
+			return err
 		case "start":
-			return exec.CommandContext(ctx, "docker", "stop", container).Run()
+			_, err := runCmdFn(ctx, "docker", "stop", container)
+			return err
 		case "pause":
-			return exec.CommandContext(ctx, "docker", "unpause", container).Run()
+			_, err := runCmdFn(ctx, "docker", "unpause", container)
+			return err
 		}
 		return nil
 	})
+
+	j.RegisterReverter("crowdsec_ban", func(ctx context.Context, rec core.ActionRecord) error {
+		var snap struct {
+			IP string `json:"ip"`
+		}
+		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
+			return err
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(snap.IP))
+		if err != nil {
+			return fmt.Errorf("invalid IP in crowdsec_ban snapshot: %q", snap.IP)
+		}
+		if _, err := lookPathFn("cscli"); err != nil {
+			return fmt.Errorf("cscli not available to revert ban for %s", addr.Unmap().String())
+		}
+		_, err = runCmdFn(ctx, "cscli", "decisions", "delete", "--ip", addr.Unmap().String())
+		return err
+	})
 }
 
+func isIPv6Target(ip string) bool {
+	if strings.TrimSpace(ip) == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().Is6()
+}
+
+// applyFirewall enforces block_ip, unblock_ip, close_port, and open_port across:
+//  1. ufw (when installed)
+//  2. nftables (when nft is installed and ufw is absent)
+//  3. iptables / ip6tables (IPv4/IPv6 aware)
+//
+// In addition, whenever Docker's DOCKER-USER chain exists in iptables/ip6tables, the matching
+// rule is applied or removed there as well so published Docker containers cannot bypass host blocks.
 func applyFirewall(ctx context.Context, op, ip string, port int) (string, error) {
-	if _, err := exec.LookPath("ufw"); err == nil {
-		var cmd *exec.Cmd
+	isV6 := isIPv6Target(ip)
+
+	if _, err := lookPathFn("ufw"); err == nil {
+		var args []string
 		switch op {
 		case "block_ip":
-			cmd = exec.CommandContext(ctx, "ufw", "deny", "from", ip)
+			args = []string{"deny", "from", ip}
 		case "unblock_ip":
-			cmd = exec.CommandContext(ctx, "ufw", "delete", "deny", "from", ip)
+			args = []string{"delete", "deny", "from", ip}
 		case "close_port":
-			cmd = exec.CommandContext(ctx, "ufw", "deny", strconv.Itoa(port))
+			args = []string{"deny", strconv.Itoa(port)}
+		case "open_port":
+			args = []string{"delete", "deny", strconv.Itoa(port)}
+		default:
+			return "", fmt.Errorf("unsupported firewall op %q", op)
 		}
-		if cmd != nil {
-			out, err := cmd.CombinedOutput()
+		out, err := runCmdFn(ctx, "ufw", args...)
+		if err != nil {
 			return strings.TrimSpace(string(out)), err
 		}
+		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6)
+		return combineOutputs(string(out), dockerNote), nil
 	}
-	if _, err := exec.LookPath("iptables"); err == nil {
-		var cmd *exec.Cmd
-		switch op {
-		case "block_ip":
-			cmd = exec.CommandContext(ctx, "iptables", "-I", "INPUT", "-s", ip, "-j", "DROP")
-		case "unblock_ip":
-			cmd = exec.CommandContext(ctx, "iptables", "-D", "INPUT", "-s", ip, "-j", "DROP")
-		case "close_port":
-			cmd = exec.CommandContext(ctx, "iptables", "-I", "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP")
+
+	if _, err := lookPathFn("nft"); err == nil {
+		out, err := applyNFTables(ctx, op, ip, port, isV6)
+		if err != nil {
+			return out, err
 		}
-		if cmd != nil {
-			out, err := cmd.CombinedOutput()
+		dockerNote := applyDockerUserBestEffort(ctx, op, ip, port, isV6)
+		return combineOutputs(out, dockerNote), nil
+	}
+
+	return applyIPTables(ctx, op, ip, port, isV6)
+}
+
+func applyNFTables(ctx context.Context, op, ip string, port int, isV6 bool) (string, error) {
+	// Ensure table inet vigil and input hook chain exist (idempotent).
+	if out, err := runCmdFn(ctx, "nft", "add", "table", "inet", "vigil"); err != nil {
+		return strings.TrimSpace(string(out)), fmt.Errorf("nft add table: %w", err)
+	}
+	if out, err := runCmdFn(ctx, "nft", "add", "chain", "inet", "vigil", "input", "{ type filter hook input priority 0; policy accept; }"); err != nil {
+		return strings.TrimSpace(string(out)), fmt.Errorf("nft add chain: %w", err)
+	}
+
+	var setName, setType, matchExpr, elem, nftOp string
+	switch op {
+	case "block_ip":
+		nftOp = "add"
+		elem = ip
+		if isV6 {
+			setName, setType, matchExpr = "blocked_v6", "ipv6_addr", "ip6 saddr @blocked_v6 drop"
+		} else {
+			setName, setType, matchExpr = "blocked_v4", "ipv4_addr", "ip saddr @blocked_v4 drop"
+		}
+	case "unblock_ip":
+		nftOp = "delete"
+		elem = ip
+		if isV6 {
+			setName, setType, matchExpr = "blocked_v6", "ipv6_addr", "ip6 saddr @blocked_v6 drop"
+		} else {
+			setName, setType, matchExpr = "blocked_v4", "ipv4_addr", "ip saddr @blocked_v4 drop"
+		}
+	case "close_port":
+		nftOp = "add"
+		elem = strconv.Itoa(port)
+		setName, setType, matchExpr = "blocked_ports", "inet_service", "tcp dport @blocked_ports drop"
+	case "open_port":
+		nftOp = "delete"
+		elem = strconv.Itoa(port)
+		setName, setType, matchExpr = "blocked_ports", "inet_service", "tcp dport @blocked_ports drop"
+	default:
+		return "", fmt.Errorf("unsupported firewall op %q", op)
+	}
+
+	if out, err := runCmdFn(ctx, "nft", "add", "set", "inet", "vigil", setName, fmt.Sprintf("{ type %s; }", setType)); err != nil {
+		return strings.TrimSpace(string(out)), fmt.Errorf("nft add set %s: %w", setName, err)
+	}
+
+	if nftOp == "add" {
+		// Ensure jump/drop rule references the set once.
+		chainOut, _ := runCmdFn(ctx, "nft", "list", "chain", "inet", "vigil", "input")
+		if !strings.Contains(string(chainOut), "@"+setName) {
+			ruleArgs := append([]string{"add", "rule", "inet", "vigil", "input"}, strings.Fields(matchExpr)...)
+			if out, err := runCmdFn(ctx, "nft", ruleArgs...); err != nil {
+				return strings.TrimSpace(string(out)), fmt.Errorf("nft add rule for %s: %w", setName, err)
+			}
+		}
+	}
+
+	out, err := runCmdFn(ctx, "nft", nftOp, "element", "inet", "vigil", setName, fmt.Sprintf("{ %s }", elem))
+	return strings.TrimSpace(string(out)), err
+}
+
+func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool) (string, error) {
+	switch op {
+	case "block_ip", "unblock_ip":
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
+		if _, err := lookPathFn(bin); err != nil {
+			return "", fmt.Errorf("no supported firewall CLI (ufw/nft/%s) available", bin)
+		}
+		flag := "-I"
+		if op == "unblock_ip" {
+			flag = "-D"
+		}
+		out, err := runCmdFn(ctx, bin, flag, "INPUT", "-s", ip, "-j", "DROP")
+		if err != nil {
 			return strings.TrimSpace(string(out)), err
 		}
+		dockerNote := applyDockerUserForBin(ctx, bin, op, ip, port)
+		return combineOutputs(string(out), dockerNote), nil
+
+	case "close_port", "open_port":
+		flag := "-I"
+		if op == "open_port" {
+			flag = "-D"
+		}
+		var outputs []string
+		applied := 0
+		for _, bin := range []string{"iptables", "ip6tables"} {
+			if _, err := lookPathFn(bin); err != nil {
+				continue
+			}
+			out, err := runCmdFn(ctx, bin, flag, "INPUT", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP")
+			if err != nil {
+				if applied == 0 && bin == "iptables" {
+					return strings.TrimSpace(string(out)), err
+				}
+				// On open_port or optional ip6tables, keep going if primary succeeded.
+				if applied == 0 {
+					return strings.TrimSpace(string(out)), err
+				}
+				continue
+			}
+			applied++
+			if s := strings.TrimSpace(string(out)); s != "" {
+				outputs = append(outputs, s)
+			}
+			if dn := applyDockerUserForBin(ctx, bin, op, "", port); dn != "" {
+				outputs = append(outputs, dn)
+			}
+		}
+		if applied == 0 {
+			return "", fmt.Errorf("no supported firewall CLI (ufw/nft/iptables/ip6tables) available")
+		}
+		return strings.Join(outputs, "\n"), nil
+	default:
+		return "", fmt.Errorf("unsupported firewall op %q", op)
 	}
-	return "", fmt.Errorf("no supported firewall CLI (ufw/iptables) available")
+}
+
+func applyDockerUserBestEffort(ctx context.Context, op, ip string, port int, isV6 bool) string {
+	var notes []string
+	switch op {
+	case "block_ip", "unblock_ip":
+		bin := "iptables"
+		if isV6 {
+			bin = "ip6tables"
+		}
+		if n := applyDockerUserForBin(ctx, bin, op, ip, port); n != "" {
+			notes = append(notes, n)
+		}
+	case "close_port", "open_port":
+		for _, bin := range []string{"iptables", "ip6tables"} {
+			if n := applyDockerUserForBin(ctx, bin, op, "", port); n != "" {
+				notes = append(notes, n)
+			}
+		}
+	}
+	return strings.Join(notes, "\n")
+}
+
+func applyDockerUserForBin(ctx context.Context, bin, op, ip string, port int) string {
+	if _, err := lookPathFn(bin); err != nil {
+		return ""
+	}
+	// Only touch DOCKER-USER if the chain actually exists on this host.
+	if _, err := runCmdFn(ctx, bin, "-L", "DOCKER-USER", "-n"); err != nil {
+		return ""
+	}
+	var args []string
+	switch op {
+	case "block_ip":
+		args = []string{"-I", "DOCKER-USER", "1", "-s", ip, "-j", "DROP"}
+	case "unblock_ip":
+		args = []string{"-D", "DOCKER-USER", "-s", ip, "-j", "DROP"}
+	case "close_port":
+		args = []string{"-I", "DOCKER-USER", "1", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP"}
+	case "open_port":
+		args = []string{"-D", "DOCKER-USER", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "DROP"}
+	default:
+		return ""
+	}
+	if _, err := runCmdFn(ctx, bin, args...); err == nil {
+		return fmt.Sprintf("%s DOCKER-USER %s ok", bin, op)
+	}
+	return ""
+}
+
+func combineOutputs(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	return strings.Join(nonEmpty, "\n")
+}
+
+var allowedEvidencePrefixes = []string{
+	"/var/log/",
+	"/etc/nginx/",
+	"/etc/caddy/",
+	"/etc/systemd/system/",
+	"/etc/cron.d/",
+	"/etc/cron.daily/",
+	"/etc/cron.hourly/",
+	"/tmp/",
+	"/dev/shm/",
+}
+
+func isAllowedEvidencePath(p string) bool {
+	clean := filepath.Clean(p)
+	for _, pfx := range allowedEvidencePrefixes {
+		if strings.HasPrefix(clean, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
-	if cleaned == "" || cleaned == "." {
+	if cleaned == "" || cleaned == "." || !filepath.IsAbs(cleaned) {
 		return "", nil, fmt.Errorf("invalid evidence path %q", rawPath)
+	}
+	if !isAllowedEvidencePath(cleaned) {
+		return "", nil, fmt.Errorf("policy: evidence path %q outside forensic allowlist", rawPath)
 	}
 	if isDeniedEvidencePath(cleaned) {
 		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
@@ -616,6 +905,9 @@ func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, err
 		return "", nil, fmt.Errorf("resolve evidence path %q: %w", rawPath, err)
 	}
 	resolved = filepath.Clean(resolved)
+	if !isAllowedEvidencePath(resolved) {
+		return "", nil, fmt.Errorf("policy: resolved evidence path %q outside forensic allowlist", rawPath)
+	}
 	if isDeniedEvidencePath(resolved) {
 		return "", nil, fmt.Errorf("policy: refusing to read sensitive evidence path %q", rawPath)
 	}
@@ -655,6 +947,9 @@ func isDeniedEvidencePath(p string) bool {
 	}
 
 	base := strings.ToLower(filepath.Base(clean))
+	if base == ".env" || strings.HasPrefix(base, ".env.") || base == ".netrc" || base == ".pgpass" {
+		return true
+	}
 	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
 		if strings.HasSuffix(base, ext) {
 			return true

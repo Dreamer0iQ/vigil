@@ -1,0 +1,92 @@
+package web
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"vigil/internal/core"
+)
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	cfg := s.snapshotConfig()
+	if !cfg.Web.MetricsPublic && !s.isAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	ctx := r.Context()
+
+	var survival core.SurvivalMetrics
+	if s.deps.SurvivalFn != nil {
+		survival = s.deps.SurvivalFn(ctx)
+	} else if s.deps.Store != nil {
+		if hist, err := s.deps.Store.ListMetrics(ctx, "", time.Time{}, 1); err == nil && len(hist) > 0 {
+			survival = hist[0]
+		}
+	}
+
+	incidentsOpen := 0
+	vulnsOpen, vulnsKEV, vulnsActionable := 0, 0, 0
+	var spendTodayUSD float64
+
+	if s.deps.Store != nil {
+		if incs, err := s.deps.Store.ListIncidents(ctx, core.IncidentFilter{Limit: 1000}); err == nil {
+			for _, inc := range incs {
+				if inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving {
+					incidentsOpen++
+				}
+			}
+		}
+		if vulns, err := s.deps.Store.ListVulns(ctx, "", core.VulnStatusOpen); err == nil {
+			vulnsOpen = len(vulns)
+			for _, v := range vulns {
+				if v.KEV {
+					vulnsKEV++
+				}
+				if v.KEV || v.Exposed || v.CVSS >= 7.0 {
+					vulnsActionable++
+				}
+			}
+		}
+		if spend, err := s.deps.Store.GetDailySpend(ctx, time.Now().UTC().Format("2006-01-02")); err == nil && spend != nil {
+			spendTodayUSD = spend.TotalUSD
+		}
+	}
+
+	nodes := s.collectNodes(ctx)
+	nodesTotal := len(nodes)
+	nodesOnline, nodesTampered := 0, 0
+	for _, n := range nodes {
+		switch n.Status {
+		case core.NodeStatusOnline:
+			nodesOnline++
+		case core.NodeStatusTampered:
+			nodesTampered++
+		}
+	}
+
+	var b strings.Builder
+	writeGauge := func(name, help, val string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, val)
+	}
+
+	writeGauge("vigil_up", "Whether the vigil daemon HTTP server is up (1 = up).", "1")
+	writeGauge("vigil_cpu_pct", "Current host CPU utilization percentage.", fmt.Sprintf("%.2f", survival.CPUPct))
+	writeGauge("vigil_mem_avail_bytes", "Available host memory in bytes.", fmt.Sprintf("%d", survival.MemAvailBytes))
+	writeGauge("vigil_disk_pct", "Root filesystem disk usage percentage.", fmt.Sprintf("%.2f", survival.DiskPct))
+	writeGauge("vigil_incidents_open", "Number of currently open or resolving security incidents.", fmt.Sprintf("%d", incidentsOpen))
+	writeGauge("vigil_vulns_open", "Number of open vulnerability findings.", fmt.Sprintf("%d", vulnsOpen))
+	writeGauge("vigil_vulns_kev", "Number of open CISA KEV vulnerability findings.", fmt.Sprintf("%d", vulnsKEV))
+	writeGauge("vigil_vulns_actionable", "Number of open actionable vulnerabilities (KEV, internet-exposed, or CVSS >= 7.0).", fmt.Sprintf("%d", vulnsActionable))
+	writeGauge("vigil_nodes_total", "Total number of known witness nodes.", fmt.Sprintf("%d", nodesTotal))
+	writeGauge("vigil_nodes_online", "Number of witness nodes currently online.", fmt.Sprintf("%d", nodesOnline))
+	writeGauge("vigil_nodes_tampered", "Number of witness nodes currently flagged as tampered.", fmt.Sprintf("%d", nodesTampered))
+	writeGauge("vigil_llm_spend_usd_today", "Total LLM API spend in USD for the current UTC day.", fmt.Sprintf("%.6f", spendTodayUSD))
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
+}

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"vigil/internal/config"
@@ -716,14 +717,14 @@ func TestCommandsAndFreeTextChat(t *testing.T) {
 	}
 
 	// Free-text chat routed to AskChat
-	out = sendCmd("what happened overnight?")
+	_ = sendCmd("what happened overnight?")
 	if len(agent.askPrompts) != 2 || agent.askPrompts[1] != "what happened overnight?" {
 		t.Fatalf("expected free text to route to AskChat, got prompts=%v", agent.askPrompts)
 	}
 
 	// /stop
 	out = sendCmd("/stop")
-	if !agent.canceled || !agent.IsPaused() || !strings.Contains(out, "паузу") {
+	if !agent.canceled || !agent.IsPaused() || !strings.Contains(strings.ToLower(out), "paused") {
 		t.Fatalf("expected /stop to cancel and pause agent: canceled=%v paused=%v out=%s", agent.canceled, agent.IsPaused(), out)
 	}
 
@@ -1025,9 +1026,13 @@ func TestTruncateHTMLAndPlainTextFallbackAndListCaps(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		ports = append(ports, core.PortExposure{Proto: "tcp", Port: 8000 + i, Public: true, ProcessName: "svc", LocalAddr: "0.0.0.0"})
 	}
-	portsOut := formatPortsSummary(ports)
-	if !strings.Contains(portsOut, "… и ещё 15") {
-		t.Fatalf("expected formatPortsSummary to cap at 25 with overflow note, got: %s", portsOut)
+	portsOut := formatPortsSummary(ports, "en")
+	if !strings.Contains(portsOut, "… and 15 more") {
+		t.Fatalf("expected formatPortsSummary(en) to cap at 25 with overflow note, got: %s", portsOut)
+	}
+	portsOutRU := formatPortsSummary(ports, "ru")
+	if !strings.Contains(portsOutRU, "… и ещё 15") {
+		t.Fatalf("expected formatPortsSummary(ru) to cap at 25 with Russian overflow note, got: %s", portsOutRU)
 	}
 
 	// 4) cbInspect caps forensic evidence items to 10 with overflow summary.
@@ -1049,7 +1054,7 @@ func TestTruncateHTMLAndPlainTextFallbackAndListCaps(t *testing.T) {
 		},
 	})
 	sends := tgSrv.getCalls("sendMessage")
-	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "… и ещё 5") {
+	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "… and 5 more") {
 		t.Fatalf("expected cbInspect to cap evidence at 10 with overflow note, got: %+v", sends)
 	}
 }
@@ -1314,5 +1319,226 @@ func TestHuntCommandAttachesInlineKeyboard(t *testing.T) {
 	persisted, _ := st.GetIncident(context.Background(), "inc-hunt-crit")
 	if persisted.TGMessageID == 0 {
 		t.Fatal("expected /hunt to persist TGMessageID for in-place follow-up edits")
+	}
+}
+
+func hasCyrillic(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Cyrillic) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestI18nEnglishDefaultAndRussianMode(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	inc := &core.Incident{
+		ID:                "inc-i18n",
+		NodeID:            "web-1",
+		Source:            "intrusion",
+		Title:             "SSH brute force",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		Summary:           "Multiple failed logins",
+		ProposedPlan:      "Block source IP",
+		Evidence:          "Failed password from 203.0.113.5",
+		CanResolve:        true,
+		RecommendedAction: core.ActionContain,
+		RiskLevel:         "high",
+		Status:            core.IncidentStatusOpen,
+	}
+
+	// 1) Default English ("en" / empty): ZERO Cyrillic across every command, alert card, button, digest, and callback!
+	srvEN := newMockTGServer(t, "tok-en")
+	stEN := newFakeStore()
+	_ = stEN.SaveIncident(context.Background(), inc)
+	stEN.spend[now.Format("2006-01-02")] = &core.DailySpend{Date: now.Format("2006-01-02"), TotalUSD: 0.12, Calls: 3, TokensIn: 1000, CachedTokens: 500, TokensOut: 200}
+	stEN.vulns = []core.VulnFinding{{ID: "v1", CVE: "CVE-2026-9999", KEV: true, CVSS: 9.8, Pkg: "openssl", Version: "3.0", Service: "nginx", Exposed: true, Status: core.VulnStatusOpen}}
+	botEN := newTestBot(t, srvEN, stEN, &fakeAgent{askReply: "all clear"}, &fakeHub{token: "tok"}, Callbacks{
+		OnScan:         func(context.Context) (string, error) { return "", nil },
+		OnDeployWindow: func(context.Context, string, time.Duration) error { return nil },
+		OnUndo:         func(context.Context, string) (string, error) { return "", nil },
+		OnUnban:        func(context.Context, string) (string, error) { return "", nil },
+		OnGetPorts:     func(context.Context) ([]core.PortExposure, error) { return nil, nil },
+		OnGetServices:  func(context.Context) ([]core.ServiceStatus, error) { return nil, nil },
+		OnCloudLock:    func(context.Context, string) (string, error) { return "", nil },
+		OnCloudSnapOff: func(context.Context, string) (string, error) { return "", nil },
+		OnBanIP:        func(context.Context, string, string) error { return nil },
+	}, now)
+
+	for _, cmd := range []string{"/help", "/status", "/scan", "/hunt", "/vulns", "/ports", "/services", "/deploy", "/work", "/addnode edge-1", "/undo a1", "/unban 1.2.3.4", "/cost", "/ask", "/stop", "/unknown"} {
+		botEN.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: cmd}})
+	}
+	_ = botEN.NotifyIncident(context.Background(), inc)
+	exp := now.Add(5 * time.Minute)
+	_ = botEN.NotifyDeadmanAction(context.Background(), &core.ActionRecord{ID: "act-1", NodeID: "web-1", ActionType: "firewall_action", Target: "203.0.113.5", DeadmanExpiresAt: &exp})
+	_ = botEN.NotifyOwnerSSHLogin(context.Background(), "web-1", "root", "203.0.113.9", "SHA256:abc")
+	_ = botEN.NotifyTamperAlert(context.Background(), "web-1", "", "tamper detected")
+	_ = botEN.SendDailyDigest(context.Background())
+	for _, cbData := range []string{"act:inspect:inc-i18n", "act:keep:act-1", "act:undo:act-1", "act:cloudlock:web-1", "act:cloudoff:web-1", "act:notme:203.0.113.9", "act:badverb:x", "bad"} {
+		botEN.HandleUpdate(context.Background(), Update{UpdateID: 2, CallbackQuery: &CallbackQuery{ID: "cb", Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}}, Data: cbData}})
+	}
+
+	for _, call := range srvEN.getCalls("") {
+		if text, _ := call.Body["text"].(string); hasCyrillic(text) {
+			t.Errorf("EN mode leaked Cyrillic in %s text: %q", call.Method, text)
+		}
+		if rm, ok := call.Body["reply_markup"].(map[string]any); ok {
+			raw, _ := json.Marshal(rm)
+			if hasCyrillic(string(raw)) {
+				t.Errorf("EN mode leaked Cyrillic in %s reply_markup: %s", call.Method, string(raw))
+			}
+		}
+	}
+
+	// Verify EN owner SSH button is "🚨 Not me!", not Russian.
+	sshKB := BuildOwnerSSHKeyboard("203.0.113.9")
+	if sshKB.InlineKeyboard[0][0].Text != "🚨 Not me!" {
+		t.Errorf("EN owner SSH button = %q, want %q", sshKB.InlineKeyboard[0][0].Text, "🚨 Not me!")
+	}
+
+	// 2) Russian mode ("ru"): clean Russian labels, /help, alert card, digest, and inline buttons.
+	srvRU := newMockTGServer(t, "tok-ru")
+	stRU := newFakeStore()
+	incRU := *inc
+	incRU.TGMessageID = 0
+	_ = stRU.SaveIncident(context.Background(), &incRU)
+	stRU.spend[now.Format("2006-01-02")] = &core.DailySpend{Date: now.Format("2006-01-02"), TotalUSD: 0.12, Calls: 3}
+	botRU := New(Options{
+		Config: config.TelegramConfig{
+			BotToken:       srvRU.tokenStr,
+			AllowedChatIDs: []int64{1001},
+			Lang:           "ru",
+		},
+		Client:      NewClient(srvRU.tokenStr, WithBaseURL(srvRU.server.URL)),
+		Store:       stRU,
+		Agent:       &fakeAgent{},
+		DailyBudget: 2.0,
+		Logger:      log.New(io.Discard, "", 0),
+		Now:         func() time.Time { return now },
+	})
+
+	cardRU := FormatIncidentMessageForLang(&incRU, "ru")
+	for _, want := range []string{"Узел:", "Источник:", "Критичность:", "Статус:", "План:", "Доказательства:"} {
+		if !strings.Contains(cardRU, want) {
+			t.Errorf("RU incident card missing %q:\n%s", want, cardRU)
+		}
+	}
+	kbRU := BuildIncidentKeyboardForLang(&incRU, "ru")
+	rawKBRU, _ := json.Marshal(kbRU)
+	for _, want := range []string{"🛠 Исправить", "🔒 Изолировать", "🔍 Подробнее", "✅ Доверять 30д", "🔇 Тишина 24ч"} {
+		if !strings.Contains(string(rawKBRU), want) {
+			t.Errorf("RU incident keyboard missing %q: %s", want, string(rawKBRU))
+		}
+	}
+	sshKBRU := BuildOwnerSSHKeyboardForLang("203.0.113.9", "ru")
+	if sshKBRU.InlineKeyboard[0][0].Text != "🚨 Это не я!" {
+		t.Errorf("RU owner SSH button = %q, want %q", sshKBRU.InlineKeyboard[0][0].Text, "🚨 Это не я!")
+	}
+	srvRU.resetCalls()
+	botRU.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/help"}})
+	helpSends := srvRU.getCalls("sendMessage")
+	if len(helpSends) != 1 || !strings.Contains(helpSends[0].Body["text"].(string), "команды управления") {
+		t.Fatalf("expected Russian /help output, got %+v", helpSends)
+	}
+	srvRU.resetCalls()
+	if err := botRU.SendDailyDigest(context.Background()); err != nil {
+		t.Fatalf("RU SendDailyDigest: %v", err)
+	}
+	digestSends := srvRU.getCalls("sendMessage")
+	if len(digestSends) != 1 || !strings.Contains(digestSends[0].Body["text"].(string), "Ежедневная сводка Vigil") {
+		t.Fatalf("expected Russian digest output, got %+v", digestSends)
+	}
+}
+
+func TestBoundedMsgIDsAndShortIDsEviction(t *testing.T) {
+	srv := newMockTGServer(t, "tok-bound")
+	bot := newTestBot(t, srv, newFakeStore(), nil, nil, Callbacks{}, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+
+	total := maxTrackedEntries + 50
+	for i := 0; i < total; i++ {
+		bot.recordMessageID(fmt.Sprintf("inc-%04d", i), 1001, int64(i+1))
+		longArg := fmt.Sprintf("very-long-target-identifier-exceeding-sixty-four-bytes-%04d-%s", i, strings.Repeat("a", 40))
+		_ = bot.callbackData("resolve", longArg)
+	}
+
+	bot.mu.Lock()
+	msgCount := len(bot.msgIDs)
+	shortCount := len(bot.shortIDs)
+	_, oldestMsgExists := bot.msgIDs["inc-0000"]
+	_, newestMsgExists := bot.msgIDs[fmt.Sprintf("inc-%04d", total-1)]
+	bot.mu.Unlock()
+
+	if msgCount != maxTrackedEntries {
+		t.Fatalf("msgIDs len = %d, want capped at %d", msgCount, maxTrackedEntries)
+	}
+	if shortCount != maxTrackedEntries {
+		t.Fatalf("shortIDs len = %d, want capped at %d", shortCount, maxTrackedEntries)
+	}
+	if oldestMsgExists {
+		t.Error("expected oldest msgIDs entry (inc-0000) to be evicted")
+	}
+	if !newestMsgExists {
+		t.Error("expected newest msgIDs entry to remain present")
+	}
+
+	oldestLongArg := fmt.Sprintf("very-long-target-identifier-exceeding-sixty-four-bytes-%04d-%s", 0, strings.Repeat("a", 40))
+	if _, ok := bot.resolveCallbackTarget(shortCallbackToken(oldestLongArg)); ok {
+		t.Error("expected oldest shortIDs entry to be evicted")
+	}
+	newestLongArg := fmt.Sprintf("very-long-target-identifier-exceeding-sixty-four-bytes-%04d-%s", total-1, strings.Repeat("a", 40))
+	if got, ok := bot.resolveCallbackTarget(shortCallbackToken(newestLongArg)); !ok || got != newestLongArg {
+		t.Fatalf("expected newest shortIDs entry to resolve, got (%q, %v)", got, ok)
+	}
+}
+
+type fakeBudgetRouter struct {
+	mu     sync.RWMutex
+	budget float64
+}
+
+func (f *fakeBudgetRouter) Status(_ context.Context) core.ProviderStatus {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return core.ProviderStatus{DailyBudgetUSD: f.budget}
+}
+
+func TestDynamicDailyBudgetFromRouterStatus(t *testing.T) {
+	srv := newMockTGServer(t, "tok-budget")
+	st := newFakeStore()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	today := now.Format("2006-01-02")
+	st.spend[today] = &core.DailySpend{Date: today, TotalUSD: 1.25, Calls: 5, TokensIn: 1000, CachedTokens: 500, TokensOut: 200}
+
+	liveRouter := &fakeBudgetRouter{budget: 7.50}
+	bot := New(Options{
+		Config:      config.TelegramConfig{BotToken: srv.tokenStr, AllowedChatIDs: []int64{1001}},
+		Client:      NewClient(srv.tokenStr, WithBaseURL(srv.server.URL)),
+		Store:       st,
+		Router:      liveRouter,
+		DailyBudget: 2.00, // stale startup value
+		Logger:      log.New(io.Discard, "", 0),
+		Now:         func() time.Time { return now },
+	})
+
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/cost"}})
+	sends := srv.getCalls("sendMessage")
+	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "$7.50") {
+		t.Fatalf("expected /cost to show live router budget $7.50, got %+v", sends)
+	}
+
+	// Simulate live hot-reload of daily budget and verify digest reflects new value immediately.
+	liveRouter.mu.Lock()
+	liveRouter.budget = 12.00
+	liveRouter.mu.Unlock()
+
+	srv.resetCalls()
+	if err := bot.SendDailyDigest(context.Background()); err != nil {
+		t.Fatalf("SendDailyDigest: %v", err)
+	}
+	sends = srv.getCalls("sendMessage")
+	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "$12.00") {
+		t.Fatalf("expected SendDailyDigest to show hot-reloaded budget $12.00, got %+v", sends)
 	}
 }

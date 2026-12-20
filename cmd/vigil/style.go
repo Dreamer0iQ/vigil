@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	glyphBrand = "▲"
+	glyphBrand = "◎"
 	glyphOK    = "✓"
 	glyphDot   = "●"
 	glyphWarn  = "▲"

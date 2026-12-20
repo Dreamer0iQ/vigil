@@ -368,17 +368,24 @@ func runDoctor(cfgPath string) error {
 	checkFile("/proc/pressure/cpu", "PSI CPU pressure")
 	checkFile("/proc/pressure/memory", "PSI Memory pressure")
 	checkFile("/proc/pressure/io", "PSI IO pressure")
-	if fd, iErr := syscall.InotifyInit1(syscall.IN_CLOEXEC); iErr == nil {
-		_ = syscall.Close(fd)
-		st.ok(os.Stdout, "inotify available (canary watcher)")
+	if fErr := probeFanotify(); fErr == nil {
+		st.ok(os.Stdout, "fanotify available (canary watcher with kernel PID attribution)")
 	} else {
-		st.warn(os.Stdout, "inotify unavailable: %v", iErr)
+		st.warn(os.Stdout, "fanotify unavailable (%v) — canary watcher will fall back to inotify", fErr)
+		if fd, iErr := syscall.InotifyInit1(syscall.IN_CLOEXEC); iErr == nil {
+			_ = syscall.Close(fd)
+			st.ok(os.Stdout, "inotify fallback available (canary watcher)")
+		} else {
+			st.warn(os.Stdout, "inotify fallback unavailable: %v", iErr)
+		}
 	}
 
 	// Config & permissions.
 	st.section(os.Stdout, "Config & Keys")
 	if exists {
-		fi, sErr := os.Stat(cfgPath)
+		cleanCfg := filepath.Clean(cfgPath)
+		// #nosec G703 -- operator-supplied local CLI config path
+		fi, sErr := os.Stat(cleanCfg)
 		if sErr == nil {
 			mode := fi.Mode().Perm()
 			if mode == 0o600 {
@@ -453,14 +460,49 @@ func runDoctor(cfgPath string) error {
 	// Memory/disk check.
 	st.section(os.Stdout, "Resources")
 	var fsStat syscall.Statfs_t
-	target := cfg.DataDir
+	target := filepath.Clean(cfg.DataDir)
+	// #nosec G703 -- local data directory from operator config
 	if _, sErr := os.Stat(target); sErr != nil {
 		target = "/"
 	}
-	if sErr := syscall.Statfs(target, &fsStat); sErr == nil {
+	if sErr := syscall.Statfs(target, &fsStat); sErr == nil && fsStat.Bsize > 0 {
 		freeBytes := fsStat.Bavail * uint64(fsStat.Bsize)
 		st.ok(os.Stdout, "disk free on %s: %s", target, humanBytes(freeBytes))
 	}
+	return nil
+}
+
+func fanotifyInitSyscallNR() (uintptr, bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return 300, true
+	case "arm64":
+		return 262, true
+	case "386":
+		return 338, true
+	case "arm":
+		return 367, true
+	default:
+		return 0, false
+	}
+}
+
+// probeFanotify tests whether the running kernel and privileges permit Linux
+// fanotify_init(FAN_CLOEXEC|FAN_NONBLOCK, O_RDONLY) for canary PID attribution.
+func probeFanotify() error {
+	nr, ok := fanotifyInitSyscallNR()
+	if !ok {
+		return syscall.ENOSYS
+	}
+	const (
+		fanCloexec  = 0x00000001
+		fanNonblock = 0x00000002
+	)
+	fd, _, errno := syscall.Syscall(nr, fanCloexec|fanNonblock, syscall.O_RDONLY, 0)
+	if errno != 0 {
+		return errno
+	}
+	_ = syscall.Close(int(fd))
 	return nil
 }
 
@@ -519,6 +561,7 @@ func runWork(cfgPath string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	// #nosec G704 -- CLI targets locally configured vigil daemon API
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -529,6 +572,7 @@ func runWork(cfgPath string, args []string) error {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
+	// #nosec G704 -- CLI targets locally configured vigil daemon API
 	resp, err := client.Do(req)
 	if err != nil {
 		st.info(os.Stdout, "vigil daemon not reachable at %s — work window not activated", dialAddr)
@@ -650,6 +694,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -660,6 +705,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
 	resp, reqErr := client.Do(req)
 	if reqErr == nil {
 		defer func() { _ = resp.Body.Close() }()

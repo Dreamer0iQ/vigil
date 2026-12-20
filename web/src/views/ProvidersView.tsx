@@ -96,7 +96,13 @@ export function ProvidersView({ provider, onSave, onTest, testing }: ProvidersVi
             {cap > 0 ? `${fmtUSD(cap)} cap` : "unlimited"}
           </Badge>
         </Group>
-        <Progress value={pct} color={pct >= 90 ? "red" : pct >= 70 ? "yellow" : "gray.0"} size="sm" radius="sm" />
+        <Progress
+          value={pct}
+          color={pct >= 90 ? "red" : pct >= 70 ? "yellow" : "var(--vigil-primary-bg)"}
+          className={pct >= 70 ? undefined : "vigil-progress-primary"}
+          size="sm"
+          radius="sm"
+        />
       </Paper>
 
       <Paper p="md">
@@ -175,8 +181,7 @@ export function ProvidersView({ provider, onSave, onTest, testing }: ProvidersVi
             </Button>
             <Button
               variant="filled"
-              color="gray.0"
-              c="dark.9"
+              className="vigil-btn-primary"
               leftSection={<FloppyDisk size={14} />}
               loading={saving}
               onClick={handleSubmit}

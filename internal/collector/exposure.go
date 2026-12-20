@@ -22,10 +22,29 @@ import (
 )
 
 const (
-	tcpStateEstablished = "01"
-	tcpStateSynRecv     = "03"
-	tcpStateListen      = "0A"
+	tcpStateEstablished  = "01"
+	tcpStateSynRecv      = "03"
+	tcpStateListen       = "0A"
+	defaultProbeCacheTTL = 15 * time.Minute
+	maxProbeCacheEntries = 512
 )
+
+type probeCacheKey struct {
+	localAddr string
+	port      int
+	pid       int
+	exe       string
+}
+
+type probeCacheEntry struct {
+	openProxy    bool
+	loopbackSSRF bool
+	proxyDetail  string
+	redisUnauth  bool
+	dockerUnauth bool
+	httpFindings []string
+	probedAt     time.Time
+}
 
 // TCPConn represents a parsed row from /proc/net/tcp or /proc/net/tcp6.
 type TCPConn struct {
@@ -51,7 +70,9 @@ type ExposureCollector struct {
 	fanOutThreshold  int
 	enableActiveScan bool
 	latestPorts      []core.PortExposure
-	probedHTTP       map[string]time.Time
+	probeCacheTTL    time.Duration
+	probeCache       map[probeCacheKey]probeCacheEntry
+	nowFn            func() time.Time
 }
 
 var _ core.Collector = (*ExposureCollector)(nil)
@@ -69,7 +90,9 @@ func NewExposureCollector(nodeID string, interval time.Duration) *ExposureCollec
 		systemdDirs:      []string{"/etc/systemd/system"},
 		fanOutThreshold:  20,
 		enableActiveScan: true,
-		probedHTTP:       make(map[string]time.Time),
+		probeCacheTTL:    defaultProbeCacheTTL,
+		probeCache:       make(map[probeCacheKey]probeCacheEntry),
+		nowFn:            time.Now,
 	}
 }
 
@@ -78,6 +101,29 @@ func (c *ExposureCollector) SetActiveScan(enabled bool) {
 	c.mu.Lock()
 	c.enableActiveScan = enabled
 	c.mu.Unlock()
+}
+
+// SetProbeCacheTTL configures how long active probe results are cached per (localAddr, port, pid, exe).
+func (c *ExposureCollector) SetProbeCacheTTL(ttl time.Duration) {
+	c.mu.Lock()
+	if ttl <= 0 {
+		ttl = defaultProbeCacheTTL
+	}
+	c.probeCacheTTL = ttl
+	c.mu.Unlock()
+}
+
+// ClearProbeCache invalidates all cached active probe outcomes so the next Collect re-probes immediately.
+func (c *ExposureCollector) ClearProbeCache() {
+	c.mu.Lock()
+	c.probeCache = make(map[probeCacheKey]probeCacheEntry)
+	c.mu.Unlock()
+}
+
+// ScanNow clears the active probe cache and performs an immediate full exposure collection.
+func (c *ExposureCollector) ScanNow(ctx context.Context) ([]core.Signal, error) {
+	c.ClearProbeCache()
+	return c.Collect(ctx)
 }
 
 // Name returns the collector identifier.
@@ -96,7 +142,7 @@ func (c *ExposureCollector) LatestPorts() []core.PortExposure {
 }
 
 // Collect inspects listening sockets, maps PIDs/binaries, checks proxy fan-out,
-// runs bounded self-red-team & open-proxy probes, and audits post-deploy configs.
+// runs bounded self-red-team & open-proxy probes (cached per listener/PID/exe), and audits post-deploy configs.
 func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	c.mu.RLock()
 	procRoot := c.procRoot
@@ -104,7 +150,15 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	systemdDirs := append([]string(nil), c.systemdDirs...)
 	threshold := c.fanOutThreshold
 	activeScan := c.enableActiveScan
+	cacheTTL := c.probeCacheTTL
+	nowFn := c.nowFn
 	c.mu.RUnlock()
+	if cacheTTL <= 0 {
+		cacheTTL = defaultProbeCacheTTL
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	inodeToPID := BuildInodePIDMap(procRoot)
 	var allConns []TCPConn
@@ -126,7 +180,7 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	var ports []core.PortExposure
 	var signals []core.Signal
 	seenListen := make(map[string]struct{})
-	now := time.Now().UTC()
+	now := nowFn().UTC()
 
 	for _, conn := range allConns {
 		if conn.State != tcpStateListen {
@@ -145,8 +199,9 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 			Public:    isPublicBind(conn.LocalAddr),
 			PID:       conn.PID,
 		}
+		var exe string
 		if conn.PID > 0 {
-			pe.ProcessName, pe.CWD, pe.User, pe.BinaryAgeDays = inspectPIDBasic(procRoot, conn.PID)
+			pe.ProcessName, pe.CWD, pe.User, exe, pe.BinaryAgeDays = inspectPIDBasic(procRoot, conn.PID)
 			if fo := fanOut[conn.PID]; fo > 0 {
 				pe.ProxyFanOut = fo
 				if fo >= threshold {
@@ -156,47 +211,82 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 			}
 		}
 
-		// Bounded read-only active probes on loopback/listening port.
+		// Bounded read-only active probes on loopback/listening port, cached per (localAddr, port, pid, exe).
 		var httpFindings []string
 		var redisUnauth, dockerUnauth bool
 		if activeScan && pe.Port > 0 && pe.Port != 22 {
 			targetHost := probeTargetHost(conn.LocalAddr, conn.Proto)
 			// Only probe non-high ephemeral or public/known ports quickly within context.
 			if pe.Public || isInterestingLocalPort(pe.Port) {
-				openProxy, ssrf, detail := CheckOpenProxy(ctx, targetHost, pe.Port)
-				if openProxy {
+				cacheKey := probeCacheKey{
+					localAddr: conn.LocalAddr,
+					port:      pe.Port,
+					pid:       pe.PID,
+					exe:       exe,
+				}
+				c.mu.RLock()
+				entry, hit := c.probeCache[cacheKey]
+				c.mu.RUnlock()
+				if !hit || now.Sub(entry.probedAt) >= cacheTTL || now.Before(entry.probedAt) {
+					entry = probeCacheEntry{probedAt: now}
+					entry.openProxy, entry.loopbackSSRF, entry.proxyDetail = CheckOpenProxy(ctx, targetHost, pe.Port)
+					if pe.Port == 6379 {
+						entry.redisUnauth = probeRedisUnauth(ctx, targetHost, pe.Port)
+					}
+					if pe.Port == 2375 || pe.Port == 2376 {
+						entry.dockerUnauth = probeDockerUnauth(ctx, targetHost, pe.Port)
+					}
+					if pe.Public && !entry.openProxy && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
+						entry.httpFindings = ProbeHTTPExposure(ctx, targetHost, pe.Port)
+					}
+					c.mu.Lock()
+					if c.probeCache == nil {
+						c.probeCache = make(map[probeCacheKey]probeCacheEntry)
+					}
+					if len(c.probeCache) >= maxProbeCacheEntries {
+						for k, v := range c.probeCache {
+							if now.Sub(v.probedAt) >= cacheTTL {
+								delete(c.probeCache, k)
+							}
+						}
+						for len(c.probeCache) >= maxProbeCacheEntries {
+							var oldestKey probeCacheKey
+							var oldestTS time.Time
+							first := true
+							for k, v := range c.probeCache {
+								if first || v.probedAt.Before(oldestTS) {
+									oldestKey = k
+									oldestTS = v.probedAt
+									first = false
+								}
+							}
+							delete(c.probeCache, oldestKey)
+						}
+					}
+					c.probeCache[cacheKey] = entry
+					c.mu.Unlock()
+				}
+
+				if entry.openProxy {
 					pe.OpenProxy = true
 					pe.IsProxy = true
-					pe.Warnings = append(pe.Warnings, "open proxy: "+detail)
+					pe.Warnings = append(pe.Warnings, "open proxy: "+entry.proxyDetail)
 				}
-				if ssrf {
+				if entry.loopbackSSRF {
 					pe.LoopbackSSRF = true
-					pe.Warnings = append(pe.Warnings, "loopback SSRF via proxy: "+detail)
+					pe.Warnings = append(pe.Warnings, "loopback SSRF via proxy: "+entry.proxyDetail)
 				}
-				if pe.Port == 6379 {
-					if probeRedisUnauth(ctx, targetHost, pe.Port) {
-						redisUnauth = true
-						pe.Warnings = append(pe.Warnings, "unauthenticated Redis PING succeeded")
-					}
+				if entry.redisUnauth {
+					redisUnauth = true
+					pe.Warnings = append(pe.Warnings, "unauthenticated Redis PING succeeded")
 				}
-				if pe.Port == 2375 || pe.Port == 2376 {
-					if probeDockerUnauth(ctx, targetHost, pe.Port) {
-						dockerUnauth = true
-						pe.Warnings = append(pe.Warnings, "unauthenticated Docker API /version exposed")
-					}
+				if entry.dockerUnauth {
+					dockerUnauth = true
+					pe.Warnings = append(pe.Warnings, "unauthenticated Docker API /version exposed")
 				}
-				// Auto-probe newly seen public HTTP listeners (bounded, cached by listener key).
-				if pe.Public && !pe.OpenProxy && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
-					c.mu.Lock()
-					_, alreadyProbed := c.probedHTTP[key]
-					if !alreadyProbed && len(c.probedHTTP) < 128 {
-						c.probedHTTP[key] = now
-					}
-					c.mu.Unlock()
-					if !alreadyProbed {
-						httpFindings = ProbeHTTPExposure(ctx, targetHost, pe.Port)
-						pe.Warnings = append(pe.Warnings, httpFindings...)
-					}
+				if len(entry.httpFindings) > 0 {
+					httpFindings = append([]string(nil), entry.httpFindings...)
+					pe.Warnings = append(pe.Warnings, httpFindings...)
 				}
 			}
 		}
@@ -323,6 +413,11 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 
 	c.mu.Lock()
 	c.latestPorts = ports
+	for k, v := range c.probeCache {
+		if now.Sub(v.probedAt) >= cacheTTL {
+			delete(c.probeCache, k)
+		}
+	}
 	c.mu.Unlock()
 
 	return signals, nil
@@ -385,21 +480,36 @@ func AuditPostDeployDirs(systemdDirs, webDirs []string) []AuditFinding {
 		}
 	}
 	for _, dir := range webDirs {
+		root, rerr := os.OpenRoot(dir)
+		if rerr != nil {
+			continue
+		}
 		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
-			info, err := d.Info()
-			if err != nil || info.Size() > 256*1024 {
+			rel, rerr := filepath.Rel(dir, path)
+			if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
 				return nil
 			}
-			data, err := os.ReadFile(path)
-			if err != nil {
+			f, oerr := root.Open(rel)
+			if oerr != nil {
+				return nil
+			}
+			fi, serr := f.Stat()
+			if serr != nil || !fi.Mode().IsRegular() || fi.Size() > 256*1024 {
+				_ = f.Close()
+				return nil
+			}
+			data, derr := io.ReadAll(io.LimitReader(f, 256*1024+1))
+			_ = f.Close()
+			if derr != nil || len(data) > 256*1024 {
 				return nil
 			}
 			findings = append(findings, AuditWebConfig(path, string(data))...)
 			return nil
 		})
+		_ = root.Close()
 	}
 	return findings
 }
@@ -906,19 +1016,20 @@ func BuildInodePIDMap(procRoot string) map[string]int {
 	return res
 }
 
-func inspectPIDBasic(procRoot string, pid int) (name, cwd, uid string, ageDays float64) {
+func inspectPIDBasic(procRoot string, pid int) (name, cwd, uid, exe string, ageDays float64) {
 	pDir := filepath.Join(procRoot, strconv.Itoa(pid))
 	name, _, uid = parseProcStatusBasic(filepath.Join(pDir, "status"))
 	if c, err := os.Readlink(filepath.Join(pDir, "cwd")); err == nil {
 		cwd = c
 	}
-	if exe, err := os.Readlink(filepath.Join(pDir, "exe")); err == nil {
-		exe = strings.TrimSuffix(exe, " (deleted)")
-		if fi, err := os.Stat(exe); err == nil {
+	if target, err := os.Readlink(filepath.Join(pDir, "exe")); err == nil {
+		exe = target
+		statPath := strings.TrimSuffix(target, " (deleted)")
+		if fi, err := os.Stat(statPath); err == nil {
 			ageDays = round2(time.Since(fi.ModTime()).Hours() / 24.0)
 		}
 	}
-	return name, cwd, uid, ageDays
+	return name, cwd, uid, exe, ageDays
 }
 
 // GetFirewallStatus reads ufw, nft, or iptables state gracefully.

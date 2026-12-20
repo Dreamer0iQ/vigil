@@ -502,10 +502,41 @@ type ProviderStatus struct {
 	Message        string  `json:"message"`
 }
 
+// NodeSnapshot captures the latest collected services and listening ports for a node.
+type NodeSnapshot struct {
+	NodeID      string          `json:"node_id"`
+	Services    []ServiceStatus `json:"services"`
+	Ports       []PortExposure  `json:"ports"`
+	CollectedAt time.Time       `json:"collected_at"`
+}
+
+// RetentionPolicy defines per-table age cutoffs (in days) for Store.PruneOldData.
+// Non-positive values disable pruning for the corresponding table.
+type RetentionPolicy struct {
+	MetricsDays           int `json:"metrics_days"`
+	AgentStepsDays        int `json:"agent_steps_days"`
+	LLMUsageDays          int `json:"llm_usage_days"`
+	ResolvedIncidentsDays int `json:"resolved_incidents_days"`
+}
+
+// PruneStats reports the number of rows removed per table by Store.PruneOldData.
+type PruneStats struct {
+	Metrics           int64 `json:"metrics"`
+	AgentSteps        int64 `json:"agent_steps"`
+	LLMUsage          int64 `json:"llm_usage"`
+	ResolvedIncidents int64 `json:"resolved_incidents"`
+}
+
+// Total returns the total number of pruned rows across all tables.
+func (p PruneStats) Total() int64 {
+	return p.Metrics + p.AgentSteps + p.LLMUsage + p.ResolvedIncidents
+}
+
 // Store defines persistent storage operations across all vigil domain tables.
 type Store interface {
 	// Incidents
 	SaveIncident(ctx context.Context, inc *Incident) error
+	UpsertSignalIncident(ctx context.Context, inc *Incident) (saved *Incident, isNew bool, err error)
 	GetIncident(ctx context.Context, id string) (*Incident, error)
 	GetIncidentByFingerprint(ctx context.Context, nodeID, fingerprint string) (*Incident, error)
 	ListIncidents(ctx context.Context, filter IncidentFilter) ([]Incident, error)
@@ -549,6 +580,10 @@ type Store interface {
 	ListNodes(ctx context.Context) ([]NodeInfo, error)
 	DeleteNode(ctx context.Context, id string) error
 
+	// Node snapshots
+	SaveNodeSnapshot(ctx context.Context, snap *NodeSnapshot) error
+	GetNodeSnapshot(ctx context.Context, nodeID string) (*NodeSnapshot, error)
+
 	// Append-only signed event chain
 	AppendSignedEvent(ctx context.Context, ev *SignedEvent) error
 	ListSignedEvents(ctx context.Context, nodeID string, afterSeq int64, limit int) ([]SignedEvent, error)
@@ -567,6 +602,9 @@ type Store interface {
 	// Survival metrics history
 	SaveMetrics(ctx context.Context, m *SurvivalMetrics) error
 	ListMetrics(ctx context.Context, nodeID string, since time.Time, limit int) ([]SurvivalMetrics, error)
+
+	// Retention / pruning
+	PruneOldData(ctx context.Context, policy RetentionPolicy) (PruneStats, error)
 
 	Close() error
 }

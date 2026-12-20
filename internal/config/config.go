@@ -63,39 +63,63 @@ type Config struct {
 	Hub       HubConfig       `yaml:"hub" json:"hub"`
 	Security  SecurityConfig  `yaml:"security" json:"security"`
 	Cloud     CloudConfig     `yaml:"cloud" json:"cloud"`
+	Alerting  AlertingConfig  `yaml:"alerting,omitempty" json:"alerting,omitempty"`
 	Intervals IntervalsConfig `yaml:"intervals" json:"intervals"`
 
 	env envOverrides `yaml:"-" json:"-"`
 }
 
 type envOverrides struct {
-	hasDatabaseDSN      bool
-	origDatabaseDSN     string
-	appliedDatabaseDSN  string
-	hasProviderAPIKey   bool
-	origProviderAPIKey  string
-	appliedProviderKey  string
-	hasTelegramBotToken bool
-	origTelegramToken   string
-	appliedTelegramTok  string
-	hasWebAuthToken     bool
-	origWebAuthToken    string
-	appliedWebAuthToken string
-	hasCloudAPIToken    bool
-	origCloudAPIToken   string
-	appliedCloudToken   string
+	hasDatabaseDSN        bool
+	origDatabaseDSN       string
+	appliedDatabaseDSN    string
+	hasProviderAPIKey     bool
+	origProviderAPIKey    string
+	appliedProviderKey    string
+	hasFallbackAPIKey     bool
+	origFallbackAPIKey    string
+	appliedFallbackKey    string
+	hasTelegramBotToken   bool
+	origTelegramToken     string
+	appliedTelegramTok    string
+	hasWebAuthToken       bool
+	origWebAuthToken      string
+	appliedWebAuthToken   string
+	hasCloudAPIToken      bool
+	origCloudAPIToken     string
+	appliedCloudToken     string
+	hasCloudWebhookSecret bool
+	origCloudWebhookSec   string
+	appliedCloudWebSec    string
+	hasAlertWebhookSecret bool
+	origAlertWebhookSec   string
+	appliedAlertWebSec    string
 }
 
-// DatabaseConfig configures PostgreSQL connectivity and pooling.
+// DatabaseConfig configures PostgreSQL connectivity, pooling, and retention.
 type DatabaseConfig struct {
-	DSN      string `yaml:"dsn" json:"dsn"`
-	Host     string `yaml:"host" json:"host"`
-	Port     int    `yaml:"port" json:"port"`
-	User     string `yaml:"user" json:"user"`
-	Password string `yaml:"password" json:"password"`
-	Name     string `yaml:"name" json:"name"`
-	SSLMode  string `yaml:"sslmode" json:"sslmode"`
-	MaxConns int    `yaml:"max_conns" json:"max_conns"`
+	DSN                    string `yaml:"dsn" json:"dsn"`
+	Host                   string `yaml:"host" json:"host"`
+	Port                   int    `yaml:"port" json:"port"`
+	User                   string `yaml:"user" json:"user"`
+	Password               string `yaml:"password" json:"password"`
+	Name                   string `yaml:"name" json:"name"`
+	SSLMode                string `yaml:"sslmode" json:"sslmode"`
+	MaxConns               int    `yaml:"max_conns" json:"max_conns"`
+	RetentionMetricsDays   int    `yaml:"retention_metrics_days" json:"retention_metrics_days"`
+	RetentionStepsDays     int    `yaml:"retention_steps_days" json:"retention_steps_days"`
+	RetentionUsageDays     int    `yaml:"retention_usage_days" json:"retention_usage_days"`
+	RetentionIncidentsDays int    `yaml:"retention_incidents_days" json:"retention_incidents_days"`
+}
+
+// RetentionPolicy returns a core.RetentionPolicy populated from the configured retention windows.
+func (d DatabaseConfig) RetentionPolicy() core.RetentionPolicy {
+	return core.RetentionPolicy{
+		MetricsDays:           d.RetentionMetricsDays,
+		AgentStepsDays:        d.RetentionStepsDays,
+		LLMUsageDays:          d.RetentionUsageDays,
+		ResolvedIncidentsDays: d.RetentionIncidentsDays,
+	}
 }
 
 // EffectiveDSN returns DSN if set, otherwise builds a URL-escaped postgres:// DSN from individual fields.
@@ -242,20 +266,27 @@ func redactLibpqDSN(raw string) string {
 	return b.String()
 }
 
-// ProviderConfig configures primary and optional Tier-2 LLM providers and budget limits.
+// ProviderConfig configures primary, optional Tier-2, and optional failover LLM providers and budget limits.
 type ProviderConfig struct {
-	Preset              string  `yaml:"preset" json:"preset"`
-	BaseURL             string  `yaml:"base_url" json:"base_url"`
-	APIKey              string  `yaml:"api_key" json:"api_key"`
-	Model               string  `yaml:"model" json:"model"`
-	Tier2Enabled        bool    `yaml:"tier2_enabled" json:"tier2_enabled"`
-	Tier2BaseURL        string  `yaml:"tier2_base_url" json:"tier2_base_url"`
-	Tier2APIKey         string  `yaml:"tier2_api_key" json:"tier2_api_key"`
-	Tier2Model          string  `yaml:"tier2_model" json:"tier2_model"`
-	DailyBudgetUSD      float64 `yaml:"daily_budget_usd" json:"daily_budget_usd"`
-	InputCostPerM       float64 `yaml:"input_cost_per_m" json:"input_cost_per_m"`
-	OutputCostPerM      float64 `yaml:"output_cost_per_m" json:"output_cost_per_m"`
-	CachedInputCostPerM float64 `yaml:"cached_input_cost_per_m" json:"cached_input_cost_per_m"`
+	Preset                   string  `yaml:"preset" json:"preset"`
+	BaseURL                  string  `yaml:"base_url" json:"base_url"`
+	APIKey                   string  `yaml:"api_key" json:"api_key"`
+	Model                    string  `yaml:"model" json:"model"`
+	Tier2Enabled             bool    `yaml:"tier2_enabled" json:"tier2_enabled"`
+	Tier2BaseURL             string  `yaml:"tier2_base_url" json:"tier2_base_url"`
+	Tier2APIKey              string  `yaml:"tier2_api_key" json:"tier2_api_key"`
+	Tier2Model               string  `yaml:"tier2_model" json:"tier2_model"`
+	Tier2InputCostPerM       float64 `yaml:"tier2_input_cost_per_m,omitempty" json:"tier2_input_cost_per_m,omitempty"`
+	Tier2OutputCostPerM      float64 `yaml:"tier2_output_cost_per_m,omitempty" json:"tier2_output_cost_per_m,omitempty"`
+	Tier2CachedInputCostPerM float64 `yaml:"tier2_cached_input_cost_per_m,omitempty" json:"tier2_cached_input_cost_per_m,omitempty"`
+	FallbackPreset           string  `yaml:"fallback_preset,omitempty" json:"fallback_preset,omitempty"`
+	FallbackBaseURL          string  `yaml:"fallback_base_url,omitempty" json:"fallback_base_url,omitempty"`
+	FallbackModel            string  `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
+	FallbackAPIKey           string  `yaml:"fallback_api_key,omitempty" json:"fallback_api_key,omitempty"`
+	DailyBudgetUSD           float64 `yaml:"daily_budget_usd" json:"daily_budget_usd"`
+	InputCostPerM            float64 `yaml:"input_cost_per_m" json:"input_cost_per_m"`
+	OutputCostPerM           float64 `yaml:"output_cost_per_m" json:"output_cost_per_m"`
+	CachedInputCostPerM      float64 `yaml:"cached_input_cost_per_m" json:"cached_input_cost_per_m"`
 }
 
 // TelegramConfig configures Telegram bot alerting and operator access control.
@@ -265,13 +296,28 @@ type TelegramConfig struct {
 	QuietHoursStart int     `yaml:"quiet_hours_start" json:"quiet_hours_start"`
 	QuietHoursEnd   int     `yaml:"quiet_hours_end" json:"quiet_hours_end"`
 	DigestHourUTC   int     `yaml:"digest_hour_utc" json:"digest_hour_utc"`
+	Lang            string  `yaml:"lang" json:"lang"`
+}
+
+// NormalizeLang validates and normalizes a Telegram UI language code ("en" or "ru"),
+// defaulting to "en" for empty or unsupported values.
+func NormalizeLang(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "ru":
+		return "ru"
+	default:
+		return "en"
+	}
 }
 
 // WebConfig configures the embedded HTTP dashboard server.
 type WebConfig struct {
-	Listen    string `yaml:"listen" json:"listen"`
-	AuthToken string `yaml:"auth_token" json:"auth_token"`
-	Theme     string `yaml:"theme" json:"theme"`
+	Listen        string `yaml:"listen" json:"listen"`
+	AuthToken     string `yaml:"auth_token" json:"auth_token"`
+	Theme         string `yaml:"theme" json:"theme"`
+	TLSCertPath   string `yaml:"tls_cert_path,omitempty" json:"tls_cert_path,omitempty"`
+	TLSKeyPath    string `yaml:"tls_key_path,omitempty" json:"tls_key_path,omitempty"`
+	MetricsPublic bool   `yaml:"metrics_public,omitempty" json:"metrics_public,omitempty"`
 }
 
 // HubConfig configures hub listener or node-to-hub transport and authentication.
@@ -283,6 +329,8 @@ type HubConfig struct {
 	HeartbeatTimeoutSec int    `yaml:"heartbeat_timeout_sec" json:"heartbeat_timeout_sec"`
 	TLSCertPath         string `yaml:"tls_cert_path" json:"tls_cert_path"`
 	TLSKeyPath          string `yaml:"tls_key_path" json:"tls_key_path"`
+	AutoTLS             bool   `yaml:"auto_tls" json:"auto_tls"`
+	AllowInsecureWS     bool   `yaml:"allow_insecure_ws" json:"allow_insecure_ws"`
 }
 
 // SecurityConfig defines guardrails, canary paths, deadman timers, and log watches.
@@ -298,13 +346,21 @@ type SecurityConfig struct {
 
 // CloudConfig configures out-of-band cloud provider kill/firewall/snapshot controls.
 type CloudConfig struct {
-	Provider       string            `yaml:"provider" json:"provider"`
-	APIToken       string            `yaml:"api_token" json:"api_token"`
-	Endpoint       string            `yaml:"endpoint" json:"endpoint"`
-	InstanceID     string            `yaml:"instance_id" json:"instance_id"`
-	FirewallID     string            `yaml:"firewall_id" json:"firewall_id"`
-	WebhookURL     string            `yaml:"webhook_url" json:"webhook_url"`
-	WebhookHeaders map[string]string `yaml:"webhook_headers" json:"webhook_headers"`
+	Provider               string            `yaml:"provider" json:"provider"`
+	APIToken               string            `yaml:"api_token" json:"api_token"`
+	Endpoint               string            `yaml:"endpoint" json:"endpoint"`
+	InstanceID             string            `yaml:"instance_id" json:"instance_id"`
+	FirewallID             string            `yaml:"firewall_id" json:"firewall_id"`
+	FirewallScopedOverride bool              `yaml:"firewall_scoped_override" json:"firewall_scoped_override"`
+	WebhookURL             string            `yaml:"webhook_url" json:"webhook_url"`
+	WebhookSecret          string            `yaml:"webhook_secret,omitempty" json:"webhook_secret,omitempty"`
+	WebhookHeaders         map[string]string `yaml:"webhook_headers" json:"webhook_headers"`
+}
+
+// AlertingConfig configures optional outbound alert webhook delivery.
+type AlertingConfig struct {
+	AlertWebhookURL    string `yaml:"alert_webhook_url,omitempty" json:"alert_webhook_url,omitempty"`
+	AlertWebhookSecret string `yaml:"alert_webhook_secret,omitempty" json:"alert_webhook_secret,omitempty"`
 }
 
 // IntervalsConfig sets collector polling intervals.
@@ -328,12 +384,16 @@ func DefaultConfig() *Config {
 		NodeName: hostname,
 		DataDir:  "/var/lib/vigil",
 		Database: DatabaseConfig{
-			Host:     "127.0.0.1",
-			Port:     5432,
-			User:     "vigil",
-			Name:     "vigil",
-			SSLMode:  "disable",
-			MaxConns: 10,
+			Host:                   "127.0.0.1",
+			Port:                   5432,
+			User:                   "vigil",
+			Name:                   "vigil",
+			SSLMode:                "disable",
+			MaxConns:               10,
+			RetentionMetricsDays:   14,
+			RetentionStepsDays:     30,
+			RetentionUsageDays:     90,
+			RetentionIncidentsDays: 90,
 		},
 		Provider: ProviderConfig{
 			Preset:         "openrouter",
@@ -341,6 +401,7 @@ func DefaultConfig() *Config {
 		},
 		Telegram: TelegramConfig{
 			DigestHourUTC: 8,
+			Lang:          "en",
 		},
 		Web: WebConfig{
 			Listen: "127.0.0.1:9090",
@@ -369,7 +430,7 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
-// ApplyPreset updates Provider settings from a named preset (openrouter, deepseek, custom).
+// ApplyPreset updates Provider settings from a named preset (openrouter, deepseek, opencode, custom).
 // Unknown presets return an error.
 func (c *Config) ApplyPreset(preset string) error {
 	name := strings.ToLower(strings.TrimSpace(preset))
@@ -414,6 +475,14 @@ func (c *Config) ApplyEnvOverrides() {
 		c.Provider.APIKey = v
 		c.env.appliedProviderKey = v
 	}
+	if v := os.Getenv("VIGIL_FALLBACK_API_KEY"); v != "" {
+		if !c.env.hasFallbackAPIKey {
+			c.env.hasFallbackAPIKey = true
+			c.env.origFallbackAPIKey = c.Provider.FallbackAPIKey
+		}
+		c.Provider.FallbackAPIKey = v
+		c.env.appliedFallbackKey = v
+	}
 	if v := os.Getenv("VIGIL_TG_TOKEN"); v != "" {
 		if !c.env.hasTelegramBotToken {
 			c.env.hasTelegramBotToken = true
@@ -421,6 +490,9 @@ func (c *Config) ApplyEnvOverrides() {
 		}
 		c.Telegram.BotToken = v
 		c.env.appliedTelegramTok = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("VIGIL_LANG"))); v == "en" || v == "ru" {
+		c.Telegram.Lang = v
 	}
 	if v := os.Getenv("VIGIL_WEB_TOKEN"); v != "" {
 		if !c.env.hasWebAuthToken {
@@ -438,6 +510,22 @@ func (c *Config) ApplyEnvOverrides() {
 		c.Cloud.APIToken = v
 		c.env.appliedCloudToken = v
 	}
+	if v := os.Getenv("VIGIL_WEBHOOK_SECRET"); v != "" {
+		if !c.env.hasCloudWebhookSecret {
+			c.env.hasCloudWebhookSecret = true
+			c.env.origCloudWebhookSec = c.Cloud.WebhookSecret
+		}
+		c.Cloud.WebhookSecret = v
+		c.env.appliedCloudWebSec = v
+	}
+	if v := os.Getenv("VIGIL_ALERT_WEBHOOK_SECRET"); v != "" {
+		if !c.env.hasAlertWebhookSecret {
+			c.env.hasAlertWebhookSecret = true
+			c.env.origAlertWebhookSec = c.Alerting.AlertWebhookSecret
+		}
+		c.Alerting.AlertWebhookSecret = v
+		c.env.appliedAlertWebSec = v
+	}
 }
 
 func (c *Config) sanitizedForSave() Config {
@@ -448,6 +536,9 @@ func (c *Config) sanitizedForSave() Config {
 	if c.env.hasProviderAPIKey && cp.Provider.APIKey == c.env.appliedProviderKey {
 		cp.Provider.APIKey = c.env.origProviderAPIKey
 	}
+	if c.env.hasFallbackAPIKey && cp.Provider.FallbackAPIKey == c.env.appliedFallbackKey {
+		cp.Provider.FallbackAPIKey = c.env.origFallbackAPIKey
+	}
 	if c.env.hasTelegramBotToken && cp.Telegram.BotToken == c.env.appliedTelegramTok {
 		cp.Telegram.BotToken = c.env.origTelegramToken
 	}
@@ -456,6 +547,12 @@ func (c *Config) sanitizedForSave() Config {
 	}
 	if c.env.hasCloudAPIToken && cp.Cloud.APIToken == c.env.appliedCloudToken {
 		cp.Cloud.APIToken = c.env.origCloudAPIToken
+	}
+	if c.env.hasCloudWebhookSecret && cp.Cloud.WebhookSecret == c.env.appliedCloudWebSec {
+		cp.Cloud.WebhookSecret = c.env.origCloudWebhookSec
+	}
+	if c.env.hasAlertWebhookSecret && cp.Alerting.AlertWebhookSecret == c.env.appliedAlertWebSec {
+		cp.Alerting.AlertWebhookSecret = c.env.origAlertWebhookSec
 	}
 	return cp
 }
@@ -494,6 +591,19 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Provider.Preset = preset
 	}
+	if cfg.Provider.FallbackPreset != "" {
+		fp := strings.ToLower(strings.TrimSpace(cfg.Provider.FallbackPreset))
+		if def, ok := Presets[fp]; ok && fp != "custom" {
+			if cfg.Provider.FallbackBaseURL == "" {
+				cfg.Provider.FallbackBaseURL = def.BaseURL
+			}
+			if cfg.Provider.FallbackModel == "" {
+				cfg.Provider.FallbackModel = def.Model
+			}
+		}
+		cfg.Provider.FallbackPreset = fp
+	}
+	cfg.Telegram.Lang = NormalizeLang(cfg.Telegram.Lang)
 
 	cfg.ApplyEnvOverrides()
 	return cfg, nil

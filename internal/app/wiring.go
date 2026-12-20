@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,7 +26,38 @@ func (a *App) getDeployPhase() (core.DeployPhase, time.Time) {
 	a.workMu.RLock()
 	until := a.workUntil
 	a.workMu.RUnlock()
-	return a.sub.Services.Phase(), until
+	if a.sub != nil && a.sub.Services != nil {
+		return a.sub.Services.Phase(), until
+	}
+	if time.Now().UTC().Before(until) {
+		return core.DeployDeploying, until
+	}
+	return core.DeployNormal, until
+}
+
+func (a *App) deployPhaseForNode(nodeID string) core.DeployPhase {
+	if p := a.remoteWorkPhase(nodeID); p != core.DeployNormal {
+		return p
+	}
+	if (nodeID == "" || nodeID == a.localNodeName()) && a.sub != nil && a.sub.Services != nil {
+		return a.sub.Services.Phase()
+	}
+	return core.DeployNormal
+}
+
+func (a *App) remoteWorkPhase(nodeID string) core.DeployPhase {
+	now := time.Now().UTC()
+	a.workMu.RLock()
+	defer a.workMu.RUnlock()
+	if now.Before(a.workUntil) {
+		return core.DeployDeploying
+	}
+	if nodeID != "" && a.nodeWorkUntil != nil {
+		if until, ok := a.nodeWorkUntil[nodeID]; ok && now.Before(until) {
+			return core.DeployDeploying
+		}
+	}
+	return core.DeployNormal
 }
 
 func (a *App) setWorkWindow(dur time.Duration) (core.DeployPhase, time.Time) {
@@ -32,11 +65,150 @@ func (a *App) setWorkWindow(dur time.Duration) (core.DeployPhase, time.Time) {
 		dur = 30 * time.Minute
 	}
 	until := time.Now().UTC().Add(dur)
-	a.sub.Services.SetDeployWindow(dur, "operator work window")
+	if a.sub != nil && a.sub.Services != nil {
+		a.sub.Services.SetDeployWindow(dur, "operator work window")
+	}
 	a.workMu.Lock()
 	a.workUntil = until
 	a.workMu.Unlock()
-	return a.sub.Services.Phase(), until
+	a.broadcastWorkCommand("deploy", dur, "")
+	if a.sub != nil && a.sub.Services != nil {
+		return a.sub.Services.Phase(), until
+	}
+	return core.DeployDeploying, until
+}
+
+func (a *App) setNodeWorkWindow(nodeID string, dur time.Duration) time.Time {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || nodeID == "*" || nodeID == "all" {
+		_, until := a.setWorkWindow(dur)
+		return until
+	}
+	if dur <= 0 {
+		dur = 30 * time.Minute
+	}
+	until := time.Now().UTC().Add(dur)
+	if nodeID == a.localNodeName() && a.sub != nil && a.sub.Services != nil {
+		a.sub.Services.SetDeployWindow(dur, "operator work window")
+	}
+	a.workMu.Lock()
+	if a.nodeWorkUntil == nil {
+		a.nodeWorkUntil = make(map[string]time.Time)
+	}
+	a.nodeWorkUntil[nodeID] = until
+	a.workMu.Unlock()
+	if a.isRemoteNode(nodeID) {
+		a.broadcastWorkCommand("deploy", dur, nodeID)
+	}
+	return until
+}
+
+func (a *App) clearWorkWindow() {
+	if a.sub != nil && a.sub.Services != nil {
+		a.sub.Services.ClearDeployWindow()
+	}
+	a.workMu.Lock()
+	a.workUntil = time.Time{}
+	a.nodeWorkUntil = nil
+	a.workMu.Unlock()
+	a.broadcastWorkCommand("clear", 0, "")
+}
+
+func (a *App) clearNodeWorkWindow(nodeID string) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || nodeID == "*" || nodeID == "all" {
+		a.clearWorkWindow()
+		return
+	}
+	if nodeID == a.localNodeName() && a.sub != nil && a.sub.Services != nil {
+		a.sub.Services.ClearDeployWindow()
+	}
+	a.workMu.Lock()
+	if a.nodeWorkUntil != nil {
+		delete(a.nodeWorkUntil, nodeID)
+	}
+	a.workMu.Unlock()
+	if a.isRemoteNode(nodeID) {
+		a.broadcastWorkCommand("clear", 0, nodeID)
+	}
+}
+
+func (a *App) broadcastWorkCommand(mode string, dur time.Duration, targetNode string) {
+	if a.hubSrv == nil {
+		return
+	}
+	params := map[string]any{
+		"mode":         mode,
+		"duration_sec": int(dur.Seconds()),
+	}
+	dispatchOne := func(nodeID string) {
+		go func(id string) {
+			dCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := a.hubSrv.DispatchCommand(dCtx, id, core.CommandRequest{
+				ID:     newIncidentID(),
+				NodeID: id,
+				Action: "work",
+				Params: params,
+			}); err != nil {
+				slog.Debug("remote work window dispatch skipped", "node", id, "mode", mode, "err", err)
+			}
+		}(nodeID)
+	}
+	if targetNode != "" {
+		dispatchOne(targetNode)
+		return
+	}
+	local := a.localNodeName()
+	for _, n := range a.hubSrv.ListNodes() {
+		if n.ID == "" || n.ID == local || n.Status != core.NodeStatusOnline {
+			continue
+		}
+		dispatchOne(n.ID)
+	}
+}
+
+// ensureAutoSelfSignedTLS delegates to hub.EnsureSelfSignedTLS to reuse or generate
+// an ECDSA P-256 self-signed server certificate covering hosts.
+func ensureAutoSelfSignedTLS(tlsDir string, hosts []string) (certPath, keyPath string, err error) {
+	cleaned := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		if hostOnly, _, splitErr := net.SplitHostPort(h); splitErr == nil {
+			h = hostOnly
+		}
+		h = strings.Trim(h, "[]")
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			continue
+		}
+		cleaned = append(cleaned, h)
+	}
+	certPath, keyPath, _, err = hub.EnsureSelfSignedTLS(tlsDir, cleaned)
+	return certPath, keyPath, err
+}
+
+func hubAutoTLSHosts(cfg *config.Config) []string {
+	var hosts []string
+	if cfg != nil {
+		if strings.TrimSpace(cfg.Hub.Listen) != "" {
+			hosts = append(hosts, cfg.Hub.Listen)
+		}
+		if rawURL := strings.TrimSpace(cfg.Hub.URL); rawURL != "" {
+			if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+				hosts = append(hosts, u.Hostname())
+			}
+		}
+		if strings.TrimSpace(cfg.NodeName) != "" {
+			hosts = append(hosts, cfg.NodeName)
+		}
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" {
+		hosts = append(hosts, hn)
+	}
+	return hosts
 }
 
 func (a *App) initHub(ctx context.Context) error {
@@ -67,6 +239,13 @@ func (a *App) initHub(ctx context.Context) error {
 				slog.Warn("telegram mayday alert failed", "node", node.ID, "err", err)
 			}
 		},
+		OnNodeTelemetry: func(tCtx context.Context, nodeID string, _ *core.NodeSnapshot, _ *core.SurvivalMetrics, vulns []core.VulnFinding) {
+			// hub.Server has already persisted snapshot, metrics, and vulns and published
+			// the node_telemetry bus event; trigger AI vulnerability assessment when warranted.
+			if len(vulns) > 0 {
+				a.maybeAssessVulns(tCtx, nodeID, vulns)
+			}
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("init hub server: %w", err)
@@ -84,11 +263,25 @@ func (a *App) initHub(ctx context.Context) error {
 		Handler:           hubSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	certPath := strings.TrimSpace(a.cfg.Hub.TLSCertPath)
+	keyPath := strings.TrimSpace(a.cfg.Hub.TLSKeyPath)
+	if (certPath == "" || keyPath == "") && a.cfg.Hub.AutoTLS {
+		genCert, genKey, tlsErr := ensureAutoSelfSignedTLS(filepath.Join(a.cfg.DataDir, "tls"), hubAutoTLSHosts(a.cfg))
+		if tlsErr != nil {
+			return fmt.Errorf("hub auto-TLS setup: %w", tlsErr)
+		}
+		certPath, keyPath = genCert, genKey
+		slog.Info("hub auto-TLS certificate ready", "cert", certPath, "addr", listenAddr)
+	}
+	a.hubTLSCert = certPath
+	a.hubTLSKey = keyPath
+
 	slog.Info("hub identity ready", "fingerprint", a.hubFP)
-	if a.cfg.Hub.TLSCertPath != "" && a.cfg.Hub.TLSKeyPath != "" {
+	if a.hubTLSCert != "" && a.hubTLSKey != "" {
 		slog.Info("hub listening with TLS", "addr", listenAddr)
 	} else {
-		slog.Warn("hub listening plaintext WS; configure hub.tls_cert_path/tls_key_path for TLS", "addr", listenAddr)
+		slog.Warn("hub listening plaintext WS; enable hub.auto_tls or configure hub.tls_cert_path/tls_key_path for TLS", "addr", listenAddr)
 	}
 	return nil
 }
@@ -100,8 +293,17 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return fmt.Sprintf("Scan complete: %d signal(s) collected.", len(sigs)), nil
 		},
 		OnDeployWindow: func(_ context.Context, mode string, dur time.Duration) error {
+			mode = strings.TrimSpace(mode)
 			if mode == "clear" || mode == "normal" {
-				a.sub.Services.ClearDeployWindow()
+				a.clearWorkWindow()
+				return nil
+			}
+			if strings.HasPrefix(mode, "clear:") {
+				a.clearNodeWorkWindow(strings.TrimPrefix(mode, "clear:"))
+				return nil
+			}
+			if strings.HasPrefix(mode, "node:") {
+				a.setNodeWorkWindow(strings.TrimPrefix(mode, "node:"), dur)
 				return nil
 			}
 			a.setWorkWindow(dur)
@@ -219,7 +421,7 @@ func (a *App) initTelegram(ctx context.Context) *telegram.Bot {
 		HubURL:         a.cfg.Hub.URL,
 		NodeID:         a.cfg.NodeName,
 		DailyBudget:    a.cfg.Provider.DailyBudgetUSD,
-		Logger:         log.New(os.Stderr, "[telegram] ", log.LstdFlags),
+		Logger:         slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo),
 		Callbacks:      a.buildTelegramCallbacks(),
 	})
 	a.lazyNotif.set(bot)
@@ -325,6 +527,7 @@ func (a *App) buildWebDeps() web.Deps {
 					}
 				}
 			}
+			a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
 			if upsertErr != nil {
 				return findings, upsertErr
 			}

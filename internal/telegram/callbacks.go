@@ -17,7 +17,15 @@ func (b *Bot) callbackData(verb, arg string) string {
 	}
 	tok := shortCallbackToken(arg)
 	b.mu.Lock()
+	if _, exists := b.shortIDs[tok]; !exists {
+		b.shortIDOrder = append(b.shortIDOrder, tok)
+	}
 	b.shortIDs[tok] = arg
+	for len(b.shortIDs) > maxTrackedEntries && len(b.shortIDOrder) > 0 {
+		oldest := b.shortIDOrder[0]
+		b.shortIDOrder = b.shortIDOrder[1:]
+		delete(b.shortIDs, oldest)
+	}
 	b.mu.Unlock()
 	b.logger.Printf("telegram: registered short callback alias %s for verb=%q target_len=%d", tok, verb, len(arg))
 	return prefix + tok
@@ -75,23 +83,24 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 		return
 	}
 
+	ui := b.ui()
 	parts := strings.SplitN(cb.Data, ":", 3)
 	if len(parts) != 3 || parts[0] != "act" {
-		b.answerCallback(ctx, cb.ID, "Неизвестное действие", false)
+		b.answerCallback(ctx, cb.ID, ui.CbUnknownAction, false)
 		return
 	}
 	verb, rawTarget := parts[1], parts[2]
 	target, ok := b.resolveCallbackTarget(rawTarget)
 	if !ok {
 		b.logger.Printf("telegram: rejected unknown/expired short callback alias %q for verb=%q", rawTarget, verb)
-		b.answerCallback(ctx, cb.ID, "Кнопка устарела — откройте карточку заново", true)
+		b.answerCallback(ctx, cb.ID, ui.CbButtonExpired, true)
 		return
 	}
 
 	if isDedupCallbackVerb(verb) {
 		key := verb + ":" + target
 		if !b.acquireInFlight(key) {
-			b.answerCallback(ctx, cb.ID, "Действие уже выполняется", false)
+			b.answerCallback(ctx, cb.ID, ui.CbActionInProgress, false)
 			return
 		}
 		defer b.releaseInFlight(key)
@@ -99,11 +108,11 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 
 	switch verb {
 	case "resolve":
-		b.cbResolve(ctx, cb, target, core.ActionResolve, "Resolve")
+		b.cbResolve(ctx, cb, target, core.ActionResolve, ui.CbActionLabelResolve)
 	case "contain":
-		b.cbResolve(ctx, cb, target, core.ActionContain, "Contain")
+		b.cbResolve(ctx, cb, target, core.ActionContain, ui.CbActionLabelContain)
 	case "freeze":
-		b.cbResolve(ctx, cb, target, core.ActionFreeze, "Freeze")
+		b.cbResolve(ctx, cb, target, core.ActionFreeze, ui.CbActionLabelFreeze)
 	case "disable":
 		b.cbDisable(ctx, cb, target)
 	case "keep":
@@ -123,7 +132,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 	case "notme":
 		b.cbNotMe(ctx, cb, target)
 	default:
-		b.answerCallback(ctx, cb.ID, "Неподдерживаемое действие", false)
+		b.answerCallback(ctx, cb.ID, ui.CbUnsupportedAction, false)
 	}
 }
 
@@ -144,33 +153,34 @@ func isIncidentActionClosed(status string) bool {
 }
 
 func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, action core.RecommendedAction, label string) {
+	ui := b.ui()
 	if b.agent == nil {
-		b.answerCallback(ctx, cb.ID, "AI-агент не подключен", true)
+		b.answerCallback(ctx, cb.ID, ui.AgentNotWired, true)
 		return
 	}
 	incKey := "incident-action:" + incID
 	if !b.acquireInFlight(incKey) {
-		b.answerCallback(ctx, cb.ID, "По этому инциденту уже выполняется действие", false)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, false)
 		return
 	}
 	defer b.releaseInFlight(incKey)
 
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
 	}
 	if isIncidentActionClosed(inc.Status) {
-		b.answerCallback(ctx, cb.ID, "Инцидент уже в статусе "+inc.Status, true)
+		b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, inc.Status), true)
 		return
 	}
 
 	// Acknowledge callback immediately before potentially slow multi-turn remediation.
-	b.answerCallback(ctx, cb.ID, label+": выполняется…", false)
+	b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbRunningFmt, label), false)
 
 	updated, err := b.agent.ExecuteResolve(ctx, inc, action)
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", label, FormatCode(incID), EscapeHTML(err.Error())))
+		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", EscapeHTML(label), FormatCode(incID), EscapeHTML(err.Error())))
 		return
 	}
 	if updated != nil {
@@ -179,27 +189,28 @@ func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, ac
 }
 
 func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
+	ui := b.ui()
 	if b.callbacks.OnDisableService != nil {
 		incKey := "incident-action:" + incID
 		if !b.acquireInFlight(incKey) {
-			b.answerCallback(ctx, cb.ID, "По этому инциденту уже выполняется действие", false)
+			b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, false)
 			return
 		}
 		defer b.releaseInFlight(incKey)
 
 		inc, err := b.loadIncident(ctx, incID)
 		if err != nil {
-			b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+			b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 			return
 		}
 		if isIncidentActionClosed(inc.Status) {
-			b.answerCallback(ctx, cb.ID, "Инцидент уже в статусе "+inc.Status, true)
+			b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, inc.Status), true)
 			return
 		}
-		b.answerCallback(ctx, cb.ID, "Отключение сервиса: выполняется…", false)
+		b.answerCallback(ctx, cb.ID, ui.CbDisableRunning, false)
 		res, err := b.callbacks.OnDisableService(ctx, inc)
 		if err != nil {
-			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Disable error: "+EscapeHTML(err.Error()))
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbDisableErrorPrefix)+EscapeHTML(err.Error()))
 			return
 		}
 		if res != "" {
@@ -207,60 +218,63 @@ func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
 		}
 		return
 	}
-	b.cbResolve(ctx, cb, incID, core.ActionDisableService, "Disable")
+	b.cbResolve(ctx, cb, incID, core.ActionDisableService, ui.CbActionLabelDisable)
 }
 
 func (b *Bot) cbKeep(ctx context.Context, cb *CallbackQuery, actionID string) {
+	ui := b.ui()
 	if b.callbacks.OnConfirm != nil {
 		if err := b.callbacks.OnConfirm(ctx, actionID); err != nil {
-			b.answerCallback(ctx, cb.ID, "Ошибка подтверждения", true)
-			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Confirm error: "+EscapeHTML(err.Error()))
+			b.answerCallback(ctx, cb.ID, ui.CbConfirmErrorToast, true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbConfirmErrorPrefix)+EscapeHTML(err.Error()))
 			return
 		}
-		b.answerCallback(ctx, cb.ID, "Изменение подтверждено", false)
-		b.replyHTML(ctx, cb.Message.Chat.ID, "✅ Изменение "+FormatCode(actionID)+" подтверждено (Dead-Man's Switch снят).")
+		b.answerCallback(ctx, cb.ID, ui.CbConfirmedToast, false)
+		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf(ui.CbConfirmedMsgFmt, FormatCode(actionID)))
 		return
 	}
 	if b.store == nil {
-		b.answerCallback(ctx, cb.ID, "Хранилище недоступно", true)
+		b.answerCallback(ctx, cb.ID, ui.StoreUnavailable, true)
 		return
 	}
 	if err := b.store.UpdateActionStatus(ctx, actionID, core.ActionStatusConfirmed); err != nil {
-		b.answerCallback(ctx, cb.ID, "Ошибка подтверждения", true)
+		b.answerCallback(ctx, cb.ID, ui.CbConfirmErrorToast, true)
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Изменение подтверждено", false)
-	b.replyHTML(ctx, cb.Message.Chat.ID, "✅ Изменение "+FormatCode(actionID)+" подтверждено (Dead-Man's Switch снят).")
+	b.answerCallback(ctx, cb.ID, ui.CbConfirmedToast, false)
+	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf(ui.CbConfirmedMsgFmt, FormatCode(actionID)))
 }
 
 func (b *Bot) cbUndo(ctx context.Context, cb *CallbackQuery, actionID string) {
+	ui := b.ui()
 	if b.callbacks.OnUndo == nil {
-		b.answerCallback(ctx, cb.ID, "Откат не подключен", true)
+		b.answerCallback(ctx, cb.ID, ui.CbUndoNotWired, true)
 		return
 	}
 	res, err := b.callbacks.OnUndo(ctx, actionID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Ошибка отката", true)
-		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Undo error: "+EscapeHTML(err.Error()))
+		b.answerCallback(ctx, cb.ID, ui.CbUndoErrorToast, true)
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbUndoErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Откат выполнен", false)
+	b.answerCallback(ctx, cb.ID, ui.CbUndoDoneToast, false)
 	if res == "" {
-		res = "Действие отменено."
+		res = ui.UndoDefaultDone
 	}
-	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("↩️ <b>Undo %s:</b> %s", FormatCode(actionID), EscapeHTML(res)))
+	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("↩️ <b>%s %s:</b> %s", EscapeHTML(ui.UndoHeader), FormatCode(actionID), EscapeHTML(res)))
 }
 
 func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
+	ui := b.ui()
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
 	}
 	if b.callbacks.OnTrust != nil {
 		if err := b.callbacks.OnTrust(ctx, inc, defaultTrustDays); err != nil {
-			b.answerCallback(ctx, cb.ID, "Ошибка trust", true)
-			b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Trust error: "+EscapeHTML(err.Error()))
+			b.answerCallback(ctx, cb.ID, ui.CbTrustErrorToast, true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbTrustErrorPrefix)+EscapeHTML(err.Error()))
 			return
 		}
 		if inc.Status != core.IncidentStatusIgnored && inc.Status != core.IncidentStatusMuted && b.store != nil {
@@ -283,35 +297,38 @@ func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
 			CreatedAt: b.now().UTC(),
 		}
 		if err := b.store.SaveTrustRule(ctx, rule); err != nil {
-			b.answerCallback(ctx, cb.ID, "Ошибка сохранения trust", true)
+			b.answerCallback(ctx, cb.ID, ui.CbTrustSaveErrorToast, true)
 			return
 		}
 		_ = b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusIgnored)
 		inc.Status = core.IncidentStatusIgnored
 	}
-	b.answerCallback(ctx, cb.ID, "Добавлено в доверенные на 30 дней", false)
+	b.answerCallback(ctx, cb.ID, ui.CbTrusted30dToast, false)
 	_ = b.NotifyIncident(ctx, inc)
 }
 
 func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
+	ui := b.ui()
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Подробности отправлены", false)
+	b.answerCallback(ctx, cb.ID, ui.CbInspectSentToast, false)
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "🔍 <b>Inspect %s</b>\n", FormatCode(inc.ID))
+	fmt.Fprintf(&sb, ui.CbInspectHeaderFmt, FormatCode(inc.ID))
 	fmt.Fprintf(&sb, "<b>%s</b>\n", EscapeHTML(inc.Title))
-	fmt.Fprintf(&sb, "Node: %s | Source: %s | Status: %s\n",
-		FormatCode(inc.NodeID), FormatCode(inc.Source), FormatCode(inc.Status))
+	fmt.Fprintf(&sb, "%s: %s | %s: %s | %s: %s\n",
+		EscapeHTML(ui.LabelNode), FormatCode(inc.NodeID),
+		EscapeHTML(ui.LabelSource), FormatCode(inc.Source),
+		EscapeHTML(ui.LabelStatus), FormatCode(inc.Status))
 	if inc.Evidence != "" {
-		fmt.Fprintf(&sb, "\n<b>Evidence:</b>\n%s\n", FormatPre(TruncateRunes(inc.Evidence, 1200)))
+		fmt.Fprintf(&sb, "\n<b>%s:</b>\n%s\n", EscapeHTML(ui.LabelEvidence), FormatPre(TruncateRunes(inc.Evidence, 1200)))
 	}
 	if b.store != nil {
 		if steps, err := b.store.ListAgentSteps(ctx, inc.ID); err == nil && len(steps) > 0 {
-			sb.WriteString("\n<b>Agent Steps:</b>\n")
+			fmt.Fprintf(&sb, "\n<b>%s:</b>\n", EscapeHTML(ui.CbInspectStepsHeader))
 			maxSteps := len(steps)
 			if maxSteps > 8 {
 				maxSteps = 8
@@ -325,11 +342,12 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 				sb.WriteByte('\n')
 			}
 			if len(steps) > maxSteps {
-				fmt.Fprintf(&sb, "… и ещё %d\n", len(steps)-maxSteps)
+				sb.WriteString(ui.andMore(len(steps) - maxSteps))
+				sb.WriteByte('\n')
 			}
 		}
 		if items, err := b.store.ListEvidence(ctx, inc.ID); err == nil && len(items) > 0 {
-			sb.WriteString("\n<b>Forensic Evidence:</b>\n")
+			fmt.Fprintf(&sb, "\n<b>%s:</b>\n", EscapeHTML(ui.CbInspectForensicHdr))
 			maxItems := len(items)
 			if maxItems > 10 {
 				maxItems = 10
@@ -339,7 +357,8 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 				fmt.Fprintf(&sb, "• %s (%s): %s\n", FormatCode(it.Kind), FormatCode(it.Path), EscapeHTML(TruncateRunes(it.Summary, 140)))
 			}
 			if len(items) > maxItems {
-				fmt.Fprintf(&sb, "… и ещё %d\n", len(items)-maxItems)
+				sb.WriteString(ui.andMore(len(items) - maxItems))
+				sb.WriteByte('\n')
 			}
 		}
 	}
@@ -347,14 +366,15 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 }
 
 func (b *Bot) cbMute(ctx context.Context, cb *CallbackQuery, incID string) {
+	ui := b.ui()
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
-		b.answerCallback(ctx, cb.ID, "Инцидент не найден", true)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
 	}
 	if b.store != nil {
 		if err := b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusMuted); err != nil {
-			b.answerCallback(ctx, cb.ID, "Ошибка mute", true)
+			b.answerCallback(ctx, cb.ID, ui.CbMuteErrorToast, true)
 			return
 		}
 		exp := b.now().UTC().Add(defaultMuteDuration)
@@ -372,54 +392,57 @@ func (b *Bot) cbMute(ctx context.Context, cb *CallbackQuery, incID string) {
 		})
 	}
 	inc.Status = core.IncidentStatusMuted
-	b.answerCallback(ctx, cb.ID, "Приглушено на 24ч", false)
+	b.answerCallback(ctx, cb.ID, ui.CbMuted24hToast, false)
 	_ = b.NotifyIncident(ctx, inc)
 }
 
 func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string) {
+	ui := b.ui()
 	if b.callbacks.OnCloudLock == nil {
-		b.answerCallback(ctx, cb.ID, "Cloud Lock не подключен", true)
+		b.answerCallback(ctx, cb.ID, ui.CbCloudLockNotWired, true)
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Cloud Lock: выполняется…", false)
+	b.answerCallback(ctx, cb.ID, ui.CbCloudLockRunning, false)
 	res, err := b.callbacks.OnCloudLock(ctx, nodeID)
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Cloud Lock error: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudLockErrPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if res == "" {
-		res = "Сетевая изоляция включена."
+		res = ui.CbCloudLockDefaultOK
 	}
-	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("🔌 <b>Cloud Lock (%s):</b> %s", FormatCode(nodeID), EscapeHTML(res)))
+	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("🔌 <b>%s (%s):</b> %s", EscapeHTML(ui.CbCloudLockLabel), FormatCode(nodeID), EscapeHTML(res)))
 }
 
 func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nodeID string) {
+	ui := b.ui()
 	if b.callbacks.OnCloudSnapOff == nil {
-		b.answerCallback(ctx, cb.ID, "Cloud Snap+Off не подключен", true)
+		b.answerCallback(ctx, cb.ID, ui.CbCloudOffNotWired, true)
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "Snap+Off: выполняется…", false)
+	b.answerCallback(ctx, cb.ID, ui.CbCloudOffRunning, false)
 	res, err := b.callbacks.OnCloudSnapOff(ctx, nodeID)
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Snap+Off error: "+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudOffErrPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if res == "" {
-		res = "Снимок создан, сервер выключен."
+		res = ui.CbCloudOffDefaultOK
 	}
-	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("❄️ <b>Snap+Off (%s):</b> %s", FormatCode(nodeID), EscapeHTML(res)))
+	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("❄️ <b>%s (%s):</b> %s", EscapeHTML(ui.CbCloudOffLabel), FormatCode(nodeID), EscapeHTML(res)))
 }
 
 func (b *Bot) cbNotMe(ctx context.Context, cb *CallbackQuery, ip string) {
+	ui := b.ui()
 	if b.callbacks.OnBanIP == nil {
-		b.answerCallback(ctx, cb.ID, "Блокировка IP не подключена", true)
+		b.answerCallback(ctx, cb.ID, ui.CbNotMeNotWired, true)
 		return
 	}
 	if err := b.callbacks.OnBanIP(ctx, ip, "owner clicked 'not me' in telegram"); err != nil {
-		b.answerCallback(ctx, cb.ID, "Ошибка бана IP", true)
-		b.replyHTML(ctx, cb.Message.Chat.ID, "⚠️ Ban IP error: "+EscapeHTML(err.Error()))
+		b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "IP заблокирован", false)
-	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("🚨 IP %s заблокирован по сигналу «Это не я!».", FormatCode(ip)))
+	b.answerCallback(ctx, cb.ID, ui.CbNotMeDoneToast, false)
+	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf(ui.CbNotMeBannedMsgFmt, FormatCode(ip)))
 }

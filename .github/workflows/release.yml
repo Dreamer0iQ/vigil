@@ -15,6 +15,20 @@ jobs:
   release:
     name: Verify, SBOM, Build & Publish Static Release
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vigil
+          POSTGRES_PASSWORD: vigil_release_password
+          POSTGRES_DB: vigil
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vigil -d vigil"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,10 +66,12 @@ jobs:
             exit 1
           fi
 
-      - name: Pre-release test gate
+      - name: Pre-release race test gate (PostgreSQL 16)
+        env:
+          VIGIL_TEST_POSTGRES_DSN: postgres://vigil:vigil_release_password@127.0.0.1:5432/vigil?sslmode=disable
         run: |
           go vet ./...
-          go test -count=1 ./...
+          go test -race -count=1 ./...
 
       - name: Trivy pre-release vulnerability gate
         run: |
@@ -93,8 +109,8 @@ jobs:
             .
 
       - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v2
-        continue-on-error: true
         with:
           subject-path: |
             dist/vigil-linux-amd64.tar.gz

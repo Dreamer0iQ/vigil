@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,5 +279,443 @@ func TestSecurityHardeningTools(t *testing.T) {
 	gotLines := strings.Split(tail, "\n")
 	if len(gotLines) != 3 || !strings.HasPrefix(gotLines[0], "line-05997") || !strings.HasPrefix(gotLines[2], "line-05999") {
 		t.Fatalf("unexpected readTailLines output: %q", tail)
+	}
+}
+
+func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
+	ctx := context.Background()
+	origLook := lookPathFn
+	origRun := runCmdFn
+	t.Cleanup(func() {
+		lookPathFn = origLook
+		runCmdFn = origRun
+	})
+
+	type cmdCall struct {
+		name string
+		args string
+	}
+	var calls []cmdCall
+	avail := map[string]bool{}
+	hasDockerUser := true
+	nftChainOut := ""
+
+	lookPathFn = func(file string) (string, error) {
+		if avail[file] {
+			return "/usr/sbin/" + file, nil
+		}
+		return "", fmt.Errorf("not found: %s", file)
+	}
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, cmdCall{name: name, args: joined})
+		if (name == "iptables" || name == "ip6tables") && joined == "-L DOCKER-USER -n" {
+			if !hasDockerUser {
+				return nil, fmt.Errorf("iptables: No chain/target/match by that name")
+			}
+			return []byte("Chain DOCKER-USER"), nil
+		}
+		if name == "nft" && joined == "list chain inet vigil input" {
+			return []byte(nftChainOut), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	hasCall := func(name, substr string) bool {
+		for _, c := range calls {
+			if c.name == name && strings.Contains(c.args, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. UFW + DOCKER-USER (block_ip, close_port, and UndoAction reverter -> open_port + DOCKER-USER delete).
+	avail = map[string]bool{"ufw": true, "iptables": true, "ip6tables": true}
+	calls = nil
+	tmp := t.TempDir()
+	j := policy.NewJournal(tmp, nil, 5) // store==nil remote node test too!
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+	reg := NewRegistry(Deps{NodeID: "edge-1", DataDir: tmp, Guard: policy.NewGuard(config.DefaultConfig()), Journal: j})
+
+	res := reg.Execute(ctx, core.ToolCall{
+		ID:        "fw1",
+		Name:      "firewall_action",
+		Arguments: `{"op":"block_ip","ip":"203.0.113.50","incident_id":"inc-1"}`,
+	}, true)
+	if res.IsError {
+		t.Fatalf("ufw block_ip failed: %+v", res)
+	}
+	if !hasCall("ufw", "deny from 203.0.113.50") || !hasCall("iptables", "-I DOCKER-USER 1 -s 203.0.113.50 -j DROP") {
+		t.Fatalf("expected ufw + DOCKER-USER calls, got %+v", calls)
+	}
+	var outMap map[string]any
+	_ = json.Unmarshal([]byte(res.Content), &outMap)
+	actID, _ := outMap["action_id"].(string)
+	calls = nil
+	if _, err := j.UndoAction(ctx, actID); err != nil {
+		t.Fatalf("undo ufw block_ip: %v", err)
+	}
+	if !hasCall("ufw", "delete deny from 203.0.113.50") || !hasCall("iptables", "-D DOCKER-USER -s 203.0.113.50 -j DROP") {
+		t.Fatalf("expected ufw unblock + DOCKER-USER delete on undo, got %+v", calls)
+	}
+
+	// 2. nftables (when nft available & no ufw) for IPv4, IPv6, and close_port + undo.
+	avail = map[string]bool{"nft": true, "iptables": true, "ip6tables": true}
+	calls = nil
+	nftChainOut = ""
+	resV6 := reg.Execute(ctx, core.ToolCall{
+		ID:        "fw-nft-v6",
+		Name:      "firewall_action",
+		Arguments: `{"op":"block_ip","ip":"2001:db8::42"}`,
+	}, true)
+	if resV6.IsError {
+		t.Fatalf("nft block_ip IPv6 failed: %+v", resV6)
+	}
+	if !hasCall("nft", "add table inet vigil") ||
+		!hasCall("nft", "add set inet vigil blocked_v6 { type ipv6_addr; }") ||
+		!hasCall("nft", "add element inet vigil blocked_v6 { 2001:db8::42 }") ||
+		!hasCall("ip6tables", "-I DOCKER-USER 1 -s 2001:db8::42 -j DROP") {
+		t.Fatalf("unexpected nft IPv6 calls: %+v", calls)
+	}
+
+	calls = nil
+	resPort := reg.Execute(ctx, core.ToolCall{
+		ID:        "fw-nft-port",
+		Name:      "firewall_action",
+		Arguments: `{"op":"close_port","port":8080}`,
+	}, true)
+	if resPort.IsError {
+		t.Fatalf("nft close_port failed: %+v", resPort)
+	}
+	if !hasCall("nft", "add element inet vigil blocked_ports { 8080 }") {
+		t.Fatalf("expected nft blocked_ports add, got %+v", calls)
+	}
+	_ = json.Unmarshal([]byte(resPort.Content), &outMap)
+	portActID, _ := outMap["action_id"].(string)
+	calls = nil
+	if _, err := j.UndoAction(ctx, portActID); err != nil {
+		t.Fatalf("undo nft close_port: %v", err)
+	}
+	if !hasCall("nft", "delete element inet vigil blocked_ports { 8080 }") {
+		t.Fatalf("expected nft blocked_ports delete on undo, got %+v", calls)
+	}
+
+	// 3. iptables / ip6tables (when neither ufw nor nft is installed).
+	avail = map[string]bool{"iptables": true, "ip6tables": true}
+	calls = nil
+	if _, err := applyFirewall(ctx, "block_ip", "2001:db8::99", 0); err != nil {
+		t.Fatalf("ip6tables block_ip: %v", err)
+	}
+	if !hasCall("ip6tables", "-I INPUT -s 2001:db8::99 -j DROP") || !hasCall("ip6tables", "-I DOCKER-USER 1 -s 2001:db8::99 -j DROP") {
+		t.Fatalf("expected ip6tables INPUT + DOCKER-USER, got %+v", calls)
+	}
+	calls = nil
+	if _, err := applyFirewall(ctx, "close_port", "", 9000); err != nil {
+		t.Fatalf("iptables+ip6tables close_port: %v", err)
+	}
+	if !hasCall("iptables", "-I INPUT -p tcp --dport 9000 -j DROP") || !hasCall("ip6tables", "-I INPUT -p tcp --dport 9000 -j DROP") {
+		t.Fatalf("expected both iptables and ip6tables close_port, got %+v", calls)
+	}
+	calls = nil
+	if _, err := applyFirewall(ctx, "open_port", "", 9000); err != nil {
+		t.Fatalf("iptables+ip6tables open_port: %v", err)
+	}
+	if !hasCall("iptables", "-D INPUT -p tcp --dport 9000 -j DROP") || !hasCall("ip6tables", "-D INPUT -p tcp --dport 9000 -j DROP") {
+		t.Fatalf("expected both iptables and ip6tables open_port, got %+v", calls)
+	}
+
+	// 4. No firewall CLI available returns error and marks journal failed.
+	avail = map[string]bool{}
+	resFail := reg.Execute(ctx, core.ToolCall{
+		ID:        "fw-none",
+		Name:      "firewall_action",
+		Arguments: `{"op":"block_ip","ip":"203.0.113.77"}`,
+	}, true)
+	if !resFail.IsError || !strings.Contains(resFail.Content, "no supported firewall CLI") {
+		t.Fatalf("expected no supported firewall CLI error, got %+v", resFail)
+	}
+}
+
+func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
+	ctx := context.Background()
+	origLook := lookPathFn
+	origRun := runCmdFn
+	origKill := killFn
+	t.Cleanup(func() {
+		lookPathFn = origLook
+		runCmdFn = origRun
+		killFn = origKill
+	})
+
+	var signals []string
+	var cmds []string
+	killFn = func(pid int, sig syscall.Signal) error {
+		signals = append(signals, fmt.Sprintf("%d:%s", pid, sig.String()))
+		return nil
+	}
+	lookPathFn = func(file string) (string, error) {
+		return "/usr/bin/" + file, nil
+	}
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		if name == "systemctl" && len(args) > 0 && args[0] == "is-active" {
+			return []byte("active\n"), nil
+		}
+		if name == "systemctl" && len(args) > 0 && args[0] == "is-enabled" {
+			return []byte("enabled\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	tmp := t.TempDir()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	j := policy.NewJournal(tmp, st, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig()), Journal: j})
+
+	// 1. kill_process must record audit journal entry and return action_id.
+	killRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "k1",
+		Name:      "kill_process",
+		Arguments: `{"pid":99999,"force":true,"name":"miner","incident_id":"inc-kill"}`,
+	}, true)
+	if killRes.IsError {
+		t.Fatalf("kill_process failed: %+v", killRes)
+	}
+	var killOut map[string]any
+	_ = json.Unmarshal([]byte(killRes.Content), &killOut)
+	killActID, _ := killOut["action_id"].(string)
+	if killActID == "" {
+		t.Fatalf("expected non-empty action_id from kill_process, got %+v", killOut)
+	}
+	killRec, err := st.GetAction(ctx, killActID)
+	if err != nil || killRec.ActionType != "kill_process" || killRec.Target != "99999" {
+		t.Fatalf("expected persisted kill_process action record, got rec=%+v err=%v", killRec, err)
+	}
+
+	// 2. crowdsec_ban must record audit journal entry AND support UndoAction rollback.
+	csRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "cs1",
+		Name:      "crowdsec_ban",
+		Arguments: `{"ip":"203.0.113.88","duration":"2h","reason":"bruteforce","incident_id":"inc-cs"}`,
+	}, true)
+	if csRes.IsError {
+		t.Fatalf("crowdsec_ban failed: %+v", csRes)
+	}
+	var csOut map[string]any
+	_ = json.Unmarshal([]byte(csRes.Content), &csOut)
+	csActID, _ := csOut["action_id"].(string)
+	if csActID == "" {
+		t.Fatalf("expected action_id from crowdsec_ban, got %+v", csOut)
+	}
+	csRec, err := st.GetAction(ctx, csActID)
+	if err != nil || csRec.ActionType != "crowdsec_ban" || csRec.Target != "203.0.113.88" {
+		t.Fatalf("unexpected crowdsec_ban record: %+v err=%v", csRec, err)
+	}
+	if _, err := j.UndoAction(ctx, csActID); err != nil {
+		t.Fatalf("undo crowdsec_ban: %v", err)
+	}
+	foundCSDel := false
+	for _, c := range cmds {
+		if c == "cscli decisions delete --ip 203.0.113.88" {
+			foundCSDel = true
+		}
+	}
+	if !foundCSDel {
+		t.Fatalf("expected cscli decisions delete on undo, got cmds=%v", cmds)
+	}
+
+	// 3. freeze_process + undo sends SIGCONT.
+	frRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "fr1",
+		Name:      "freeze_process",
+		Arguments: `{"pid":88888,"op":"freeze","name":"rogue"}`,
+	}, true)
+	if frRes.IsError {
+		t.Fatalf("freeze_process failed: %+v", frRes)
+	}
+	var frOut map[string]any
+	_ = json.Unmarshal([]byte(frRes.Content), &frOut)
+	if _, err := j.UndoAction(ctx, frOut["action_id"].(string)); err != nil {
+		t.Fatalf("undo freeze_process: %v", err)
+	}
+
+	// 4. systemd_action stop + undo starts unit back.
+	syRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "sy1",
+		Name:      "systemd_action",
+		Arguments: `{"op":"stop","unit":"nginx.service"}`,
+	}, true)
+	if syRes.IsError {
+		t.Fatalf("systemd_action stop failed: %+v", syRes)
+	}
+	var syOut map[string]any
+	_ = json.Unmarshal([]byte(syRes.Content), &syOut)
+	if _, err := j.UndoAction(ctx, syOut["action_id"].(string)); err != nil {
+		t.Fatalf("undo systemd_action: %v", err)
+	}
+
+	// 5. docker_action pause + undo unpauses container.
+	dkRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "dk1",
+		Name:      "docker_action",
+		Arguments: `{"op":"pause","container":"app-worker"}`,
+	}, true)
+	if dkRes.IsError {
+		t.Fatalf("docker_action pause failed: %+v", dkRes)
+	}
+	var dkOut map[string]any
+	_ = json.Unmarshal([]byte(dkRes.Content), &dkOut)
+	if _, err := j.UndoAction(ctx, dkOut["action_id"].(string)); err != nil {
+		t.Fatalf("undo docker_action: %v", err)
+	}
+}
+
+func TestSaveEvidenceForensicAllowlistAndDenylist(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir() // under /tmp -> inside forensic allowlist
+	st := store.NewMemoryStore()
+	defer st.Close()
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig())})
+
+	// Symlink inside /tmp pointing outside allowlist (/etc/passwd) must be denied.
+	symOutside := filepath.Join(tmp, "escape.log")
+	if err := os.Symlink("/etc/passwd", symOutside); err != nil {
+		t.Fatal(err)
+	}
+	envFile := filepath.Join(tmp, ".env")
+	_ = os.WriteFile(envFile, []byte("DB_PASS=secret12345"), 0o600)
+	pgPass := filepath.Join(tmp, ".pgpass")
+	_ = os.WriteFile(pgPass, []byte("localhost:5432:*:vigil:secret"), 0o600)
+
+	for _, denied := range []string{
+		"/etc/passwd",
+		"/etc/hosts",
+		"/proc/version",
+		"relative/file.log",
+		symOutside,
+		envFile,
+		pgPass,
+	} {
+		res := reg.Execute(ctx, core.ToolCall{
+			ID:        "ev-deny",
+			Name:      "save_evidence",
+			Arguments: fmt.Sprintf(`{"incident_id":"inc-1","path":%q}`, denied),
+		}, true)
+		if !res.IsError {
+			t.Fatalf("expected save_evidence(%q) denied, got ok: %+v", denied, res)
+		}
+	}
+
+	// Verify helper allowlist covers all required forensic prefixes.
+	for _, allowed := range []string{
+		"/var/log/syslog",
+		"/etc/nginx/nginx.conf",
+		"/etc/caddy/Caddyfile",
+		"/etc/systemd/system/app.service",
+		"/etc/cron.d/backup",
+		"/etc/cron.daily/logrotate",
+		"/etc/cron.hourly/check",
+		"/tmp/forensic.txt",
+		"/dev/shm/dropper.bin",
+	} {
+		if !isAllowedEvidencePath(allowed) {
+			t.Fatalf("expected %q to be in forensic allowlist", allowed)
+		}
+	}
+}
+
+func TestReadOnlyToolsCoverage(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	_ = st.UpsertVuln(ctx, &core.VulnFinding{
+		ID:     "v1",
+		NodeID: "n1",
+		CVE:    "CVE-2026-1234",
+		Pkg:    "curl",
+		Status: core.VulnStatusOpen,
+	})
+
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig())})
+
+	if len(reg.ListAll()) < 22 {
+		t.Fatalf("expected >= 22 tools in ListAll, got %d", len(reg.ListAll()))
+	}
+	if res := reg.Execute(ctx, core.ToolCall{ID: "unk", Name: "does_not_exist"}, false); !res.IsError {
+		t.Fatal("expected unknown tool error")
+	}
+
+	// inspect_process on current PID.
+	ipRes := reg.Execute(ctx, core.ToolCall{ID: "ip1", Name: "inspect_process", Arguments: fmt.Sprintf(`{"pid":%d}`, os.Getpid())}, false)
+	if ipRes.IsError || !strings.Contains(ipRes.Content, `"is_protected": true`) {
+		t.Fatalf("inspect_process(self) unexpected: %+v", ipRes)
+	}
+	if bad := reg.Execute(ctx, core.ToolCall{ID: "ip2", Name: "inspect_process", Arguments: `{"pid":0}`}, false); !bad.IsError {
+		t.Fatal("expected pid 0 error")
+	}
+
+	// list_vulns backed by store.
+	vRes := reg.Execute(ctx, core.ToolCall{ID: "lv", Name: "list_vulns", Arguments: `{}`}, false)
+	if vRes.IsError || !strings.Contains(vRes.Content, "CVE-2026-1234") {
+		t.Fatalf("list_vulns unexpected: %+v", vRes)
+	}
+
+	// net_connections and firewall_status.
+	if ncRes := reg.Execute(ctx, core.ToolCall{ID: "nc", Name: "net_connections", Arguments: `{"state":"0A"}`}, false); ncRes.IsError {
+		t.Fatalf("net_connections failed: %+v", ncRes)
+	}
+	if fwRes := reg.Execute(ctx, core.ToolCall{ID: "fs", Name: "firewall_status", Arguments: `{}`}, false); fwRes.IsError {
+		t.Fatalf("firewall_status failed: %+v", fwRes)
+	}
+
+	// http_probe against a local httptest server.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-probe"))
+	}))
+	defer httpSrv.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(httpSrv.URL, "http://"))
+	hpRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "hp-ok",
+		Name:      "http_probe",
+		Arguments: fmt.Sprintf(`{"host":"127.0.0.1","port":%s,"path":"/health"}`, portStr),
+	}, false)
+	if hpRes.IsError || !strings.Contains(hpRes.Content, "hello-probe") {
+		t.Fatalf("http_probe failed: %+v", hpRes)
+	}
+
+	// check_proxy against loopback server.
+	cpRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "cp-ok",
+		Name:      "check_proxy",
+		Arguments: fmt.Sprintf(`{"host":"127.0.0.1","port":%s}`, portStr),
+	}, false)
+	if cpRes.IsError || !strings.Contains(cpRes.Content, `"open_proxy": false`) {
+		t.Fatalf("check_proxy failed: %+v", cpRes)
+	}
+
+	// Nil-collector graceful errors and read_logs path enforcement.
+	for _, name := range []string{"get_survival", "list_ports", "list_services", "audit_isolation", "check_persistence", "audit_log_integrity"} {
+		if r := reg.Execute(ctx, core.ToolCall{ID: name, Name: name, Arguments: `{}`}, false); !r.IsError {
+			t.Fatalf("expected nil-collector error from %s, got %+v", name, r)
+		}
+	}
+	if rl := reg.Execute(ctx, core.ToolCall{ID: "rl-bad", Name: "read_logs", Arguments: `{"path":"/etc/passwd"}`}, false); !rl.IsError {
+		t.Fatalf("expected read_logs outside /var/log denied, got %+v", rl)
+	}
+	if rl := reg.Execute(ctx, core.ToolCall{ID: "rl-empty", Name: "read_logs", Arguments: `{}`}, false); !rl.IsError {
+		t.Fatalf("expected read_logs empty args error, got %+v", rl)
 	}
 }

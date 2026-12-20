@@ -36,6 +36,7 @@ type MemoryStore struct {
 	baselines  map[string]core.Baseline
 	vulns      map[string]core.VulnFinding
 	nodes      map[string]core.NodeInfo
+	snapshots  map[string]core.NodeSnapshot
 	eventChain map[eventKey]core.SignedEvent
 	llmUsage   map[string]core.LLMUsage
 	evidence   map[string]core.EvidenceItem
@@ -54,6 +55,7 @@ func NewMemoryStore() *MemoryStore {
 		baselines:  make(map[string]core.Baseline),
 		vulns:      make(map[string]core.VulnFinding),
 		nodes:      make(map[string]core.NodeInfo),
+		snapshots:  make(map[string]core.NodeSnapshot),
 		eventChain: make(map[eventKey]core.SignedEvent),
 		llmUsage:   make(map[string]core.LLMUsage),
 		evidence:   make(map[string]core.EvidenceItem),
@@ -916,4 +918,121 @@ func (m *MemoryStore) ListMetrics(_ context.Context, nodeID string, since time.T
 		out = append(out, sm)
 	}
 	return out, nil
+}
+
+// --- Node snapshots ---
+
+func cloneNodeSnapshot(snap core.NodeSnapshot) core.NodeSnapshot {
+	cp := snap
+	cp.CollectedAt = snap.CollectedAt.UTC()
+	if snap.Services != nil {
+		cp.Services = make([]core.ServiceStatus, len(snap.Services))
+		copy(cp.Services, snap.Services)
+	}
+	if snap.Ports != nil {
+		cp.Ports = make([]core.PortExposure, len(snap.Ports))
+		for i, p := range snap.Ports {
+			if p.Warnings != nil {
+				w := make([]string, len(p.Warnings))
+				copy(w, p.Warnings)
+				p.Warnings = w
+			}
+			cp.Ports[i] = p
+		}
+	}
+	return cp
+}
+
+func (m *MemoryStore) SaveNodeSnapshot(_ context.Context, snap *core.NodeSnapshot) error {
+	if snap == nil {
+		return fmt.Errorf("nil node snapshot")
+	}
+	if strings.TrimSpace(snap.NodeID) == "" {
+		return fmt.Errorf("empty node_id in node snapshot")
+	}
+	if snap.CollectedAt.IsZero() {
+		snap.CollectedAt = time.Now().UTC()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.snapshots == nil {
+		m.snapshots = make(map[string]core.NodeSnapshot)
+	}
+	m.snapshots[snap.NodeID] = cloneNodeSnapshot(*snap)
+	return nil
+}
+
+func (m *MemoryStore) GetNodeSnapshot(_ context.Context, nodeID string) (*core.NodeSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snap, ok := m.snapshots[nodeID]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := cloneNodeSnapshot(snap)
+	return &cp, nil
+}
+
+// --- Retention / pruning ---
+
+func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
+	now := time.Now().UTC()
+	var stats core.PruneStats
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if policy.MetricsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.MetricsDays)
+		kept := m.metrics[:0]
+		for _, e := range m.metrics {
+			if e.ts.Before(cutoff) {
+				stats.Metrics++
+				continue
+			}
+			kept = append(kept, e)
+		}
+		m.metrics = kept
+	}
+
+	if policy.AgentStepsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.AgentStepsDays)
+		for id, step := range m.agentSteps {
+			if step.CreatedAt.Before(cutoff) {
+				delete(m.agentSteps, id)
+				stats.AgentSteps++
+			}
+		}
+	}
+
+	if policy.LLMUsageDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.LLMUsageDays)
+		for id, u := range m.llmUsage {
+			if u.CreatedAt.Before(cutoff) {
+				delete(m.llmUsage, id)
+				stats.LLMUsage++
+			}
+		}
+	}
+
+	if policy.ResolvedIncidentsDays > 0 {
+		cutoff := now.AddDate(0, 0, -policy.ResolvedIncidentsDays)
+		for id, inc := range m.incidents {
+			if isPrunableIncidentStatus(inc.Status) && inc.UpdatedAt.Before(cutoff) {
+				delete(m.incidents, id)
+				stats.ResolvedIncidents++
+			}
+		}
+	}
+
+	return stats, nil
+}
+
+func isPrunableIncidentStatus(status string) bool {
+	switch status {
+	case core.IncidentStatusResolved, core.IncidentStatusContained, "false_positive":
+		return true
+	default:
+		return false
+	}
 }

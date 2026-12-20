@@ -1,0 +1,312 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"vigil/internal/core"
+)
+
+func TestParsePoolConfigTuning(t *testing.T) {
+	cfg, err := parsePoolConfig("postgres://vigil:secret@127.0.0.1:5432/vigil?sslmode=disable", 12)
+	if err != nil {
+		t.Fatalf("parsePoolConfig: %v", err)
+	}
+	if cfg.MaxConns != 12 {
+		t.Fatalf("MaxConns = %d, want 12", cfg.MaxConns)
+	}
+	if cfg.MaxConnLifetime != 30*time.Minute {
+		t.Fatalf("MaxConnLifetime = %v, want 30m", cfg.MaxConnLifetime)
+	}
+	if cfg.MaxConnIdleTime != 5*time.Minute {
+		t.Fatalf("MaxConnIdleTime = %v, want 5m", cfg.MaxConnIdleTime)
+	}
+	if cfg.HealthCheckPeriod != time.Minute {
+		t.Fatalf("HealthCheckPeriod = %v, want 1m", cfg.HealthCheckPeriod)
+	}
+}
+
+func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
+	if latestSchemaVersion < 3 {
+		t.Fatalf("latestSchemaVersion = %d, want >= 3", latestSchemaVersion)
+	}
+	var found bool
+	var joined string
+	for _, m := range schemaMigrations {
+		if m.version == 3 {
+			found = true
+			joined = strings.Join(m.stmts, "\n")
+			break
+		}
+	}
+	if !found {
+		t.Fatal("migration v3 missing from schemaMigrations")
+	}
+	for _, needle := range []string{
+		"trg_event_chain_no_truncate",
+		"BEFORE TRUNCATE ON event_chain",
+		"CREATE TABLE IF NOT EXISTS node_snapshots",
+		"services_json JSONB",
+		"ports_json JSONB",
+		"idx_metrics_ts",
+		"idx_agent_steps_ts",
+		"idx_llm_usage_day",
+		"idx_incidents_status_updated",
+	} {
+		if !strings.Contains(joined, needle) {
+			t.Errorf("migration v3 missing %q", needle)
+		}
+	}
+}
+
+func TestMemoryStoreSnapshotsAndRetention(t *testing.T) {
+	st := NewMemoryStore()
+	t.Cleanup(func() { _ = st.Close() })
+	runSnapshotAndRetentionTests(t, st)
+}
+
+func TestPostgresStoreSnapshotsAndRetention(t *testing.T) {
+	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL snapshot/retention tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("Open postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE event_chain DISABLE TRIGGER trg_event_chain_no_truncate`); err != nil {
+		t.Fatalf("disable truncate trigger: %v", err)
+	}
+	_, err = st.pool.Exec(ctx, `
+		TRUNCATE TABLE
+			incidents, agent_steps, audit_actions, trust_rules,
+			baselines, vulns, nodes, node_snapshots, event_chain, llm_usage,
+			evidence, metrics_history
+		RESTART IDENTITY
+	`)
+	_, enableErr := st.pool.Exec(ctx, `ALTER TABLE event_chain ENABLE TRIGGER trg_event_chain_no_truncate`)
+	if enableErr != nil {
+		t.Fatalf("re-enable truncate trigger: %v", enableErr)
+	}
+	if err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	runSnapshotAndRetentionTests(t, st)
+}
+
+func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("node_snapshots_roundtrip_and_isolation", func(t *testing.T) {
+		if _, err := st.GetNodeSnapshot(ctx, "missing-node"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for missing snapshot, got %v", err)
+		}
+		if err := st.SaveNodeSnapshot(ctx, nil); err == nil {
+			t.Fatal("expected error for nil snapshot")
+		}
+		if err := st.SaveNodeSnapshot(ctx, &core.NodeSnapshot{NodeID: "  "}); err == nil {
+			t.Fatal("expected error for blank node_id")
+		}
+
+		collected := time.Now().UTC().Truncate(time.Second)
+		orig := &core.NodeSnapshot{
+			NodeID: "edge-1",
+			Services: []core.ServiceStatus{
+				{Name: "nginx.service", Kind: core.ServiceKindSystemd, State: "active", SubState: "running", Active: true, Healthy: true},
+			},
+			Ports: []core.PortExposure{
+				{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, PID: 1234, ProcessName: "nginx", Public: true, Warnings: []string{"tls-ok"}},
+			},
+			CollectedAt: collected,
+		}
+		if err := st.SaveNodeSnapshot(ctx, orig); err != nil {
+			t.Fatalf("SaveNodeSnapshot: %v", err)
+		}
+
+		// Mutate caller slice after save to ensure isolation.
+		orig.Services[0].Name = "mutated"
+		orig.Ports[0].Warnings[0] = "mutated"
+
+		got, err := st.GetNodeSnapshot(ctx, "edge-1")
+		if err != nil {
+			t.Fatalf("GetNodeSnapshot: %v", err)
+		}
+		if got.NodeID != "edge-1" || len(got.Services) != 1 || got.Services[0].Name != "nginx.service" {
+			t.Fatalf("unexpected snapshot services: %+v", got)
+		}
+		if len(got.Ports) != 1 || got.Ports[0].Port != 443 || len(got.Ports[0].Warnings) != 1 || got.Ports[0].Warnings[0] != "tls-ok" {
+			t.Fatalf("unexpected snapshot ports: %+v", got)
+		}
+
+		// Upsert replaces existing snapshot cleanly.
+		updated := &core.NodeSnapshot{
+			NodeID:      "edge-1",
+			Services:    []core.ServiceStatus{{Name: "caddy.service", Kind: core.ServiceKindSystemd, State: "active", Active: true}},
+			Ports:       nil,
+			CollectedAt: collected.Add(time.Minute),
+		}
+		if err := st.SaveNodeSnapshot(ctx, updated); err != nil {
+			t.Fatalf("SaveNodeSnapshot upsert: %v", err)
+		}
+		got2, err := st.GetNodeSnapshot(ctx, "edge-1")
+		if err != nil {
+			t.Fatalf("GetNodeSnapshot after upsert: %v", err)
+		}
+		if len(got2.Services) != 1 || got2.Services[0].Name != "caddy.service" || len(got2.Ports) != 0 {
+			t.Fatalf("unexpected updated snapshot: %+v", got2)
+		}
+	})
+
+	t.Run("prune_old_data_respects_cutoffs_and_never_touches_event_chain", func(t *testing.T) {
+		now := time.Now().UTC()
+		old30d := now.AddDate(0, 0, -30)
+		old100d := now.AddDate(0, 0, -100)
+		recent1d := now.AddDate(0, 0, -1)
+
+		// Metrics: 2 old (30d), 1 recent (1d)
+		for _, ts := range []time.Time{old30d, old30d.Add(-time.Hour), recent1d} {
+			if err := st.SaveMetrics(ctx, &core.SurvivalMetrics{
+				NodeID:    "edge-1",
+				Timestamp: ts,
+				Status:    core.SurvivalOK,
+				CPUPct:    12.5,
+			}); err != nil {
+				t.Fatalf("SaveMetrics: %v", err)
+			}
+		}
+
+		// Agent steps: 1 old (100d), 1 recent (1d)
+		if err := st.SaveAgentStep(ctx, &core.AgentStep{
+			ID: "step-old", IncidentID: "inc-old", StepNum: 1, Phase: core.PhaseTriage, CreatedAt: old100d,
+		}); err != nil {
+			t.Fatalf("SaveAgentStep old: %v", err)
+		}
+		if err := st.SaveAgentStep(ctx, &core.AgentStep{
+			ID: "step-new", IncidentID: "inc-new", StepNum: 1, Phase: core.PhaseTriage, CreatedAt: recent1d,
+		}); err != nil {
+			t.Fatalf("SaveAgentStep new: %v", err)
+		}
+
+		// LLM usage: 1 old (100d), 1 recent (1d)
+		if err := st.RecordLLMUsage(ctx, &core.LLMUsage{
+			ID: "u-old", Provider: "openrouter", Model: "m1", CostUSD: 0.05, CreatedAt: old100d,
+		}); err != nil {
+			t.Fatalf("RecordLLMUsage old: %v", err)
+		}
+		if err := st.RecordLLMUsage(ctx, &core.LLMUsage{
+			ID: "u-new", Provider: "openrouter", Model: "m1", CostUSD: 0.02, CreatedAt: recent1d,
+		}); err != nil {
+			t.Fatalf("RecordLLMUsage new: %v", err)
+		}
+
+		// Incidents:
+		// - old resolved (pruned)
+		// - old false_positive (pruned)
+		// - old contained (pruned)
+		// - old open (MUST NOT be pruned)
+		// - old resolving (MUST NOT be pruned)
+		// - recent resolved (MUST NOT be pruned)
+		incCases := []core.Incident{
+			{ID: "inc-old-res", NodeID: "edge-1", Source: "s", Title: "old res", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-fp", NodeID: "edge-1", Source: "s", Title: "old fp", Severity: core.SeverityWarn, Status: "false_positive", CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-cnt", NodeID: "edge-1", Source: "s", Title: "old cnt", Severity: core.SeverityWarn, Status: core.IncidentStatusContained, CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-open", NodeID: "edge-1", Source: "s", Title: "old open", Severity: core.SeverityHigh, Status: core.IncidentStatusOpen, CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-old-rsv", NodeID: "edge-1", Source: "s", Title: "old resolving", Severity: core.SeverityHigh, Status: core.IncidentStatusResolving, CreatedAt: old100d, UpdatedAt: old100d},
+			{ID: "inc-new-res", NodeID: "edge-1", Source: "s", Title: "new res", Severity: core.SeverityWarn, Status: core.IncidentStatusResolved, CreatedAt: recent1d, UpdatedAt: recent1d},
+		}
+		for i := range incCases {
+			inc := incCases[i]
+			if err := st.SaveIncident(ctx, &inc); err != nil {
+				t.Fatalf("SaveIncident %s: %v", inc.ID, err)
+			}
+		}
+
+		// Event chain: very old entry MUST NEVER be pruned.
+		if err := st.AppendSignedEvent(ctx, &core.SignedEvent{
+			Seq:         1,
+			NodeID:      "edge-1",
+			EventType:   "heartbeat",
+			PrevHash:    "genesis",
+			Hash:        "h1",
+			Signature:   "sig1",
+			PayloadJSON: `{}`,
+			TS:          old100d,
+		}); err != nil {
+			t.Fatalf("AppendSignedEvent: %v", err)
+		}
+
+		// Zero policy prunes nothing.
+		zeroStats, err := st.PruneOldData(ctx, core.RetentionPolicy{})
+		if err != nil {
+			t.Fatalf("PruneOldData zero policy: %v", err)
+		}
+		if zeroStats.Total() != 0 {
+			t.Fatalf("expected 0 rows pruned with zero policy, got %+v", zeroStats)
+		}
+
+		// Real retention policy.
+		stats, err := st.PruneOldData(ctx, core.RetentionPolicy{
+			MetricsDays:           14,
+			AgentStepsDays:        30,
+			LLMUsageDays:          90,
+			ResolvedIncidentsDays: 90,
+		})
+		if err != nil {
+			t.Fatalf("PruneOldData: %v", err)
+		}
+		if stats.Metrics != 2 {
+			t.Errorf("stats.Metrics = %d, want 2", stats.Metrics)
+		}
+		if stats.AgentSteps != 1 {
+			t.Errorf("stats.AgentSteps = %d, want 1", stats.AgentSteps)
+		}
+		if stats.LLMUsage != 1 {
+			t.Errorf("stats.LLMUsage = %d, want 1", stats.LLMUsage)
+		}
+		if stats.ResolvedIncidents != 3 {
+			t.Errorf("stats.ResolvedIncidents = %d, want 3", stats.ResolvedIncidents)
+		}
+		if stats.Total() != 7 {
+			t.Errorf("stats.Total() = %d, want 7", stats.Total())
+		}
+
+		// Verify remaining rows.
+		metrics, err := st.ListMetrics(ctx, "edge-1", time.Time{}, 10)
+		if err != nil || len(metrics) != 1 {
+			t.Fatalf("expected 1 recent metric remaining, got %d (err=%v)", len(metrics), err)
+		}
+		stepsOld, err := st.ListAgentSteps(ctx, "inc-old")
+		if err != nil || len(stepsOld) != 0 {
+			t.Fatalf("expected 0 old steps, got %d (err=%v)", len(stepsOld), err)
+		}
+		stepsNew, err := st.ListAgentSteps(ctx, "inc-new")
+		if err != nil || len(stepsNew) != 1 {
+			t.Fatalf("expected 1 new step, got %d (err=%v)", len(stepsNew), err)
+		}
+		usage, err := st.ListLLMUsage(ctx, "", 10)
+		if err != nil || len(usage) != 1 || usage[0].ID != "u-new" {
+			t.Fatalf("expected only u-new usage remaining, got %+v (err=%v)", usage, err)
+		}
+		remainingIncs, err := st.ListIncidents(ctx, core.IncidentFilter{NodeID: "edge-1"})
+		if err != nil || len(remainingIncs) != 3 {
+			t.Fatalf("expected 3 remaining incidents (old open, old resolving, new resolved), got %d: %+v (err=%v)", len(remainingIncs), remainingIncs, err)
+		}
+
+		// event_chain MUST remain untouched.
+		evs, err := st.ListSignedEvents(ctx, "edge-1", 0, 10)
+		if err != nil || len(evs) != 1 || evs[0].Seq != 1 {
+			t.Fatalf("event_chain must never be pruned: got %+v err=%v", evs, err)
+		}
+	})
+}
