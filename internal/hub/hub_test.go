@@ -1842,7 +1842,7 @@ func TestSupersedeSessionPreservesNewPendingCommands(t *testing.T) {
 }
 
 func TestSignedCommandAckVerification(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	st := store.NewMemoryStore()
@@ -1862,6 +1862,12 @@ func TestSignedCommandAckVerification(t *testing.T) {
 	_, wrongPriv, _ := GenerateKeyPair()
 	conn, nonce := dialAndHello(t, ctx, wsURL, "ack-node", tok, priv, strings.Repeat("d", 64))
 	defer conn.CloseNow()
+	waitForCondition(t, 2*time.Second, func() bool {
+		srv.mu.RLock()
+		cur := srv.conns["ack-node"]
+		srv.mu.RUnlock()
+		return cur != nil && cur.nonce == nonce
+	}, "ack-node session registered after HelloAck")
 
 	dispDone := make(chan struct {
 		resp *core.CommandResponse
