@@ -25,8 +25,10 @@ import (
 )
 
 const (
-	defaultTriageWorkers = 2
-	defaultTriageBufSize = 32
+	defaultTriageWorkers                  = 2
+	defaultTriageBufSize                  = 32
+	defaultForceImmediateReTriageCooldown = 30 * time.Minute
+	maxTriageHistoryEntries               = 4096
 )
 
 // ShouldSuppressInDeployPhase reports whether a signal should be muted while
@@ -50,13 +52,17 @@ func ShouldSuppressInDeployPhase(phase core.DeployPhase, sig core.Signal) bool {
 	return true
 }
 
-// triagePool bounds concurrent AI incident triage and deduplicates in-flight fingerprints.
+// triagePool bounds concurrent AI incident triage, deduplicates in-flight fingerprints,
+// and applies a cooldown to repeated (!isNew) ForceImmediate re-triage requests.
 type triagePool struct {
-	workers  int
-	ch       chan *core.Incident
-	mu       sync.Mutex
-	inFlight map[string]struct{}
-	wg       sync.WaitGroup
+	workers          int
+	ch               chan *core.Incident
+	mu               sync.Mutex
+	inFlight         map[string]struct{}
+	lastTriaged      map[string]time.Time
+	reTriageCooldown time.Duration
+	now              func() time.Time
+	wg               sync.WaitGroup
 }
 
 func newTriagePool(workers, bufSize int) *triagePool {
@@ -67,9 +73,12 @@ func newTriagePool(workers, bufSize int) *triagePool {
 		bufSize = defaultTriageBufSize
 	}
 	return &triagePool{
-		workers:  workers,
-		ch:       make(chan *core.Incident, bufSize),
-		inFlight: make(map[string]struct{}),
+		workers:          workers,
+		ch:               make(chan *core.Incident, bufSize),
+		inFlight:         make(map[string]struct{}),
+		lastTriaged:      make(map[string]time.Time),
+		reTriageCooldown: defaultForceImmediateReTriageCooldown,
+		now:              func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -99,16 +108,41 @@ func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.I
 }
 
 func (p *triagePool) enqueue(inc *core.Incident) bool {
+	return p.enqueueWithCooldown(inc, true)
+}
+
+func (p *triagePool) enqueueWithCooldown(inc *core.Incident, isNew bool) bool {
 	if inc == nil {
 		return false
 	}
+	var prevTS time.Time
+	var hadPrev bool
 	if inc.Fingerprint != "" {
+		now := p.now()
 		p.mu.Lock()
+		if p.lastTriaged == nil {
+			p.lastTriaged = make(map[string]time.Time)
+		}
 		if _, busy := p.inFlight[inc.Fingerprint]; busy {
 			p.mu.Unlock()
 			return false
 		}
+		if !isNew && p.reTriageCooldown > 0 {
+			if prev, ok := p.lastTriaged[inc.Fingerprint]; ok && now.Sub(prev) < p.reTriageCooldown {
+				p.mu.Unlock()
+				return false
+			}
+		}
+		if len(p.lastTriaged) >= maxTriageHistoryEntries {
+			for k, ts := range p.lastTriaged {
+				if p.reTriageCooldown <= 0 || now.Sub(ts) >= p.reTriageCooldown {
+					delete(p.lastTriaged, k)
+				}
+			}
+		}
+		prevTS, hadPrev = p.lastTriaged[inc.Fingerprint]
 		p.inFlight[inc.Fingerprint] = struct{}{}
+		p.lastTriaged[inc.Fingerprint] = now
 		p.mu.Unlock()
 	}
 	select {
@@ -118,6 +152,11 @@ func (p *triagePool) enqueue(inc *core.Incident) bool {
 		if inc.Fingerprint != "" {
 			p.mu.Lock()
 			delete(p.inFlight, inc.Fingerprint)
+			if hadPrev {
+				p.lastTriaged[inc.Fingerprint] = prevTS
+			} else {
+				delete(p.lastTriaged, inc.Fingerprint)
+			}
 			p.mu.Unlock()
 		}
 		slog.Warn("triage queue full; dropping incident triage", "incident", inc.ID, "source", inc.Source)
@@ -428,7 +467,7 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 	if sig.Severity == core.SeverityInfo {
 		return
 	}
-	a.triage.enqueue(inc)
+	a.triage.enqueueWithCooldown(inc, isNew)
 }
 
 func upsertVulns(ctx context.Context, st core.Store, findings []core.VulnFinding) error {
