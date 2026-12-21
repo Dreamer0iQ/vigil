@@ -140,3 +140,99 @@ func TestListVulnsPrioritizesKEVAndCriticalExposedAndNoNullSlices(t *testing.T) 
 		}
 	}
 }
+
+func TestListVulnsDefaultCapAndPkgFilter(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	reg := NewRegistry(Deps{
+		NodeID: "n1",
+		Store:  st,
+	})
+
+	longSummary := strings.Repeat("S", 400)
+	vulns := make([]core.VulnFinding, 500)
+	for i := range vulns {
+		vulns[i] = core.VulnFinding{
+			ID:      "v-" + string(rune('a'+(i%26))) + "-" + strings.Repeat("x", 1) + "-" + strings.TrimSpace(jsonNumber(i)),
+			NodeID:  "n1",
+			CVE:     "CVE-2026-" + padInt4(i),
+			Pkg:     "acl",
+			Version: "1.0",
+			CVSS:    2.0,
+			Summary: longSummary,
+		}
+	}
+	vulns[450].Pkg = "brotli"
+	vulns[450].KEV = true
+	vulns[450].CVSS = 9.8
+	vulns[451].Pkg = "libssl3"
+	vulns[451].Service = "nginx"
+	vulns[451].Exposed = true
+	vulns[451].CVSS = 9.1
+
+	if err := st.UpsertVulnsBatch(ctx, vulns); err != nil {
+		t.Fatalf("UpsertVulnsBatch: %v", err)
+	}
+
+	// Default cap is 40, KEV/Critical sorted first, summaries truncated cleanly, valid JSON.
+	defRes := reg.Execute(ctx, core.ToolCall{ID: "lv-def", Name: "list_vulns", Arguments: `{}`}, false)
+	if defRes.IsError {
+		t.Fatalf("list_vulns default error: %+v", defRes)
+	}
+	var defGot []core.VulnFinding
+	if err := json.Unmarshal([]byte(defRes.Content), &defGot); err != nil {
+		t.Fatalf("unmarshal default list_vulns: %v", err)
+	}
+	if len(defGot) != defaultListVulnsLimit {
+		t.Fatalf("len(defGot) = %d, want %d", len(defGot), defaultListVulnsLimit)
+	}
+	if defGot[0].Pkg != "brotli" || !defGot[0].KEV {
+		t.Fatalf("expected KEV brotli first, got %+v", defGot[0])
+	}
+	if defGot[1].Pkg != "libssl3" || defGot[1].Service != "nginx" {
+		t.Fatalf("expected exposed critical libssl3 second, got %+v", defGot[1])
+	}
+	if len(defGot[0].Summary) != maxListVulnsSummaryBytes+3 || !strings.HasSuffix(defGot[0].Summary, "...") {
+		t.Fatalf("expected summary truncated to %d bytes + '...', got len=%d", maxListVulnsSummaryBytes, len(defGot[0].Summary))
+	}
+
+	// Custom limit > maxListVulnsLimit is clamped to maxListVulnsLimit (100).
+	maxRes := reg.Execute(ctx, core.ToolCall{ID: "lv-max", Name: "list_vulns", Arguments: `{"limit":250}`}, false)
+	if maxRes.IsError {
+		t.Fatalf("list_vulns max error: %+v", maxRes)
+	}
+	var maxGot []core.VulnFinding
+	if err := json.Unmarshal([]byte(maxRes.Content), &maxGot); err != nil {
+		t.Fatalf("unmarshal max list_vulns: %v", err)
+	}
+	if len(maxGot) > maxListVulnsLimit {
+		t.Fatalf("len(maxGot) = %d, exceeds maxListVulnsLimit %d", len(maxGot), maxListVulnsLimit)
+	}
+
+	// Package/service substring filter matches case-insensitively.
+	pkgRes := reg.Execute(ctx, core.ToolCall{ID: "lv-pkg", Name: "list_vulns", Arguments: `{"pkg":"NGINX"}`}, false)
+	if pkgRes.IsError {
+		t.Fatalf("list_vulns pkg error: %+v", pkgRes)
+	}
+	var pkgGot []core.VulnFinding
+	if err := json.Unmarshal([]byte(pkgRes.Content), &pkgGot); err != nil {
+		t.Fatalf("unmarshal pkg list_vulns: %v", err)
+	}
+	if len(pkgGot) != 1 || pkgGot[0].Pkg != "libssl3" {
+		t.Fatalf("unexpected pkg filter result: %+v", pkgGot)
+	}
+}
+
+func padInt4(n int) string {
+	b := []byte("0000")
+	for i := 3; i >= 0 && n > 0; i-- {
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b)
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

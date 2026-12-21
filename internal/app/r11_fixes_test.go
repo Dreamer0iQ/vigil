@@ -38,24 +38,46 @@ func TestForceImmediateReTriageCooldownPreventsSpendLoop(t *testing.T) {
 	}
 	drainOne()
 
-	// 2. Repeated !isNew ForceImmediate signal within 30m must be suppressed.
+	// 2. Repeated !isNew survival signal is suppressed for 2h.
 	now = now.Add(2 * time.Minute)
 	if p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew signal within 30m cooldown to be suppressed")
+		t.Fatal("expected repeated !isNew survival signal within 2h cooldown to be suppressed")
 	}
-	now = now.Add(27 * time.Minute) // 29m elapsed total
+	now = now.Add(117 * time.Minute) // 119m elapsed total
 	if p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew signal at 29m to still be suppressed")
+		t.Fatal("expected repeated !isNew survival signal at 119m to still be suppressed")
 	}
 
-	// 3. After 30m cooldown expires, !isNew re-enqueues.
-	now = now.Add(1 * time.Minute) // 30m elapsed total
+	// 3. After 2h cooldown expires, !isNew survival re-enqueues.
+	now = now.Add(1 * time.Minute) // 120m elapsed total
 	if !p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew signal at 30m to re-enqueue")
+		t.Fatal("expected repeated !isNew survival signal at 2h to re-enqueue")
 	}
 	drainOne()
 
-	// 4. Newly re-opened incident (isNew=true) always enqueues even within 30m.
+	// 3b. Non-survival (intrusion) signals keep the shorter 30m cooldown.
+	intrInc := &core.Incident{
+		ID:          "inc-intr-1",
+		NodeID:      "msk-node-1",
+		Source:      "intrusion",
+		Fingerprint: "intrusion:msk-node-1:ssh",
+		Severity:    core.SeverityCritical,
+	}
+	if !p.enqueueWithCooldown(intrInc, true) {
+		t.Fatal("expected initial intrusion incident to enqueue")
+	}
+	drainOne()
+	now = now.Add(29 * time.Minute)
+	if p.enqueueWithCooldown(intrInc, false) {
+		t.Fatal("expected repeated !isNew intrusion signal at 29m to be suppressed")
+	}
+	now = now.Add(1 * time.Minute)
+	if !p.enqueueWithCooldown(intrInc, false) {
+		t.Fatal("expected repeated !isNew intrusion signal at 30m to re-enqueue")
+	}
+	drainOne()
+
+	// 4. Newly re-opened incident (isNew=true) always enqueues even within 2h.
 	now = now.Add(1 * time.Minute)
 	if !p.enqueueWithCooldown(inc, true) {
 		t.Fatal("expected isNew=true incident to bypass re-triage cooldown")

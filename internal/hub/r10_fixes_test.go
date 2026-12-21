@@ -88,6 +88,8 @@ func TestSendTelemetryChunksLargeVulnsBelow2MiB(t *testing.T) {
 	var mu sync.Mutex
 	frames := 0
 	receivedVulns := 0
+	syncedCalls := 0
+	syncedVulns := 0
 	gotSnap := false
 	gotMetrics := false
 
@@ -107,6 +109,15 @@ func TestSendTelemetryChunksLargeVulnsBelow2MiB(t *testing.T) {
 				gotMetrics = true
 			}
 			receivedVulns += len(vulns)
+			mu.Unlock()
+		},
+		OnNodeVulnsSynced: func(_ context.Context, nodeID string, vulns []core.VulnFinding) {
+			if nodeID != "chunk-node" {
+				return
+			}
+			mu.Lock()
+			syncedCalls++
+			syncedVulns = len(vulns)
 			mu.Unlock()
 		},
 	})
@@ -174,8 +185,8 @@ func TestSendTelemetryChunksLargeVulnsBelow2MiB(t *testing.T) {
 	waitForCondition(t, 5*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return receivedVulns == totalVulns && gotSnap && gotMetrics
-	}, "all chunked vulns + snapshot + metrics received")
+		return receivedVulns == totalVulns && gotSnap && gotMetrics && syncedCalls >= 1
+	}, "all chunked vulns + snapshot + metrics + unified sync callback received")
 
 	if !client.Connected() {
 		t.Fatal("expected NodeClient to stay connected without StatusMessageTooBig")
@@ -183,9 +194,17 @@ func TestSendTelemetryChunksLargeVulnsBelow2MiB(t *testing.T) {
 
 	mu.Lock()
 	gotFrames := frames
+	gotSyncedCalls := syncedCalls
+	gotSyncedVulns := syncedVulns
 	mu.Unlock()
 	if gotFrames < 4 {
 		t.Fatalf("expected >= 4 chunked frames for ~3.6 MiB payload (1 MiB budget), got %d", gotFrames)
+	}
+	if gotSyncedCalls != 1 {
+		t.Fatalf("expected OnNodeVulnsSynced called exactly once for multi-chunk batch, got %d", gotSyncedCalls)
+	}
+	if gotSyncedVulns != totalVulns {
+		t.Fatalf("expected OnNodeVulnsSynced to deliver all %d findings unified, got %d", totalVulns, gotSyncedVulns)
 	}
 
 	stored, err := st.ListVulns(ctx, "chunk-node", "")

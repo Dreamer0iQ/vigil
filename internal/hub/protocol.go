@@ -105,12 +105,14 @@ type HeartbeatPayload struct {
 // TelemetryPayload is sent by a node in MsgNodeTelemetry frames with periodic
 // host snapshots, survival metrics, and vulnerability findings.
 type TelemetryPayload struct {
-	NodeID       string                `json:"node_id"`
-	SessionNonce string                `json:"session_nonce,omitempty"`
-	TS           time.Time             `json:"ts"`
-	Snapshot     *core.NodeSnapshot    `json:"snapshot,omitempty"`
-	Metrics      *core.SurvivalMetrics `json:"metrics,omitempty"`
-	Vulns        []core.VulnFinding    `json:"vulns,omitempty"`
+	NodeID         string                `json:"node_id"`
+	SessionNonce   string                `json:"session_nonce,omitempty"`
+	TS             time.Time             `json:"ts"`
+	Snapshot       *core.NodeSnapshot    `json:"snapshot,omitempty"`
+	Metrics        *core.SurvivalMetrics `json:"metrics,omitempty"`
+	Vulns          []core.VulnFinding    `json:"vulns,omitempty"`
+	VulnChunkIndex int                   `json:"vuln_chunk_index,omitempty"`
+	VulnChunkCount int                   `json:"vuln_chunk_count,omitempty"`
 }
 
 // EventAckPayload is sent by the hub in MsgEventAck frames after durably persisting a node's signed event.

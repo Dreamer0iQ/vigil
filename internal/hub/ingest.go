@@ -182,6 +182,19 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 	if s.cfg.OnNodeTelemetry != nil {
 		s.cfg.OnNodeTelemetry(ctx, sess.nodeID, tp.Snapshot, tp.Metrics, tp.Vulns)
 	}
+	if len(tp.Vulns) > 0 && s.cfg.OnNodeVulnsSynced != nil &&
+		(tp.VulnChunkCount <= 1 || tp.VulnChunkIndex >= tp.VulnChunkCount-1) {
+		synced := tp.Vulns
+		if tp.VulnChunkCount > 1 && s.cfg.Store != nil {
+			listCtx, listCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+			all, err := s.cfg.Store.ListVulns(listCtx, sess.nodeID, core.VulnStatusOpen)
+			listCancel()
+			if err == nil && len(all) > 0 {
+				synced = all
+			}
+		}
+		s.cfg.OnNodeVulnsSynced(ctx, sess.nodeID, synced)
+	}
 	return false
 }
 

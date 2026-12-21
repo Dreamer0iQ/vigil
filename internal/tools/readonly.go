@@ -20,6 +20,28 @@ import (
 	"vigil/internal/core"
 )
 
+const (
+	defaultListVulnsLimit    = 40
+	maxListVulnsLimit        = 100
+	maxListVulnsSummaryBytes = 240
+)
+
+type compactListVulnItem struct {
+	ID             string  `json:"id,omitempty"`
+	CVE            string  `json:"cve"`
+	KEV            bool    `json:"kev,omitempty"`
+	CVSS           float64 `json:"cvss,omitempty"`
+	Pkg            string  `json:"pkg"`
+	Version        string  `json:"version,omitempty"`
+	Ecosystem      string  `json:"ecosystem,omitempty"`
+	Service        string  `json:"service,omitempty"`
+	Exposed        bool    `json:"exposed,omitempty"`
+	PatchAvailable bool    `json:"patch_available,omitempty"`
+	PatchVersion   string  `json:"patch_version,omitempty"`
+	Summary        string  `json:"summary,omitempty"`
+	Status         string  `json:"status,omitempty"`
+}
+
 func registerReadOnlyTools(r *Registry, deps Deps) {
 	// 1. get_survival
 	r.Register(&funcTool{
@@ -347,12 +369,33 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 	// 11. list_vulns
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
-			Name:           "list_vulns",
-			Description:    "Return matched OSV.dev and CISA KEV vulnerability findings with exposure and patch availability.",
-			Mode:           core.ToolModeReadOnly,
-			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+			Name:        "list_vulns",
+			Description: "Return top-priority matched OSV.dev and CISA KEV vulnerability findings (default limit 40, max 100), optionally filtered by package or service substring.",
+			Mode:        core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"limit":{"type":"integer","description":"max findings to return (default 40, max 100)"},
+					"pkg":{"type":"string","description":"optional case-insensitive substring filter matching package or service name"}
+				}
+			}`),
 		},
 		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Limit int    `json:"limit"`
+				Pkg   string `json:"pkg"`
+			}
+			if len(args) > 0 {
+				_ = json.Unmarshal(args, &p)
+			}
+			limit := p.Limit
+			if limit <= 0 {
+				limit = defaultListVulnsLimit
+			}
+			if limit > maxListVulnsLimit {
+				limit = maxListVulnsLimit
+			}
+
 			var vs []core.VulnFinding
 			if deps.Vulns != nil {
 				vs = deps.Vulns.LatestVulns()
@@ -363,7 +406,64 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 					return "", err
 				}
 			}
-			return mustJSON(sortVulnsByPriority(vs)), nil
+
+			if needle := strings.ToLower(strings.TrimSpace(p.Pkg)); needle != "" && len(vs) > 0 {
+				filtered := make([]core.VulnFinding, 0)
+				for _, v := range vs {
+					if strings.Contains(strings.ToLower(v.Pkg), needle) ||
+						strings.Contains(strings.ToLower(v.Service), needle) {
+						filtered = append(filtered, v)
+					}
+				}
+				vs = filtered
+			}
+
+			sorted := sortVulnsByPriority(vs)
+			if len(sorted) > limit {
+				sorted = sorted[:limit]
+			}
+			const maxListVulnsOutputBytes = 15872
+			out := make([]compactListVulnItem, 0, len(sorted))
+			used := 2 // "[]"
+			for _, v := range sorted {
+				summary := v.Summary
+				if len(summary) > maxListVulnsSummaryBytes {
+					summary = truncateUTF8(summary, maxListVulnsSummaryBytes) + "..."
+				}
+				item := compactListVulnItem{
+					ID:             v.ID,
+					CVE:            v.CVE,
+					KEV:            v.KEV,
+					CVSS:           v.CVSS,
+					Pkg:            v.Pkg,
+					Version:        v.Version,
+					Ecosystem:      v.Ecosystem,
+					Service:        v.Service,
+					Exposed:        v.Exposed,
+					PatchAvailable: v.PatchAvailable,
+					PatchVersion:   v.PatchVersion,
+					Summary:        summary,
+					Status:         v.Status,
+				}
+				raw, err := json.Marshal(item)
+				if err != nil {
+					continue
+				}
+				sep := 0
+				if len(out) > 0 {
+					sep = 1
+				}
+				if len(out) > 0 && used+sep+len(raw) > maxListVulnsOutputBytes {
+					break
+				}
+				out = append(out, item)
+				used += sep + len(raw)
+			}
+			b, err := json.Marshal(out)
+			if err != nil {
+				return "", err
+			}
+			return string(b), nil
 		},
 	})
 
