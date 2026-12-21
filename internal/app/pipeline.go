@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -761,8 +763,58 @@ func retentionLoop(ctx context.Context, st core.Store, policy core.RetentionPoli
 	}
 }
 
+const (
+	telemetryVulnsRefreshInterval = 30 * time.Minute
+	telemetrySendTimeout          = 10 * time.Second
+	telemetryVulnsSendTimeout     = 30 * time.Second
+)
+
+func vulnFindingsDigest(vulns []core.VulnFinding) string {
+	if len(vulns) == 0 {
+		return ""
+	}
+	keys := make([]string, len(vulns))
+	for i, v := range vulns {
+		keys[i] = fmt.Sprintf("%s|%s|%s|%s|%t|%s|%t|%t|%.1f|%s",
+			v.ID, v.Pkg, v.Version, v.PatchVersion, v.PatchAvailable, v.Status, v.KEV, v.Exposed, v.CVSS, v.Service)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type vulnSyncTracker struct {
+	lastDigest string
+	lastSentAt time.Time
+}
+
+func (t *vulnSyncTracker) selectVulns(vulns []core.VulnFinding, now time.Time) (send []core.VulnFinding, digest string) {
+	if len(vulns) == 0 {
+		return nil, ""
+	}
+	digest = vulnFindingsDigest(vulns)
+	if digest != t.lastDigest || now.Sub(t.lastSentAt) >= telemetryVulnsRefreshInterval {
+		return vulns, digest
+	}
+	return nil, digest
+}
+
+func (t *vulnSyncTracker) markSent(digest string, now time.Time) {
+	if digest == "" {
+		return
+	}
+	t.lastDigest = digest
+	t.lastSentAt = now
+}
+
 // telemetrySyncLoop runs on RoleNode to periodically push services/ports snapshots,
-// survival metrics, and vulnerability findings to the Hub.
+// survival metrics, and vulnerability findings to the Hub. Unchanged vulnerability
+// lists are skipped between 30-minute refresh windows to avoid redundant multi-chunk
+// WAN transfers and unnecessary Hub DB writes; failures automatically retry on the next tick.
 func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySender, sub *Subsystems, initialDelay, interval time.Duration) {
 	if sender == nil || sub == nil {
 		return
@@ -773,6 +825,8 @@ func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySende
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
+
+	var tracker vulnSyncTracker
 
 	pushOnce := func() {
 		now := time.Now().UTC()
@@ -793,19 +847,30 @@ func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySende
 				metrics = &mc
 			}
 		}
-		var vulns []core.VulnFinding
+		var (
+			sendVulns []core.VulnFinding
+			digest    string
+		)
 		if sub.Vulns != nil {
-			vulns = sub.Vulns.LatestVulns()
+			sendVulns, digest = tracker.selectVulns(sub.Vulns.LatestVulns(), now)
 		}
 
-		tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		timeout := telemetrySendTimeout
+		if len(sendVulns) > 0 {
+			timeout = telemetryVulnsSendTimeout
+		}
+		tCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		if err := sender.SendTelemetry(tCtx, snap, metrics, vulns); err != nil {
+		if err := sender.SendTelemetry(tCtx, snap, metrics, sendVulns); err != nil {
 			if errors.Is(err, hub.ErrNotConnected) {
 				slog.Debug("node telemetry push deferred (hub disconnected)", "node", nodeID)
 			} else {
 				slog.Warn("node telemetry push failed", "node", nodeID, "err", err)
 			}
+			return
+		}
+		if len(sendVulns) > 0 {
+			tracker.markSent(digest, now)
 		}
 	}
 

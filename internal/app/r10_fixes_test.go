@@ -141,3 +141,46 @@ func TestR10ExtractTargetContainerStructuredJSONDoesNotFallThroughToProse(t *tes
 		t.Fatalf("extractTargetContainer(plain text) = %q, want %q", got, "redis-cache")
 	}
 }
+
+func TestVulnSyncTrackerDedupRefreshAndRetry(t *testing.T) {
+	base := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	v1 := core.VulnFinding{ID: "v-1", Pkg: "openssl", Version: "3.0.1", Status: core.VulnStatusOpen, CVSS: 8.2}
+	v2 := core.VulnFinding{ID: "v-2", Pkg: "curl", Version: "7.81.0", Status: core.VulnStatusOpen, CVSS: 7.5}
+	initial := []core.VulnFinding{v1, v2}
+
+	var tracker vulnSyncTracker
+
+	// 1. First tick selects all vulns.
+	send, digest := tracker.selectVulns(initial, base)
+	if len(send) != 2 || digest == "" {
+		t.Fatalf("tick 1: got send=%d digest=%q, want 2 and non-empty", len(send), digest)
+	}
+
+	// 2. Simulate SendTelemetry error: markSent is NOT called, so next tick retries immediately.
+	retrySend, retryDigest := tracker.selectVulns(initial, base.Add(30*time.Second))
+	if len(retrySend) != 2 || retryDigest != digest {
+		t.Fatalf("tick 2 (retry after error): got send=%d, want 2", len(retrySend))
+	}
+
+	// 3. Mark sent; unchanged vulns (even in different order) are omitted within 30m.
+	tracker.markSent(retryDigest, base.Add(30*time.Second))
+	if omit, _ := tracker.selectVulns([]core.VulnFinding{v2, v1}, base.Add(2*time.Minute)); len(omit) != 0 {
+		t.Fatalf("tick 3 (unchanged reordered): got send=%d, want 0", len(omit))
+	}
+
+	// 4. Changed vuln list triggers immediate resend.
+	v2Fixed := v2
+	v2Fixed.Status = core.VulnStatusFixed
+	changed := []core.VulnFinding{v1, v2Fixed}
+	resend, changedDigest := tracker.selectVulns(changed, base.Add(3*time.Minute))
+	if len(resend) != 2 || changedDigest == digest {
+		t.Fatalf("tick 4 (changed): got send=%d digest=%q, want 2 and new digest", len(resend), changedDigest)
+	}
+	tracker.markSent(changedDigest, base.Add(3*time.Minute))
+
+	// 5. Periodic 30m refresh resends unchanged vulns.
+	refresh, _ := tracker.selectVulns(changed, base.Add(3*time.Minute+telemetryVulnsRefreshInterval))
+	if len(refresh) != 2 {
+		t.Fatalf("tick 5 (30m refresh): got send=%d, want 2", len(refresh))
+	}
+}

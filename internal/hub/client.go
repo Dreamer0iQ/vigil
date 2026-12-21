@@ -37,6 +37,8 @@ const (
 	defaultAckWaitTimeout         = 2 * time.Second
 	defaultWSWriteTimeout         = 10 * time.Second
 	maxWSMessageBytes             = 2 * 1024 * 1024
+	maxTelemetryFrameBytes        = 1024 * 1024
+	telemetryEnvelopeOverhead     = 2048
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
 	maxConcurrentCommands         = 8
@@ -1496,8 +1498,10 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, se
 	}
 }
 
-// SendTelemetry transmits a signed node_telemetry frame containing optional
-// services/ports snapshot, survival metrics, and vulnerability findings.
+// SendTelemetry transmits one or more signed node_telemetry frames containing optional
+// services/ports snapshot, survival metrics, and vulnerability findings. Large vuln
+// slices are split across bounded frames (<= maxTelemetryFrameBytes) so they never
+// exceed the Hub's 2 MiB WebSocket read limit.
 func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) error {
 	c.mu.Lock()
 	conn := c.conn
@@ -1510,46 +1514,118 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 	}
 
 	now := time.Now().UTC()
-	tp := TelemetryPayload{
-		NodeID:       c.cfg.NodeID,
-		SessionNonce: sessionNonce,
-		TS:           now,
-	}
+	var sCopy *core.NodeSnapshot
+	var mCopy *core.SurvivalMetrics
 	if snap != nil {
-		sCopy := *snap
-		if sCopy.NodeID == "" {
-			sCopy.NodeID = c.cfg.NodeID
+		sc := *snap
+		if sc.NodeID == "" {
+			sc.NodeID = c.cfg.NodeID
 		}
-		if sCopy.CollectedAt.IsZero() {
-			sCopy.CollectedAt = now
+		if sc.CollectedAt.IsZero() {
+			sc.CollectedAt = now
 		} else {
-			sCopy.CollectedAt = sCopy.CollectedAt.UTC()
+			sc.CollectedAt = sc.CollectedAt.UTC()
 		}
-		tp.Snapshot = &sCopy
+		sCopy = &sc
 	}
 	if metrics != nil {
-		mCopy := *metrics
-		if mCopy.NodeID == "" {
-			mCopy.NodeID = c.cfg.NodeID
+		mc := *metrics
+		if mc.NodeID == "" {
+			mc.NodeID = c.cfg.NodeID
 		}
-		if mCopy.Timestamp.IsZero() {
-			mCopy.Timestamp = now
+		if mc.Timestamp.IsZero() {
+			mc.Timestamp = now
 		} else {
-			mCopy.Timestamp = mCopy.Timestamp.UTC()
+			mc.Timestamp = mc.Timestamp.UTC()
 		}
-		tp.Metrics = &mCopy
-	}
-	if len(vulns) > 0 {
-		vCopy := make([]core.VulnFinding, len(vulns))
-		copy(vCopy, vulns)
-		for i := range vCopy {
-			if vCopy[i].NodeID == "" {
-				vCopy[i].NodeID = c.cfg.NodeID
-			}
-		}
-		tp.Vulns = vCopy
+		mCopy = &mc
 	}
 
+	if len(vulns) == 0 {
+		return c.sendTelemetryFrame(ctx, conn, sessionNonce, now, TelemetryPayload{
+			NodeID:       c.cfg.NodeID,
+			SessionNonce: sessionNonce,
+			TS:           now,
+			Snapshot:     sCopy,
+			Metrics:      mCopy,
+		})
+	}
+
+	vCopy := make([]core.VulnFinding, len(vulns))
+	copy(vCopy, vulns)
+	vSizes := make([]int, len(vCopy))
+	for i := range vCopy {
+		if vCopy[i].NodeID == "" {
+			vCopy[i].NodeID = c.cfg.NodeID
+		}
+		b, err := json.Marshal(vCopy[i])
+		if err != nil {
+			return fmt.Errorf("marshal vuln finding %d: %w", i, err)
+		}
+		vSizes[i] = len(b) + 1 // account for JSON array comma
+	}
+
+	baseBytes := telemetryEnvelopeOverhead
+	if sCopy != nil {
+		if b, err := json.Marshal(sCopy); err == nil {
+			baseBytes += len(b)
+		}
+	}
+	if mCopy != nil {
+		if b, err := json.Marshal(mCopy); err == nil {
+			baseBytes += len(b)
+		}
+	}
+
+	// If snapshot+metrics plus the very first vuln would exceed the frame budget,
+	// flush snapshot+metrics in their own initial frame first.
+	if (sCopy != nil || mCopy != nil) && baseBytes+vSizes[0] > maxTelemetryFrameBytes {
+		if err := c.sendTelemetryFrame(ctx, conn, sessionNonce, now, TelemetryPayload{
+			NodeID:       c.cfg.NodeID,
+			SessionNonce: sessionNonce,
+			TS:           now,
+			Snapshot:     sCopy,
+			Metrics:      mCopy,
+		}); err != nil {
+			return err
+		}
+		sCopy = nil
+		mCopy = nil
+		baseBytes = telemetryEnvelopeOverhead
+	}
+
+	start := 0
+	for start < len(vCopy) {
+		frameBytes := baseBytes
+		end := start
+		for end < len(vCopy) {
+			next := frameBytes + vSizes[end]
+			if end > start && next > maxTelemetryFrameBytes {
+				break
+			}
+			frameBytes = next
+			end++
+		}
+		tp := TelemetryPayload{
+			NodeID:       c.cfg.NodeID,
+			SessionNonce: sessionNonce,
+			TS:           now,
+			Snapshot:     sCopy,
+			Metrics:      mCopy,
+			Vulns:        vCopy[start:end],
+		}
+		if err := c.sendTelemetryFrame(ctx, conn, sessionNonce, now, tp); err != nil {
+			return err
+		}
+		sCopy = nil
+		mCopy = nil
+		baseBytes = telemetryEnvelopeOverhead
+		start = end
+	}
+	return nil
+}
+
+func (c *NodeClient) sendTelemetryFrame(ctx context.Context, conn *websocket.Conn, sessionNonce string, now time.Time, tp TelemetryPayload) error {
 	sig := SignBytes(c.privKey, canonicalTelemetryBytes(tp))
 	env, err := marshalEnvelope(MsgNodeTelemetry, "", c.cfg.NodeID, tp, sig)
 	if err != nil {
