@@ -1608,8 +1608,11 @@ func runToken(cfgPath string) error {
 		}
 	}
 	if tok == "" && strings.TrimSpace(cfg.DataDir) != "" {
-		if b, rErr := os.ReadFile(filepath.Join(cfg.DataDir, "ephemeral_web_token")); rErr == nil {
-			tok = strings.TrimSpace(string(b))
+		if root, rErr := os.OpenRoot(filepath.Clean(cfg.DataDir)); rErr == nil {
+			if b, readErr := root.ReadFile("ephemeral_web_token"); readErr == nil {
+				tok = strings.TrimSpace(string(b))
+			}
+			_ = root.Close()
 		}
 	}
 	if tok == "" {

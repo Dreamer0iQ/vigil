@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -308,7 +309,7 @@ func runSetup(cfgPath string, args []string) error {
 							}
 						}
 					}
-					if pgPort <= 0 {
+					if pgPort <= 0 || pgPort > 65535 {
 						pgPort = 5432
 					}
 					isLocalPG := pgHost == "" || pgHost == "127.0.0.1" || strings.EqualFold(pgHost, "localhost")
@@ -316,15 +317,29 @@ func runSetup(cfgPath string, args []string) error {
 					if _, lookErr := exec.LookPath("docker"); lookErr == nil && isLocalPG && pgPass != "" {
 						startPG := strings.ToLower(promptDefault(reader, "Start standalone PostgreSQL 16 Docker container now? (y/n)", "y"))
 						if startPG == "y" || startPG == "yes" {
-							out, runErr := exec.Command("docker", "run", "-d", "--name", "vigil-postgres", "--restart", "unless-stopped",
-								"-e", "POSTGRES_USER="+pgUser,
-								"-e", "POSTGRES_PASSWORD="+pgPass,
-								"-e", "POSTGRES_DB="+pgDB,
-								"-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
-								"-v", "vigil-pgdata:/var/lib/postgresql/data",
-								"postgres:16-alpine").CombinedOutput()
-							if runErr != nil && strings.Contains(strings.ToLower(string(out)), "already in use") {
-								out, runErr = exec.Command("docker", "start", "vigil-postgres").CombinedOutput()
+							validPGIdent := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+							var out []byte
+							var runErr error
+							if !validPGIdent.MatchString(pgUser) || !validPGIdent.MatchString(pgDB) {
+								runErr = fmt.Errorf("invalid PostgreSQL user or database identifier (allowed: [a-zA-Z0-9_-]{1,64})")
+							} else {
+								// #nosec G702 -- pgUser/pgDB validated against [a-zA-Z0-9_-]{1,64}, pgPort clamped to 1..65535, POSTGRES_* passed via Env
+								dockerCmd := exec.Command("docker", "run", "-d", "--name", "vigil-postgres", "--restart", "unless-stopped",
+									"-e", "POSTGRES_USER",
+									"-e", "POSTGRES_PASSWORD",
+									"-e", "POSTGRES_DB",
+									"-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
+									"-v", "vigil-pgdata:/var/lib/postgresql/data",
+									"postgres:16-alpine")
+								dockerCmd.Env = append(os.Environ(),
+									"POSTGRES_USER="+pgUser,
+									"POSTGRES_PASSWORD="+pgPass,
+									"POSTGRES_DB="+pgDB,
+								)
+								out, runErr = dockerCmd.CombinedOutput()
+								if runErr != nil && strings.Contains(strings.ToLower(string(out)), "already in use") {
+									out, runErr = exec.Command("docker", "start", "vigil-postgres").CombinedOutput()
+								}
 							}
 							if runErr != nil {
 								st.warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
