@@ -284,7 +284,7 @@ func (c *IntrusionCollector) persistenceBaselineKey() string {
 // AuditPersistence checks authorized_keys, cron/crontabs, systemd services/timers, ld.so.preload,
 // sudoers, UID=0 accounts, and suspicious executables running from /tmp, /dev/shm, /memfd:, or (deleted) paths.
 func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
-	var findings []AuditFinding
+	findings := make([]AuditFinding, 0)
 	c.mu.Lock()
 	procRoot := c.procRoot
 	bStore := c.baselineStore
@@ -482,7 +482,7 @@ var skippedEnvScanDirs = map[string]struct{}{
 
 // AuditIsolation checks privileged groups, /proc hidepid, world-readable .env files/sockets, and unexpected SUID binaries.
 func (c *IntrusionCollector) AuditIsolation() []AuditFinding {
-	var findings []AuditFinding
+	findings := make([]AuditFinding, 0)
 
 	// Privileged groups (docker, lxd, sudo)
 	if data, err := os.ReadFile("/etc/group"); err == nil {
@@ -679,7 +679,7 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 	c.mu.Unlock()
 
 	now := time.Now().UTC()
-	var findings []LogIntegrityFinding
+	findings := make([]LogIntegrityFinding, 0)
 
 	for _, p := range paths {
 		fi, err := os.Stat(p)

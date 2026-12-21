@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				_, _ = deps.Exposure.Collect(ctx)
 				ports = deps.Exposure.LatestPorts()
 			}
+			if ports == nil {
+				ports = []core.PortExposure{}
+			}
 			return mustJSON(ports), nil
 		},
 	})
@@ -94,6 +98,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if fresh || len(svcs) == 0 {
 				_, _ = deps.Services.Collect(ctx)
 				svcs = deps.Services.LatestServices()
+			}
+			if svcs == nil {
+				svcs = []core.ServiceStatus{}
 			}
 			return mustJSON(map[string]any{
 				"deploy_phase": deps.Services.Phase(),
@@ -178,7 +185,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			}
 			_ = json.Unmarshal(args, &p)
 			inodes := collector.BuildInodePIDMap("/proc")
-			var conns []collector.TCPConn
+			conns := make([]collector.TCPConn, 0)
 			for _, f := range []struct{ path, proto string }{{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"}} {
 				rows, err := collector.ParseProcNetTCP(f.path, f.proto)
 				if err != nil {
@@ -260,6 +267,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				}), nil
 			}
 			findings := collector.ProbeHTTPExposure(ctx, p.Host, p.Port)
+			if findings == nil {
+				findings = []string{}
+			}
 			return mustJSON(map[string]any{"host": p.Host, "port": p.Port, "findings": findings}), nil
 		},
 	})
@@ -314,7 +324,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Intrusion == nil {
 				return "", fmt.Errorf("intrusion collector unavailable")
 			}
-			return mustJSON(deps.Intrusion.AuditIsolation()), nil
+			return mustJSON(formatAuditEnvelope(deps.Intrusion.AuditIsolation())), nil
 		},
 	})
 
@@ -330,7 +340,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Intrusion == nil {
 				return "", fmt.Errorf("intrusion collector unavailable")
 			}
-			return mustJSON(deps.Intrusion.AuditPersistence()), nil
+			return mustJSON(formatAuditEnvelope(deps.Intrusion.AuditPersistence())), nil
 		},
 	})
 
@@ -343,17 +353,17 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
 		},
 		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var vs []core.VulnFinding
 			if deps.Vulns != nil {
-				return mustJSON(deps.Vulns.LatestVulns()), nil
-			}
-			if deps.Store != nil {
-				vs, err := deps.Store.ListVulns(ctx, deps.NodeID, "")
+				vs = deps.Vulns.LatestVulns()
+			} else if deps.Store != nil {
+				var err error
+				vs, err = deps.Store.ListVulns(ctx, deps.NodeID, "")
 				if err != nil {
 					return "", err
 				}
-				return mustJSON(vs), nil
 			}
-			return "[]", nil
+			return mustJSON(sortVulnsByPriority(vs)), nil
 		},
 	})
 
@@ -467,9 +477,81 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if deps.Intrusion == nil {
 				return "", fmt.Errorf("intrusion collector unavailable")
 			}
-			return mustJSON(deps.Intrusion.AuditLogIntegrity(ctx)), nil
+			return mustJSON(formatAuditEnvelope(deps.Intrusion.AuditLogIntegrity(ctx))), nil
 		},
 	})
+}
+
+type auditEnvelope[T any] struct {
+	Status        string `json:"status"`
+	FindingsCount int    `json:"findings_count"`
+	Findings      []T    `json:"findings"`
+}
+
+func formatAuditEnvelope[T any](findings []T) auditEnvelope[T] {
+	if findings == nil {
+		findings = make([]T, 0)
+	}
+	status := "clean"
+	if len(findings) > 0 {
+		status = "findings_detected"
+	}
+	return auditEnvelope[T]{
+		Status:        status,
+		FindingsCount: len(findings),
+		Findings:      findings,
+	}
+}
+
+func vulnToolPriorityTier(v core.VulnFinding) int {
+	isListening := v.Exposed || strings.TrimSpace(v.Service) != ""
+	isCritical := v.CVSS >= 9.0
+	switch {
+	case v.KEV:
+		return 0
+	case isCritical && isListening:
+		return 1
+	case isCritical:
+		return 2
+	case isListening:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func sortVulnsByPriority(vs []core.VulnFinding) []core.VulnFinding {
+	if len(vs) == 0 {
+		return make([]core.VulnFinding, 0)
+	}
+	sorted := make([]core.VulnFinding, len(vs))
+	copy(sorted, vs)
+	sort.Slice(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		ta, tb := vulnToolPriorityTier(a), vulnToolPriorityTier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		if a.Exposed != b.Exposed {
+			return a.Exposed
+		}
+		aSvc := strings.TrimSpace(a.Service) != ""
+		bSvc := strings.TrimSpace(b.Service) != ""
+		if aSvc != bSvc {
+			return aSvc
+		}
+		if a.CVSS != b.CVSS {
+			return a.CVSS > b.CVSS
+		}
+		if a.CVE != b.CVE {
+			return a.CVE < b.CVE
+		}
+		if a.Pkg != b.Pkg {
+			return a.Pkg < b.Pkg
+		}
+		return a.Version < b.Version
+	})
+	return sorted
 }
 
 func readTailLines(path string, n int) (string, error) {
