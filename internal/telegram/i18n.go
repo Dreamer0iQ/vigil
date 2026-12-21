@@ -211,7 +211,9 @@ var enStrings = langStrings{
 		"/unban &lt;ip&gt; — unblock an IP address",
 		"/cost — today's LLM spend and cache hit %",
 		"/ask [@node] &lt;question&gt; — ask the AI agent (or send plain text)",
+		"/clean [@node] — analyze disk usage & safe reclaimable caches",
 		"/stop — cancel active tasks and pause the agent",
+		"/resume — resume the paused agent",
 	},
 
 	LabelID:       "ID",
@@ -400,7 +402,9 @@ var ruStrings = langStrings{
 		"/unban &lt;ip&gt; — разблокировать IP-адрес",
 		"/cost — расходы LLM за сегодня и % попаданий в кэш",
 		"/ask [@узел] &lt;вопрос&gt; — вопрос AI-агенту (или просто напишите текст)",
+		"/clean [@узел] — анализ диска и безопасного кеша",
 		"/stop — остановить задачи и поставить агента на паузу",
+		"/resume — возобновить работу агента",
 	},
 
 	LabelID:       "ID",

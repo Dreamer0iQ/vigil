@@ -653,6 +653,7 @@ type LLMClient interface {
 type AgentEngine interface {
 	TriageIncident(ctx context.Context, inc *Incident) (*Incident, error)
 	RunThreatHunt(ctx context.Context, nodeID string) (*Incident, error)
+	AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*Incident, error)
 	AssessVulns(ctx context.Context, nodeID string, vulns []VulnFinding) (*Incident, error)
 	ExecuteResolve(ctx context.Context, inc *Incident, approvedAction RecommendedAction) (*Incident, error)
 	AskChat(ctx context.Context, nodeID, prompt string) (string, error)

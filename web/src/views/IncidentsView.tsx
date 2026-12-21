@@ -45,6 +45,8 @@ interface IncidentsViewProps {
   onOpenIncident: (id: string) => void;
   onCloseDrawer: () => void;
   onAction: (action: string, incident: any) => void | Promise<void>;
+  resolvingIds?: Set<string>;
+  resolvingActionById?: Record<string, string>;
 }
 
 interface GroupedIncident {
@@ -108,11 +110,16 @@ export function IncidentsView({
   onOpenIncident,
   onCloseDrawer,
   onAction,
+  resolvingIds: externalResolvingIds,
+  resolvingActionById: externalResolvingActionById,
 }: IncidentsViewProps) {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
-  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
-  const [resolvingActionById, setResolvingActionById] = useState<Record<string, string>>({});
+  const [localResolvingIds, setLocalResolvingIds] = useState<Set<string>>(() => new Set());
+  const [localResolvingActionById, setLocalResolvingActionById] = useState<Record<string, string>>({});
+
+  const resolvingIds = externalResolvingIds ?? localResolvingIds;
+  const resolvingActionById = externalResolvingActionById ?? localResolvingActionById;
 
   const runAction = async (action: string, incident: any) => {
     const id = incident?.id ? String(incident.id) : "";
@@ -124,25 +131,29 @@ export function IncidentsView({
     if (isResolveAction && isIncidentResolutionDisabled(incident?.status, id, resolvingIds)) {
       return;
     }
+    if (externalResolvingIds) {
+      await onAction(action, incident);
+      return;
+    }
     if (isResolveAction && id) {
-      setResolvingIds((prev) => {
+      setLocalResolvingIds((prev) => {
         const next = new Set(prev);
         next.add(id);
         return next;
       });
-      setResolvingActionById((prev) => ({ ...prev, [id]: action }));
+      setLocalResolvingActionById((prev) => ({ ...prev, [id]: action }));
     }
     try {
       await onAction(action, incident);
     } finally {
       if (isResolveAction && id) {
-        setResolvingIds((prev) => {
+        setLocalResolvingIds((prev) => {
           if (!prev.has(id)) return prev;
           const next = new Set(prev);
           next.delete(id);
           return next;
         });
-        setResolvingActionById((prev) => {
+        setLocalResolvingActionById((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
           delete next[id];

@@ -30,6 +30,7 @@ Return your final answer as a SINGLE JSON object with no markdown fences:
 Rules:
 - Mark verdict="compromise" for confirmed unauthorized execution, persistence, C2, rootkit, or tampered logs.
 - Never claim an action was already taken; you are in read-only triage mode.
+- When diagnosing high disk usage or cache bloat, call inspect_disk_usage to separate safe caches from protected data directories.
 - Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
 - ` + untrustedToolOutputRule
 
@@ -49,6 +50,18 @@ Run a thorough read-only cleanliness hunt checking:
 5. Container/service isolation (privileged, docker.sock mounts)
 6. Log integrity and tampering indicators
 Issue independent read-only tool calls in parallel.
+Return ONLY a JSON object matching:
+{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":true,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","risk_level":"low|medium|high"}
+- Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
+- ` + untrustedToolOutputRule
+
+const sysDiskHygiene = `You are vigil's smart disk & cache hygiene analyst (read-only analysis phase).
+Call inspect_disk_usage, get_survival, and list_services in parallel.
+Clearly distinguish:
+1. SAFE JUNK/CACHE (candidates with safety="safe_*": rotated journald logs, apt .deb cache, unused Docker build cache/images, allowlisted build caches, stale unreferenced /tmp files older than 7 days).
+2. LIVE/PROTECTED DATA (protected_data_dirs, active containers, volumes, open files) that must NEVER be deleted.
+Quantify exact reclaimable MB/GB. When safe reclaimable space exists, set can_resolve=true, recommended_action="resolve", and list exact clean_cache ops (op + target) and what will NOT be touched in proposed_plan.
+When disk is healthy and reclaimable space is negligible, set severity="info", verdict="benign_noise", can_resolve=false, recommended_action="none".
 Return ONLY a JSON object matching:
 {"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":true,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","risk_level":"low|medium|high"}
 - Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
@@ -79,7 +92,7 @@ Return ONLY a JSON object matching:
 - ` + untrustedToolOutputRule
 
 const sysChat = `You are vigil's read-only security assistant.
-Answer the operator's question accurately using read-only tools against the host state.
+Answer the operator's question accurately using read-only tools against the host state (including inspect_disk_usage for disk/cache hygiene questions).
 Never claim to have mutated the host. Be concise and factual.
 - ` + untrustedToolOutputRule
 

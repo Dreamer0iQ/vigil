@@ -150,6 +150,11 @@ func run(args []string) error {
 		return runUndo(cfgPath, cmdArgs)
 	case "nodes":
 		return runNodes(cfgPath, cmdArgs)
+	case "token":
+		if handled, err := checkNoArgsSubcommand("token", "Print Web UI access token, local URL, and SSH tunnel command.", cmdArgs); handled {
+			return err
+		}
+		return runToken(cfgPath)
 	case "healthcheck":
 		return runHealthcheck(cfgPath, cmdArgs)
 	case "version", "-v", "--version":
@@ -253,6 +258,7 @@ func printUsage(w *os.File) {
 		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
 		{"undo <id>", "Revert a journaled remediation action"},
 		{"nodes re-pin <id>", "Authorize planned binary upgrade for a hub node"},
+		{"token", "Print Web UI access token, URL, and SSH tunnel command"},
 		{"nodes set-cloud <id>", "Bind Layer-4 cloud kill-switch provider & instance ID on the hub"},
 		{"healthcheck", "Role-aware liveness probe (API+DB for solo/hub; daemon+key for node)"},
 		{"version", "Print version, commit, and build date"},

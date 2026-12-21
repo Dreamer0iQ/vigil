@@ -65,7 +65,7 @@ func (b *Bot) releaseInFlight(key string) {
 
 func isDedupCallbackVerb(verb string) bool {
 	switch verb {
-	case "resolve", "contain", "freeze", "disable", "cloudlock", "cloudoff", "undo", "notme":
+	case "resolve", "contain", "freeze", "disable", "confirm_cloudlock", "confirm_cloudoff", "undo", "notme":
 		return true
 	default:
 		return false
@@ -126,9 +126,15 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
 	case "mute":
 		b.cbMute(ctx, cb, target)
 	case "cloudlock":
-		b.cbCloudLock(ctx, cb, target)
+		b.cbCloudConfirmPrompt(ctx, cb, "confirm_cloudlock", target)
 	case "cloudoff":
+		b.cbCloudConfirmPrompt(ctx, cb, "confirm_cloudoff", target)
+	case "confirm_cloudlock":
+		b.cbCloudLock(ctx, cb, target)
+	case "confirm_cloudoff":
 		b.cbCloudOff(ctx, cb, target)
+	case "cancel_cloud":
+		b.cbCloudCancel(ctx, cb, target)
 	case "notme":
 		b.cbNotMe(ctx, cb, target)
 	default:
@@ -178,7 +184,9 @@ func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, ac
 	// Acknowledge callback immediately before potentially slow multi-turn remediation.
 	b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbRunningFmt, label), false)
 
+	stopTyping := b.startTyping(ctx, cb.Message.Chat.ID)
 	updated, err := b.agent.ExecuteResolve(ctx, inc, action)
+	stopTyping()
 	if err != nil {
 		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", EscapeHTML(label), FormatCode(incID), EscapeHTML(err.Error())))
 		return
@@ -396,13 +404,108 @@ func (b *Bot) cbMute(ctx context.Context, cb *CallbackQuery, incID string) {
 	_ = b.NotifyIncident(ctx, inc)
 }
 
+const cloudConfirmTTL = 5 * time.Minute
+
+func (b *Bot) recordCloudConfirmPrompt(confirmVerb, nodeID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cloudConfirmAt == nil {
+		b.cloudConfirmAt = make(map[string]time.Time)
+	}
+	b.cloudConfirmAt[confirmVerb+":"+nodeID] = b.now()
+}
+
+func (b *Bot) consumeCloudConfirmPrompt(confirmVerb, nodeID string) (expired bool) {
+	key := confirmVerb + ":" + nodeID
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cloudConfirmAt == nil {
+		return false
+	}
+	ts, ok := b.cloudConfirmAt[key]
+	if !ok {
+		return false
+	}
+	delete(b.cloudConfirmAt, key)
+	return b.now().Sub(ts) > cloudConfirmTTL
+}
+
+func (b *Bot) cbCloudConfirmPrompt(ctx context.Context, cb *CallbackQuery, confirmVerb, nodeID string) {
+	ui := b.ui()
+	b.answerCallback(ctx, cb.ID, "", false)
+	b.recordCloudConfirmPrompt(confirmVerb, nodeID)
+	actionLabel := ui.BtnCloudLock
+	if confirmVerb == "confirm_cloudoff" {
+		actionLabel = ui.BtnSnapOff
+	}
+	confirmText := fmt.Sprintf("⚠️ Confirm %s on %s? (expires in 5m)", EscapeHTML(actionLabel), FormatCode(nodeID))
+	btnConfirm := "⚠️ Confirm"
+	btnCancel := "Cancel"
+	if b.lang == "ru" {
+		confirmText = fmt.Sprintf("⚠️ Подтвердить «%s» для узла %s? (5 мин)", EscapeHTML(actionLabel), FormatCode(nodeID))
+		btnConfirm = "⚠️ Подтвердить"
+		btnCancel = "Отмена"
+	}
+	markup := &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{
+			{
+				{Text: btnConfirm, CallbackData: b.callbackData(confirmVerb, nodeID)},
+				{Text: btnCancel, CallbackData: b.callbackData("cancel_cloud", nodeID)},
+			},
+		},
+	}
+	_, _ = b.client.SendMessage(ctx, SendMessageRequest{
+		ChatID:                cb.Message.Chat.ID,
+		Text:                  confirmText,
+		ParseMode:             ParseModeHTML,
+		DisableWebPagePreview: true,
+		ReplyMarkup:           markup,
+	})
+}
+
+func (b *Bot) cbCloudCancel(ctx context.Context, cb *CallbackQuery, nodeID string) {
+	b.consumeCloudConfirmPrompt("confirm_cloudlock", nodeID)
+	b.consumeCloudConfirmPrompt("confirm_cloudoff", nodeID)
+	msg := "Cancelled"
+	if b.lang == "ru" {
+		msg = "Отменено"
+	}
+	b.answerCallback(ctx, cb.ID, msg, false)
+	_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
+		ChatID:    cb.Message.Chat.ID,
+		MessageID: cb.Message.MessageID,
+		Text:      fmt.Sprintf("%s (%s).", EscapeHTML(msg), FormatCode(nodeID)),
+		ParseMode: ParseModeHTML,
+	})
+}
+
 func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string) {
 	ui := b.ui()
+	if b.consumeCloudConfirmPrompt("confirm_cloudlock", nodeID) {
+		msg := "Confirmation expired — tap Cloud Lock again."
+		if b.lang == "ru" {
+			msg = "Срок подтверждения истёк — нажмите кнопку снова."
+		}
+		b.answerCallback(ctx, cb.ID, msg, true)
+		_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
+			ChatID:    cb.Message.Chat.ID,
+			MessageID: cb.Message.MessageID,
+			Text:      EscapeHTML(msg),
+			ParseMode: ParseModeHTML,
+		})
+		return
+	}
 	if b.callbacks.OnCloudLock == nil {
 		b.answerCallback(ctx, cb.ID, ui.CbCloudLockNotWired, true)
 		return
 	}
 	b.answerCallback(ctx, cb.ID, ui.CbCloudLockRunning, false)
+	_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
+		ChatID:    cb.Message.Chat.ID,
+		MessageID: cb.Message.MessageID,
+		Text:      fmt.Sprintf("⏳ %s (%s)…", EscapeHTML(ui.CbCloudLockRunning), FormatCode(nodeID)),
+		ParseMode: ParseModeHTML,
+	})
 	res, err := b.callbacks.OnCloudLock(ctx, nodeID)
 	if err != nil {
 		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudLockErrPrefix)+EscapeHTML(err.Error()))
@@ -416,11 +519,31 @@ func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string)
 
 func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nodeID string) {
 	ui := b.ui()
+	if b.consumeCloudConfirmPrompt("confirm_cloudoff", nodeID) {
+		msg := "Confirmation expired — tap Snap+Off again."
+		if b.lang == "ru" {
+			msg = "Срок подтверждения истёк — нажмите кнопку снова."
+		}
+		b.answerCallback(ctx, cb.ID, msg, true)
+		_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
+			ChatID:    cb.Message.Chat.ID,
+			MessageID: cb.Message.MessageID,
+			Text:      EscapeHTML(msg),
+			ParseMode: ParseModeHTML,
+		})
+		return
+	}
 	if b.callbacks.OnCloudSnapOff == nil {
 		b.answerCallback(ctx, cb.ID, ui.CbCloudOffNotWired, true)
 		return
 	}
 	b.answerCallback(ctx, cb.ID, ui.CbCloudOffRunning, false)
+	_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
+		ChatID:    cb.Message.Chat.ID,
+		MessageID: cb.Message.MessageID,
+		Text:      fmt.Sprintf("⏳ %s (%s)…", EscapeHTML(ui.CbCloudOffRunning), FormatCode(nodeID)),
+		ParseMode: ParseModeHTML,
+	})
 	res, err := b.callbacks.OnCloudSnapOff(ctx, nodeID)
 	if err != nil {
 		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudOffErrPrefix)+EscapeHTML(err.Error()))

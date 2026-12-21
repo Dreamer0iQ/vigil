@@ -78,11 +78,15 @@ type SurvivalCollector struct {
 	hasOOM    bool
 	prevProcs map[int]procIOSample
 
-	ring            []samplePoint
-	ringMax         int
-	latest          core.SurvivalMetrics
-	latestDiskMount string
+	ring              []samplePoint
+	ringMax           int
+	latest            core.SurvivalMetrics
+	latestDiskMount   string
+	hysteresisSamples int
+	consecNonOK       int
 }
+
+const defaultSurvivalHysteresisSamples = 3
 
 var _ core.Collector = (*SurvivalCollector)(nil)
 
@@ -92,19 +96,32 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 		interval = 10 * time.Second
 	}
 	return &SurvivalCollector{
-		nodeID:          nodeID,
-		interval:        interval,
-		guard:           guard,
-		procRoot:        "/proc",
-		diskPaths:       append([]string(nil), defaultDiskPaths...),
-		statDevFn:       defaultStatDev,
-		statfsFn:        defaultStatfs,
-		nowFn:           time.Now,
-		initialCPUDelay: defaultInitialCPUSampleDelay,
-		prevProcs:       make(map[int]procIOSample),
-		ringMax:         120,
-		latestDiskMount: "/",
+		nodeID:            nodeID,
+		interval:          interval,
+		guard:             guard,
+		procRoot:          "/proc",
+		diskPaths:         append([]string(nil), defaultDiskPaths...),
+		statDevFn:         defaultStatDev,
+		statfsFn:          defaultStatfs,
+		nowFn:             time.Now,
+		initialCPUDelay:   defaultInitialCPUSampleDelay,
+		prevProcs:         make(map[int]procIOSample),
+		ringMax:           120,
+		latestDiskMount:   "/",
+		hysteresisSamples: defaultSurvivalHysteresisSamples,
 	}
+}
+
+// SetHysteresisSamples configures how many consecutive non-OK samples are required
+// before emitting transient CPU/load/PSI/pressure survival signals (instant critical
+// conditions like OOM, Disk >= 95%, Inodes >= 95%, or ETA OOM < 15m still fire immediately).
+func (c *SurvivalCollector) SetHysteresisSamples(n int) {
+	if n < 1 {
+		n = 1
+	}
+	c.mu.Lock()
+	c.hysteresisSamples = n
+	c.mu.Unlock()
 }
 
 // SetProcRoot overrides /proc (for tests).
@@ -402,9 +419,44 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	c.mu.Lock()
 	c.latest = m
 	c.latestDiskMount = diskMount
+	reqSamples := c.hysteresisSamples
+	if reqSamples < 1 {
+		reqSamples = 1
+	}
+	if m.Status == core.SurvivalOK {
+		c.consecNonOK = 0
+	} else {
+		c.consecNonOK++
+	}
+	emit := m.Status != core.SurvivalOK && (isInstantCriticalSurvival(m) || c.consecNonOK >= reqSamples)
 	c.mu.Unlock()
 
+	if !emit {
+		return nil, nil
+	}
 	return buildSurvivalSignals(m, diskMount), nil
+}
+
+// isInstantCriticalSurvival reports severe conditions that bypass hysteresis and alert immediately.
+func isInstantCriticalSurvival(m core.SurvivalMetrics) bool {
+	memAvailPct := 100.0
+	if m.MemTotalBytes > 0 {
+		memAvailPct = (float64(m.MemAvailBytes) / float64(m.MemTotalBytes)) * 100
+	}
+	conntrackPct := 0.0
+	if m.ConntrackMax > 0 {
+		conntrackPct = (float64(m.ConntrackCount) / float64(m.ConntrackMax)) * 100
+	}
+	filePct := 0.0
+	if m.FileMax > 0 {
+		filePct = (float64(m.FileNR) / float64(m.FileMax)) * 100
+	}
+	return m.OOMKillsRecent > 0 ||
+		m.DiskPct >= 95 ||
+		m.InodesPct >= 95 ||
+		conntrackPct >= 95 ||
+		filePct >= 95 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15 && memAvailPct < 30)
 }
 
 // ComputeSurvivalStatus classifies host saturation into ok, pressure, or critical.
@@ -930,7 +982,6 @@ var localBlockFSTypes = map[string]struct{}{
 	"btrfs":    {},
 	"zfs":      {},
 	"f2fs":     {},
-	"vfat":     {},
 	"ntfs":     {},
 	"ntfs3":    {},
 	"reiserfs": {},
@@ -986,6 +1037,9 @@ func parseProcMounts(path string) []string {
 			continue
 		}
 		clean := filepath.Clean(mp)
+		if clean == "/boot/efi" || strings.HasPrefix(clean, "/snap/") {
+			continue
+		}
 		fsType := strings.ToLower(fields[2])
 		if _, ok := localBlockFSTypes[fsType]; !ok {
 			if !(clean == "/" && (fsType == "overlay" || fsType == "overlayfs")) {

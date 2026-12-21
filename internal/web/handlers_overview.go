@@ -201,6 +201,32 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": inc})
 }
 
+func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
+	if s.deps.AgentEngine == nil {
+		writeError(w, http.StatusNotImplemented, "agent engine not configured")
+		return
+	}
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	_ = decodeOptionalJSON(r, &req)
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = s.localNodeID()
+	}
+	inc, err := s.deps.AgentEngine.AnalyzeDiskHygiene(r.Context(), nodeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.publish("disk_hygiene", nodeID, "", inc)
+	if inc == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "incident": inc})
+}
+
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	if s.deps.ScanFn == nil {
 		writeError(w, http.StatusNotImplemented, "scan handler not configured")

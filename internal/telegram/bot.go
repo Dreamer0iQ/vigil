@@ -55,6 +55,7 @@ type Callbacks struct {
 	OnDisableService       func(ctx context.Context, inc *core.Incident) (string, error)
 	OnCloudLock            func(ctx context.Context, nodeID string) (string, error)
 	OnCloudSnapOff         func(ctx context.Context, nodeID string) (string, error)
+	HasCloudControl        func(nodeID string) bool
 	OnGetHubTLSFingerprint func() string
 }
 
@@ -102,12 +103,13 @@ type Bot struct {
 
 	allowed map[int64]struct{}
 
-	mu           sync.Mutex
-	msgIDs       map[string]map[int64]int64 // incidentID -> chatID -> messageID
-	msgIDOrder   []string                   // FIFO insertion order for msgIDs eviction
-	shortIDs     map[string]string          // "#<hash>" -> full target ID
-	shortIDOrder []string                   // FIFO insertion order for shortIDs eviction
-	inFlight     map[string]struct{}        // active callback dedup keys
+	mu             sync.Mutex
+	msgIDs         map[string]map[int64]int64 // incidentID -> chatID -> messageID
+	msgIDOrder     []string                   // FIFO insertion order for msgIDs eviction
+	shortIDs       map[string]string          // "#<hash>" -> full target ID
+	shortIDOrder   []string                   // FIFO insertion order for shortIDs eviction
+	inFlight       map[string]struct{}        // active callback dedup keys
+	cloudConfirmAt map[string]time.Time       // pending cloud confirm prompt timestamps
 }
 
 var _ core.Notifier = (*Bot)(nil)
@@ -305,12 +307,14 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		}
 	}
 
+	showCloud := b.callbacks.HasCloudControl == nil || b.callbacks.HasCloudControl(inc.NodeID)
 	text := FormatIncidentMessageForLang(inc, b.lang)
-	markup := buildIncidentKeyboardWith(inc, b.lang, b.callbackData)
+	markup := buildIncidentKeyboardWithCloud(inc, b.lang, b.callbackData, showCloud)
 
 	var firstErr error
 	var primaryMsgID int64
-	disableNotif := b.isQuietHours(b.now()) && !piercesQuietHours(inc)
+	isLowSev := (inc.Severity == core.SeverityInfo || inc.Severity == core.SeverityWarn) && inc.Verdict != core.VerdictCompromise
+	disableNotif := isLowSev || (b.isQuietHours(b.now()) && !piercesQuietHours(inc))
 
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		targetMsgID := b.lookupMessageID(inc, chatID)
@@ -450,7 +454,10 @@ func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary stri
 	if strings.TrimSpace(summary) != "" {
 		fmt.Fprintf(&sb, "\n\n%s", EscapeHTML(TruncateRunes(summary, 1200)))
 	}
-	markup := buildTamperCloudKeyboardWith(nodeID, b.lang, b.callbackData)
+	var markup *InlineKeyboardMarkup
+	if b.hasCloudControl(nodeID) {
+		markup = buildTamperCloudKeyboardWith(nodeID, b.lang, b.callbackData)
+	}
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -527,10 +534,98 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 	return firstErr
 }
 
+func (b *Bot) hasCloudControl(nodeID string) bool {
+	return b.callbacks.HasCloudControl == nil || b.callbacks.HasCloudControl(nodeID)
+}
+
+func (b *Bot) sendTyping(ctx context.Context, chatID int64) {
+	if b.client == nil || chatID == 0 {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = b.client.SendChatAction(tCtx, chatID, "typing")
+}
+
+// startTyping sends an immediate typing indicator and refreshes it every 4s until stop() is called.
+func (b *Bot) startTyping(ctx context.Context, chatID int64) func() {
+	b.sendTyping(ctx, chatID)
+	if b.client == nil || chatID == 0 {
+		return func() {}
+	}
+	tCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(4 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-tCtx.Done():
+				return
+			case <-ticker.C:
+				b.sendTyping(tCtx, chatID)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (b *Bot) registerCommands(ctx context.Context) {
+	if b.client == nil {
+		return
+	}
+	var cmds []BotCommand
+	if b.lang == "ru" {
+		cmds = []BotCommand{
+			{Command: "status", Description: "Статус сервера, RAM, CPU и диска"},
+			{Command: "hunt", Description: "AI-поиск угроз (threat hunt)"},
+			{Command: "clean", Description: "Умный анализ кеша и диска"},
+			{Command: "vulns", Description: "Открытые уязвимости (KEV / CVSS)"},
+			{Command: "ports", Description: "Открытые порты и прокси"},
+			{Command: "services", Description: "Статус сервисов и контейнеров"},
+			{Command: "ask", Description: "Задать вопрос AI по серверу"},
+			{Command: "work", Description: "Тихий режим техработ (2ч)"},
+			{Command: "deploy", Description: "Тихий режим деплоя (30м)"},
+			{Command: "stop", Description: "Поставить агента на паузу"},
+			{Command: "resume", Description: "Возобновить работу агента"},
+			{Command: "cost", Description: "Расход LLM за сегодня"},
+			{Command: "addnode", Description: "Подключить удалённый узел"},
+			{Command: "help", Description: "Список команд"},
+		}
+	} else {
+		cmds = []BotCommand{
+			{Command: "status", Description: "Host CPU, RAM, disk, and PSI status"},
+			{Command: "hunt", Description: "Run AI threat hunt"},
+			{Command: "clean", Description: "Smart disk & cache hygiene analysis"},
+			{Command: "vulns", Description: "Open vulnerabilities (KEV / CVSS)"},
+			{Command: "ports", Description: "Listening ports and proxy checks"},
+			{Command: "services", Description: "Systemd and Docker service status"},
+			{Command: "ask", Description: "Ask AI about the server"},
+			{Command: "work", Description: "Enable quiet maintenance window (2h)"},
+			{Command: "deploy", Description: "Enable quiet deploy window (30m)"},
+			{Command: "stop", Description: "Pause agent immediately"},
+			{Command: "resume", Description: "Resume paused agent"},
+			{Command: "cost", Description: "Today's LLM spend and cache hit"},
+			{Command: "addnode", Description: "Generate join command for a node"},
+			{Command: "help", Description: "Show help"},
+		}
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := b.client.SetMyCommands(rCtx, cmds); err != nil {
+		b.logger.Debug("telegram: setMyCommands failed", "err", err)
+	}
+}
+
 // Run starts the long-polling loop until ctx is canceled.
 // Slow commands and callbacks execute in a bounded WaitGroup-tracked worker pool
 // so /stop and emergency kill-switch buttons are never blocked.
 func (b *Bot) Run(ctx context.Context) error {
+	b.registerCommands(ctx)
 	workCh := make(chan Update, defaultWorkerQueueSize)
 	prioritySem := make(chan struct{}, defaultPriorityConcurrency)
 	var wg sync.WaitGroup
@@ -679,6 +774,8 @@ func isEmergencyCallbackUpdate(upd Update) bool {
 	data := upd.CallbackQuery.Data
 	return strings.HasPrefix(data, "act:cloudlock:") ||
 		strings.HasPrefix(data, "act:cloudoff:") ||
+		strings.HasPrefix(data, "act:confirm_cloudlock:") ||
+		strings.HasPrefix(data, "act:confirm_cloudoff:") ||
 		strings.HasPrefix(data, "act:notme:")
 }
 

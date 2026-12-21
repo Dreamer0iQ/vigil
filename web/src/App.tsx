@@ -9,7 +9,9 @@ import {
   Modal,
   Paper,
   PasswordInput,
+  ScrollArea,
   SegmentedControl,
+  Select,
   Skeleton,
   Stack,
   Tabs,
@@ -20,6 +22,7 @@ import {
 } from "@mantine/core";
 import {
   Bug,
+  ChatCircleText,
   Check,
   Copy,
   GearSix,
@@ -32,17 +35,19 @@ import {
   SquaresFour,
   StopCircle,
   Sun,
+  Trash,
   X,
 } from "@phosphor-icons/react";
 import { api, ApiError, humanizeActionLabel, SSE_EVENTS } from "./api";
 import { buildUrlHash, formatTabCount, parseUrlHash, SettingsSubTab, VALID_TABS } from "./routes";
 import { SentinelLogo } from "./components/SentinelLogo";
+import { MarkdownLite } from "./components/MarkdownLite";
 import { OverviewView } from "./views/OverviewView";
 import { IncidentsView } from "./views/IncidentsView";
 import { TraceView } from "./views/TraceView";
 import { isActionableVuln, VulnFinding, VulnsView } from "./views/VulnsView";
 import { NodesView } from "./views/NodesView";
-import { ProvidersView } from "./views/ProvidersView";
+import { ProviderDraft, ProvidersView } from "./views/ProvidersView";
 import { AuditView } from "./views/AuditView";
 
 const GraphView = lazy(() => import("./views/GraphView"));
@@ -92,6 +97,13 @@ export function App() {
   const [provider, setProvider] = useState<any>(null);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [testingLLM, setTestingLLM] = useState(false);
+  const [scanningOverview, setScanningOverview] = useState(false);
+  const [huntingOverview, setHuntingOverview] = useState(false);
+  const [cleaningDisk, setCleaningDisk] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
+  const [resolvingActionById, setResolvingActionById] = useState<Record<string, string>>({});
+  const askEndRef = useRef<HTMLDivElement | null>(null);
   const [audit, setAudit] = useState<any[]>([]);
   const [auditLoaded, setAuditLoaded] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -99,8 +111,15 @@ export function App() {
   // Modals
   const [askOpen, setAskOpen] = useState(false);
   const [askPrompt, setAskPrompt] = useState("");
-  const [askAnswer, setAskAnswer] = useState("");
+  const [askNode, setAskNode] = useState("");
+  const [askMessages, setAskMessages] = useState<Array<{ role: "user" | "assistant"; text: string; node?: string }>>([]);
   const [askLoading, setAskLoading] = useState(false);
+
+  useEffect(() => {
+    if (askOpen) {
+      askEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [askMessages, askOpen]);
 
   const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [newNodeName, setNewNodeName] = useState("");
@@ -118,6 +137,7 @@ export function App() {
   const [confirmState, setConfirmState] = useState<{
     title: string;
     body: string;
+    plan?: string;
     confirmLabel?: string;
     danger?: boolean;
     onConfirm: () => Promise<void>;
@@ -482,10 +502,18 @@ export function App() {
     }
   };
 
+  const openAskModal = useCallback(() => {
+    setAskNode((cur) => cur || overview?.node_name || "local");
+    setAskOpen(true);
+    if (!nodesLoaded) {
+      void loadNodesAndTrust();
+    }
+  }, [overview?.node_name, nodesLoaded, loadNodesAndTrust]);
+
   const handleIncidentAction = async (action: string, inc: any) => {
     const actionLabel = humanizeActionLabel(action);
+    const nodeId = inc.node_id || overview?.node_name || "local";
     if (action === "firewall_lock" || action === "snap_off") {
-      const nodeId = inc.node_id || overview?.node_name || "local";
       setConfirmState({
         title: action === "snap_off" ? "Snapshot + Power Off" : "Cloud Firewall Lock",
         body: `Execute ${actionLabel} on node ${nodeId} via out-of-band cloud controller?`,
@@ -493,6 +521,57 @@ export function App() {
         onConfirm: async () => {
           await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
           toast(`${actionLabel} sent to ${nodeId}`, "ok");
+        },
+      });
+      return;
+    }
+    if (
+      action === "resolve" ||
+      action === "contain" ||
+      action === "freeze" ||
+      action === "disable_service"
+    ) {
+      setConfirmState({
+        title: `Confirm ${actionLabel}`,
+        body: `Execute ${actionLabel} on node ${nodeId} for incident "${inc.title || inc.id}"?`,
+        plan: inc.proposed_plan ? String(inc.proposed_plan) : undefined,
+        confirmLabel: actionLabel,
+        danger: action === "freeze" || action === "disable_service",
+        onConfirm: async () => {
+          const id = inc?.id ? String(inc.id) : "";
+          if (id) {
+            setResolvingIds((prev) => {
+              const next = new Set(prev);
+              next.add(id);
+              return next;
+            });
+            setResolvingActionById((prev) => ({ ...prev, [id]: action }));
+          }
+          try {
+            await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, {
+              method: "POST",
+              body: { action },
+            });
+            toast(`Executed ${actionLabel}`, "ok");
+            await Promise.all([loadIncidents(), loadOverview()]);
+            if (drawerOpen) await openIncident(inc.id);
+            if (tab === "graph") await loadGraph();
+          } finally {
+            if (id) {
+              setResolvingIds((prev) => {
+                if (!prev.has(id)) return prev;
+                const next = new Set(prev);
+                next.delete(id);
+                return next;
+              });
+              setResolvingActionById((prev) => {
+                if (!(id in prev)) return prev;
+                const next = { ...prev };
+                delete next[id];
+                return next;
+              });
+            }
+          }
         },
       });
       return;
@@ -669,6 +748,7 @@ export function App() {
               <Text size="xs" c="dimmed">Autonomous server defense &amp; incident telemetry.</Text>
               <PasswordInput
                 label="Access Token"
+                description="Run sudo vigil token on your server to print the access token."
                 placeholder="Enter dashboard token"
                 value={loginToken}
                 onChange={(e) => setLoginToken(e.currentTarget.value)}
@@ -713,6 +793,14 @@ export function App() {
                   {sseState === "live" ? "Live" : sseState === "down" ? "Offline" : "Connecting"}
                 </Text>
               </Group>
+              <Button
+                variant="default"
+                size="xs"
+                leftSection={<ChatCircleText size={14} />}
+                onClick={openAskModal}
+              >
+                Ask vigil
+              </Button>
               <Button
                 variant={paused ? "filled" : "subtle"}
                 color={paused ? "red" : "gray"}
@@ -790,22 +878,51 @@ export function App() {
               ports={ports}
               services={services}
               loading={overviewLoading}
+              scanning={scanningOverview}
               onScan={async () => {
+                if (scanningOverview) return;
+                setScanningOverview(true);
                 try {
                   await api("/api/scan", { method: "POST" });
                   toast("Scan triggered", "ok");
                   await loadOverview();
                 } catch (err) {
                   handleApiError(err, "Scan failed");
+                } finally {
+                  setScanningOverview(false);
                 }
               }}
+              hunting={huntingOverview}
               onHunt={async () => {
+                if (huntingOverview) return;
+                setHuntingOverview(true);
                 try {
                   await api("/api/hunt", { method: "POST", body: {} });
                   toast("Threat hunt finished", "ok");
                   await Promise.all([loadOverview(), loadIncidents()]);
                 } catch (err) {
                   handleApiError(err, "Threat hunt failed");
+                } finally {
+                  setHuntingOverview(false);
+                }
+              }}
+              cleaning={cleaningDisk}
+              onClean={async () => {
+                if (cleaningDisk) return;
+                setCleaningDisk(true);
+                try {
+                  const res = await api("/api/clean", { method: "POST", body: {} });
+                  toast("Smart cleanup report ready", "ok");
+                  await Promise.all([loadOverview(), loadIncidents()]);
+                  const incId = res?.id || res?.incident?.id;
+                  if (incId) {
+                    navigateRoute("incidents", { incidentId: incId });
+                    void openIncident(incId, true);
+                  }
+                } catch (err) {
+                  handleApiError(err, "Smart cleanup failed");
+                } finally {
+                  setCleaningDisk(false);
                 }
               }}
               onWork={async () => {
@@ -816,10 +933,6 @@ export function App() {
                 } catch (err) {
                   handleApiError(err, "Failed to enable quiet window");
                 }
-              }}
-              onAsk={() => {
-                setAskAnswer("");
-                setAskOpen(true);
               }}
               onOpenGraph={() => navigateRoute("graph")}
               onOpenIncidents={() => navigateRoute("incidents")}
@@ -878,6 +991,8 @@ export function App() {
               onOpenIncident={(id) => openIncident(id, true)}
               onCloseDrawer={closeIncidentDrawer}
               onAction={handleIncidentAction}
+              resolvingIds={resolvingIds}
+              resolvingActionById={resolvingActionById}
             />
           </Tabs.Panel>
 
@@ -939,6 +1054,7 @@ export function App() {
             <NodesView
               nodes={nodes}
               trustRules={trustRules}
+              role={overview?.role || "solo"}
               loading={!nodesLoaded}
               onAddNode={() => {
                 setNewNodeName("");
@@ -1023,12 +1139,14 @@ export function App() {
                       handleApiError(err, "Failed to save provider settings");
                     }
                   }}
-                  onTest={async () => {
+                  onTest={async (draft: ProviderDraft) => {
                     setTestingLLM(true);
                     try {
-                      const res = await api("/api/providers/test", { method: "POST" });
+                      const res = await api("/api/providers/test", { method: "POST", body: draft });
+                      const lat = typeof res.latency_ms === "number" ? ` (${res.latency_ms}ms)` : "";
                       toast(
-                        res.message || res.error || (res.ok ? "Connection OK" : "Test failed"),
+                        (res.message || res.error || (res.ok ? "Connection OK" : "Test failed")) +
+                          (res.ok ? lat : ""),
                         res.ok ? "ok" : "err"
                       );
                     } catch (err) {
@@ -1079,31 +1197,139 @@ export function App() {
       </Tabs>
 
       {/* Ask Modal */}
-      <Modal opened={askOpen} onClose={() => setAskOpen(false)} title="Ask vigil (read-only)">
+      <Modal
+        opened={askOpen}
+        onClose={() => setAskOpen(false)}
+        title="Ask vigil (read-only)"
+        size="lg"
+      >
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!askPrompt.trim() || askLoading) return;
+            const q = askPrompt.trim();
+            if (!q || askLoading) return;
+            const targetNode = askNode || overview?.node_name || "local";
+            setAskMessages((prev) => [...prev, { role: "user", text: q, node: targetNode }]);
+            setAskPrompt("");
             setAskLoading(true);
             try {
-              const res = await api("/api/ask", { method: "POST", body: { prompt: askPrompt.trim() } });
-              setAskAnswer(res.answer || "(empty response)");
+              const res = await api("/api/ask", {
+                method: "POST",
+                body: { node_id: targetNode, prompt: q },
+              });
+              setAskMessages((prev) => [
+                ...prev,
+                { role: "assistant", text: res.answer || "(empty response)", node: targetNode },
+              ]);
             } catch (err) {
               handleApiError(err, "Ask failed");
+              setAskMessages((prev) => [
+                ...prev,
+                { role: "assistant", text: "Request failed. Check provider settings and try again.", node: targetNode },
+              ]);
             } finally {
               setAskLoading(false);
             }
           }}
         >
           <Stack gap="sm">
+            <Group justify="space-between" align="flex-end" wrap="wrap" gap="xs">
+              <Select
+                label="Target Node"
+                aria-label="Target node for Ask vigil"
+                data={Array.from(
+                  new Set(
+                    [overview?.node_name || "local", ...nodes.map((n) => String(n.id || n.name || "").trim())].filter(
+                      Boolean
+                    )
+                  )
+                ).map((id) => ({ value: id, label: id }))}
+                value={askNode || overview?.node_name || "local"}
+                onChange={(val) => setAskNode(val || overview?.node_name || "local")}
+                allowDeselect={false}
+                w={220}
+              />
+              {askMessages.length > 0 && (
+                <Button
+                  type="button"
+                  variant="subtle"
+                  color="gray"
+                  size="xs"
+                  leftSection={<Trash size={13} />}
+                  onClick={() => setAskMessages([])}
+                >
+                  Clear history
+                </Button>
+              )}
+            </Group>
+
+            <Group gap={6} wrap="wrap">
+              {[
+                "Check disk & safe caches",
+                "Any suspicious processes?",
+                "Top urgent CVEs",
+              ].map((chip) => (
+                <Button
+                  key={chip}
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  onClick={() => setAskPrompt(chip)}
+                >
+                  {chip}
+                </Button>
+              ))}
+            </Group>
+
+            {askMessages.length > 0 && (
+              <ScrollArea.Autosize mah={340} type="auto" offsetScrollbars>
+                <Stack gap="xs">
+                  {askMessages.map((msg, idx) => (
+                    <Paper
+                      key={`ask-msg-${idx}`}
+                      p="sm"
+                      style={{
+                        background:
+                          msg.role === "user" ? "var(--vigil-surface-2)" : "var(--vigil-surface)",
+                      }}
+                    >
+                      <Group justify="space-between" mb={4}>
+                        <Text size="xs" fw={600} c="dimmed">
+                          {msg.role === "user" ? "You" : "vigil"}
+                        </Text>
+                        {msg.node && (
+                          <Text size="xs" c="dimmed" className="mono">
+                            {msg.node}
+                          </Text>
+                        )}
+                      </Group>
+                      {msg.role === "assistant" ? (
+                        <MarkdownLite text={msg.text} />
+                      ) : (
+                        <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
+                          {msg.text}
+                        </Text>
+                      )}
+                    </Paper>
+                  ))}
+                  <div ref={askEndRef} />
+                </Stack>
+              </ScrollArea.Autosize>
+            )}
+
             <Textarea
               aria-label="Ask vigil a question"
-              placeholder="Why did RAM spike? What owns port 1080?"
-              minRows={3}
+              placeholder="Why did RAM spike? What owns port 1080? (Enter to send, Shift+Enter for newline)"
+              minRows={2}
               value={askPrompt}
               onChange={(e) => setAskPrompt(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
             />
-            {askAnswer && <pre className="vigil-code-block">{askAnswer}</pre>}
             <Group justify="flex-end">
               <Button
                 type="submit"
@@ -1250,20 +1476,48 @@ export function App() {
       </Modal>
 
       {/* Confirm Modal */}
-      <Modal opened={!!confirmState} onClose={() => setConfirmState(null)} title={confirmState?.title || "Confirm"}>
+      <Modal
+        opened={!!confirmState}
+        onClose={() => {
+          if (!confirmBusy) setConfirmState(null);
+        }}
+        closeOnClickOutside={!confirmBusy}
+        closeOnEscape={!confirmBusy}
+        withCloseButton={!confirmBusy}
+        title={confirmState?.title || "Confirm"}
+      >
         <Stack gap="md">
           <Text size="sm" c="dimmed">{confirmState?.body}</Text>
+          {confirmState?.plan && (
+            <div>
+              <Text size="xs" fw={600} c="dimmed" mb={6}>Proposed Plan</Text>
+              <Code block className="mono">{confirmState.plan}</Code>
+            </div>
+          )}
           <Group justify="flex-end" gap="xs">
-            <Button variant="default" onClick={() => setConfirmState(null)}>Cancel</Button>
+            <Button variant="default" disabled={confirmBusy} onClick={() => setConfirmState(null)}>
+              Cancel
+            </Button>
             <Button
               variant="filled"
               color={confirmState?.danger === false ? undefined : "red"}
               className={confirmState?.danger === false ? "vigil-btn-primary" : undefined}
+              loading={confirmBusy}
               onClick={async () => {
+                if (confirmBusy) return;
                 const fn = confirmState?.onConfirm;
-                setConfirmState(null);
-                if (fn) {
-                  try { await fn(); } catch (err) { handleApiError(err, "Action failed"); }
+                if (!fn) {
+                  setConfirmState(null);
+                  return;
+                }
+                setConfirmBusy(true);
+                try {
+                  await fn();
+                  setConfirmState(null);
+                } catch (err) {
+                  handleApiError(err, "Action failed");
+                } finally {
+                  setConfirmBusy(false);
                 }
               }}
             >

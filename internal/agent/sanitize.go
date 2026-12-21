@@ -126,6 +126,7 @@ func scrubCmdlineValue(v any) bool {
 // (inc.Title, free-text inc.Evidence) are NEVER admitted into the target allowlist.
 type actionTargetScope struct {
 	approved        core.RecommendedAction
+	source          string
 	injectionLocked bool
 	rawLower        string
 	services        map[string]struct{}
@@ -133,6 +134,30 @@ type actionTargetScope struct {
 	ports           map[int]struct{}
 	pids            map[int]struct{}
 	entities        map[string]struct{}
+	cacheTargets    map[string]struct{}
+}
+
+func canonicalCacheTargetKey(op, target string) string {
+	opNorm := strings.ToLower(strings.TrimSpace(op))
+	tgt := strings.TrimSpace(target)
+	if tgt == "" {
+		switch opNorm {
+		case "journal_vacuum":
+			tgt = "/var/log/journal"
+		case "apt_clean":
+			tgt = "/var/cache/apt/archives"
+		case "docker_builder_prune":
+			tgt = "docker:build_cache"
+		case "docker_image_prune":
+			tgt = "docker:unused_images"
+		case "tmp_stale_clean":
+			tgt = "/tmp"
+		}
+	}
+	if strings.HasPrefix(tgt, "/") {
+		tgt = filepath.Clean(tgt)
+	}
+	return opNorm + "|" + tgt
 }
 
 func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, approved core.RecommendedAction) *actionTargetScope {
@@ -144,6 +169,7 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 		ports:           make(map[int]struct{}),
 		pids:            make(map[int]struct{}),
 		entities:        make(map[string]struct{}),
+		cacheTargets:    make(map[string]struct{}),
 	}
 
 	// 1. Immutable collector-originated structured metadata ONLY.
@@ -153,6 +179,7 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 	//    after a service (e.g. VPS "nginx") cannot allowlist systemd_action/docker_action
 	//    on an unrelated incident.
 	if inc != nil {
+		s.source = strings.ToLower(strings.TrimSpace(inc.Source))
 		s.extractFingerprintTargets(inc.Fingerprint)
 		s.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 	}
@@ -210,7 +237,7 @@ func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, app
 }
 
 func (s *actionTargetScope) hasCollectorTargets() bool {
-	return len(s.services) > 0 || len(s.ips) > 0 || len(s.ports) > 0 || len(s.pids) > 0
+	return len(s.services) > 0 || len(s.ips) > 0 || len(s.ports) > 0 || len(s.pids) > 0 || len(s.cacheTargets) > 0
 }
 
 func (s *actionTargetScope) extractFingerprintTargets(fp string) {
@@ -362,6 +389,11 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 			}
 		}
 	}
+	for _, entKey := range []string{"pkg", "package", "cve"} {
+		if raw, ok := obj[entKey].(string); ok && isValidCollectorTargetIdent(raw) {
+			s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
+		}
+	}
 	for _, entKey := range []string{"packages", "cves"} {
 		if list, ok := obj[entKey].([]any); ok {
 			for _, item := range list {
@@ -369,6 +401,19 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 					s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
 				}
 			}
+		}
+	}
+	if list, ok := obj["safe_cache_targets"].([]any); ok {
+		for _, item := range list {
+			raw, ok := item.(string)
+			if !ok {
+				continue
+			}
+			op, tgt, found := strings.Cut(strings.TrimSpace(raw), "|")
+			if !found || op == "" {
+				continue
+			}
+			s.cacheTargets[canonicalCacheTargetKey(op, tgt)] = struct{}{}
 		}
 	}
 }
@@ -713,6 +758,14 @@ func (s *actionTargetScope) verifyActionOp(toolName, op string) error {
 			if opNorm != "" && opNorm != "undo" {
 				return fmt.Errorf("error: action tool %q op %q is not permitted for %s (allowed: undo)", toolName, op, s.approved)
 			}
+		case "clean_cache":
+			switch opNorm {
+			case "journal_vacuum", "apt_clean", "docker_builder_prune", "docker_image_prune", "pkg_cache_clean", "tmp_stale_clean":
+			default:
+				return fmt.Errorf("error: action tool %q op %q is not permitted for %s", toolName, op, s.approved)
+			}
+		case "patch_package":
+			// allowed only under ActionResolve; target checked in verifyActionCall
 		}
 	case core.ActionContain:
 		switch toolName {
@@ -764,6 +817,8 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		Port      int    `json:"port"`
 		PID       int    `json:"pid"`
 		Path      string `json:"path"`
+		Target    string `json:"target"`
+		Package   string `json:"package"`
 		ActionID  string `json:"action_id"`
 	}
 	if strings.TrimSpace(call.Arguments) != "" {
@@ -807,6 +862,30 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		if p := strings.TrimSpace(args.Path); p != "" && !isSafeForensicPath(p) {
 			return fmt.Errorf("error: action tool %q path %q is outside allowed forensic roots", call.Name, p)
 		}
+	case "clean_cache":
+		if s.source != "disk_hygiene" && s.source != "survival" {
+			return fmt.Errorf("error: action tool %q is only permitted for disk_hygiene or survival incidents (got %q)", call.Name, s.source)
+		}
+		opNorm := strings.ToLower(strings.TrimSpace(args.Op))
+		tgt := strings.TrimSpace(args.Target)
+		if opNorm == "pkg_cache_clean" && !isAllowedAgentCachePath(tgt) {
+			return fmt.Errorf("error: action tool %q target %q is not an allowlisted package cache path", call.Name, tgt)
+		}
+		if opNorm == "tmp_stale_clean" && tgt != "" {
+			clean := filepath.Clean(tgt)
+			if clean != "/tmp" && clean != "/var/tmp" {
+				return fmt.Errorf("error: action tool %q target %q must be /tmp or /var/tmp", call.Name, tgt)
+			}
+		}
+		key := canonicalCacheTargetKey(opNorm, tgt)
+		if _, ok := s.cacheTargets[key]; !ok {
+			return fmt.Errorf("error: action tool %q target (%s) is not referenced in collector-verified disk hygiene evidence", call.Name, key)
+		}
+	case "patch_package":
+		pkg := strings.ToLower(strings.TrimSpace(args.Package))
+		if pkg == "" || !s.containsToken(pkg) {
+			return fmt.Errorf("error: action tool %q target package %q is not referenced in collector-verified incident evidence", call.Name, args.Package)
+		}
 	case "undo_action":
 		if aid := strings.TrimSpace(args.ActionID); aid != "" && !s.containsToken(aid) {
 			bound := false
@@ -821,6 +900,40 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		}
 	}
 	return nil
+}
+
+func isAllowedAgentCachePath(raw string) bool {
+	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
+		return false
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) || clean != raw {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	allowedSub := func(s string) bool {
+		switch s {
+		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "huggingface", "torch", "playwright", "cypress", "node-gyp":
+			return true
+		default:
+			return false
+		}
+	}
+	switch {
+	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
+		return allowedSub(parts[2])
+	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".cache":
+		return isValidCollectorTargetIdent(parts[1]) && allowedSub(parts[3])
+	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
+		return true
+	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".npm" && parts[3] == "_cacache":
+		return isValidCollectorTargetIdent(parts[1])
+	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
+		return true
+	case len(parts) == 6 && parts[0] == "home" && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
+		return isValidCollectorTargetIdent(parts[1])
+	}
+	return false
 }
 
 func (e *Engine) runSanitizePass(
@@ -1569,15 +1682,16 @@ func buildVulnCollectorEvidence(vulns []core.VulnFinding, extraPorts map[int]str
 }
 
 type huntCollectorEvidence struct {
-	Source   string   `json:"source"`
-	IPs      []string `json:"ips"`
-	Services []string `json:"services"`
-	PIDs     []int    `json:"pids"`
-	Ports    []int    `json:"ports"`
+	Source           string   `json:"source"`
+	IPs              []string `json:"ips"`
+	Services         []string `json:"services"`
+	PIDs             []int    `json:"pids"`
+	Ports            []int    `json:"ports"`
+	SafeCacheTargets []string `json:"safe_cache_targets,omitempty"`
 }
 
 // collectorEvidenceAccumulator captures strictly typed target identifiers observed in
-// trusted read-only collector tool JSON outputs during RunThreatHunt / AssessVulns.
+// trusted read-only collector tool JSON outputs during RunThreatHunt / AssessVulns / AnalyzeDiskHygiene.
 // It ignores LLM prose and attacker-controlled free-text fields (cmdline, warnings,
 // cwd, detail, working_dir, image, logs, HTTP bodies, config snippets).
 type collectorEvidenceAccumulator struct {
@@ -1587,6 +1701,7 @@ type collectorEvidenceAccumulator struct {
 	pids         map[int]struct{}
 	ports        map[int]struct{}
 	servicePorts map[string]map[int]struct{}
+	cacheTargets map[string]struct{}
 }
 
 func newCollectorEvidenceAccumulator() *collectorEvidenceAccumulator {
@@ -1596,6 +1711,7 @@ func newCollectorEvidenceAccumulator() *collectorEvidenceAccumulator {
 		pids:         make(map[int]struct{}),
 		ports:        make(map[int]struct{}),
 		servicePorts: make(map[string]map[int]struct{}),
+		cacheTargets: make(map[string]struct{}),
 	}
 }
 
@@ -1797,6 +1913,24 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 				}
 			}
 		}
+	case "inspect_disk_usage":
+		var rep struct {
+			Candidates []struct {
+				Op     string `json:"op"`
+				Target string `json:"target"`
+				Safety string `json:"safety"`
+			} `json:"candidates"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rep); err == nil {
+			for _, c := range rep.Candidates {
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Safety)), "safe_") {
+					op := strings.ToLower(strings.TrimSpace(c.Op))
+					if isValidCollectorTargetIdent(op) && len(a.cacheTargets) < maxHuntEvidenceItems {
+						a.cacheTargets[canonicalCacheTargetKey(op, c.Target)] = struct{}{}
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -1806,7 +1940,7 @@ func (a *collectorEvidenceAccumulator) HasTargets() bool {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.ips) > 0 || len(a.services) > 0 || len(a.pids) > 0 || len(a.ports) > 0
+	return len(a.ips) > 0 || len(a.services) > 0 || len(a.pids) > 0 || len(a.ports) > 0 || len(a.cacheTargets) > 0
 }
 
 func (a *collectorEvidenceAccumulator) PortsForVulns(vulns []core.VulnFinding) map[int]struct{} {
@@ -1857,10 +1991,11 @@ func (a *collectorEvidenceAccumulator) EncodeJSON(source string) string {
 		ports = []int{}
 	}
 	return mustMarshalJSON(huntCollectorEvidence{
-		Source:   source,
-		IPs:      ips,
-		Services: services,
-		PIDs:     pids,
-		Ports:    ports,
+		Source:           source,
+		IPs:              ips,
+		Services:         services,
+		PIDs:             pids,
+		Ports:            ports,
+		SafeCacheTargets: sortedMapKeys(a.cacheTargets),
 	})
 }

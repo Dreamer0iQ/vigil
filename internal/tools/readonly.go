@@ -580,6 +580,23 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			return mustJSON(formatAuditEnvelope(deps.Intrusion.AuditLogIntegrity(ctx))), nil
 		},
 	})
+
+	// 16. inspect_disk_usage
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "inspect_disk_usage",
+			Description:    "Inspect root disk usage, safe reclaimable caches (journald, apt .deb cache, unused Docker build cache/images, allowlisted build caches, stale unreferenced /tmp files), and large protected data directories that must NOT be deleted.",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			rep, err := InspectDiskUsage(ctx)
+			if err != nil {
+				return "", err
+			}
+			return mustJSON(rep), nil
+		},
+	})
 }
 
 type auditEnvelope[T any] struct {

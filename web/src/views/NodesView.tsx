@@ -1,5 +1,6 @@
 import {
   ActionIcon,
+  Alert,
   Button,
   Group,
   Menu,
@@ -8,10 +9,12 @@ import {
   Stack,
   Table,
   Text,
+  Tooltip,
 } from "@mantine/core";
 import {
   DotsThree,
   Graph,
+  Info,
   Key,
   Lock,
   Plus,
@@ -23,6 +26,7 @@ import { fmtAgo, fmtRemaining } from "../api";
 interface NodesViewProps {
   nodes: any[];
   trustRules: any[];
+  role?: string;
   loading?: boolean;
   onAddNode: () => void;
   onCloudAction: (nodeId: string, action: "firewall_lock" | "snap_off") => void;
@@ -47,6 +51,7 @@ function nodeDotColor(status?: string): string {
 export function NodesView({
   nodes,
   trustRules,
+  role = "solo",
   loading = false,
   onAddNode,
   onCloudAction,
@@ -55,8 +60,18 @@ export function NodesView({
   onAddTrust,
   onDeleteTrust,
 }: NodesViewProps) {
+  const isHub = String(role || "solo").toLowerCase() === "hub";
   return (
     <Stack gap="md">
+      {!isHub && (
+        <Alert variant="light" color="gray" icon={<Info size={16} />} py="xs">
+          <Text size="xs">
+            Running in <Text span fw={600} className="mono">{role || "solo"}</Text> mode — switch to{" "}
+            <Text span fw={600} className="mono">hub</Text> role (
+            <Text span className="mono">vigil setup --role hub</Text>) to enroll remote nodes.
+          </Text>
+        </Alert>
+      )}
       <Paper p={0} style={{ overflow: "hidden" }}>
         <Group justify="space-between" px="md" py="xs" style={{ borderBottom: "1px solid var(--vigil-border)" }}>
           <Group gap="xs">
@@ -67,13 +82,22 @@ export function NodesView({
               <Text size="xs" c="dimmed" className="mono num">{nodes.length}</Text>
             )}
           </Group>
-          <Button
-            variant="default"
-            leftSection={<Plus size={14} />}
-            onClick={onAddNode}
+          <Tooltip
+            label="Switch to hub role to join remote nodes"
+            disabled={isHub}
+            withArrow
           >
-            Add Node
-          </Button>
+            <span>
+              <Button
+                variant="default"
+                leftSection={<Plus size={14} />}
+                disabled={!isHub}
+                onClick={onAddNode}
+              >
+                Add Node
+              </Button>
+            </span>
+          </Tooltip>
         </Group>
         <Table.ScrollContainer minWidth={640}>
           <Table>
@@ -81,7 +105,11 @@ export function NodesView({
               <Table.Tr>
                 <Table.Th>Node</Table.Th>
                 <Table.Th w={110}>Status</Table.Th>
-                <Table.Th>Ed25519 Pin</Table.Th>
+                <Table.Th>
+                  <Tooltip label="Pinned Ed25519 public key fingerprint authenticating this node" withArrow>
+                    <span style={{ textDecoration: "underline dotted", cursor: "help" }}>Ed25519 Pin</span>
+                  </Tooltip>
+                </Table.Th>
                 <Table.Th w={110}>Heartbeat</Table.Th>
                 <Table.Th>Cloud</Table.Th>
                 <Table.Th w={110} style={{ textAlign: "right" }} />

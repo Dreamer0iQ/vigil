@@ -151,6 +151,9 @@ func (a *r8BlockingAgent) RunThreatHunt(_ context.Context, nodeID string) (*core
 func (a *r8BlockingAgent) AssessVulns(_ context.Context, _ string, _ []core.VulnFinding) (*core.Incident, error) {
 	return nil, nil
 }
+func (a *r8BlockingAgent) AnalyzeDiskHygiene(_ context.Context, nodeID string) (*core.Incident, error) {
+	return &core.Incident{ID: "inc-disk-r8", NodeID: nodeID, Status: core.IncidentStatusOpen}, nil
+}
 func (a *r8BlockingAgent) ExecuteResolve(ctx context.Context, inc *core.Incident, act core.RecommendedAction) (*core.Incident, error) {
 	a.resolveCalls.Add(1)
 	if a.resolveFn != nil {

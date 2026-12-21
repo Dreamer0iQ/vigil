@@ -254,6 +254,163 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	return inc, nil
 }
 
+// AnalyzeDiskHygiene executes a read-only smart disk & cache hygiene analysis on nodeID,
+// separating safe reclaimable caches from protected live data directories.
+// When no LLM router is configured (or the LLM call fails), it falls back cleanly to a
+// deterministic Tier-0 report built directly from inspect_disk_usage.
+func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.Incident, error) {
+	runCtx, cleanup, err := e.beginRun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	now := time.Now().UTC()
+	inc := &core.Incident{
+		ID:          newID("inc"),
+		NodeID:      nodeID,
+		Source:      "disk_hygiene",
+		Title:       "Disk & Cache Hygiene: " + nodeID,
+		Severity:    core.SeverityInfo,
+		Verdict:     core.VerdictBenignNoise,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: fmt.Sprintf("disk_hygiene:%s:%d", nodeID, now.Unix()),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	saveCtx := ctx
+	if saveCtx.Err() != nil {
+		var cancelSave context.CancelFunc
+		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelSave()
+	}
+
+	evidenceAcc := newCollectorEvidenceAccumulator()
+	router := e.Router()
+	if router == nil {
+		if fErr := e.applyDeterministicDiskHygieneFallback(runCtx, inc, evidenceAcc); fErr != nil {
+			return nil, fErr
+		}
+		e.saveAndPublishIncident(saveCtx, inc)
+		return inc, nil
+	}
+
+	stepNum := 0
+	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	userMsg := fmt.Sprintf("Inspect disk usage and caches on node %q using inspect_disk_usage, get_survival, and list_services, distinguish safe reclaimable junk from protected live data, and return the JSON verdict with exact proposed clean_cache actions.", nodeID)
+	respText, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:        inc.ID,
+		nodeID:            nodeID,
+		phase:             core.PhaseHunt,
+		systemPrompt:      sysDiskHygiene,
+		hostPrefix:        hostPrefix,
+		userPrompt:        userMsg,
+		evidenceCollector: evidenceAcc,
+	}, &stepNum)
+	if err != nil {
+		if fErr := e.applyDeterministicDiskHygieneFallback(runCtx, inc, evidenceAcc); fErr == nil {
+			if errors.Is(err, llm.ErrBudgetExceeded) {
+				inc.Summary = appendWarningBanner(inc.Summary, "LLM budget reached — generated deterministic Tier-0 disk report.")
+			} else {
+				inc.Summary = appendWarningBanner(inc.Summary, "LLM unavailable — generated deterministic Tier-0 disk report.")
+			}
+			e.saveAndPublishIncident(saveCtx, inc)
+			return inc, nil
+		}
+		if errors.Is(err, llm.ErrBudgetExceeded) {
+			applyDeterministicBudgetFallback(inc, "disk hygiene analysis skipped")
+			e.saveAndPublishIncident(saveCtx, inc)
+			return inc, nil
+		}
+		return inc, err
+	}
+
+	verdict := parseVerdict(respText, core.SeverityInfo)
+	if evidenceAcc.HasTargets() {
+		inc.Evidence = evidenceAcc.EncodeJSON("disk_hygiene")
+	}
+	applyVerdictToIncident(inc, verdict)
+	e.saveAndPublishIncident(saveCtx, inc)
+	return inc, nil
+}
+
+func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc *core.Incident, acc *collectorEvidenceAccumulator) error {
+	if e.tools == nil {
+		return errors.New("tool registry is not configured")
+	}
+	res := e.tools.Execute(ctx, core.ToolCall{
+		ID:        "tier0-disk-hygiene",
+		Name:      "inspect_disk_usage",
+		Arguments: "{}",
+	}, false)
+	if res.IsError {
+		return fmt.Errorf("inspect_disk_usage failed: %s", res.Content)
+	}
+	if acc != nil {
+		acc.ObserveToolOutput("inspect_disk_usage", res.Content)
+		if acc.HasTargets() {
+			inc.Evidence = acc.EncodeJSON("disk_hygiene")
+		}
+	}
+	var rep struct {
+		Filesystem struct {
+			Mount   string  `json:"mount"`
+			UsedPct float64 `json:"used_pct"`
+		} `json:"filesystem"`
+		Candidates []struct {
+			Op          string `json:"op"`
+			Target      string `json:"target"`
+			SizeBytes   int64  `json:"size_bytes"`
+			Description string `json:"description"`
+		} `json:"candidates"`
+		ProtectedDataDirs []struct {
+			Path      string `json:"path"`
+			SizeBytes int64  `json:"size_bytes"`
+		} `json:"protected_data_dirs"`
+		ReclaimableTotalBytes int64 `json:"reclaimable_total_bytes"`
+		OpenFDScanTruncated   bool  `json:"open_fd_scan_truncated"`
+	}
+	if err := json.Unmarshal([]byte(res.Content), &rep); err != nil {
+		return fmt.Errorf("parse inspect_disk_usage output: %w", err)
+	}
+	inc.Verdict = core.VerdictBenignNoise
+	inc.Severity = core.SeverityInfo
+	if rep.Filesystem.UsedPct >= 85 {
+		inc.Severity = core.SeverityWarn
+	}
+	mount := rep.Filesystem.Mount
+	if mount == "" {
+		mount = "/"
+	}
+	if len(rep.Candidates) == 0 {
+		inc.RecommendedAction = core.ActionNone
+		inc.CanResolve = false
+		inc.Summary = fmt.Sprintf("Root disk (%s) is at %.1f%% used. No safe reclaimable caches >= 1 MiB found.", mount, rep.Filesystem.UsedPct)
+		if rep.OpenFDScanTruncated {
+			inc.Summary += " (/tmp scan skipped because open-FD scan was incomplete.)"
+		}
+		inc.ProposedPlan = ""
+		return nil
+	}
+	reclaimMiB := float64(rep.ReclaimableTotalBytes) / (1024 * 1024)
+	inc.RecommendedAction = core.ActionResolve
+	inc.CanResolve = true
+	inc.Summary = fmt.Sprintf("Disk (%s) %.1f%% used. Found %.1f MiB across %d safe reclaimable cache target(s); %d live data dir(s) marked protected.",
+		mount, rep.Filesystem.UsedPct, reclaimMiB, len(rep.Candidates), len(rep.ProtectedDataDirs))
+	var plan strings.Builder
+	for _, c := range rep.Candidates {
+		fmt.Fprintf(&plan, "- clean_cache op=%s target=%s (%.1f MiB)\n", c.Op, c.Target, float64(c.SizeBytes)/(1024*1024))
+	}
+	if len(rep.ProtectedDataDirs) > 0 {
+		plan.WriteString("Protected (DO NOT DELETE):\n")
+		for _, p := range rep.ProtectedDataDirs {
+			fmt.Fprintf(&plan, "- %s (%.1f MiB)\n", p.Path, float64(p.SizeBytes)/(1024*1024))
+		}
+	}
+	inc.ProposedPlan = strings.TrimSpace(plan.String())
+	return nil
+}
+
 // AssessVulns sanitizes vulnerability findings and evaluates reachability, applicability,
 // and patch vs quarantine remediation on nodeID.
 func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
@@ -557,7 +714,7 @@ func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} 
 	case core.ActionContain:
 		names = []string{"freeze_process", "firewall_action", "systemd_action", "docker_action", "save_evidence", "crowdsec_ban"}
 	case core.ActionResolve:
-		names = []string{"systemd_action", "docker_action", "firewall_action", "undo_action"}
+		names = []string{"systemd_action", "docker_action", "firewall_action", "undo_action", "clean_cache", "patch_package"}
 	default:
 		return nil
 	}

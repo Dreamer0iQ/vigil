@@ -6,6 +6,7 @@ import {
   Button,
   Group,
   Menu,
+  Modal,
   Paper,
   SegmentedControl,
   Skeleton,
@@ -13,6 +14,7 @@ import {
   Table,
   Text,
   TextInput,
+  Tooltip,
 } from "@mantine/core";
 import {
   ArrowCounterClockwise,
@@ -195,6 +197,12 @@ export function VulnsView({
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [quarantineConfirm, setQuarantineConfirm] = useState<{
+    title: string;
+    service?: string;
+    count: number;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
 
   const buckets = useMemo(() => {
     const actionable: VulnFinding[] = [];
@@ -311,6 +319,28 @@ export function VulnsView({
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const requestSingleQuarantine = (v: VulnFinding) => {
+    setQuarantineConfirm({
+      title: `Quarantine ${v.cve} (${v.pkg})`,
+      service: v.service && v.service !== "system" ? v.service : undefined,
+      count: 1,
+      onConfirm: () => runSingleAction(v.id, "quarantine"),
+    });
+  };
+
+  const requestPackageQuarantine = (grp: PackageGroup) => {
+    if (grp.openItems.length === 0) return;
+    setQuarantineConfirm({
+      title:
+        grp.openItems.length > 1
+          ? `Quarantine ${grp.pkg} (${grp.openItems.length} CVEs)`
+          : `Quarantine ${grp.pkg}`,
+      service: grp.service && grp.service !== "system" ? grp.service : undefined,
+      count: grp.openItems.length,
+      onConfirm: () => runPackageAction(grp, "quarantine"),
+    });
   };
 
   const toggleExpand = (key: string) => {
@@ -474,9 +504,11 @@ export function VulnsView({
                                   <span className="vigil-count-chip mono">{grp.nodeId}</span>
                                 )}
                                 {grp.hasKev && (
-                                  <Badge variant="light" color="red" size="xs">
-                                    KEV
-                                  </Badge>
+                                  <Tooltip label="Known Exploited Vulnerability (CISA KEV catalog)" withArrow>
+                                    <Badge variant="light" color="red" size="xs" style={{ cursor: "help" }}>
+                                      KEV
+                                    </Badge>
+                                  </Tooltip>
                                 )}
                               </Group>
                               {metaParts.length > 0 && (
@@ -586,7 +618,7 @@ export function VulnsView({
                                   <Menu.Item
                                     color="red"
                                     leftSection={<Prohibit size={14} />}
-                                    onClick={() => runPackageAction(grp, "quarantine")}
+                                    onClick={() => requestPackageQuarantine(grp)}
                                   >
                                     {grp.openItems.length > 1
                                       ? `Quarantine all (${grp.openItems.length})`
@@ -632,9 +664,11 @@ export function VulnsView({
                                       <ArrowSquareOut size={11} style={{ opacity: 0.55 }} />
                                     </Anchor>
                                     {v.kev && (
-                                      <Badge variant="light" color="red" size="xs">
-                                        KEV
-                                      </Badge>
+                                      <Tooltip label="Known Exploited Vulnerability (CISA KEV catalog)" withArrow>
+                                        <Badge variant="light" color="red" size="xs" style={{ cursor: "help" }}>
+                                          KEV
+                                        </Badge>
+                                      </Tooltip>
                                     )}
                                     {v.status !== "open" && (
                                       <Badge variant="light" color={sevColor(v.status)} size="xs">
@@ -695,7 +729,7 @@ export function VulnsView({
                                             <Menu.Item
                                               color="red"
                                               leftSection={<Prohibit size={13} />}
-                                              onClick={() => runSingleAction(v.id, "quarantine")}
+                                              onClick={() => requestSingleQuarantine(v)}
                                             >
                                               Quarantine
                                             </Menu.Item>
@@ -794,9 +828,11 @@ export function VulnsView({
                           <span className="vigil-count-chip mono">{v.node_id}</span>
                         )}
                         {v.kev && (
-                          <Badge variant="light" color="red" size="xs">
-                            KEV
-                          </Badge>
+                          <Tooltip label="Known Exploited Vulnerability (CISA KEV catalog)" withArrow>
+                            <Badge variant="light" color="red" size="xs" style={{ cursor: "help" }}>
+                              KEV
+                            </Badge>
+                          </Tooltip>
                         )}
                       </Group>
                       <Text size="xs" c="dimmed" lineClamp={1} title={v.summary || ""}>
@@ -887,7 +923,7 @@ export function VulnsView({
                               <Menu.Item
                                 color="red"
                                 leftSection={<Prohibit size={14} />}
-                                onClick={() => runSingleAction(v.id, "quarantine")}
+                                onClick={() => requestSingleQuarantine(v)}
                               >
                                 Quarantine
                               </Menu.Item>
@@ -966,6 +1002,48 @@ export function VulnsView({
           </Group>
         )}
       </Paper>
+
+      <Modal
+        opened={Boolean(quarantineConfirm)}
+        onClose={() => setQuarantineConfirm(null)}
+        title={quarantineConfirm?.title || "Confirm Quarantine"}
+      >
+        <Stack gap="md">
+          {quarantineConfirm?.service ? (
+            <Text size="sm" c="dimmed">
+              Quarantining will stop and disable the associated systemd service (
+              <Text span className="mono">
+                systemctl disable --now {quarantineConfirm.service}
+              </Text>
+              ) and mark {quarantineConfirm?.count || 0} CVE finding(s) as quarantined.
+            </Text>
+          ) : (
+            <Text size="sm" c="dimmed">
+              No systemd service is linked to this package. Vigil will mark{" "}
+              {quarantineConfirm?.count || 0} CVE finding(s) as quarantined without stopping any
+              service.
+            </Text>
+          )}
+          <Group justify="flex-end" gap="xs">
+            <Button variant="default" onClick={() => setQuarantineConfirm(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="filled"
+              color="red"
+              onClick={async () => {
+                const fn = quarantineConfirm?.onConfirm;
+                setQuarantineConfirm(null);
+                if (fn) {
+                  await fn();
+                }
+              }}
+            >
+              Quarantine
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Stack>
   );
 }

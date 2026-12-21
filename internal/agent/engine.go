@@ -54,13 +54,14 @@ var untrustedContentTools = map[string]struct{}{
 // They remain callable during PhaseResolve for operational context (with cmdline stripped during PhaseResolve),
 // and their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
 var partialUntrustedTools = map[string]struct{}{
-	"get_survival":      {},
-	"list_ports":        {},
-	"list_services":     {},
-	"check_persistence": {},
-	"audit_isolation":   {},
-	"list_vulns":        {},
-	"check_proxy":       {},
+	"get_survival":       {},
+	"list_ports":         {},
+	"list_services":      {},
+	"check_persistence":  {},
+	"audit_isolation":    {},
+	"list_vulns":         {},
+	"check_proxy":        {},
+	"inspect_disk_usage": {},
 }
 
 type chatScopeContextKey struct{}

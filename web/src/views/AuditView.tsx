@@ -1,4 +1,4 @@
-import { ActionIcon, Group, Menu, Paper, Skeleton, Table, Text } from "@mantine/core";
+import { ActionIcon, Group, Menu, Paper, Skeleton, Table, Text, Tooltip } from "@mantine/core";
 import { ArrowCounterClockwise, Check, DotsThree } from "@phosphor-icons/react";
 import { fmtAgo, fmtRemaining, humanizeActionLabel } from "../api";
 
@@ -44,7 +44,11 @@ export function AuditView({ actions, loading = false, onConfirm, onUndo }: Audit
               <Table.Th>Target</Table.Th>
               <Table.Th w={115}>Node</Table.Th>
               <Table.Th w={105}>Status</Table.Th>
-              <Table.Th w={130}>Dead-man</Table.Th>
+              <Table.Th w={130}>
+                <Tooltip label="Auto-rollback deadline unless confirmed before expiry" withArrow>
+                  <span style={{ textDecoration: "underline dotted", cursor: "help" }}>Dead-man</span>
+                </Tooltip>
+              </Table.Th>
               <Table.Th w={90}>Time</Table.Th>
               <Table.Th w={48} style={{ textAlign: "right" }} />
             </Table.Tr>

@@ -481,6 +481,9 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 			"fresh_collect": tools.IsFreshCollect(ctx),
 		},
 	}
+	if call.Name == "patch_package" || call.Name == "clean_cache" {
+		req.TimeoutSec = 180
+	}
 	resp, err := r.dispatcher.DispatchCommand(ctx, r.nodeID, req)
 	if err != nil {
 		return core.ToolResult{
@@ -1148,6 +1151,14 @@ func (e *hubRoutingEngine) RunThreatHunt(ctx context.Context, nodeID string) (*c
 		return nil, err
 	}
 	return eng.RunThreatHunt(ctx, nodeID)
+}
+
+func (e *hubRoutingEngine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.Incident, error) {
+	eng, err := e.engineForNode(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return eng.AnalyzeDiskHygiene(ctx, nodeID)
 }
 
 func (e *hubRoutingEngine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {

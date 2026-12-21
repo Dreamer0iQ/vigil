@@ -639,7 +639,7 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 				Rule:     "systemd_user_root",
 				File:     path,
 				Detail:   "service runs as User=" + val + " in " + filepath.Base(path),
-				Severity: core.SeverityWarn,
+				Severity: core.SeverityInfo,
 			})
 		}
 		if strings.EqualFold(key, "WorkingDirectory") && (val == "/" || val == "/root" || val == "/root/" || strings.HasPrefix(val, "/root/")) {
@@ -647,7 +647,7 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 				Rule:     "systemd_bad_workdir",
 				File:     path,
 				Detail:   fmt.Sprintf("service uses %s=%s in %s", key, val, filepath.Base(path)),
-				Severity: core.SeverityWarn,
+				Severity: core.SeverityInfo,
 			})
 		}
 	}

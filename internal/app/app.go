@@ -219,7 +219,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf(
-				"connect PostgreSQL (%s): %w\n  → start PostgreSQL: docker compose up -d postgres\n  → or set DSN via: vigil setup --db-url <postgres://...> (or VIGIL_DATABASE_URL)",
+				"connect PostgreSQL (%s): %w\n  → start PostgreSQL: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine\n  → or set DSN via: vigil setup --db-url <postgres://...> (or VIGIL_DATABASE_URL)",
 				cfg.Database.RedactedDSN(), err,
 			)
 		}
@@ -756,7 +756,18 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	webAddr := webHTTP.Addr
 
 	if strings.TrimSpace(cfg.Web.AuthToken) == "" {
-		slog.Warn("web.auth_token unset; ephemeral token active for this session")
+		ephPath := filepath.Join(cfg.DataDir, "ephemeral_web_token")
+		if cfg.DataDir != "" {
+			if err := os.MkdirAll(cfg.DataDir, 0o700); err == nil {
+				if wErr := os.WriteFile(ephPath, []byte(webSrv.AuthToken()+"\n"), 0o600); wErr == nil {
+					defer func() { _ = os.Remove(ephPath) }()
+				}
+			}
+		}
+		slog.Warn("web.auth_token unset; ephemeral dashboard token generated for this session",
+			"url", webScheme+"://"+webAddr,
+			"hint", "run 'sudo vigil token' or set web.auth_token in config.yaml",
+		)
 	} else {
 		slog.Info("dashboard ready", "url", webScheme+"://"+webAddr, "config", cfgPath)
 	}

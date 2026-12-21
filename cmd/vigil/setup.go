@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -72,6 +74,7 @@ func runSetup(cfgPath string, args []string) error {
 
 	autoFreeze := fs.Bool("auto-freeze", false, "Allow SIGSTOP auto-freeze of non-interactive canary triggers")
 	noSystemd := fs.Bool("no-systemd", false, "Skip writing /etc/systemd/system/vigil.service")
+	startDaemon := fs.Bool("start", false, "Run systemctl daemon-reload && systemctl enable --now vigil after saving config (defaults to true with --join)")
 	nonInteractive := fs.Bool("non-interactive", false, "Skip all interactive prompts (use flags and defaults)")
 
 	fs.SetOutput(io.Discard)
@@ -277,7 +280,85 @@ func runSetup(cfgPath string, args []string) error {
 				pgStore, pErr := store.Open(pCtx, cfg.Database.EffectiveDSN(), 2)
 				if pErr != nil {
 					st.warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
-					st.info(os.Stdout, "start it with: docker compose up -d postgres")
+					pgHost := cfg.Database.Host
+					pgPort := cfg.Database.Port
+					pgUser := nonEmpty(cfg.Database.User, "vigil")
+					pgDB := nonEmpty(cfg.Database.Name, "vigil")
+					pgPass := cfg.Database.Password
+					if cfg.Database.DSN != "" {
+						if u, uErr := url.Parse(cfg.Database.DSN); uErr == nil {
+							if h := u.Hostname(); h != "" {
+								pgHost = h
+							}
+							if pStr := u.Port(); pStr != "" {
+								if parsedPort, pErr2 := strconv.Atoi(pStr); pErr2 == nil && parsedPort > 0 {
+									pgPort = parsedPort
+								}
+							}
+							if u.User != nil {
+								if un := u.User.Username(); un != "" {
+									pgUser = un
+								}
+								if pw, hasPW := u.User.Password(); hasPW && pw != "" {
+									pgPass = pw
+								}
+							}
+							if dbp := strings.TrimPrefix(u.Path, "/"); dbp != "" {
+								pgDB = dbp
+							}
+						}
+					}
+					if pgPort <= 0 {
+						pgPort = 5432
+					}
+					isLocalPG := pgHost == "" || pgHost == "127.0.0.1" || strings.EqualFold(pgHost, "localhost")
+					dockerCmdRedacted := fmt.Sprintf("docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=%s -e POSTGRES_PASSWORD='<your-password>' -e POSTGRES_DB=%s -p 127.0.0.1:%d:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine", pgUser, pgDB, pgPort)
+					if _, lookErr := exec.LookPath("docker"); lookErr == nil && isLocalPG && pgPass != "" {
+						startPG := strings.ToLower(promptDefault(reader, "Start standalone PostgreSQL 16 Docker container now? (y/n)", "y"))
+						if startPG == "y" || startPG == "yes" {
+							out, runErr := exec.Command("docker", "run", "-d", "--name", "vigil-postgres", "--restart", "unless-stopped",
+								"-e", "POSTGRES_USER="+pgUser,
+								"-e", "POSTGRES_PASSWORD="+pgPass,
+								"-e", "POSTGRES_DB="+pgDB,
+								"-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
+								"-v", "vigil-pgdata:/var/lib/postgresql/data",
+								"postgres:16-alpine").CombinedOutput()
+							if runErr != nil && strings.Contains(strings.ToLower(string(out)), "already in use") {
+								out, runErr = exec.Command("docker", "start", "vigil-postgres").CombinedOutput()
+							}
+							if runErr != nil {
+								st.warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
+								st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+							} else {
+								st.ok(os.Stdout, "started standalone PostgreSQL 16 container (vigil-postgres on 127.0.0.1:%d); waiting for readiness…", pgPort)
+								ready := false
+								for attempt := 0; attempt < 10; attempt++ {
+									time.Sleep(time.Second)
+									rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+									rs, rErr := store.Open(rCtx, cfg.Database.EffectiveDSN(), 2)
+									if rErr == nil {
+										if pingErr := rs.Ping(rCtx); pingErr == nil {
+											ready = true
+										}
+										_ = rs.Close()
+									}
+									rCancel()
+									if ready {
+										break
+									}
+								}
+								if ready {
+									st.ok(os.Stdout, "PostgreSQL is ready (%s)", cfg.Database.RedactedDSN())
+								} else {
+									st.warn(os.Stdout, "PostgreSQL container started but did not accept connections yet; check 'docker logs vigil-postgres'")
+								}
+							}
+						} else {
+							st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+						}
+					} else {
+						st.info(os.Stdout, "start standalone PostgreSQL 16: %s", dockerCmdRedacted)
+					}
 				} else {
 					if pingErr := pgStore.Ping(pCtx); pingErr != nil {
 						st.warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
@@ -298,7 +379,7 @@ func runSetup(cfgPath string, args []string) error {
 			if err := cfg.ApplyPreset(*provider); err != nil {
 				return err
 			}
-		} else if interactive && !exists {
+		} else if interactive {
 			choice := promptDefault(reader, "LLM provider preset (openrouter / deepseek / opencode / ollama / vllm / lmstudio / local / custom)", cfg.Provider.Preset)
 			if err := cfg.ApplyPreset(choice); err != nil {
 				return err
@@ -306,9 +387,13 @@ func runSetup(cfgPath string, args []string) error {
 		}
 		if *baseURL != "" {
 			cfg.Provider.BaseURL = strings.TrimSpace(*baseURL)
+		} else if interactive && (strings.EqualFold(cfg.Provider.Preset, "custom") || isKeylessLocalLLMProvider(cfg.Provider)) {
+			cfg.Provider.BaseURL = promptDefault(reader, "LLM Base URL (OpenAI-compatible /v1)", cfg.Provider.BaseURL)
 		}
 		if *model != "" {
 			cfg.Provider.Model = strings.TrimSpace(*model)
+		} else if interactive && (strings.EqualFold(cfg.Provider.Preset, "custom") || isKeylessLocalLLMProvider(cfg.Provider)) {
+			cfg.Provider.Model = promptDefault(reader, "LLM Model name", cfg.Provider.Model)
 		}
 		if *apiKey != "" {
 			cfg.Provider.APIKey = strings.TrimSpace(*apiKey)
@@ -334,13 +419,18 @@ func runSetup(cfgPath string, args []string) error {
 				return fmt.Errorf("invalid --tg-lang %q (expected en or ru)", *tgLang)
 			}
 			cfg.Telegram.Lang = lang
+		} else if interactive && cfg.Telegram.BotToken != "" {
+			lang := strings.ToLower(promptDefault(reader, "Telegram language (en / ru)", nonEmpty(cfg.Telegram.Lang, "en")))
+			if lang == "en" || lang == "ru" {
+				cfg.Telegram.Lang = lang
+			}
 		}
 
 		if *tgChatID != 0 {
 			cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, *tgChatID)
 		} else if cfg.Telegram.BotToken != "" && len(cfg.Telegram.AllowedChatIDs) == 0 {
 			if interactive {
-				st.info(os.Stdout, "waiting up to 90s for a message to your Telegram bot to capture chat ID...")
+				st.info(os.Stdout, "Send /start to your Telegram bot within 90s to capture your chat ID...")
 				wCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				id, name, wErr := telegram.WaitForChatID(wCtx, cfg.Telegram.BotToken)
 				cancel()
@@ -367,7 +457,7 @@ func runSetup(cfgPath string, args []string) error {
 				return fmt.Errorf("generate web token: %w", err)
 			}
 			cfg.Web.AuthToken = tok
-			st.ok(os.Stdout, "generated 32-byte web auth token (stored in %s)", cfgPath)
+			st.ok(os.Stdout, "generated 32-byte web auth token (run 'sudo vigil token' to view it)")
 		}
 
 		// Hub-specific listener, public URL & Ed25519 keypair.
@@ -421,6 +511,7 @@ func runSetup(cfgPath string, args []string) error {
 	st.ok(os.Stdout, "saved config %s (0600)", cfgPath)
 
 	// Install hardened systemd unit when running as root.
+	shouldStart := *startDaemon || (*joinURL != "" && !visited["start"])
 	if app.IsRoot() && !*noSystemd {
 		binPath, err := os.Executable()
 		if err != nil || binPath == "" {
@@ -432,12 +523,35 @@ func runSetup(cfgPath string, args []string) error {
 			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
 		} else {
 			st.ok(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
-			st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable --now vigil")
+			if interactive && !shouldStart {
+				ans := strings.ToLower(promptDefault(reader, "Enable and start vigil service now? (y/n)", "y"))
+				shouldStart = ans == "y" || ans == "yes"
+			}
+			if shouldStart {
+				if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+					st.warn(os.Stdout, "systemctl daemon-reload failed: %v (%s)", err, strings.TrimSpace(string(out)))
+				} else if out, err := exec.Command("systemctl", "enable", "--now", "vigil").CombinedOutput(); err != nil {
+					st.warn(os.Stdout, "systemctl enable --now vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
+				} else {
+					st.ok(os.Stdout, "vigil service enabled and started")
+				}
+			} else {
+				st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable --now vigil")
+			}
 		}
 	} else if !*noSystemd && !app.IsRoot() {
 		st.info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
 	}
 
+	if cfg.Role == core.RoleSolo || cfg.Role == core.RoleHub {
+		listen := nonEmpty(strings.TrimSpace(cfg.Web.Listen), "127.0.0.1:9090")
+		_, port, pErr := net.SplitHostPort(listen)
+		if pErr != nil || port == "" {
+			port = "9090"
+		}
+		st.info(os.Stdout, "dashboard: http://%s (remote access: ssh -L %s:127.0.0.1:%s <user>@<server>)", listen, port, port)
+		st.info(os.Stdout, "view access token anytime with: sudo vigil token")
+	}
 	if cfg.Role == core.RoleHub {
 		st.info(os.Stdout, "add nodes via Telegram /addnode or Web UI (Nodes → Add Node)")
 	}

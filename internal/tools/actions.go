@@ -588,6 +588,284 @@ func registerActionTools(r *Registry, deps Deps) {
 			}), nil
 		},
 	})
+
+	// 9. clean_cache (strict allowlisted cache & stale /tmp cleanup)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "clean_cache",
+			Description: "Safely clean reclaimable system/build caches or stale unreferenced /tmp files (journal_vacuum, apt_clean, docker_builder_prune, docker_image_prune, pkg_cache_clean, tmp_stale_clean). Never deletes live app/DB data or open files.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"op":{"type":"string","enum":["journal_vacuum","apt_clean","docker_builder_prune","docker_image_prune","pkg_cache_clean","tmp_stale_clean"]},
+					"target":{"type":"string"},
+					"keep_mb":{"type":"integer"},
+					"min_age_days":{"type":"integer"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["op"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Op         string `json:"op"`
+				Target     string `json:"target"`
+				KeepMB     int    `json:"keep_mb"`
+				MinAgeDays int    `json:"min_age_days"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			op := strings.TrimSpace(p.Op)
+			if !isOneOf(op, "journal_vacuum", "apt_clean", "docker_builder_prune", "docker_image_prune", "pkg_cache_clean", "tmp_stale_clean") {
+				return "", fmt.Errorf("unsupported clean_cache op %q", p.Op)
+			}
+			target := strings.TrimSpace(p.Target)
+			if target == "" {
+				switch op {
+				case "journal_vacuum":
+					target = "/var/log/journal"
+				case "apt_clean":
+					target = "/var/cache/apt/archives"
+				case "docker_builder_prune":
+					target = "docker:build_cache"
+				case "docker_image_prune":
+					target = "docker:unused_images"
+				case "tmp_stale_clean":
+					target = "/tmp"
+				}
+			}
+			if op == "pkg_cache_clean" {
+				cleanTarget, ok := isAllowedPkgCachePath(target)
+				if !ok {
+					return "", fmt.Errorf("pkg_cache_clean target %q is not an allowlisted cache path", target)
+				}
+				target = cleanTarget
+			} else if op == "tmp_stale_clean" {
+				cleanTarget := filepath.Clean(target)
+				if cleanTarget != "/tmp" && cleanTarget != "/var/tmp" {
+					return "", fmt.Errorf("tmp_stale_clean target must be /tmp or /var/tmp, got %q", target)
+				}
+				target = cleanTarget
+			}
+
+			statMount := "/"
+			if strings.HasPrefix(target, "/") {
+				statMount = target
+			}
+			before := readRootFSInfo(statMount).FreeBytes
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "clean_cache", target,
+					map[string]any{"op": op, "target": target, "keep_mb": p.KeepMB, "min_age_days": p.MinAgeDays},
+					map[string]any{"op": op, "target": target, "before_free_bytes": before, "reversible": false},
+					false,
+				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing clean_cache without audit record): %w", jErr)
+				}
+			}
+
+			var outStr string
+			var execErr error
+			switch op {
+			case "journal_vacuum":
+				keepMB := p.KeepMB
+				if keepMB <= 0 {
+					keepMB = defaultJournalKeepMB
+				}
+				if keepMB < minJournalKeepMB {
+					keepMB = minJournalKeepMB
+				}
+				if keepMB > maxJournalKeepMB {
+					keepMB = maxJournalKeepMB
+				}
+				out, err := runCmdFn(ctx, "journalctl", fmt.Sprintf("--vacuum-size=%dM", keepMB))
+				outStr = strings.TrimSpace(string(out))
+				execErr = err
+			case "apt_clean":
+				out, err := runCmdFn(ctx, "apt-get", "clean")
+				outStr = strings.TrimSpace(string(out))
+				execErr = err
+			case "docker_builder_prune":
+				out, err := runCmdFn(ctx, "docker", "builder", "prune", "-af")
+				outStr = strings.TrimSpace(string(out))
+				execErr = err
+			case "docker_image_prune":
+				out, err := runCmdFn(ctx, "docker", "image", "prune", "-f")
+				outStr = strings.TrimSpace(string(out))
+				execErr = err
+			case "pkg_cache_clean":
+				removed, err := cleanAllowedPkgCache(target)
+				outStr = fmt.Sprintf("removed %d entries inside %s", removed, target)
+				execErr = err
+			case "tmp_stale_clean":
+				removed, skipped, err := cleanStaleTmp(ctx, target, p.MinAgeDays)
+				outStr = fmt.Sprintf("removed %d stale files from %s (skipped %d open/protected)", removed, target, skipped)
+				execErr = err
+			}
+
+			if execErr != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
+				return outStr, fmt.Errorf("clean_cache %s failed: %w", op, execErr)
+			}
+
+			after := readRootFSInfo(statMount).FreeBytes
+			var freed uint64
+			if after > before {
+				freed = after - before
+			}
+			return mustJSON(map[string]any{
+				"action_id":         recordID(rec),
+				"action_record":     rec,
+				"op":                op,
+				"target":            target,
+				"before_free_bytes": before,
+				"after_free_bytes":  after,
+				"freed_bytes":       freed,
+				"output":            outStr,
+			}), nil
+		},
+	})
+
+	// 10. patch_package (targeted apt-get --only-upgrade for a validated Debian/Ubuntu package or source package)
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:        "patch_package",
+			Description: "Upgrade a single Debian/Ubuntu package (resolving source packages to installed binary packages) using apt-get update + install -y --only-upgrade with confdef/confold.",
+			Mode:        core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"package":{"type":"string"},
+					"incident_id":{"type":"string"}
+				},
+				"required":["package"]
+			}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				Package    string `json:"package"`
+				IncidentID string `json:"incident_id"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			pkg := strings.TrimSpace(p.Package)
+			if !reValidAptPkg.MatchString(pkg) {
+				return "", fmt.Errorf("invalid package name %q", p.Package)
+			}
+			var rec *core.ActionRecord
+			if deps.Journal != nil {
+				var jErr error
+				rec, jErr = deps.Journal.RecordAndArm(ctx, p.IncidentID, deps.NodeID, "patch_package", pkg,
+					map[string]any{"package": pkg},
+					map[string]any{"package": pkg, "reversible": false},
+					false,
+				)
+				if jErr != nil {
+					return "", fmt.Errorf("record action journal (refusing patch_package without audit record): %w", jErr)
+				}
+			}
+			cmdCtx := ctx
+			if _, hasDeadline := cmdCtx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				cmdCtx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+				defer cancel()
+			}
+			targets := resolveAptTargets(cmdCtx, pkg)
+
+			updCtx, cancelUpd := context.WithTimeout(cmdCtx, 30*time.Second)
+			_, _ = runCmdFn(updCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-qq")
+			cancelUpd()
+
+			cmdArgs := []string{
+				"DEBIAN_FRONTEND=noninteractive",
+				"apt-get", "install", "-y", "--only-upgrade",
+				"-o", "Dpkg::Options::=--force-confdef",
+				"-o", "Dpkg::Options::=--force-confold",
+				"--",
+			}
+			cmdArgs = append(cmdArgs, targets...)
+			out, err := runCmdFn(cmdCtx, "env", cmdArgs...)
+			outStr := strings.TrimSpace(string(out))
+			if err != nil {
+				if deps.Journal != nil && rec != nil {
+					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
+				}
+				return outStr, fmt.Errorf("patch_package %s failed: %w", pkg, err)
+			}
+			upgraded := !strings.Contains(strings.ToLower(outStr), "0 upgraded")
+			return mustJSON(map[string]any{
+				"action_id":         recordID(rec),
+				"action_record":     rec,
+				"package":           pkg,
+				"resolved_packages": targets,
+				"upgraded":          upgraded,
+				"output":            outStr,
+			}), nil
+		},
+	})
+}
+
+const maxResolvedAptTargets = 12
+
+// resolveAptTargets maps a Debian/Ubuntu package name (which may be a source package
+// like "glibc" or "brotli" from OSV advisories) to up to 12 installed binary packages.
+// Falls back to []string{pkg} if dpkg-query is unavailable or finds no match.
+func resolveAptTargets(ctx context.Context, pkg string) []string {
+	out, err := runCmdFn(ctx, "dpkg-query", "-W", "-f=${Status}\t${Package}\t${Source}\n")
+	if err != nil || len(out) == 0 {
+		return []string{pkg}
+	}
+	var srcMatches []string
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(string(out), "\n") {
+		parts := strings.Split(line, "\t")
+		if len(parts) < 2 {
+			continue
+		}
+		status := strings.TrimSpace(parts[0])
+		if status != "install ok installed" && !strings.HasPrefix(status, "ii") {
+			continue
+		}
+		binName := strings.TrimSpace(parts[1])
+		if binName == "" || !reValidAptPkg.MatchString(binName) {
+			continue
+		}
+		if binName == pkg {
+			if _, dup := seen[binName]; !dup && len(srcMatches) < maxResolvedAptTargets {
+				seen[binName] = struct{}{}
+				srcMatches = append(srcMatches, binName)
+			}
+			continue
+		}
+		if len(parts) >= 3 {
+			src := strings.TrimSpace(parts[2])
+			if idx := strings.IndexByte(src, ' '); idx > 0 {
+				src = strings.TrimSpace(src[:idx])
+			}
+			if src == pkg {
+				if _, dup := seen[binName]; !dup && len(srcMatches) < maxResolvedAptTargets {
+					seen[binName] = struct{}{}
+					srcMatches = append(srcMatches, binName)
+				}
+			}
+		}
+	}
+	if len(srcMatches) > 0 {
+		return srcMatches
+	}
+	return []string{pkg}
 }
 
 func registerDefaultReverters(j *policy.Journal) {

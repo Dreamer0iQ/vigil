@@ -58,6 +58,9 @@ func (e *r8FailingTriageEngine) RunThreatHunt(context.Context, string) (*core.In
 func (e *r8FailingTriageEngine) AssessVulns(context.Context, string, []core.VulnFinding) (*core.Incident, error) {
 	return nil, nil
 }
+func (e *r8FailingTriageEngine) AnalyzeDiskHygiene(context.Context, string) (*core.Incident, error) {
+	return nil, nil
+}
 func (e *r8FailingTriageEngine) AskChat(context.Context, string, string) (string, error) {
 	return "", nil
 }
