@@ -209,10 +209,11 @@ jobs:
           for arch in amd64 arm64; do
             docker buildx build \
               --platform "linux/${arch}" \
+              --provenance=false \
               --build-arg VERSION="${GITHUB_REF_NAME}" \
               --build-arg COMMIT="${GITHUB_SHA}" \
               --build-arg BUILD_DATE="${{ steps.meta.outputs.created }}" \
-              --output "type=oci,dest=/tmp/vigil-${arch}.tar" \
+              --output "type=docker,dest=/tmp/vigil-${arch}.tar" \
               .
             trivy image \
               --input "/tmp/vigil-${arch}.tar" \
