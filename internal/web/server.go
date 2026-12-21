@@ -234,6 +234,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/audit/{id}/confirm", s.requireAuth(s.handleConfirmAudit))
 
 	mux.HandleFunc("POST /api/hunt", s.requireAuth(s.handleHunt))
+	mux.HandleFunc("POST /api/clean", s.requireAuth(s.handleClean))
 	mux.HandleFunc("POST /api/scan", s.requireAuth(s.handleScan))
 	mux.HandleFunc("POST /api/work", s.requireAuth(s.handleWorkWindow))
 	mux.HandleFunc("POST /api/ask", s.requireAuth(s.handleAsk))

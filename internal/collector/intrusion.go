@@ -462,7 +462,7 @@ func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 					Rule:     "deleted_binary",
 					File:     exe,
 					Detail:   fmt.Sprintf("PID %d (%s) running deleted binary %s", pid, comm, exe),
-					Severity: core.SeverityWarn,
+					Severity: core.SeverityInfo,
 				})
 			}
 		}

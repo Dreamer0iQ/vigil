@@ -965,6 +965,7 @@ func TestSurvivalMultiMountDiskMonitoring(t *testing.T) {
 		}
 		return StatfsResult{}, os.ErrNotExist
 	})
+	sc.SetHysteresisSamples(1)
 
 	sigs, err := sc.Collect(context.Background())
 	if err != nil {

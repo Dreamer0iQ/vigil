@@ -645,12 +645,16 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 
 	var signals []core.Signal
 	for ip, cnt := range traversalByIP {
+		sev := core.SeverityInfo
+		if cnt >= 3 {
+			sev = core.SeverityHigh
+		}
 		signals = append(signals, core.Signal{
 			Source:      "ddos_logs",
 			NodeID:      c.nodeID,
 			Fingerprint: fmt.Sprintf("path_traversal:%s:%s", c.nodeID, ip),
 			Title:       fmt.Sprintf("Path traversal attempts from %s (%d hits)", ip, cnt),
-			Severity:    core.SeverityHigh,
+			Severity:    sev,
 			RawData:     map[string]any{"ip": ip, "hits": cnt},
 			TS:          now,
 		})

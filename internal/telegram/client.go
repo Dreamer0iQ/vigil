@@ -469,6 +469,29 @@ func (c *Client) AnswerCallbackQuery(ctx context.Context, req AnswerCallbackQuer
 	return c.call(ctx, "answerCallbackQuery", req, nil)
 }
 
+// BotCommand defines a single command entry for Telegram setMyCommands.
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+// SetMyCommands registers the bot's interactive command menu with Telegram.
+func (c *Client) SetMyCommands(ctx context.Context, commands []BotCommand) error {
+	req := struct {
+		Commands []BotCommand `json:"commands"`
+	}{Commands: commands}
+	return c.call(ctx, "setMyCommands", req, nil)
+}
+
+// SendChatAction broadcasts a transient status (e.g. "typing") to chatID.
+func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string) error {
+	req := struct {
+		ChatID int64  `json:"chat_id"`
+		Action string `json:"action"`
+	}{ChatID: chatID, Action: action}
+	return c.call(ctx, "sendChatAction", req, nil)
+}
+
 // WaitForChatID polls getUpdates until an operator sends /start to the bot,
 // returning their chat ID and display name/username. Used by `vigil setup`.
 func WaitForChatID(ctx context.Context, token string) (int64, string, error) {

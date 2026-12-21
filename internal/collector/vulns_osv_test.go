@@ -642,8 +642,15 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	if detailHits.Load() != maxVulnDetailFetch {
 		t.Fatalf("expected %d detail fetches on poll 1, got %d", maxVulnDetailFetch, detailHits.Load())
 	}
-	if !f1[kevIdx].KEV || f1[kevIdx].CVE != kevCVE {
-		t.Fatalf("expected UBUNTU-%s to normalize & match KEV, got %+v", kevCVE, f1[kevIdx])
+	var foundKEV *core.VulnFinding
+	for i := range f1 {
+		if f1[i].CVE == kevCVE {
+			foundKEV = &f1[i]
+			break
+		}
+	}
+	if foundKEV == nil || !foundKEV.KEV {
+		t.Fatalf("expected UBUNTU-%s to normalize & match KEV, got %+v", kevCVE, foundKEV)
 	}
 
 	// Poll 2 (same Modified): cached entries must NOT consume budget; only remaining 11 uncached stubs fetched!
@@ -661,8 +668,15 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exposedHits.Load() != 2 || !f3[localCount].PatchAvailable || f3[localCount].PatchVersion != "2.0.0" {
-		t.Fatalf("expected Modified change to invalidate cache and pick up patch 2.0.0, exposedHits=%d finding=%+v", exposedHits.Load(), f3[localCount])
+	var foundExposed *core.VulnFinding
+	for i := range f3 {
+		if f3[i].Pkg == "exposed-pkg" {
+			foundExposed = &f3[i]
+			break
+		}
+	}
+	if exposedHits.Load() != 2 || foundExposed == nil || !foundExposed.PatchAvailable || foundExposed.PatchVersion != "2.0.0" {
+		t.Fatalf("expected Modified change to invalidate cache and pick up patch 2.0.0, exposedHits=%d finding=%+v", exposedHits.Load(), foundExposed)
 	}
 }
 

@@ -540,6 +540,15 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			}
 			return fmt.Sprintf("Snapshot %s created and %s powered off", snap, n.Name), nil
 		},
+		HasCloudControl: func(nodeID string) bool {
+			n := a.resolveNodeInfo(context.Background(), nodeID)
+			ctrl := a.cloudForNode(n)
+			if ctrl == nil {
+				return false
+			}
+			name := strings.ToLower(strings.TrimSpace(ctrl.ProviderName()))
+			return name != "" && name != "none" && name != "noop" && name != "unconfigured"
+		},
 	}
 }
 

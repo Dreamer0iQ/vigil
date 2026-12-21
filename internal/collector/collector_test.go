@@ -497,6 +497,9 @@ func TestVulnsCollectAggregatesSignals(t *testing.T) {
 				map[string]any{
 					"id":      cve,
 					"summary": "Test finding",
+					"severity": []any{
+						map[string]any{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"},
+					},
 				},
 			},
 		})

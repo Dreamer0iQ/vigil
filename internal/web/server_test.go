@@ -45,6 +45,9 @@ func (f *fakeAgent) RunThreatHunt(_ context.Context, nodeID string) (*core.Incid
 func (f *fakeAgent) AssessVulns(_ context.Context, _ string, _ []core.VulnFinding) (*core.Incident, error) {
 	return nil, nil
 }
+func (f *fakeAgent) AnalyzeDiskHygiene(_ context.Context, nodeID string) (*core.Incident, error) {
+	return &core.Incident{ID: "inc-disk-1", NodeID: nodeID, Source: "disk_hygiene", Status: core.IncidentStatusOpen}, nil
+}
 func (f *fakeAgent) ExecuteResolve(_ context.Context, inc *core.Incident, act core.RecommendedAction) (*core.Incident, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

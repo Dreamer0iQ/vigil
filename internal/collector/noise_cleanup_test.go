@@ -226,8 +226,8 @@ func TestAuditPersistenceSkipsRootDeletedArtifactIncludesCommMemfdAndNewFile(t *
 
 	byDetail := make(map[string]AuditFinding, len(deleted))
 	for _, f := range deleted {
-		if f.Severity != core.SeverityWarn {
-			t.Errorf("expected SeverityWarn for deleted_binary, got %s", f.Severity)
+		if f.Severity != core.SeverityInfo {
+			t.Errorf("expected SeverityInfo for deleted_binary, got %s", f.Severity)
 		}
 		byDetail[f.Detail] = f
 	}

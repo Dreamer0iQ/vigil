@@ -310,6 +310,10 @@ func (a *fakeAgent) AssessVulns(_ context.Context, _ string, _ []core.VulnFindin
 	return nil, nil
 }
 
+func (a *fakeAgent) AnalyzeDiskHygiene(_ context.Context, _ string) (*core.Incident, error) {
+	return nil, nil
+}
+
 func (a *fakeAgent) ExecuteResolve(_ context.Context, inc *core.Incident, act core.RecommendedAction) (*core.Incident, error) {
 	a.mu.Lock()
 	a.resolvedIDs = append(a.resolvedIDs, inc.ID)
@@ -483,11 +487,11 @@ func TestNotifyIncidentHTMLAndInPlaceEdit(t *testing.T) {
 		t.Fatalf("expected 1 sendMessage, got %d", len(sends))
 	}
 	text, _ := sends[0].Body["text"].(string)
-	if !strings.Contains(text, "&lt;script&gt; &amp; curl") || !strings.Contains(text, "&lt;evil&gt;") {
+	if !strings.Contains(text, "&lt;script&gt; &amp; curl") || !strings.Contains(text, "Found a &lt; b &amp;&amp; c &gt; d") {
 		t.Fatalf("expected HTML-escaped content, got: %s", text)
 	}
-	if strings.Contains(text, "<script>") {
-		t.Fatalf("raw HTML tag leaked into message: %s", text)
+	if strings.Contains(text, "<script>") || strings.Contains(text, "<evil>") || strings.Contains(text, "&lt;evil&gt;") {
+		t.Fatalf("raw HTML or evidence JSON leaked into message: %s", text)
 	}
 
 	// Verify buttons include resolve, contain, cloudlock, cloudoff, inspect, trust, mute and all <= 64 bytes
@@ -592,6 +596,7 @@ func TestCallbacksResolveTrustMuteUndoCloudLock(t *testing.T) {
 		"act:mute:inc-9",
 		"act:undo:act-77",
 		"act:cloudlock:node-a",
+		"act:confirm_cloudlock:node-a",
 		"act:keep:act-77",
 		"act:notme:2001:db8::42",
 	}
@@ -873,6 +878,29 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 			ID:      "cb-lock",
 			Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
 			Data:    lockData,
+		},
+	})
+	if lockedNode != "" {
+		t.Fatalf("first cloudlock tap must prompt for confirmation, got lockedNode=%q", lockedNode)
+	}
+	confirmSends := srv.getCalls("sendMessage")
+	if len(confirmSends) < 2 {
+		t.Fatalf("expected confirmation prompt sendMessage, got %d", len(confirmSends))
+	}
+	cRM, _ := confirmSends[len(confirmSends)-1].Body["reply_markup"].(map[string]any)
+	cRows, _ := cRM["inline_keyboard"].([]any)
+	cBtns, _ := cRows[0].([]any)
+	cBtn, _ := cBtns[0].(map[string]any)
+	confirmData, _ := cBtn["callback_data"].(string)
+	if len(confirmData) > MaxCallbackDataBytes {
+		t.Fatalf("confirm callback_data too long: %d bytes", len(confirmData))
+	}
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 3,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cb-lock-confirm",
+			Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
+			Data:    confirmData,
 		},
 	})
 	if lockedNode != longNodeID {
@@ -1223,7 +1251,7 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 		t.Fatalf("cbResolve ran on closed/resolving incident: total calls=%d, want 1", resolveCount.Load())
 	}
 
-	// 3) Concurrent duplicate cloudlock callbacks must be deduplicated.
+	// 3) Concurrent duplicate confirm_cloudlock callbacks must be deduplicated.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1232,7 +1260,7 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 			CallbackQuery: &CallbackQuery{
 				ID:      "cb-lock-1",
 				Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
-				Data:    "act:cloudlock:node-x",
+				Data:    "act:confirm_cloudlock:node-x",
 			},
 		})
 	}()
@@ -1246,7 +1274,7 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 		CallbackQuery: &CallbackQuery{
 			ID:      "cb-lock-dup",
 			Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
-			Data:    "act:cloudlock:node-x",
+			Data:    "act:confirm_cloudlock:node-x",
 		},
 	})
 	close(releaseLock)
@@ -1437,10 +1465,13 @@ func TestI18nEnglishDefaultAndRussianMode(t *testing.T) {
 	})
 
 	cardRU := FormatIncidentMessageForLang(&incRU, "ru")
-	for _, want := range []string{"Узел:", "Источник:", "Критичность:", "Статус:", "План:", "Доказательства:"} {
+	for _, want := range []string{"Узел:", "Источник:", "Критичность:", "Статус:", "План:"} {
 		if !strings.Contains(cardRU, want) {
 			t.Errorf("RU incident card missing %q:\n%s", want, cardRU)
 		}
+	}
+	if strings.Contains(cardRU, "Доказательства:") {
+		t.Errorf("RU incident card should omit raw Evidence JSON block:\n%s", cardRU)
 	}
 	kbRU := BuildIncidentKeyboardForLang(&incRU, "ru")
 	rawKBRU, _ := json.Marshal(kbRU)

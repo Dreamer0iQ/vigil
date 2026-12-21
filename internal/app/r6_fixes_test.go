@@ -150,6 +150,9 @@ func (s *stubInnerAgentEngine) RunThreatHunt(_ context.Context, _ string) (*core
 func (s *stubInnerAgentEngine) AssessVulns(_ context.Context, _ string, _ []core.VulnFinding) (*core.Incident, error) {
 	return nil, nil
 }
+func (s *stubInnerAgentEngine) AnalyzeDiskHygiene(_ context.Context, _ string) (*core.Incident, error) {
+	return nil, nil
+}
 func (s *stubInnerAgentEngine) AskChat(_ context.Context, _, _ string) (string, error) {
 	return "", nil
 }

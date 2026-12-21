@@ -621,7 +621,7 @@ func runDoctor(cfgPath string) error {
 		if pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2); pErr != nil {
 			failures++
 			st.fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
-			fmt.Fprintf(os.Stdout, "  %s start with: docker compose up -d postgres  (or pass --db-url)\n", glyphArrow)
+			fmt.Fprintf(os.Stdout, "  %s start with: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine  (or pass --db-url)\n", glyphArrow)
 		} else {
 			if pingErr := pgStore.Ping(ctx); pingErr != nil {
 				failures++
@@ -1587,5 +1587,48 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 	} else {
 		st.ok(os.Stdout, "node %s bound in PostgreSQL to cloud provider=%s instance=%s", nodeID, provider, instanceID)
 	}
+	return nil
+}
+
+func runToken(cfgPath string) error {
+	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("config not found at %s (run 'vigil setup' first)", cfgPath)
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("node role does not run a Web UI (run 'sudo vigil token' on your hub or solo host)")
+	}
+	tok := strings.TrimSpace(cfg.Web.AuthToken)
+	if tok == "" {
+		if env := strings.TrimSpace(os.Getenv("VIGIL_WEB_TOKEN")); env != "" {
+			tok = env
+		}
+	}
+	if tok == "" && strings.TrimSpace(cfg.DataDir) != "" {
+		if b, rErr := os.ReadFile(filepath.Join(cfg.DataDir, "ephemeral_web_token")); rErr == nil {
+			tok = strings.TrimSpace(string(b))
+		}
+	}
+	if tok == "" {
+		return fmt.Errorf("web.auth_token is unset in %s and no active ephemeral session token was found; run 'vigil setup' or set web.auth_token", cfgPath)
+	}
+	listen := strings.TrimSpace(cfg.Web.Listen)
+	if listen == "" {
+		listen = "127.0.0.1:9090"
+	}
+	scheme := "http"
+	if strings.TrimSpace(cfg.Web.TLSCertPath) != "" {
+		scheme = "https"
+	}
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		port = "9090"
+	}
+	fmt.Fprintf(os.Stdout, "Web UI URL:  %s://%s\n", scheme, listen)
+	fmt.Fprintf(os.Stdout, "Access Token: %s\n", tok)
+	fmt.Fprintf(os.Stdout, "SSH Tunnel:  ssh -L %s:127.0.0.1:%s <user>@<server-ip>\n", port, port)
 	return nil
 }

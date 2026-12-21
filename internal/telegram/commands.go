@@ -49,6 +49,8 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 		b.cmdScan(ctx, chatID)
 	case "/hunt":
 		b.cmdHunt(ctx, chatID, argStr)
+	case "/clean":
+		b.cmdClean(ctx, chatID, argStr)
 	case "/vulns":
 		b.cmdVulns(ctx, chatID)
 	case "/ports":
@@ -75,6 +77,8 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 		b.handleAsk(ctx, chatID, argStr)
 	case "/stop":
 		b.cmdStop(ctx, chatID)
+	case "/resume":
+		b.cmdResume(ctx, chatID)
 	default:
 		b.replyHTML(ctx, chatID, fmt.Sprintf(ui.UnknownCmdFmt, FormatCode(cmd)))
 	}
@@ -118,7 +122,9 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 			targetNode = candidate
 		}
 	}
+	stopTyping := b.startTyping(ctx, chatID)
 	inc, err := b.agent.RunThreatHunt(ctx, targetNode)
+	stopTyping()
 	if err != nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntErrorPrefix)+EscapeHTML(err.Error()))
 		return
@@ -128,7 +134,7 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 		return
 	}
 	text := FormatIncidentMessageForLang(inc, b.lang)
-	markup := buildIncidentKeyboardWith(inc, b.lang, b.callbackData)
+	markup := buildIncidentKeyboardWithCloud(inc, b.lang, b.callbackData, b.hasCloudControl(inc.NodeID))
 	msg, err := b.client.SendMessage(ctx, SendMessageRequest{
 		ChatID:                chatID,
 		Text:                  text,
@@ -351,6 +357,52 @@ func (b *Bot) cmdStop(ctx context.Context, chatID int64) {
 	b.replyHTML(ctx, chatID, EscapeHTML(ui.StopConfirmed))
 }
 
+func (b *Bot) cmdResume(ctx context.Context, chatID int64) {
+	ui := b.ui()
+	if b.agent == nil {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
+		return
+	}
+	b.agent.SetPaused(false)
+	if b.lang == "ru" {
+		b.replyHTML(ctx, chatID, "▶️ <b>Агент возобновлён</b> — триаж и автодействия снова активны.")
+		return
+	}
+	b.replyHTML(ctx, chatID, "▶️ <b>Agent resumed</b> — triage and approved actions are active again.")
+}
+
+func (b *Bot) cmdClean(ctx context.Context, chatID int64, targetArg string) {
+	ui := b.ui()
+	if b.agent == nil {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
+		return
+	}
+	targetNode := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(targetArg), "@"))
+	if targetNode == "" {
+		targetNode = b.nodeID
+	}
+	stopTyping := b.startTyping(ctx, chatID)
+	inc, err := b.agent.AnalyzeDiskHygiene(ctx, targetNode)
+	stopTyping()
+	if err != nil {
+		prefix := "Disk analysis failed: "
+		if b.lang == "ru" {
+			prefix = "Ошибка анализа диска: "
+		}
+		b.replyHTML(ctx, chatID, EscapeHTML(prefix)+EscapeHTML(err.Error()))
+		return
+	}
+	if inc == nil {
+		msg := "Disk check completed: no reclaimable caches found."
+		if b.lang == "ru" {
+			msg = "Проверка диска завершена: безопасных кешей для очистки не найдено."
+		}
+		b.replyHTML(ctx, chatID, EscapeHTML(msg))
+		return
+	}
+	_ = b.NotifyIncident(ctx, inc)
+}
+
 func parseAskTarget(rawPrompt, defaultNode string) (nodeID, question string) {
 	trimmed := strings.TrimSpace(rawPrompt)
 	if !strings.HasPrefix(trimmed, "@") {
@@ -383,8 +435,10 @@ func (b *Bot) handleAsk(ctx context.Context, chatID int64, prompt string) {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.AskArgPlaceholder))
 		return
 	}
+	stopTyping := b.startTyping(ctx, chatID)
 	askCtx := agent.WithChatScope(ctx, fmt.Sprintf("tg:%d", chatID))
 	answer, err := b.agent.AskChat(askCtx, targetNode, question)
+	stopTyping()
 	if err != nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AskErrorPrefix)+EscapeHTML(err.Error()))
 		return

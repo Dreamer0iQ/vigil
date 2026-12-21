@@ -35,11 +35,18 @@ const FALLBACK_PRESET_OPTIONS = [
   ...PRIMARY_PRESET_OPTIONS,
 ];
 
+export interface ProviderDraft {
+  preset: string;
+  base_url: string;
+  model: string;
+  api_key?: string;
+}
+
 interface ProvidersViewProps {
   provider: any;
   loading?: boolean;
   onSave: (payload: any) => Promise<void>;
-  onTest: () => Promise<void>;
+  onTest: (draft: ProviderDraft) => Promise<void>;
   testing: boolean;
 }
 
@@ -187,6 +194,23 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
     );
   }
 
+  const isDirty = Boolean(
+    provider &&
+      (preset !== (provider.preset || "openrouter") ||
+        baseURL.trim() !== String(provider.base_url || "").trim() ||
+        model.trim() !== String(provider.model || "").trim() ||
+        apiKey.trim() !== "" ||
+        tier2Enabled !== Boolean(provider.tier2_enabled) ||
+        tier2BaseURL.trim() !== String(provider.tier2_base_url || "").trim() ||
+        tier2Model.trim() !== String(provider.tier2_model || "").trim() ||
+        tier2APIKey.trim() !== "" ||
+        fallbackPreset !== (provider.fallback_preset || "") ||
+        fallbackBaseURL.trim() !== String(provider.fallback_base_url || "").trim() ||
+        fallbackModel.trim() !== String(provider.fallback_model || "").trim() ||
+        fallbackAPIKey.trim() !== "" ||
+        Number(budget) !== Number(provider.daily_budget_usd ?? 2))
+  );
+
   return (
     <Stack gap="md">
       <Paper p="md">
@@ -215,7 +239,14 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         <form onSubmit={handleSubmit}>
           <Stack gap="md">
             <Group justify="space-between" wrap="wrap">
-              <Text size="sm" fw={600}>Provider Configuration</Text>
+              <Group gap="xs">
+                <Text size="sm" fw={600}>Provider Configuration</Text>
+                {isDirty && (
+                  <Badge variant="light" color="yellow" size="xs">
+                    Unsaved changes
+                  </Badge>
+                )}
+              </Group>
               <Select
                 aria-label="Primary provider preset"
                 value={preset}
@@ -360,7 +391,14 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
                 variant="default"
                 leftSection={<PlugsConnected size={14} />}
                 loading={testing}
-                onClick={onTest}
+                onClick={() =>
+                  onTest({
+                    preset,
+                    base_url: baseURL.trim(),
+                    model: model.trim(),
+                    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                  })
+                }
               >
                 Test Connection
               </Button>

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
+	"vigil/internal/llm"
 )
 
 func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
@@ -92,8 +94,8 @@ func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.DisableServiceFn != nil && v.Service != "" {
-		if err := s.deps.DisableServiceFn(r.Context(), v.NodeID, v.Service); err != nil {
+	if svc := strings.TrimSpace(v.Service); s.deps.DisableServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
+		if err := s.deps.DisableServiceFn(r.Context(), v.NodeID, svc); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -123,8 +125,8 @@ func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.RestoreServiceFn != nil && v.Service != "" {
-		if err := s.deps.RestoreServiceFn(r.Context(), v.NodeID, v.Service); err != nil {
+	if svc := strings.TrimSpace(v.Service); s.deps.RestoreServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
+		if err := s.deps.RestoreServiceFn(r.Context(), v.NodeID, svc); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -951,7 +953,155 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildProviderPayload(r.Context()))
 }
 
+func sameEndpointHost(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	sa := strings.ToLower(ua.Scheme)
+	sb := strings.ToLower(ub.Scheme)
+	if sa == "" || sb == "" || sa != sb {
+		return false
+	}
+	ha := strings.ToLower(ua.Hostname())
+	hb := strings.ToLower(ub.Hostname())
+	if ha == "" || hb == "" || ha != hb {
+		return false
+	}
+	effPort := func(u *url.URL, scheme string) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		if scheme == "http" {
+			return "80"
+		}
+		return ""
+	}
+	return effPort(ua, sa) == effPort(ub, sb)
+}
+
+func isKeylessLocalPreset(preset string) bool {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "ollama", "vllm", "lmstudio", "local":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Preset  string `json:"preset"`
+		BaseURL string `json:"base_url"`
+		Model   string `json:"model"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	req.Preset = strings.TrimSpace(req.Preset)
+	req.BaseURL = strings.TrimSpace(req.BaseURL)
+	req.Model = strings.TrimSpace(req.Model)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+
+	hasDraft := req.Preset != "" || req.BaseURL != "" || req.Model != "" || req.APIKey != ""
+	if hasDraft {
+		var next config.Config
+		s.cfgMu.RLock()
+		if s.deps.Config != nil {
+			next = *s.deps.Config
+		}
+		s.cfgMu.RUnlock()
+		saved := next.Provider
+
+		if req.Preset != "" {
+			if err := next.ApplyPreset(req.Preset); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.BaseURL != "" {
+			next.Provider.BaseURL = req.BaseURL
+		}
+		if req.Model != "" {
+			next.Provider.Model = req.Model
+		}
+		if !isMaskedOrEmpty(req.APIKey) {
+			next.Provider.APIKey = req.APIKey
+		} else {
+			samePreset := strings.EqualFold(strings.TrimSpace(next.Provider.Preset), strings.TrimSpace(saved.Preset))
+			if samePreset && sameEndpointHost(next.Provider.BaseURL, saved.BaseURL) {
+				next.Provider.APIKey = saved.APIKey
+			} else {
+				next.Provider.APIKey = ""
+			}
+		}
+
+		lowerURL := strings.ToLower(strings.TrimSpace(next.Provider.BaseURL))
+		if !strings.HasPrefix(lowerURL, "http://") && !strings.HasPrefix(lowerURL, "https://") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": int64(0),
+				"error":      "invalid base_url",
+			})
+			return
+		}
+		if next.Provider.APIKey == "" && !isKeylessLocalPreset(next.Provider.Preset) && !isLoopbackURL(next.Provider.BaseURL) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": int64(0),
+				"error":      "enter an API key to test a different provider or base URL",
+			})
+			return
+		}
+
+		client := llm.NewClient(llm.ClientConfig{
+			Provider: next.Provider.Preset,
+			BaseURL:  next.Provider.BaseURL,
+			APIKey:   next.Provider.APIKey,
+			Model:    next.Provider.Model,
+			Timeout:  20 * time.Second,
+		})
+		start := time.Now()
+		err := client.TestConnection(r.Context())
+		latencyMS := time.Since(start).Milliseconds()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": latencyMS,
+				"error":      err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"latency_ms": latencyMS,
+			"message":    "connection verified",
+		})
+		return
+	}
+
 	if s.deps.TestLLMFn == nil {
 		writeError(w, http.StatusNotImplemented, "provider test not configured")
 		return

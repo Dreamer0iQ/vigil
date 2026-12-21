@@ -358,6 +358,9 @@ func vulnSeverity(vf core.VulnFinding) core.Severity {
 	if vf.KEV || vf.CVSS >= 8.0 || (vf.Exposed && vf.CVSS >= 7.0) {
 		return core.SeverityHigh
 	}
+	if !vf.KEV && !vf.Exposed && vf.CVSS < 4.0 {
+		return core.SeverityInfo
+	}
 	return core.SeverityWarn
 }
 
@@ -2231,6 +2234,9 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				}
 				if !strings.HasPrefix(cve, "CVE-") && len(upstreamCVEs) == 1 {
 					cve = upstreamCVEs[0]
+				}
+				if v.isStub() && !isKEV && !p.Exposed && strings.TrimSpace(p.Service) == "" {
+					continue
 				}
 				patchVer := extractOSVPatchVersion(v, p)
 				summary := v.Summary

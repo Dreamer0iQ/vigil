@@ -10,9 +10,10 @@ import {
   Stack,
   Table,
   Text,
+  Tooltip,
 } from "@mantine/core";
 import {
-  ChatCircleText,
+  Broom,
   ClockCountdown,
   Crosshair,
   MagnifyingGlass,
@@ -29,9 +30,12 @@ interface OverviewViewProps {
   services: any[];
   loading?: boolean;
   onScan: () => void;
+  scanning?: boolean;
   onHunt: () => void;
+  hunting?: boolean;
+  onClean?: () => void;
+  cleaning?: boolean;
   onWork: () => void;
-  onAsk: () => void;
   onOpenGraph: () => void;
   onOpenIncidents?: () => void;
   onOpenVulns?: () => void;
@@ -44,9 +48,12 @@ export function OverviewView({
   services,
   loading = false,
   onScan,
+  scanning = false,
   onHunt,
+  hunting = false,
+  onClean,
+  cleaning = false,
   onWork,
-  onAsk,
   onOpenGraph,
   onOpenIncidents,
   onOpenVulns,
@@ -274,6 +281,7 @@ export function OverviewView({
               variant="subtle"
               color="gray"
               leftSection={<MagnifyingGlass size={14} />}
+              loading={scanning}
               onClick={onScan}
             >
               Scan
@@ -282,10 +290,22 @@ export function OverviewView({
               variant="subtle"
               color="gray"
               leftSection={<Crosshair size={14} />}
+              loading={hunting}
               onClick={onHunt}
             >
               Threat Hunt
             </Button>
+            {onClean && (
+              <Button
+                variant="subtle"
+                color="gray"
+                leftSection={<Broom size={14} />}
+                loading={cleaning}
+                onClick={onClean}
+              >
+                Smart Cleanup
+              </Button>
+            )}
             <Button
               variant="subtle"
               color="gray"
@@ -293,14 +313,6 @@ export function OverviewView({
               onClick={onWork}
             >
               Quiet 30m
-            </Button>
-            <Button
-              variant="filled"
-              className="vigil-btn-primary"
-              leftSection={<ChatCircleText size={14} />}
-              onClick={onAsk}
-            >
-              Ask vigil
             </Button>
           </Group>
         </Group>
@@ -314,7 +326,10 @@ export function OverviewView({
             {fmtNum(overview?.exposed_ports)}
           </Text>
           <Text size="xs" c="dimmed" className="num">
-            {fmtNum(overview?.open_proxy_count)} proxy · {fmtNum(overview?.ssrf_count)} SSRF
+            {fmtNum(overview?.open_proxy_count)} proxy · {fmtNum(overview?.ssrf_count)}{" "}
+            <Tooltip label="Server-Side Request Forgery exposure to loopback/metadata services" withArrow>
+              <span style={{ textDecoration: "underline dotted", cursor: "help" }}>SSRF</span>
+            </Tooltip>
           </Text>
         </Paper>
         <Paper
@@ -356,7 +371,10 @@ export function OverviewView({
             c={overview?.kev_vulns > 0 ? undefined : "dimmed"}
             style={overview?.kev_vulns > 0 ? { color: "var(--vigil-warn)" } : undefined}
           >
-            {fmtNum(overview?.kev_vulns)} KEV
+            {fmtNum(overview?.kev_vulns)}{" "}
+            <Tooltip label="Known Exploited Vulnerability (CISA KEV catalog)" withArrow>
+              <span style={{ textDecoration: "underline dotted", cursor: "help" }}>KEV</span>
+            </Tooltip>
           </Text>
         </Paper>
         <Paper
@@ -425,7 +443,11 @@ export function OverviewView({
 
         <Paper p="sm">
           <Group justify="space-between" mb={6}>
-            <Text size="xs" fw={500} c="dimmed">PSI Memory Full (avg10)</Text>
+            <Tooltip label="Linux Pressure Stall Information: % of time all tasks stalled waiting for memory (10s avg)" withArrow>
+              <Text size="xs" fw={500} c="dimmed" style={{ textDecoration: "underline dotted", cursor: "help" }}>
+                PSI Memory Full (avg10)
+              </Text>
+            </Tooltip>
             <Text size="sm" fw={600} className="num mono">
               {(Number(surv?.psi?.mem?.full_avg10) || 0).toFixed(2)}%
             </Text>

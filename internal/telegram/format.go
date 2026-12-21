@@ -92,6 +92,10 @@ func BuildIncidentKeyboardForLang(inc *core.Incident, lang string) *InlineKeyboa
 }
 
 func buildIncidentKeyboardWith(inc *core.Incident, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+	return buildIncidentKeyboardWithCloud(inc, lang, cbFn, true)
+}
+
+func buildIncidentKeyboardWithCloud(inc *core.Incident, lang string, cbFn func(verb, arg string) string, showCloud bool) *InlineKeyboardMarkup {
 	if inc == nil {
 		return nil
 	}
@@ -135,9 +139,9 @@ func buildIncidentKeyboardWith(inc *core.Incident, lang string, cbFn func(verb, 
 			rows = append(rows, primary)
 		}
 
-		if inc.Verdict == core.VerdictCompromise ||
+		if showCloud && (inc.Verdict == core.VerdictCompromise ||
 			inc.RecommendedAction == core.ActionCloudKill ||
-			inc.Severity == core.SeverityCritical {
+			inc.Severity == core.SeverityCritical) {
 			nodeID := inc.NodeID
 			if nodeID == "" {
 				nodeID = "local"
@@ -262,9 +266,6 @@ func FormatIncidentMessageForLang(inc *core.Incident, lang string) string {
 	}
 	if inc.ProposedPlan != "" {
 		fmt.Fprintf(&sb, "\n<b>%s:</b> %s\n", EscapeHTML(ui.LabelPlan), EscapeHTML(TruncateRunes(inc.ProposedPlan, 600)))
-	}
-	if inc.Evidence != "" {
-		fmt.Fprintf(&sb, "\n<b>%s:</b>\n%s", EscapeHTML(ui.LabelEvidence), FormatPre(TruncateRunes(inc.Evidence, 800)))
 	}
 	return sb.String()
 }
