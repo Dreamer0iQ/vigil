@@ -1594,9 +1594,12 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 		baseBytes = telemetryEnvelopeOverhead
 	}
 
+	type vulnRange struct{ start, end int }
+	var chunks []vulnRange
+	scanBytes := baseBytes
 	start := 0
 	for start < len(vCopy) {
-		frameBytes := baseBytes
+		frameBytes := scanBytes
 		end := start
 		for end < len(vCopy) {
 			next := frameBytes + vSizes[end]
@@ -1606,21 +1609,30 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 			frameBytes = next
 			end++
 		}
+		chunks = append(chunks, vulnRange{start: start, end: end})
+		scanBytes = telemetryEnvelopeOverhead
+		start = end
+	}
+
+	chunkCount := len(chunks)
+	for idx, ch := range chunks {
 		tp := TelemetryPayload{
 			NodeID:       c.cfg.NodeID,
 			SessionNonce: sessionNonce,
 			TS:           now,
 			Snapshot:     sCopy,
 			Metrics:      mCopy,
-			Vulns:        vCopy[start:end],
+			Vulns:        vCopy[ch.start:ch.end],
+		}
+		if chunkCount > 1 {
+			tp.VulnChunkIndex = idx
+			tp.VulnChunkCount = chunkCount
 		}
 		if err := c.sendTelemetryFrame(ctx, conn, sessionNonce, now, tp); err != nil {
 			return err
 		}
 		sCopy = nil
 		mCopy = nil
-		baseBytes = telemetryEnvelopeOverhead
-		start = end
 	}
 	return nil
 }

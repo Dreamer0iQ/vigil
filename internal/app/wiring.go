@@ -338,9 +338,9 @@ func (a *App) initHub(ctx context.Context) error {
 				}
 			}
 		},
-		OnNodeTelemetry: func(tCtx context.Context, nodeID string, _ *core.NodeSnapshot, _ *core.SurvivalMetrics, vulns []core.VulnFinding) {
-			// hub.Server has already persisted snapshot, metrics, and vulns and published
-			// the node_telemetry bus event; trigger AI vulnerability assessment when warranted.
+		OnNodeVulnsSynced: func(tCtx context.Context, nodeID string, vulns []core.VulnFinding) {
+			// Fired once per synced batch (after the final chunk is persisted), preventing
+			// duplicate partial AssessVulns runs when large vuln lists are chunked across frames.
 			if len(vulns) > 0 {
 				a.maybeAssessVulns(tCtx, nodeID, vulns)
 			}

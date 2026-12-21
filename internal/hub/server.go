@@ -47,20 +47,21 @@ var (
 
 // ServerConfig configures a witness Hub Server.
 type ServerConfig struct {
-	Store            core.Store
-	Bus              core.EventBus
-	Notifier         core.Notifier
-	HubPrivKey       ed25519.PrivateKey
-	HeartbeatTimeout time.Duration
-	WatchdogInterval time.Duration
-	JoinTokenTTL     time.Duration
-	CommandTimeout   time.Duration
-	ProbeTimeout     time.Duration
-	OnTamper         func(ctx context.Context, node core.NodeInfo, reason string)
-	OnMayday         func(ctx context.Context, node core.NodeInfo, ev core.SignedEvent)
-	OnNodeTelemetry  func(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding)
-	TLSFingerprint   string
-	Logger           *slog.Logger
+	Store             core.Store
+	Bus               core.EventBus
+	Notifier          core.Notifier
+	HubPrivKey        ed25519.PrivateKey
+	HeartbeatTimeout  time.Duration
+	WatchdogInterval  time.Duration
+	JoinTokenTTL      time.Duration
+	CommandTimeout    time.Duration
+	ProbeTimeout      time.Duration
+	OnTamper          func(ctx context.Context, node core.NodeInfo, reason string)
+	OnMayday          func(ctx context.Context, node core.NodeInfo, ev core.SignedEvent)
+	OnNodeTelemetry   func(ctx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding)
+	OnNodeVulnsSynced func(ctx context.Context, nodeID string, vulns []core.VulnFinding)
+	TLSFingerprint    string
+	Logger            *slog.Logger
 }
 
 // ProbeResult describes the outcome of an out-of-band hub reachability probe.

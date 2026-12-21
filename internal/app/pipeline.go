@@ -28,6 +28,7 @@ const (
 	defaultTriageWorkers                  = 2
 	defaultTriageBufSize                  = 32
 	defaultForceImmediateReTriageCooldown = 30 * time.Minute
+	defaultSurvivalReTriageCooldown       = 2 * time.Hour
 	maxTriageHistoryEntries               = 4096
 )
 
@@ -55,14 +56,15 @@ func ShouldSuppressInDeployPhase(phase core.DeployPhase, sig core.Signal) bool {
 // triagePool bounds concurrent AI incident triage, deduplicates in-flight fingerprints,
 // and applies a cooldown to repeated (!isNew) ForceImmediate re-triage requests.
 type triagePool struct {
-	workers          int
-	ch               chan *core.Incident
-	mu               sync.Mutex
-	inFlight         map[string]struct{}
-	lastTriaged      map[string]time.Time
-	reTriageCooldown time.Duration
-	now              func() time.Time
-	wg               sync.WaitGroup
+	workers                  int
+	ch                       chan *core.Incident
+	mu                       sync.Mutex
+	inFlight                 map[string]struct{}
+	lastTriaged              map[string]time.Time
+	reTriageCooldown         time.Duration
+	survivalReTriageCooldown time.Duration
+	now                      func() time.Time
+	wg                       sync.WaitGroup
 }
 
 func newTriagePool(workers, bufSize int) *triagePool {
@@ -73,13 +75,21 @@ func newTriagePool(workers, bufSize int) *triagePool {
 		bufSize = defaultTriageBufSize
 	}
 	return &triagePool{
-		workers:          workers,
-		ch:               make(chan *core.Incident, bufSize),
-		inFlight:         make(map[string]struct{}),
-		lastTriaged:      make(map[string]time.Time),
-		reTriageCooldown: defaultForceImmediateReTriageCooldown,
-		now:              func() time.Time { return time.Now().UTC() },
+		workers:                  workers,
+		ch:                       make(chan *core.Incident, bufSize),
+		inFlight:                 make(map[string]struct{}),
+		lastTriaged:              make(map[string]time.Time),
+		reTriageCooldown:         defaultForceImmediateReTriageCooldown,
+		survivalReTriageCooldown: defaultSurvivalReTriageCooldown,
+		now:                      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (p *triagePool) cooldownForIncident(inc *core.Incident) time.Duration {
+	if inc != nil && inc.Source == "survival" && p.survivalReTriageCooldown > 0 {
+		return p.survivalReTriageCooldown
+	}
+	return p.reTriageCooldown
 }
 
 func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.Incident)) {
@@ -119,6 +129,11 @@ func (p *triagePool) enqueueWithCooldown(inc *core.Incident, isNew bool) bool {
 	var hadPrev bool
 	if inc.Fingerprint != "" {
 		now := p.now()
+		cd := p.cooldownForIncident(inc)
+		maxCD := p.reTriageCooldown
+		if p.survivalReTriageCooldown > maxCD {
+			maxCD = p.survivalReTriageCooldown
+		}
 		p.mu.Lock()
 		if p.lastTriaged == nil {
 			p.lastTriaged = make(map[string]time.Time)
@@ -127,15 +142,15 @@ func (p *triagePool) enqueueWithCooldown(inc *core.Incident, isNew bool) bool {
 			p.mu.Unlock()
 			return false
 		}
-		if !isNew && p.reTriageCooldown > 0 {
-			if prev, ok := p.lastTriaged[inc.Fingerprint]; ok && now.Sub(prev) < p.reTriageCooldown {
+		if !isNew && cd > 0 {
+			if prev, ok := p.lastTriaged[inc.Fingerprint]; ok && now.Sub(prev) < cd {
 				p.mu.Unlock()
 				return false
 			}
 		}
 		if len(p.lastTriaged) >= maxTriageHistoryEntries {
 			for k, ts := range p.lastTriaged {
-				if p.reTriageCooldown <= 0 || now.Sub(ts) >= p.reTriageCooldown {
+				if maxCD <= 0 || now.Sub(ts) >= maxCD {
 					delete(p.lastTriaged, k)
 				}
 			}
