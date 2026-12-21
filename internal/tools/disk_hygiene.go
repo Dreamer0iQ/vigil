@@ -140,9 +140,7 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 	// 3. Docker reclaimable Build Cache and dangling Images (never touches running containers or volumes).
 	if _, err := lookPathFn("docker"); err == nil && rootPrefix == "" {
 		if out, err := runCmdFn(scanCtx, "docker", "system", "df", "--format", "{{json .}}"); err == nil {
-			for _, cand := range parseDockerSystemDFReclaimable(out) {
-				report.Candidates = append(report.Candidates, cand)
-			}
+			report.Candidates = append(report.Candidates, parseDockerSystemDFReclaimable(out)...)
 		}
 	}
 
@@ -224,7 +222,7 @@ func readRootFSInfo(mount string) DiskFilesystemInfo {
 		err = statfsFn(fallback, &st)
 		logical = "/"
 	}
-	if err != nil || st.Blocks == 0 {
+	if err != nil || st.Blocks == 0 || st.Bsize <= 0 {
 		return DiskFilesystemInfo{Mount: logical}
 	}
 	bsize := uint64(st.Bsize)
