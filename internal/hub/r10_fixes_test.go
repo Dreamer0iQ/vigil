@@ -2,12 +2,16 @@ package hub
 
 import (
 	"context"
+	"fmt"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"vigil/internal/bus"
+	"vigil/internal/core"
 	"vigil/internal/store"
 )
 
@@ -72,4 +76,126 @@ func TestR10WatchdogZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 			t.Errorf("ProbeNodeExternal(%q) err = %v (res=%+v), want egress SSRF blocked", target, probeErr, res)
 		}
 	}
+}
+
+func TestSendTelemetryChunksLargeVulnsBelow2MiB(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var mu sync.Mutex
+	frames := 0
+	receivedVulns := 0
+	gotSnap := false
+	gotMetrics := false
+
+	srv, err := NewServer(ServerConfig{
+		Store: st,
+		Bus:   bus.New(),
+		OnNodeTelemetry: func(_ context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) {
+			if nodeID != "chunk-node" {
+				return
+			}
+			mu.Lock()
+			frames++
+			if snap != nil {
+				gotSnap = true
+			}
+			if metrics != nil {
+				gotMetrics = true
+			}
+			receivedVulns += len(vulns)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok, _ := srv.CreateJoinToken("chunk-node")
+	_, priv, _ := GenerateKeyPair()
+	client, err := NewNodeClient(ClientConfig{
+		HubURL:            ts.URL,
+		NodeID:            "chunk-node",
+		NodeName:          "chunk-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		AllowInsecureWS:   true,
+		HeartbeatInterval: time.Hour,
+		BinarySHA256:      strings.Repeat("8", 64),
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient: %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = client.Run(runCtx)
+	}()
+	waitForCondition(t, 3*time.Second, client.Connected, "chunk-node connected")
+
+	// ~3.6 MiB of vulnerability JSON (240 findings x ~15 KiB summary each), well over maxWSMessageBytes (2 MiB).
+	const totalVulns = 240
+	longSummary := strings.Repeat("A", 15*1024)
+	vulns := make([]core.VulnFinding, totalVulns)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for i := range vulns {
+		vulns[i] = core.VulnFinding{
+			ID:         fmt.Sprintf("vuln-chunk-%04d", i),
+			CVE:        fmt.Sprintf("CVE-2026-%04d", i),
+			CVSS:       7.5,
+			Pkg:        "openssl",
+			Version:    "3.0.1",
+			Ecosystem:  "Debian",
+			Summary:    longSummary,
+			Status:     core.VulnStatusOpen,
+			DetectedAt: now,
+			UpdatedAt:  now,
+		}
+	}
+	snap := &core.NodeSnapshot{
+		Services:    []core.ServiceStatus{{Name: "nginx", Kind: core.ServiceKindSystemd, State: "active", Active: true, Healthy: true}},
+		CollectedAt: now,
+	}
+	metrics := &core.SurvivalMetrics{Timestamp: now, CPUPct: 12.5, DiskPct: 50.0, Status: core.SurvivalOK}
+
+	if err := client.SendTelemetry(ctx, snap, metrics, vulns); err != nil {
+		t.Fatalf("SendTelemetry(3.6 MiB vulns): %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return receivedVulns == totalVulns && gotSnap && gotMetrics
+	}, "all chunked vulns + snapshot + metrics received")
+
+	if !client.Connected() {
+		t.Fatal("expected NodeClient to stay connected without StatusMessageTooBig")
+	}
+
+	mu.Lock()
+	gotFrames := frames
+	mu.Unlock()
+	if gotFrames < 4 {
+		t.Fatalf("expected >= 4 chunked frames for ~3.6 MiB payload (1 MiB budget), got %d", gotFrames)
+	}
+
+	stored, err := st.ListVulns(ctx, "chunk-node", "")
+	if err != nil {
+		t.Fatalf("ListVulns: %v", err)
+	}
+	if len(stored) != totalVulns {
+		t.Fatalf("stored vulns = %d, want %d", len(stored), totalVulns)
+	}
+
+	runCancel()
+	<-runDone
 }
