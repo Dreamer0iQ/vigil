@@ -843,7 +843,7 @@ func (e *Engine) runSanitizePass(
 		System:          sysSanitize,
 		Messages:        []core.ChatMessage{{Role: "user", Content: userContent}},
 		Tools:           nil, // Pass 1 is strictly tool-free.
-		MaxTokens:       512,
+		MaxTokens:       sanitizeMaxTokens,
 		DisableThinking: true,
 	}, core.PhaseSanitize, false)
 	dur := time.Since(start).Milliseconds()
@@ -890,19 +890,7 @@ func parseSanitizedEvidence(content string) SanitizedEvidence {
 	}
 }
 
-func parseVerdictStrict(content string, defaultSev core.Severity) (VerdictResult, bool) {
-	normDefaultSev, ok := normalizeSeverity(defaultSev)
-	if !ok {
-		normDefaultSev = defaultSev
-	}
-	vr, found := extractJSONObject(content, func(v *VerdictResult) bool {
-		_, verdictValid := normalizeVerdict(v.Verdict)
-		return verdictValid || strings.TrimSpace(v.Summary) != ""
-	})
-	if !found {
-		return VerdictResult{}, false
-	}
-
+func normalizeVerdictResult(vr VerdictResult, normDefaultSev core.Severity) VerdictResult {
 	if sev, ok := normalizeSeverity(vr.Severity); ok {
 		vr.Severity = sev
 	} else {
@@ -925,11 +913,135 @@ func parseVerdictStrict(content string, defaultSev core.Severity) (VerdictResult
 	}
 	vr.Summary = strings.TrimSpace(vr.Summary)
 	vr.ProposedPlan = strings.TrimSpace(vr.ProposedPlan)
-	return vr, true
+	return vr
+}
+
+func isValidVerdictCandidate(v *VerdictResult) bool {
+	_, verdictValid := normalizeVerdict(v.Verdict)
+	return verdictValid || strings.TrimSpace(v.Summary) != ""
+}
+
+func parseVerdictStrict(content string, defaultSev core.Severity) (VerdictResult, bool) {
+	normDefaultSev, ok := normalizeSeverity(defaultSev)
+	if !ok {
+		normDefaultSev = defaultSev
+	}
+	vr, found := extractJSONObject(content, isValidVerdictCandidate)
+	if !found {
+		return VerdictResult{}, false
+	}
+	return normalizeVerdictResult(vr, normDefaultSev), true
+}
+
+func recoverTruncatedVerdictJSON(content string, defaultSev core.Severity) (VerdictResult, bool) {
+	normDefaultSev, ok := normalizeSeverity(defaultSev)
+	if !ok {
+		normDefaultSev = defaultSev
+	}
+	candidates := append(extractFencedBlocks(content), content)
+	const maxBraceAttempts = 32
+	attempts := 0
+
+	for _, cand := range candidates {
+		for offset := 0; offset < len(cand) && attempts < maxBraceAttempts; {
+			rel := strings.IndexByte(cand[offset:], '{')
+			if rel < 0 {
+				break
+			}
+			pos := offset + rel
+			offset = pos + 1
+			attempts++
+
+			slice := strings.TrimRightFunc(cand[pos:], unicode.IsSpace)
+			if len(slice) < 2 {
+				continue
+			}
+			lower := strings.ToLower(slice)
+			if !strings.Contains(lower, `"verdict"`) &&
+				!strings.Contains(lower, `"severity"`) &&
+				!strings.Contains(lower, `"summary"`) {
+				continue
+			}
+
+			depth := 0
+			inString := false
+			escaped := false
+			lastTopComma := -1
+			for i := 0; i < len(slice); i++ {
+				ch := slice[i]
+				if inString {
+					if escaped {
+						escaped = false
+						continue
+					}
+					if ch == '\\' {
+						escaped = true
+						continue
+					}
+					if ch == '"' {
+						inString = false
+					}
+					continue
+				}
+				switch ch {
+				case '"':
+					inString = true
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+				case ',':
+					if depth == 1 {
+						lastTopComma = i
+					}
+				}
+			}
+
+			// Attempt 1: truncated inside an open JSON string value at object depth 1.
+			if inString && depth == 1 {
+				repaired := slice
+				backslashes := 0
+				for i := len(repaired) - 1; i >= 0 && repaired[i] == '\\'; i-- {
+					backslashes++
+				}
+				if backslashes%2 == 1 {
+					repaired = repaired[:len(repaired)-1]
+				}
+				repaired += `"}`
+				var vr VerdictResult
+				if err := json.Unmarshal([]byte(repaired), &vr); err == nil && isValidVerdictCandidate(&vr) {
+					vr = normalizeVerdictResult(vr, normDefaultSev)
+					if vr.ProposedPlan != "" {
+						if !strings.HasSuffix(vr.ProposedPlan, "...[truncated]") {
+							vr.ProposedPlan += " ...[truncated]"
+						}
+					} else if vr.Summary != "" {
+						if !strings.HasSuffix(vr.Summary, "...[truncated]") {
+							vr.Summary += " ...[truncated]"
+						}
+					}
+					return vr, true
+				}
+			}
+
+			// Attempt 2: truncated inside a key, colon, primitive, or trailing comma.
+			if lastTopComma > 0 {
+				repaired := slice[:lastTopComma] + "}"
+				var vr VerdictResult
+				if err := json.Unmarshal([]byte(repaired), &vr); err == nil && isValidVerdictCandidate(&vr) {
+					return normalizeVerdictResult(vr, normDefaultSev), true
+				}
+			}
+		}
+	}
+	return VerdictResult{}, false
 }
 
 func parseVerdict(content string, defaultSev core.Severity) VerdictResult {
 	if vr, ok := parseVerdictStrict(content, defaultSev); ok {
+		return vr
+	}
+	if vr, ok := recoverTruncatedVerdictJSON(content, defaultSev); ok {
 		return vr
 	}
 	if sev, ok := normalizeSeverity(defaultSev); ok {
@@ -1658,6 +1770,21 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 			}
 		}
 	case "check_persistence":
+		var env struct {
+			Findings []struct {
+				File string `json:"file"`
+			} `json:"findings"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil && env.Findings != nil {
+			for _, r := range env.Findings {
+				if m := reProcExePID.FindStringSubmatch(strings.TrimSpace(r.File)); len(m) == 2 {
+					if pid, err := strconv.Atoi(m[1]); err == nil {
+						a.addPID(pid)
+					}
+				}
+			}
+			return
+		}
 		var rows []struct {
 			File string `json:"file"`
 		}

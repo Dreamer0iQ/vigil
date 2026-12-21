@@ -29,7 +29,8 @@ const (
 	defaultToolConcurrency    = 8
 	defaultMaxToolOutputBytes = 16384
 	maxSanitizeInputBytes     = 24576
-	defaultMaxTokens          = 2048
+	defaultMaxTokens          = 4096
+	sanitizeMaxTokens         = 2048
 	chatMaxTokens             = 4096
 	maxChatExchanges          = 6
 	chatHistoryTTL            = 30 * time.Minute
