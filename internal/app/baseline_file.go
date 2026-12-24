@@ -20,9 +20,10 @@ import (
 // for stateless RoleNode agents so IntrusionCollector persistence hash baselines
 // survive node restarts and reboots without requiring PostgreSQL.
 type fileBaselineStore struct {
-	mu   sync.RWMutex
-	path string
-	data map[string]core.Baseline
+	mu          sync.RWMutex
+	path        string
+	data        map[string]core.Baseline
+	onSelfWrite func(path string)
 }
 
 var _ core.BaselineStore = (*fileBaselineStore)(nil)
@@ -34,6 +35,12 @@ func newFileBaselineStore(path string) *fileBaselineStore {
 	}
 	s.loadFromDisk()
 	return s
+}
+
+func (s *fileBaselineStore) SetOnSelfWrite(fn func(path string)) {
+	s.mu.Lock()
+	s.onSelfWrite = fn
+	s.mu.Unlock()
 }
 
 func (s *fileBaselineStore) loadFromDisk() {
@@ -113,6 +120,9 @@ func (s *fileBaselineStore) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("marshal baselines: %w", err)
 	}
+	if s.onSelfWrite != nil {
+		s.onSelfWrite(s.path)
+	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create baseline dir %s: %w", dir, err)
@@ -122,6 +132,9 @@ func (s *fileBaselineStore) persistLocked() error {
 		return fmt.Errorf("create temp baseline file: %w", err)
 	}
 	tmpPath := tmp.Name()
+	if s.onSelfWrite != nil {
+		s.onSelfWrite(tmpPath)
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {

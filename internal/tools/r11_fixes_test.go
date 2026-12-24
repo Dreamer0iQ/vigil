@@ -104,10 +104,17 @@ func TestListVulnsPrioritizesKEVAndCriticalExposedAndNoNullSlices(t *testing.T) 
 		t.Fatalf("empty list_vulns = %+v, want []", emptyRes)
 	}
 
-	// Empty net_connections with unmatched TCP state returns [] (never null).
+	// Empty net_connections with unmatched TCP state returns envelope with empty connections [] (never null).
 	ncRes := reg.Execute(ctx, core.ToolCall{ID: "nc-empty", Name: "net_connections", Arguments: `{"state":"FF"}`}, false)
-	if ncRes.IsError || strings.TrimSpace(ncRes.Content) != "[]" {
-		t.Fatalf("empty net_connections = %+v, want []", ncRes)
+	if ncRes.IsError {
+		t.Fatalf("empty net_connections error: %+v", ncRes)
+	}
+	var ncEnv netConnectionsEnvelope
+	if err := json.Unmarshal([]byte(ncRes.Content), &ncEnv); err != nil {
+		t.Fatalf("unmarshal net_connections envelope: %v (%s)", err, ncRes.Content)
+	}
+	if ncEnv.Connections == nil || len(ncEnv.Connections) != 0 || ncEnv.Filter != "state:FF" {
+		t.Fatalf("unexpected empty net_connections envelope: %+v", ncEnv)
 	}
 
 	// Seed unsorted vulns and confirm KEV > Critical+Exposed > Critical > Exposed > Unexposed CVSS=0.
@@ -126,17 +133,17 @@ func TestListVulnsPrioritizesKEVAndCriticalExposedAndNoNullSlices(t *testing.T) 
 	if res.IsError {
 		t.Fatalf("list_vulns error: %+v", res)
 	}
-	var got []core.VulnFinding
+	var got []compactVulnGroup
 	if err := json.Unmarshal([]byte(res.Content), &got); err != nil {
 		t.Fatalf("unmarshal list_vulns: %v", err)
 	}
-	wantOrder := []string{"CVE-2026-0005", "CVE-2026-0004", "CVE-2026-0003", "CVE-2026-0002", "CVE-2026-0001"}
+	wantOrder := []string{"openssl", "openssh", "curl", "nginx", "acl"}
 	if len(got) != len(wantOrder) {
 		t.Fatalf("len(got) = %d, want %d", len(got), len(wantOrder))
 	}
 	for i, want := range wantOrder {
-		if got[i].CVE != want {
-			t.Fatalf("position %d: got %s, want %s (full: %+v)", i, got[i].CVE, want, got)
+		if got[i].Pkg != want {
+			t.Fatalf("position %d: got pkg %s, want %s (full: %+v)", i, got[i].Pkg, want, got)
 		}
 	}
 }
@@ -153,10 +160,10 @@ func TestListVulnsDefaultCapAndPkgFilter(t *testing.T) {
 	vulns := make([]core.VulnFinding, 500)
 	for i := range vulns {
 		vulns[i] = core.VulnFinding{
-			ID:      "v-" + string(rune('a'+(i%26))) + "-" + strings.Repeat("x", 1) + "-" + strings.TrimSpace(jsonNumber(i)),
+			ID:      "v-" + padInt4(i),
 			NodeID:  "n1",
 			CVE:     "CVE-2026-" + padInt4(i),
-			Pkg:     "acl",
+			Pkg:     "pkg-" + padInt4(i%120),
 			Version: "1.0",
 			CVSS:    2.0,
 			Summary: longSummary,
@@ -174,12 +181,15 @@ func TestListVulnsDefaultCapAndPkgFilter(t *testing.T) {
 		t.Fatalf("UpsertVulnsBatch: %v", err)
 	}
 
-	// Default cap is 40, KEV/Critical sorted first, summaries truncated cleanly, valid JSON.
+	// Default cap is 40 package groups, KEV/Critical sorted first, repetitive 400-byte prose omitted, valid JSON.
 	defRes := reg.Execute(ctx, core.ToolCall{ID: "lv-def", Name: "list_vulns", Arguments: `{}`}, false)
 	if defRes.IsError {
 		t.Fatalf("list_vulns default error: %+v", defRes)
 	}
-	var defGot []core.VulnFinding
+	if strings.Contains(defRes.Content, longSummary[:50]) {
+		t.Fatalf("expected repetitive CVE prose omitted from compact list_vulns output")
+	}
+	var defGot []compactVulnGroup
 	if err := json.Unmarshal([]byte(defRes.Content), &defGot); err != nil {
 		t.Fatalf("unmarshal default list_vulns: %v", err)
 	}
@@ -192,16 +202,13 @@ func TestListVulnsDefaultCapAndPkgFilter(t *testing.T) {
 	if defGot[1].Pkg != "libssl3" || defGot[1].Service != "nginx" {
 		t.Fatalf("expected exposed critical libssl3 second, got %+v", defGot[1])
 	}
-	if len(defGot[0].Summary) != maxListVulnsSummaryBytes+3 || !strings.HasSuffix(defGot[0].Summary, "...") {
-		t.Fatalf("expected summary truncated to %d bytes + '...', got len=%d", maxListVulnsSummaryBytes, len(defGot[0].Summary))
-	}
 
 	// Custom limit > maxListVulnsLimit is clamped to maxListVulnsLimit (100).
 	maxRes := reg.Execute(ctx, core.ToolCall{ID: "lv-max", Name: "list_vulns", Arguments: `{"limit":250}`}, false)
 	if maxRes.IsError {
 		t.Fatalf("list_vulns max error: %+v", maxRes)
 	}
-	var maxGot []core.VulnFinding
+	var maxGot []compactVulnGroup
 	if err := json.Unmarshal([]byte(maxRes.Content), &maxGot); err != nil {
 		t.Fatalf("unmarshal max list_vulns: %v", err)
 	}
@@ -214,7 +221,7 @@ func TestListVulnsDefaultCapAndPkgFilter(t *testing.T) {
 	if pkgRes.IsError {
 		t.Fatalf("list_vulns pkg error: %+v", pkgRes)
 	}
-	var pkgGot []core.VulnFinding
+	var pkgGot []compactVulnGroup
 	if err := json.Unmarshal([]byte(pkgRes.Content), &pkgGot); err != nil {
 		t.Fatalf("unmarshal pkg list_vulns: %v", err)
 	}
@@ -229,10 +236,5 @@ func padInt4(n int) string {
 		b[i] = byte('0' + n%10)
 		n /= 10
 	}
-	return string(b)
-}
-
-func jsonNumber(n int) string {
-	b, _ := json.Marshal(n)
 	return string(b)
 }

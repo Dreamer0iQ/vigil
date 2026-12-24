@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 const (
@@ -70,13 +71,15 @@ type DDOSLogsCollector struct {
 	onOwnerNewIP      func(ev OwnerLoginEvent)
 	fileOffsets       map[string]int64
 
-	sshFailWindow    map[string][]time.Time
-	httpFailWindow   map[string][]time.Time
-	httpSeqWindow    map[string][]timedSeqID
-	httpBytesWindow  map[string][]timedBytes
-	journalCmdFn     func(ctx context.Context) ([]byte, error)
-	journalLastTS    time.Time
-	journalSeenLines map[string]time.Time
+	sshFailWindow              map[string][]time.Time
+	httpFailWindow             map[string][]time.Time
+	httpTraversalWindow        map[string][]time.Time
+	httpTraversalSuccessWindow map[string][]time.Time
+	httpSeqWindow              map[string][]timedSeqID
+	httpBytesWindow            map[string][]timedBytes
+	journalCmdFn               func(ctx context.Context) ([]byte, error)
+	journalLastTS              time.Time
+	journalSeenLines           map[string]time.Time
 }
 
 var _ core.Collector = (*DDOSLogsCollector)(nil)
@@ -100,23 +103,25 @@ func NewDDOSLogsCollector(nodeID string, interval time.Duration, guard core.Poli
 		accessLogs = []string{"/var/log/nginx/access.log", "/var/log/caddy/access.log"}
 	}
 	return &DDOSLogsCollector{
-		nodeID:            nodeID,
-		interval:          interval,
-		guard:             guard,
-		procRoot:          "/proc",
-		authLogPaths:      authLogs,
-		accessLogPaths:    accessLogs,
-		synRecvThreshold:  50,
-		sshFailThreshold:  10,
-		httpFailThreshold: defaultHTTPFailThreshold,
-		slidingWindow:     defaultSlidingWindow,
-		fileOffsets:       make(map[string]int64),
-		sshFailWindow:     make(map[string][]time.Time),
-		httpFailWindow:    make(map[string][]time.Time),
-		httpSeqWindow:     make(map[string][]timedSeqID),
-		httpBytesWindow:   make(map[string][]timedBytes),
-		journalCmdFn:      defaultJournaldSSHCommand,
-		journalSeenLines:  make(map[string]time.Time),
+		nodeID:                     nodeID,
+		interval:                   interval,
+		guard:                      guard,
+		procRoot:                   "/proc",
+		authLogPaths:               authLogs,
+		accessLogPaths:             accessLogs,
+		synRecvThreshold:           50,
+		sshFailThreshold:           10,
+		httpFailThreshold:          defaultHTTPFailThreshold,
+		slidingWindow:              defaultSlidingWindow,
+		fileOffsets:                make(map[string]int64),
+		sshFailWindow:              make(map[string][]time.Time),
+		httpFailWindow:             make(map[string][]time.Time),
+		httpTraversalWindow:        make(map[string][]time.Time),
+		httpTraversalSuccessWindow: make(map[string][]time.Time),
+		httpSeqWindow:              make(map[string][]timedSeqID),
+		httpBytesWindow:            make(map[string][]timedBytes),
+		journalCmdFn:               defaultJournaldSSHCommand,
+		journalSeenLines:           make(map[string]time.Time),
 	}
 }
 
@@ -488,18 +493,65 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 	return signals, ownerLogins
 }
 
+func extractRealClientIPFromHeaders(headers map[string][]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	getHeader := func(name string) string {
+		for k, vals := range headers {
+			if strings.EqualFold(k, name) {
+				for _, v := range vals {
+					if s := strings.TrimSpace(v); s != "" {
+						return s
+					}
+				}
+			}
+		}
+		return ""
+	}
+	parseValidIP := func(raw string) string {
+		raw = strings.Trim(strings.TrimSpace(raw), "[]")
+		if raw == "" {
+			return ""
+		}
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			return addr.Unmap().WithZone("").String()
+		}
+		return ""
+	}
+	for _, h := range []string{"CF-Connecting-IP", "True-Client-IP", "Fastly-Client-IP", "X-Real-IP"} {
+		if ip := parseValidIP(getHeader(h)); ip != "" {
+			return ip
+		}
+	}
+	if xff := getHeader("X-Forwarded-For"); xff != "" {
+		for _, part := range strings.Split(xff, ",") {
+			if ip := parseValidIP(part); ip != "" && !policy.IsKnownCDNIP(ip) {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
 func parseAccessLogLine(line string) (ip, uri, statusStr string, bytesSent int64, ok bool) {
+	ip, _, uri, statusStr, bytesSent, ok = parseAccessLogLineWithRealIP(line)
+	return ip, uri, statusStr, bytesSent, ok
+}
+
+func parseAccessLogLineWithRealIP(line string) (ip, realClientIP, uri, statusStr string, bytesSent int64, ok bool) {
 	if m := reAccessLog.FindStringSubmatch(line); len(m) >= 5 {
 		b, _ := strconv.ParseInt(m[4], 10, 64)
-		return m[1], m[2], m[3], b, true
+		return m[1], "", m[2], m[3], b, true
 	}
 	trimmed := strings.TrimSpace(line)
 	if len(trimmed) > 2 && trimmed[0] == '{' {
 		var entry struct {
 			Request struct {
-				ClientIP string `json:"client_ip"`
-				RemoteIP string `json:"remote_ip"`
-				URI      string `json:"uri"`
+				ClientIP string              `json:"client_ip"`
+				RemoteIP string              `json:"remote_ip"`
+				URI      string              `json:"uri"`
+				Headers  map[string][]string `json:"headers"`
 			} `json:"request"`
 			Status int   `json:"status"`
 			Size   int64 `json:"size"`
@@ -510,39 +562,98 @@ func parseAccessLogLine(line string) (ip, uri, statusStr string, bytesSent int64
 				addr = entry.Request.RemoteIP
 			}
 			if addr != "" {
-				return addr, entry.Request.URI, strconv.Itoa(entry.Status), entry.Size, true
+				realIP := extractRealClientIPFromHeaders(entry.Request.Headers)
+				return addr, realIP, entry.Request.URI, strconv.Itoa(entry.Status), entry.Size, true
 			}
 		}
 	}
-	return "", "", "", 0, false
+	return "", "", "", "", 0, false
+}
+
+// isPathTraversalURI reports whether uri contains directory traversal indicators,
+// including standard, backslash, encoded, double-encoded, mixed-encoded, or trailing /.. forms.
+func isPathTraversalURI(uri string) bool {
+	u := strings.ToLower(strings.TrimSpace(uri))
+	if u == "" {
+		return false
+	}
+	if strings.Contains(u, "../") ||
+		strings.Contains(u, `..\`) ||
+		strings.Contains(u, "%2e%2e") ||
+		strings.Contains(u, "%252e%252e") ||
+		strings.Contains(u, ".%2e/") ||
+		strings.Contains(u, "%2e./") ||
+		strings.Contains(u, `.%2e\`) ||
+		strings.Contains(u, `%2e.\`) ||
+		strings.Contains(u, "..%5c") ||
+		strings.Contains(u, ".%2e%5c") ||
+		strings.Contains(u, "%2e.%5c") ||
+		strings.Contains(u, "%5c..") {
+		return true
+	}
+	pathPart := u
+	if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
+		pathPart = pathPart[:idx]
+	}
+	return pathPart == ".." || strings.HasSuffix(pathPart, "/..")
+}
+
+type trustedProxyChecker interface {
+	IsTrustedProxyIP(ip string) bool
+}
+
+func (c *DDOSLogsCollector) isTrustedProxyOrCDN(ip string) bool {
+	if policy.IsKnownCDNIP(ip) {
+		return true
+	}
+	if tp, ok := c.guard.(trustedProxyChecker); ok && tp.IsTrustedProxyIP(ip) {
+		return true
+	}
+	return false
 }
 
 // AnalyzeAccessLogLines detects sequential ID enumeration (path or query param),
-// ../ / %2e%2e traversal, HTTP 401/403 auth brute-force, Caddy JSON access logs,
+// path traversal, HTTP 401/403 auth brute-force, Caddy JSON access logs,
 // and high 200 OK bytes_sent across a bounded 5-minute sliding window.
 func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time) []core.Signal {
-	traversalByIP := make(map[string]int)
-	traversalSuccessByIP := make(map[string]int)
+	var traversalHitIPs []string
+	var traversalSuccessIPs []string
 	batchBytes200ByIP := make(map[string]int64)
 	batchSeqIDsByIP := make(map[string][]int)
 	var httpFailIPs []string
+	cdnMisconfigHits := make(map[string]int)
 
 	for _, line := range lines {
-		ip, uri, statusStr, bytesSent, ok := parseAccessLogLine(line)
+		ip, realClientIP, uri, statusStr, bytesSent, ok := parseAccessLogLineWithRealIP(line)
 		if !ok {
 			continue
 		}
+		isTraversal := isPathTraversalURI(uri)
+		isHTTPFail := statusStr == "401" || statusStr == "403"
+
+		if c.isTrustedProxyOrCDN(ip) {
+			if realClientIP != "" && !c.isTrustedProxyOrCDN(realClientIP) {
+				ip = realClientIP
+			} else {
+				// Never attribute attacks to a CDN/trusted-proxy edge IP; record a
+				// real-IP misconfiguration hint when suspicious traffic arrives via it.
+				if isTraversal || isHTTPFail {
+					cdnMisconfigHits[ip]++
+				}
+				continue
+			}
+		}
+
 		if c.guard != nil && c.guard.IsOwnerIP(ip) {
 			continue
 		}
-		lowerURI := strings.ToLower(uri)
-		if strings.Contains(lowerURI, "../") || strings.Contains(lowerURI, "%2e%2e") {
-			traversalByIP[ip]++
-			if strings.HasPrefix(statusStr, "2") {
-				traversalSuccessByIP[ip]++
+		if isTraversal {
+			traversalHitIPs = append(traversalHitIPs, ip)
+			if strings.HasPrefix(statusStr, "2") && statusStr != "204" && bytesSent > 0 {
+				traversalSuccessIPs = append(traversalSuccessIPs, ip)
 			}
 		}
-		if statusStr == "401" || statusStr == "403" {
+		if isHTTPFail {
 			httpFailIPs = append(httpFailIPs, ip)
 		}
 		if statusStr == "200" {
@@ -573,6 +684,12 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 	if c.httpFailWindow == nil {
 		c.httpFailWindow = make(map[string][]time.Time)
 	}
+	if c.httpTraversalWindow == nil {
+		c.httpTraversalWindow = make(map[string][]time.Time)
+	}
+	if c.httpTraversalSuccessWindow == nil {
+		c.httpTraversalSuccessWindow = make(map[string][]time.Time)
+	}
 	if c.httpSeqWindow == nil {
 		c.httpSeqWindow = make(map[string][]timedSeqID)
 	}
@@ -580,6 +697,26 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 		c.httpBytesWindow = make(map[string][]timedBytes)
 	}
 	cutoff := now.Add(-window)
+
+	touchedTraversal := make(map[string]int)
+	for _, ip := range traversalHitIPs {
+		touchedTraversal[ip] = recordWindowTimestamp(c.httpTraversalWindow, ip, now, cutoff)
+	}
+	touchedTraversalSuccess := make(map[string]int)
+	for _, ip := range traversalSuccessIPs {
+		touchedTraversalSuccess[ip] = recordWindowTimestamp(c.httpTraversalSuccessWindow, ip, now, cutoff)
+	}
+	for ip := range touchedTraversal {
+		if _, ok := touchedTraversalSuccess[ip]; !ok {
+			pruned := pruneTimestamps(c.httpTraversalSuccessWindow[ip], cutoff)
+			if len(pruned) == 0 {
+				delete(c.httpTraversalSuccessWindow, ip)
+			} else {
+				c.httpTraversalSuccessWindow[ip] = pruned
+				touchedTraversalSuccess[ip] = len(pruned)
+			}
+		}
+	}
 
 	touchedHTTPFails := make(map[string]int)
 	for _, ip := range httpFailIPs {
@@ -648,8 +785,8 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 	c.mu.Unlock()
 
 	var signals []core.Signal
-	for ip, cnt := range traversalByIP {
-		successHits := traversalSuccessByIP[ip]
+	for ip, cnt := range touchedTraversal {
+		successHits := touchedTraversalSuccess[ip]
 		sev := core.SeverityInfo
 		switch {
 		case successHits > 0:
@@ -660,13 +797,19 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			sev = core.SeverityWarn
 		}
 		signals = append(signals, core.Signal{
-			Source:      "ddos_logs",
-			NodeID:      c.nodeID,
-			Fingerprint: fmt.Sprintf("path_traversal:%s:%s", c.nodeID, ip),
-			Title:       fmt.Sprintf("Path traversal attempts from %s (%d hits)", ip, cnt),
-			Severity:    sev,
-			RawData:     map[string]any{"ip": ip, "hits": cnt, "success_hits": successHits},
-			TS:          now,
+			Source:         "ddos_logs",
+			NodeID:         c.nodeID,
+			Fingerprint:    fmt.Sprintf("path_traversal:%s:%s", c.nodeID, ip),
+			Title:          fmt.Sprintf("Path traversal attempts from %s (%d hits)", ip, cnt),
+			Severity:       sev,
+			ForceImmediate: successHits > 0,
+			RawData: map[string]any{
+				"ip":           ip,
+				"hits":         cnt,
+				"success_hits": successHits,
+				"window_sec":   int(window.Seconds()),
+			},
+			TS: now,
 		})
 	}
 	for ip, cnt := range touchedHTTPFails {
@@ -716,6 +859,31 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 				TS:          now,
 			})
 		}
+	}
+	if len(cdnMisconfigHits) > 0 {
+		topIP := ""
+		topCnt := 0
+		totalHits := 0
+		for ip, cnt := range cdnMisconfigHits {
+			totalHits += cnt
+			if cnt > topCnt || (cnt == topCnt && ip < topIP) {
+				topIP = ip
+				topCnt = cnt
+			}
+		}
+		signals = append(signals, core.Signal{
+			Source:      "ddos_logs",
+			NodeID:      c.nodeID,
+			Fingerprint: fmt.Sprintf("cdn_realip_misconfig:%s", c.nodeID),
+			Title:       fmt.Sprintf("Web access logs attribute traffic to CDN/proxy edge IP %s (%d suspicious hits) — configure real-IP headers", topIP, totalHits),
+			Severity:    core.SeverityInfo,
+			RawData: map[string]any{
+				"cdn_ip": topIP,
+				"hits":   totalHits,
+				"hint":   "configure nginx set_real_ip_from/real_ip_header (e.g. CF-Connecting-IP) or Caddy trusted_proxies",
+			},
+			TS: now,
+		})
 	}
 	return signals
 }

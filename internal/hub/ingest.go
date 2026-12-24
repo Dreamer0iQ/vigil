@@ -13,7 +13,22 @@ import (
 	"vigil/internal/core"
 )
 
-const defaultIngestDBTimeout = 10 * time.Second
+const (
+	defaultIngestDBTimeout   = 20 * time.Second
+	heartbeatDBWriteInterval = 60 * time.Second
+)
+
+type vulnReconciler interface {
+	ReconcileNodeVulns(ctx context.Context, nodeID string, activeIDs []string) (int64, error)
+}
+
+type heartbeatToucher interface {
+	TouchNodeHeartbeat(ctx context.Context, nodeID string, hb time.Time, uptimeSec int64) error
+}
+
+type incidentLifecycleStore interface {
+	ResolveIncidentsByFingerprint(ctx context.Context, nodeID, fingerprintPrefix string) (int64, error)
+}
 
 func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) bool {
 	var hb HeartbeatPayload
@@ -55,18 +70,54 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 	sess.lastHeartbeatTS = hb.TS
 	sess.hbMu.Unlock()
 
-	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 
 	node := s.getOrLoadNode(dbCtx, sess.nodeID)
+	prevBootID := node.BootID
+	prevStatus := node.Status
+	prevBinarySHA := node.BinarySHA256
 	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256(dbCtx, &node, hb.BinarySHA256)
 
 	node.BootID = hb.BootID
 	node.UptimeSec = hb.UptimeSec
 	node.LastHeartbeat = now
 	node.UpdatedAt = now
-	s.saveNode(dbCtx, node)
+
+	metadataChanged := mismatch || prevBootID != node.BootID || prevStatus != node.Status || prevBinarySHA != node.BinarySHA256
+	s.mu.Lock()
+	s.nodes[node.ID] = node
+	lastWrite := s.lastHeartbeatDBWrite[node.ID]
+	hbInterval := s.heartbeatDBInterval
+	s.mu.Unlock()
+	if hbInterval <= 0 {
+		hbInterval = heartbeatDBWriteInterval
+	}
+
+	if metadataChanged {
+		s.saveNode(dbCtx, node)
+		s.mu.Lock()
+		s.lastHeartbeatDBWrite[node.ID] = now
+		s.mu.Unlock()
+	} else if s.cfg.Store != nil && (lastWrite.IsZero() || now.Sub(lastWrite) >= hbInterval) {
+		var dbErr error
+		if toucher, ok := s.cfg.Store.(heartbeatToucher); ok {
+			dbErr = toucher.TouchNodeHeartbeat(dbCtx, node.ID, now, node.UptimeSec)
+			if errors.Is(dbErr, core.ErrNotFound) {
+				dbErr = s.cfg.Store.UpsertNode(dbCtx, &node)
+			}
+		} else {
+			dbErr = s.cfg.Store.UpsertNode(dbCtx, &node)
+		}
+		if dbErr != nil {
+			s.log.Warn("failed to persist node heartbeat", "node_id", node.ID, "err", dbErr)
+		} else {
+			s.mu.Lock()
+			s.lastHeartbeatDBWrite[node.ID] = now
+			s.mu.Unlock()
+		}
+	}
 
 	var createdInc *core.Incident
 	if mismatch {
@@ -76,8 +127,8 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 			"new_binary_sha256": hb.BinarySHA256,
 		})
 	}
-	lock.Unlock()
 	dbCancel()
+	lock.Unlock()
 
 	var evicted *nodeSession
 	if mismatch {
@@ -150,9 +201,11 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		tp.Vulns[i].NodeID = sess.nodeID
 	}
 
-	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+	isFinalVulnChunk := len(tp.Vulns) > 0 && (tp.VulnChunkCount <= 1 || tp.VulnChunkIndex >= tp.VulnChunkCount-1)
+
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	if s.cfg.Store != nil {
 		if tp.Snapshot != nil {
 			if err := s.cfg.Store.SaveNodeSnapshot(dbCtx, tp.Snapshot); err != nil {
@@ -165,13 +218,79 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 			}
 		}
 		if len(tp.Vulns) > 0 {
+			upsertOK := true
 			if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+				upsertOK = false
 				s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
+			}
+			var activeIDs []string
+			canReconcile := false
+			if tp.VulnChunkCount <= 1 {
+				s.mu.Lock()
+				delete(s.vulnChunkBatches, sess.nodeID)
+				s.mu.Unlock()
+				if upsertOK {
+					activeIDs = make([]string, 0, len(tp.Vulns))
+					for _, v := range tp.Vulns {
+						if v.ID != "" {
+							activeIDs = append(activeIDs, v.ID)
+						}
+					}
+					canReconcile = len(activeIDs) > 0
+				}
+			} else {
+				s.mu.Lock()
+				batch := s.vulnChunkBatches[sess.nodeID]
+				if tp.VulnChunkIndex == 0 {
+					batch = &vulnChunkBatch{
+						expected: tp.VulnChunkCount,
+						received: make(map[int]struct{}, tp.VulnChunkCount),
+					}
+					s.vulnChunkBatches[sess.nodeID] = batch
+				} else if batch == nil || batch.expected != tp.VulnChunkCount {
+					// Chunk 0 was missing or chunk count changed mid-batch: mark failed so
+					// reconciliation never wipes vulns from missing chunks.
+					batch = &vulnChunkBatch{
+						expected: tp.VulnChunkCount,
+						received: make(map[int]struct{}, tp.VulnChunkCount),
+						failed:   true,
+					}
+					s.vulnChunkBatches[sess.nodeID] = batch
+				}
+				if upsertOK {
+					if tp.VulnChunkIndex >= 0 && tp.VulnChunkIndex < batch.expected {
+						batch.received[tp.VulnChunkIndex] = struct{}{}
+					} else {
+						batch.failed = true
+					}
+					for _, v := range tp.Vulns {
+						if v.ID != "" {
+							batch.ids = append(batch.ids, v.ID)
+						}
+					}
+				} else {
+					batch.failed = true
+				}
+				if isFinalVulnChunk {
+					if !batch.failed && len(batch.received) == batch.expected && len(batch.ids) > 0 {
+						activeIDs = batch.ids
+						canReconcile = true
+					}
+					delete(s.vulnChunkBatches, sess.nodeID)
+				}
+				s.mu.Unlock()
+			}
+			if isFinalVulnChunk && canReconcile {
+				if reconciler, ok := s.cfg.Store.(vulnReconciler); ok {
+					if _, rErr := reconciler.ReconcileNodeVulns(dbCtx, sess.nodeID, activeIDs); rErr != nil {
+						s.log.Warn("failed to reconcile remote node vulns", "node_id", sess.nodeID, "err", rErr)
+					}
+				}
 			}
 		}
 	}
-	lock.Unlock()
 	dbCancel()
+	lock.Unlock()
 
 	s.publishBus(core.BusEvent{
 		Type:    "node_telemetry",
@@ -182,18 +301,31 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 	if s.cfg.OnNodeTelemetry != nil {
 		s.cfg.OnNodeTelemetry(ctx, sess.nodeID, tp.Snapshot, tp.Metrics, tp.Vulns)
 	}
-	if len(tp.Vulns) > 0 && s.cfg.OnNodeVulnsSynced != nil &&
-		(tp.VulnChunkCount <= 1 || tp.VulnChunkIndex >= tp.VulnChunkCount-1) {
-		synced := tp.Vulns
-		if tp.VulnChunkCount > 1 && s.cfg.Store != nil {
-			listCtx, listCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-			all, err := s.cfg.Store.ListVulns(listCtx, sess.nodeID, core.VulnStatusOpen)
-			listCancel()
-			if err == nil && len(all) > 0 {
-				synced = all
-			}
+	if isFinalVulnChunk && s.cfg.OnNodeVulnsSynced != nil {
+		nodeID := sess.nodeID
+		cb := s.cfg.OnNodeVulnsSynced
+		chunkVulns := make([]core.VulnFinding, len(tp.Vulns))
+		copy(chunkVulns, tp.Vulns)
+		s.mu.Lock()
+		closed := s.closed
+		if !closed {
+			s.wg.Add(1)
 		}
-		s.cfg.OnNodeVulnsSynced(ctx, sess.nodeID, synced)
+		s.mu.Unlock()
+		if !closed {
+			go func() {
+				defer s.wg.Done()
+				syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultIngestDBTimeout)
+				defer syncCancel()
+				synced := chunkVulns
+				if s.cfg.Store != nil {
+					if all, err := s.cfg.Store.ListVulns(syncCtx, nodeID, core.VulnStatusOpen); err == nil && len(all) > 0 {
+						synced = all
+					}
+				}
+				cb(syncCtx, nodeID, synced)
+			}()
+		}
 	}
 	return false
 }
@@ -212,9 +344,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		return false
 	}
 
-	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 
 	node := s.getOrLoadNode(dbCtx, sess.nodeID)
 

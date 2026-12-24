@@ -162,9 +162,13 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 		t.Fatalf("fresh list_ports still reported closed port %d: %s", ephPort, pFresh.Content)
 	}
 
-	svFresh := reg.Execute(freshCtx, core.ToolCall{ID: "v3", Name: "list_services"}, false)
+	svFreshDefault := reg.Execute(freshCtx, core.ToolCall{ID: "v3a", Name: "list_services"}, false)
+	if svFreshDefault.IsError || !strings.Contains(svFreshDefault.Content, `"inactive_systemd_count":1`) {
+		t.Fatalf("fresh default list_services did not reflect live inactive count: %+v", svFreshDefault)
+	}
+	svFresh := reg.Execute(freshCtx, core.ToolCall{ID: "v3", Name: "list_services", Arguments: `{"include_inactive":true}`}, false)
 	if svFresh.IsError || (!strings.Contains(svFresh.Content, `"state": "inactive"`) && !strings.Contains(svFresh.Content, `"state":"inactive"`)) {
-		t.Fatalf("fresh list_services did not reflect live inactive state: %+v", svFresh)
+		t.Fatalf("fresh list_services(include_inactive=true) did not reflect live inactive state: %+v", svFresh)
 	}
 }
 

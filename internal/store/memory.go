@@ -170,10 +170,11 @@ func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident
 			}
 		}
 		if found {
+			match.Title = inc.Title
 			match.Evidence = inc.Evidence
 			match.UpdatedAt = inc.UpdatedAt.UTC()
-			if inc.Severity == core.SeverityCritical {
-				match.Severity = core.SeverityCritical
+			if severityRank(inc.Severity) > severityRank(match.Severity) {
+				match.Severity = inc.Severity
 			}
 			m.incidents[matchID] = match
 			cp := match
@@ -190,6 +191,21 @@ func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident
 	m.incidents[inc.ID] = stored
 	cp := stored
 	return &cp, true, nil
+}
+
+func severityRank(s core.Severity) int {
+	switch s {
+	case core.SeverityInfo:
+		return 1
+	case core.SeverityWarn:
+		return 2
+	case core.SeverityHigh:
+		return 3
+	case core.SeverityCritical:
+		return 4
+	default:
+		return 0
+	}
 }
 
 func (m *MemoryStore) GetIncident(_ context.Context, id string) (*core.Incident, error) {
@@ -301,6 +317,29 @@ func (m *MemoryStore) UpdateIncidentStatus(_ context.Context, id, status string)
 	inc.UpdatedAt = time.Now().UTC()
 	m.incidents[id] = inc
 	return nil
+}
+
+// ResolveIncidentsByFingerprint marks active (open/resolving) incidents for nodeID whose
+// fingerprint starts with fingerprintPrefix as resolved.
+func (m *MemoryStore) ResolveIncidentsByFingerprint(_ context.Context, nodeID, fingerprintPrefix string) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	fingerprintPrefix = strings.TrimSpace(fingerprintPrefix)
+	if nodeID == "" || fingerprintPrefix == "" {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	var count int64
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, inc := range m.incidents {
+		if inc.NodeID == nodeID && isActiveIncidentStatus(inc.Status) && strings.HasPrefix(inc.Fingerprint, fingerprintPrefix) {
+			inc.Status = core.IncidentStatusResolved
+			inc.UpdatedAt = now
+			m.incidents[id] = inc
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (m *MemoryStore) DeleteIncident(_ context.Context, id string) error {
@@ -763,6 +802,35 @@ func (m *MemoryStore) DeleteVuln(_ context.Context, id string) error {
 	return nil
 }
 
+// ReconcileNodeVulns marks previously-open vulnerability findings for nodeID that are
+// absent from activeIDs as fixed, preserving accepted and quarantined rows.
+func (m *MemoryStore) ReconcileNodeVulns(_ context.Context, nodeID string, activeIDs []string) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, nil
+	}
+	active := make(map[string]struct{}, len(activeIDs))
+	for _, id := range activeIDs {
+		active[id] = struct{}{}
+	}
+	now := time.Now().UTC()
+	var count int64
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, v := range m.vulns {
+		if v.NodeID != nodeID || v.Status != core.VulnStatusOpen {
+			continue
+		}
+		if _, ok := active[id]; !ok {
+			v.Status = core.VulnStatusFixed
+			v.UpdatedAt = now
+			m.vulns[id] = v
+			count++
+		}
+	}
+	return count, nil
+}
+
 // --- Nodes ---
 
 func (m *MemoryStore) UpsertNode(_ context.Context, node *core.NodeInfo) error {
@@ -837,6 +905,28 @@ func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
 		return core.ErrNotFound
 	}
 	delete(m.nodes, id)
+	return nil
+}
+
+// TouchNodeHeartbeat performs a lightweight heartbeat timestamp and uptime update
+// for an existing node without rewriting static metadata fields.
+func (m *MemoryStore) TouchNodeHeartbeat(_ context.Context, nodeID string, hb time.Time, uptimeSec int64) error {
+	if hb.IsZero() {
+		hb = time.Now().UTC()
+	} else {
+		hb = hb.UTC()
+	}
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.nodes[nodeID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	n.LastHeartbeat = hb
+	n.UptimeSec = uptimeSec
+	n.UpdatedAt = now
+	m.nodes[nodeID] = n
 	return nil
 }
 
@@ -1008,7 +1098,13 @@ func (m *MemoryStore) SaveMetrics(_ context.Context, metrics *core.SurvivalMetri
 	if metrics.Timestamp.IsZero() {
 		metrics.Timestamp = time.Now().UTC()
 	}
-	payload, err := json.Marshal(metrics)
+	stored := *metrics
+	if stored.Status == core.SurvivalOK {
+		stored.TopCPU = nil
+		stored.TopMem = nil
+		stored.TopIO = nil
+	}
+	payload, err := json.Marshal(&stored)
 	if err != nil {
 		return fmt.Errorf("marshal metrics: %w", err)
 	}
@@ -1218,6 +1314,20 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 			if rule.ExpiresAt != nil && rule.ExpiresAt.Before(trustCutoff) {
 				delete(m.trustRules, id)
 				stats.ExpiredTrustRules++
+			}
+		}
+		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
+		for id, v := range m.vulns {
+			if v.Status == core.VulnStatusFixed && v.UpdatedAt.Before(fixedVulnCutoff) {
+				delete(m.vulns, id)
+			}
+		}
+		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
+		for id, inc := range m.incidents {
+			if inc.Source == "ddos_logs" && inc.Status == core.IncidentStatusOpen && inc.UpdatedAt.Before(ddosCutoff) {
+				inc.Status = core.IncidentStatusResolved
+				inc.UpdatedAt = now
+				m.incidents[id] = inc
 			}
 		}
 	}

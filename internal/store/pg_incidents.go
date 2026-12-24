@@ -60,8 +60,8 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 }
 
 // UpsertSignalIncident atomically inserts a new open incident or updates only
-// (evidence, updated_at, severity) on an existing open/resolving incident with
-// the same (node_id, fingerprint), preserving concurrent triage and Telegram fields.
+// (title, evidence, updated_at, monotonic severity) on an existing open/resolving
+// incident with the same (node_id, fingerprint), preserving concurrent triage and Telegram fields.
 func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error) {
 	now := time.Now().UTC()
 	if inc.CreatedAt.IsZero() {
@@ -95,10 +95,23 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 		ON CONFLICT (node_id, fingerprint)
 		WHERE fingerprint <> '' AND status IN ('open', 'resolving')
 		DO UPDATE SET
+			title = EXCLUDED.title,
 			evidence = EXCLUDED.evidence,
 			updated_at = EXCLUDED.updated_at,
 			severity = CASE
-				WHEN EXCLUDED.severity = 'critical' THEN 'critical'
+				WHEN (CASE EXCLUDED.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				END) > (CASE incidents.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				END) THEN EXCLUDED.severity
 				ELSE incidents.severity
 			END
 		RETURNING `+incidentCols,
@@ -244,6 +257,27 @@ func (s *PostgresStore) UpdateIncidentStatus(ctx context.Context, id, status str
 		return core.ErrNotFound
 	}
 	return nil
+}
+
+// ResolveIncidentsByFingerprint marks active (open/resolving) incidents for nodeID whose
+// fingerprint starts with fingerprintPrefix as resolved.
+func (s *PostgresStore) ResolveIncidentsByFingerprint(ctx context.Context, nodeID, fingerprintPrefix string) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	fingerprintPrefix = strings.TrimSpace(fingerprintPrefix)
+	if nodeID == "" || fingerprintPrefix == "" {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET status = $1, updated_at = $2
+		WHERE node_id = $3
+		  AND status IN ('open', 'resolving')
+		  AND fingerprint LIKE $4 ESCAPE '\'
+	`, core.IncidentStatusResolved, time.Now().UTC(), nodeID, escapeLikePrefix(fingerprintPrefix))
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (s *PostgresStore) DeleteIncident(ctx context.Context, id string) error {

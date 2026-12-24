@@ -150,16 +150,16 @@ func TestExposureProbeCacheTTLPIDExeAndScanNow(t *testing.T) {
 		t.Fatalf("expected changed exe to invalidate probe cache and re-probe, before=%d after=%d", afterPIDHits, afterExeHits)
 	}
 
-	// 5. Within 15m TTL (+14m) -> still cached, zero new dials.
-	now = now.Add(14 * time.Minute)
+	// 5. Within 1h TTL (+59m) -> still cached, zero new dials.
+	now = now.Add(59 * time.Minute)
 	if _, err := ec.Collect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := probeConns.Load(); got != afterExeHits {
-		t.Fatalf("expected probe cache hit at +14m (<15m TTL), got +%d dials", got-afterExeHits)
+		t.Fatalf("expected probe cache hit at +59m (<1h TTL), got +%d dials", got-afterExeHits)
 	}
 
-	// 6. Past 15m TTL (+2m => total 16m since last probe) -> TTL expired, re-probes!
+	// 6. Past 1h TTL (+2m => total 61m since last probe) -> TTL expired, re-probes!
 	now = now.Add(2 * time.Minute)
 	if _, err := ec.Collect(ctx); err != nil {
 		t.Fatal(err)

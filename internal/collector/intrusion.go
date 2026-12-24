@@ -79,6 +79,7 @@ type IntrusionCollector struct {
 	persistenceGlobs       []string
 	logStates              map[string]LogState
 	selfWriteUntil         map[string]time.Time
+	recentFanotifyEvents   map[string]time.Time
 	journaldCheckFn        func(ctx context.Context) bool
 	freezePIDFn            func(pid int) error
 }
@@ -105,22 +106,36 @@ func NewIntrusionCollector(
 		}
 	}
 	return &IntrusionCollector{
-		nodeID:            nodeID,
-		interval:          interval,
-		guard:             guard,
-		procRoot:          "/proc",
-		envRoots:          []string{"/srv", "/var/www", "/opt"},
-		canaryPaths:       append([]string(nil), canaryPaths...),
-		vigilConfigDir:    "/etc/vigil",
-		defaultKeyDir:     "/var/lib/vigil/keys",
-		defaultTLSDir:     "/var/lib/vigil/tls",
-		watchLogPaths:     append([]string(nil), watchLogPaths...),
-		persistenceHashes: make(map[string]string),
-		logStates:         make(map[string]LogState),
-		selfWriteUntil:    make(map[string]time.Time),
-		journaldCheckFn:   defaultJournaldActive,
-		freezePIDFn:       defaultFreezePID,
+		nodeID:               nodeID,
+		interval:             interval,
+		guard:                guard,
+		procRoot:             "/proc",
+		envRoots:             []string{"/srv", "/var/www", "/opt"},
+		canaryPaths:          append([]string(nil), canaryPaths...),
+		vigilConfigDir:       "/etc/vigil",
+		defaultKeyDir:        "/var/lib/vigil/keys",
+		defaultTLSDir:        "/var/lib/vigil/tls",
+		watchLogPaths:        append([]string(nil), watchLogPaths...),
+		persistenceHashes:    make(map[string]string),
+		logStates:            make(map[string]LogState),
+		selfWriteUntil:       make(map[string]time.Time),
+		recentFanotifyEvents: make(map[string]time.Time),
+		journaldCheckFn:      defaultJournaldActive,
+		freezePIDFn:          defaultFreezePID,
 	}
+}
+
+// SetConfigDir configures the vigil config directory (such as filepath.Dir(cfgPath))
+// watched by StartCanaryWatcher. Defaults to /etc/vigil when empty.
+func (c *IntrusionCollector) SetConfigDir(dir string) {
+	c.mu.Lock()
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		c.vigilConfigDir = "/etc/vigil"
+	} else {
+		c.vigilConfigDir = filepath.Clean(trimmed)
+	}
+	c.mu.Unlock()
 }
 
 // SetDataDir configures the vigil data directory whose keys/ and tls/ subdirectories
@@ -425,6 +440,7 @@ func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 	}
 
 	// Scan /proc/<pid>/exe for /tmp, /dev/shm, /memfd:, or (deleted) binaries.
+	selfPID := os.Getpid()
 	entries, err := os.ReadDir(procRoot)
 	if err == nil {
 		for _, e := range entries {
@@ -435,8 +451,15 @@ func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 			if err != nil || pid <= 0 {
 				continue
 			}
-			exe, err := os.Readlink(filepath.Join(procRoot, e.Name(), "exe"))
+			if pid == selfPID {
+				continue
+			}
+			exeLink := filepath.Join(procRoot, e.Name(), "exe")
+			exe, err := os.Readlink(exeLink)
 			if err != nil {
+				continue
+			}
+			if sameFileIdentity("/proc/self/exe", exe) || sameFileIdentity("/proc/self/exe", exeLink) {
 				continue
 			}
 			if strings.HasPrefix(exe, "/tmp/") || strings.HasPrefix(exe, "/dev/shm/") ||
@@ -1040,11 +1063,27 @@ func defaultJournaldActive(ctx context.Context) bool {
 
 // CheckCanaryEvent processes a canary, /etc/vigil, or Ed25519 key tamper event, optionally executing
 // <100ms Pre-Root Auto-Freeze (cgroup.freeze / SIGSTOP) if allowed by PolicyGuard.CanAutoFreeze.
+// Direct callers default to treating the event as a write/tamper access; kernel watchers call
+// CheckCanaryEventWithAccess to distinguish read-only config.yaml opens from writes/metadata changes.
 func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName string) core.Signal {
+	return c.CheckCanaryEventWithAccess(path, pid, procName, true)
+}
+
+// CheckCanaryEventWithAccess processes a canary, vigil config, or key access event with explicit
+// write/metadata vs read-only classification.
+//
+// Security invariants:
+//   - vigil.env, keys/*, *.key, *.pem, explicit canary paths, and any write/metadata change
+//     ALWAYS remain SeverityCritical with ForceImmediate=true and invoke the MAYDAY fast-path.
+//   - Read-only opens of config.yaml (or its parent config dir) downgrade to non-ForceImmediate
+//     SeverityInfo with a coalesced fingerprint (without ephemeral :pid) and do NOT auto-freeze
+//     or invoke the critical MAYDAY callback.
+func (c *IntrusionCollector) CheckCanaryEventWithAccess(path string, pid int, procName string, isWriteOrMeta bool) core.Signal {
 	now := time.Now().UTC()
 	isConfigMayday := c.isWatchedConfigPath(path)
 	isKeyMayday := c.isProtectedKeyPath(path)
-	isMayday := isConfigMayday || isKeyMayday
+	isConfigReadOnly := !isWriteOrMeta && c.isWatchedConfigReadSafePath(path) && !c.isPrivateKeyOrKeysDirPath(path)
+	isMayday := (isConfigMayday || isKeyMayday) && !isConfigReadOnly
 
 	c.mu.Lock()
 	guard := c.guard
@@ -1054,7 +1093,7 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 	c.mu.Unlock()
 
 	froze := false
-	if autoFreeze && pid > 1 && freezeFn != nil {
+	if autoFreeze && !isConfigReadOnly && pid > 1 && freezeFn != nil {
 		allowed := true
 		if guard != nil {
 			allowed = guard.CanAutoFreeze(pid, procName, false)
@@ -1066,13 +1105,27 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 		}
 	}
 
+	accessKind := "write"
+	if !isWriteOrMeta {
+		accessKind = "read"
+	}
+
+	severity := core.SeverityCritical
+	forceImmediate := true
 	title := fmt.Sprintf("Canary touched: %s by PID %d (%s)", path, pid, procName)
 	fp := fmt.Sprintf("canary:%s:%s:%d", c.nodeID, path, pid)
-	if isConfigMayday {
+	if isConfigReadOnly {
+		severity = core.SeverityInfo
+		forceImmediate = false
+		title = fmt.Sprintf("Config read: %s by PID %d (%s)", path, pid, procName)
+		fp = fmt.Sprintf("mayday:%s:%s:read", c.nodeID, filepath.Clean(path))
+	} else if isConfigMayday {
 		title = fmt.Sprintf("MAYDAY: /etc/vigil accessed (%s) by PID %d (%s)", path, pid, procName)
 		fp = fmt.Sprintf("mayday:%s:%s:%d", c.nodeID, path, pid)
 	} else if isKeyMayday {
-		if c.isProtectedTLSPath(path) {
+		if c.isPublicTLSCertPath(path) {
+			title = fmt.Sprintf("MAYDAY: vigil TLS cert modified (%s) by PID %d (%s)", path, pid, procName)
+		} else if c.isProtectedTLSPath(path) {
 			title = fmt.Sprintf("MAYDAY: vigil TLS key accessed (%s) by PID %d (%s)", path, pid, procName)
 		} else {
 			title = fmt.Sprintf("MAYDAY: vigil Ed25519 key accessed (%s) by PID %d (%s)", path, pid, procName)
@@ -1088,18 +1141,23 @@ func (c *IntrusionCollector) CheckCanaryEvent(path string, pid int, procName str
 		NodeID:         c.nodeID,
 		Fingerprint:    fp,
 		Title:          title,
-		Severity:       core.SeverityCritical,
-		ForceImmediate: true,
+		Severity:       severity,
+		ForceImmediate: forceImmediate,
 		RawData: map[string]any{
 			"path":    path,
 			"pid":     pid,
 			"process": procName,
+			"access":  accessKind,
 			"mayday":  isMayday,
 			"froze":   froze,
 		},
 		TS: now,
 	}
 
+	if isConfigReadOnly {
+		slog.Debug("vigil config read-only access", "path", path, "pid", pid, "process", procName)
+		return sig
+	}
 	if cb != nil {
 		cb(sig, pid, froze)
 	}
@@ -1351,8 +1409,16 @@ func sameFileIdentity(a, b string) bool {
 	return stA.Dev == stB.Dev && stA.Ino == stB.Ino
 }
 
+func isDefaultPublicTLSCertPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return strings.HasSuffix(strings.ToLower(clean), ".crt") && pathWithinDir(clean, "/var/lib/vigil/tls")
+}
+
 // shouldIgnoreFanotifyEvent evaluates whether a fanotify event should be suppressed as a
-// verified self-access.
+// verified self-access or public TLS certificate read.
 // Modifications (fanModify), canary files outside /etc/vigil, Ed25519 key files
 // (/var/lib/vigil/keys/*, /etc/vigil/keys/*, /etc/vigil/*.key, env), and short-lived
 // external PIDs whose /proc/<pid>/exe has already vanished are NEVER ignored.
@@ -1369,6 +1435,10 @@ func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, 
 		}
 	}
 
+	if mask&fanModify == 0 && isDefaultPublicTLSCertPath(path) {
+		return true, comm
+	}
+
 	if isVigilConfigReadSafePath(path) && mask&fanModify == 0 {
 		if evPID == 0 {
 			// When kernel/pid-ns cannot attribute a PID (evPID == 0), skip ONLY read-only
@@ -1383,6 +1453,41 @@ func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, 
 		}
 	}
 
+	return false, comm
+}
+
+func (c *IntrusionCollector) shouldIgnoreFanotify(procRoot, selfExePath, path string, mask uint64, evPID, selfPID int, now time.Time) (ignore bool, comm string) {
+	if selfPID > 0 && evPID == selfPID {
+		return true, ""
+	}
+	if c.isSelfWriteSuppressed(path, now) {
+		return true, ""
+	}
+	if c.isBenignAtomicTempPath(path) {
+		return true, ""
+	}
+	comm = "unknown"
+	if evPID > 0 {
+		if data, rerr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "comm")); rerr == nil {
+			if s := strings.TrimSpace(string(data)); s != "" {
+				comm = s
+			}
+		}
+	}
+	if mask&fanModify == 0 && c.isPublicTLSCertPath(path) {
+		return true, comm
+	}
+	if c.isWatchedConfigReadSafePath(path) && mask&fanModify == 0 {
+		if evPID == 0 {
+			return true, comm
+		}
+		if evPID > 0 {
+			exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
+			if sameFileIdentity(selfExePath, exePath) {
+				return true, comm
+			}
+		}
+	}
 	return false, comm
 }
 
@@ -1611,12 +1716,17 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 					}
 					_ = syscall.Close(evFD)
 				}
-				// Ignore vigil's own accesses (and read-only CLI opens of /etc/vigil/config.yaml
-				// from the exact same binary (dev, ino)) so /etc/vigil never triggers self-inflicted MAYDAY storms.
+				// Ignore vigil's own accesses (and read-only CLI opens of config.yaml / public TLS certs)
+				// so /etc/vigil never triggers self-inflicted MAYDAY storms.
 				if meta.Vers == fanMetadataVer && path != "" {
-					ignore, comm := shouldIgnoreFanotifyEvent(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID)
+					evNow := time.Now()
+					ignore, comm := c.shouldIgnoreFanotify(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID, evNow)
 					if !ignore {
-						_ = c.CheckCanaryEvent(path, evPID, comm)
+						isWrite := meta.Mask&fanModify != 0
+						sig := c.CheckCanaryEventWithAccess(path, evPID, comm, isWrite)
+						if sig.Severity == core.SeverityCritical {
+							c.recordFanotifyEvent(path, evNow)
+						}
 					}
 				}
 				offset += evLen
@@ -1625,7 +1735,75 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 	}
 }
 
-// SuppressSelfWrite temporarily suppresses inotify MAYDAY alerts for path (and its atomic
+const fanotifyAuxDedupWindow = 2 * time.Second
+
+func isSensitiveEnvFileName(base string) bool {
+	lower := strings.ToLower(strings.TrimSpace(base))
+	return lower == "env" || lower == ".env" || strings.HasSuffix(lower, ".env") || strings.HasPrefix(lower, ".env.")
+}
+
+func (c *IntrusionCollector) recordFanotifyEvent(path string, now time.Time) {
+	if path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	isSensitive := c.isPrivateKeyOrKeysDirPath(clean) || isSensitiveEnvFileName(filepath.Base(clean))
+	c.mu.Lock()
+	if c.recentFanotifyEvents == nil {
+		c.recentFanotifyEvents = make(map[string]time.Time)
+	}
+	if len(c.recentFanotifyEvents) > 128 {
+		for k, ts := range c.recentFanotifyEvents {
+			if now.Sub(ts) > fanotifyAuxDedupWindow {
+				delete(c.recentFanotifyEvents, k)
+			}
+		}
+	}
+	c.recentFanotifyEvents[clean] = now
+	if !isSensitive {
+		if dir := filepath.Dir(clean); dir != "" && dir != "." && dir != string(filepath.Separator) {
+			c.recentFanotifyEvents[dir] = now
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *IntrusionCollector) hasRecentFanotifyEvent(path string, now time.Time) bool {
+	if path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	isSensitive := c.isPrivateKeyOrKeysDirPath(clean) || isSensitiveEnvFileName(filepath.Base(clean))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.recentFanotifyEvents) == 0 {
+		return false
+	}
+	check := func(key string) bool {
+		ts, ok := c.recentFanotifyEvents[key]
+		if !ok {
+			return false
+		}
+		if now.Before(ts) || now.Sub(ts) <= fanotifyAuxDedupWindow {
+			return true
+		}
+		delete(c.recentFanotifyEvents, key)
+		return false
+	}
+	if check(clean) {
+		return true
+	}
+	if !isSensitive {
+		if dir := filepath.Dir(clean); dir != "" && dir != "." && dir != string(filepath.Separator) {
+			if check(dir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SuppressSelfWrite temporarily suppresses inotify and fanotify MAYDAY alerts for path (and its atomic
 // temp-file siblings) for window while vigil performs self-initiated atomic writes such as
 // config.Save() or Auto-TLS rotations. Safe for concurrent use.
 func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration) {
@@ -1652,11 +1830,29 @@ func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration
 	c.mu.Unlock()
 }
 
-func isAtomicTempFileName(base string) bool {
-	lower := strings.ToLower(strings.TrimSpace(base))
-	if lower == "" {
+func isSedTempFileName(base string) bool {
+	trimmed := strings.TrimSpace(base)
+	if len(trimmed) != 9 || !strings.HasPrefix(trimmed, "sed") {
 		return false
 	}
+	for i := 3; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAtomicTempFileName(base string) bool {
+	trimmed := strings.TrimSpace(base)
+	if trimmed == "" {
+		return false
+	}
+	if isSedTempFileName(trimmed) {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
 	return strings.Index(lower, ".tmp") > 0
 }
 
@@ -1762,7 +1958,7 @@ func (c *IntrusionCollector) isPrivateKeyOrKeysDirPath(p string) bool {
 	return false
 }
 
-// isBenignAtomicTempPath reports whether p is a benign atomic temp file (*.tmp*)
+// isBenignAtomicTempPath reports whether p is a benign atomic temp file (*.tmp* or sedXXXXXX)
 // for a watched vigil config file or public TLS certificate (*.crt.tmp*),
 // NEVER matching private key files (*.key, *.pem) or anything under keys/*.
 func (c *IntrusionCollector) isBenignAtomicTempPath(p string) bool {
@@ -1816,9 +2012,14 @@ func (c *IntrusionCollector) shouldIgnoreInotifyEvent(full string, mask uint32, 
 	if metadataOnly && mask&inotifyAuxTamperMask == 0 {
 		return true
 	}
-	// 2. Ignore benign .tmp creation/metadata/cleanup strictly on config or public *.crt temp
+	// 2. Ignore benign .tmp / sedXXXXXX creation/metadata/cleanup strictly on config or public *.crt temp
 	// files (never keys/*, *.key, *.pem, or final targets like config.yaml / tls.crt).
 	if c.isBenignAtomicTempPath(full) {
+		return true
+	}
+	// 3. When running auxiliary inotify alongside fanotify, suppress duplicate PID 0 (unknown)
+	// events within 2s of an already-emitted fanotify event for the same path/dir.
+	if metadataOnly && c.hasRecentFanotifyEvent(full, now) {
 		return true
 	}
 	// inotify cannot attribute PIDs; avoid false MAYDAY storms on read-only opens of
@@ -1888,7 +2089,7 @@ func (c *IntrusionCollector) runInotifyWatcher(ctx context.Context, existing []s
 					full = filepath.Join(full, name)
 				}
 				if full != "" && !c.shouldIgnoreInotifyEvent(full, ev.Mask, metadataOnly, time.Now()) {
-					_ = c.CheckCanaryEvent(full, 0, "unknown")
+					_ = c.CheckCanaryEventWithAccess(full, 0, "unknown", ev.Mask&inotifyWriteOrMetaMask != 0)
 				}
 				offset = end
 				_ = binary.LittleEndian // keep import explicit for clarity

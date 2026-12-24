@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -152,6 +154,31 @@ func (s *Server) TLSConfigured() (certPath, keyPath string, ok bool) {
 	return cert, key, cert != "" && key != ""
 }
 
+type httpServerLogWriter struct {
+	logger *slog.Logger
+}
+
+func (w httpServerLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	if msg == "" {
+		return len(p), nil
+	}
+	l := w.logger
+	if l == nil {
+		l = slog.Default()
+	}
+	if strings.Contains(msg, "http: TLS handshake error") {
+		l.Debug("http server tls handshake error", "msg", msg)
+	} else {
+		l.Warn("http server error", "msg", msg)
+	}
+	return len(p), nil
+}
+
+func newHTTPServerErrorLogger(logger *slog.Logger) *log.Logger {
+	return log.New(httpServerLogWriter{logger: logger}, "", 0)
+}
+
 // ListenAndServeWithTLS serves httpSrv using TLS when cfg.Web.TLSCertPath and
 // cfg.Web.TLSKeyPath are both configured, otherwise plain HTTP.
 func (s *Server) ListenAndServeWithTLS(httpSrv *http.Server) error {
@@ -160,6 +187,9 @@ func (s *Server) ListenAndServeWithTLS(httpSrv *http.Server) error {
 	}
 	if httpSrv.Handler == nil {
 		httpSrv.Handler = s.Handler()
+	}
+	if httpSrv.ErrorLog == nil {
+		httpSrv.ErrorLog = newHTTPServerErrorLogger(slog.Default())
 	}
 	if cert, key, ok := s.TLSConfigured(); ok {
 		return httpSrv.ListenAndServeTLS(cert, key)
@@ -178,6 +208,7 @@ func (s *Server) ListenAndServe(addr string) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	return s.ListenAndServeWithTLS(httpSrv)
 }

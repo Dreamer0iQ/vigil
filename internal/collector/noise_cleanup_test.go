@@ -751,23 +751,46 @@ func TestManagerForceImmediateCooldown(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	mgr.nowFn = func() time.Time { return now }
 
-	sig := core.Signal{
+	// Urgent security/MAYDAY ForceImmediate signals keep the bounded 2m cooldown.
+	urgent := core.Signal{
+		Source:         "intrusion",
+		NodeID:         "n1",
+		Fingerprint:    "mayday:n1:/etc/vigil/vigil.env:42",
+		Title:          "MAYDAY: /etc/vigil/vigil.env accessed",
+		Severity:       core.SeverityCritical,
+		ForceImmediate: true,
+	}
+	if !mgr.Accept(context.Background(), urgent) {
+		t.Fatalf("expected initial urgent ForceImmediate signal accepted")
+	}
+	now = now.Add(30 * time.Second)
+	if mgr.Accept(context.Background(), urgent) {
+		t.Fatalf("expected repeated urgent ForceImmediate signal suppressed during 2m cooldown")
+	}
+	now = now.Add(2 * time.Minute)
+	if !mgr.Accept(context.Background(), urgent) {
+		t.Fatalf("expected urgent ForceImmediate signal accepted after 2m cooldown (even within 10m dedupWindow)")
+	}
+
+	// Unchanged persistent survival signals are rate-limited to the 6h heartbeat
+	// to avoid flooding append-only event_chain, while severity escalation bypasses dedup.
+	surv := core.Signal{
 		Source:         "survival",
 		NodeID:         "n1",
-		Fingerprint:    "survival:n1:critical",
+		Fingerprint:    "survival:n1",
 		Title:          "disk 98%",
 		Severity:       core.SeverityCritical,
 		ForceImmediate: true,
 	}
-	if !mgr.Accept(context.Background(), sig) {
-		t.Fatalf("expected initial ForceImmediate signal accepted")
+	if !mgr.Accept(context.Background(), surv) {
+		t.Fatalf("expected initial survival critical signal accepted")
 	}
-	now = now.Add(30 * time.Second)
-	if mgr.Accept(context.Background(), sig) {
-		t.Fatalf("expected repeated ForceImmediate signal suppressed during 2m cooldown")
+	now = now.Add(30 * time.Minute)
+	if mgr.Accept(context.Background(), surv) {
+		t.Fatalf("expected unchanged persistent survival signal suppressed within 6h heartbeat")
 	}
-	now = now.Add(2 * time.Minute)
-	if !mgr.Accept(context.Background(), sig) {
-		t.Fatalf("expected ForceImmediate signal accepted after 2m cooldown (even within 10m dedupWindow)")
+	now = now.Add(6 * time.Hour)
+	if !mgr.Accept(context.Background(), surv) {
+		t.Fatalf("expected unchanged persistent survival signal accepted after 6h heartbeat")
 	}
 }

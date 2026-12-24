@@ -115,12 +115,19 @@ func (s *Server) watchdogLoop(ctx context.Context) {
 // CheckHeartbeats inspects all online (and active tampered) nodes and marks any that exceeded HeartbeatTimeout
 // as offline while emitting a SeverityCritical alert with the last 10 preserved event_chain entries.
 func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
+	s.mu.RLock()
+	startedAt := s.startedAt
+	s.mu.RUnlock()
+	if !startedAt.IsZero() && now.Sub(startedAt) < s.cfg.HeartbeatTimeout {
+		return
+	}
+
 	nodes := s.ListNodes()
 	var staleSessions []*nodeSession
 	for _, snap := range nodes {
-		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 		lock := s.getNodeLock(snap.ID)
 		lock.Lock()
+		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 
 		s.mu.RLock()
 		node, ok := s.nodes[snap.ID]
@@ -132,8 +139,8 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 
 		shouldMonitor := node.Status == core.NodeStatusOnline || (node.Status == core.NodeStatusTampered && hasSession)
 		if !shouldMonitor || now.Sub(node.LastHeartbeat) <= s.cfg.HeartbeatTimeout {
-			lock.Unlock()
 			dbCancel()
+			lock.Unlock()
 			continue
 		}
 
@@ -145,6 +152,7 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		s.saveNode(dbCtx, node)
 
 		var tail []core.SignedEvent
+		hasRecentMayday := false
 		if s.cfg.Store != nil {
 			afterSeq := int64(0)
 			if node.LastSeq > maxDeadmanEvidenceCount {
@@ -152,21 +160,35 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			}
 			if evs, err := s.cfg.Store.ListSignedEvents(dbCtx, node.ID, afterSeq, maxDeadmanEvidenceCount); err == nil {
 				tail = evs
+				for _, ev := range tail {
+					if isMaydayEventType(ev.EventType) {
+						hasRecentMayday = true
+						break
+					}
+				}
 			}
+		}
+
+		verdict := core.VerdictOutage
+		recAction := core.ActionManual
+		if node.Status == core.NodeStatusTampered || hasRecentMayday {
+			verdict = core.VerdictCompromise
+			recAction = core.ActionCloudKill
 		}
 
 		summary := fmt.Sprintf("Dead-Man's heartbeat timeout: node %s (%s) silent for %s",
 			node.Name, node.ID, now.Sub(node.LastHeartbeat).Round(time.Second))
-		createdInc := s.saveCriticalIncidentLocked(dbCtx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary, map[string]any{
-			"node_id":        node.ID,
-			"last_heartbeat": node.LastHeartbeat,
-			"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
-			"last_events":    tail,
-		})
+		createdInc := s.saveHubIncidentLocked(dbCtx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary,
+			core.SeverityCritical, verdict, recAction, "high", map[string]any{
+				"node_id":        node.ID,
+				"last_heartbeat": node.LastHeartbeat,
+				"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
+				"last_events":    tail,
+			})
 
 		stale := s.evictSession(node.ID, nil)
-		lock.Unlock()
 		dbCancel()
+		lock.Unlock()
 
 		if stale != nil {
 			staleSessions = append(staleSessions, stale)

@@ -566,3 +566,35 @@ func (s *PostgresStore) DeleteVuln(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
+// ReconcileNodeVulns marks previously-open vulnerability findings for nodeID that are
+// absent from activeIDs as fixed, preserving accepted and quarantined rows.
+func (s *PostgresStore) ReconcileNodeVulns(ctx context.Context, nodeID string, activeIDs []string) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	if len(activeIDs) == 0 {
+		tag, err := s.pool.Exec(ctx, `
+			UPDATE vulns
+			SET status = $1, updated_at = $2
+			WHERE node_id = $3 AND status = $4
+		`, core.VulnStatusFixed, now, nodeID, core.VulnStatusOpen)
+		if err != nil {
+			return 0, err
+		}
+		return tag.RowsAffected(), nil
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE vulns
+		SET status = $1, updated_at = $2
+		WHERE node_id = $3
+		  AND status = $4
+		  AND NOT (id = ANY($5))
+	`, core.VulnStatusFixed, now, nodeID, core.VulnStatusOpen, activeIDs)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}

@@ -37,7 +37,7 @@ const (
 	defaultAckWaitTimeout         = 2 * time.Second
 	defaultWSWriteTimeout         = 10 * time.Second
 	maxWSMessageBytes             = 2 * 1024 * 1024
-	maxTelemetryFrameBytes        = 1024 * 1024
+	maxTelemetryFrameBytes        = 256 * 1024
 	telemetryEnvelopeOverhead     = 2048
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
@@ -176,6 +176,20 @@ func (r *eventRing) reset(evs []core.SignedEvent) {
 	for _, ev := range evs {
 		r.buf[r.count] = ev
 		r.count++
+	}
+	for i := r.count; i < r.cap; i++ {
+		r.buf[i] = core.SignedEvent{}
+	}
+}
+
+func (r *eventRing) clearPayloadsUpTo(ackedSeq int64) {
+	for i := 0; i < r.count; i++ {
+		idx := (r.head + i) % r.cap
+		if r.buf[idx].Seq <= ackedSeq {
+			r.buf[idx].PayloadJSON = ""
+		} else {
+			break
+		}
 	}
 }
 
@@ -1442,6 +1456,7 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 			} else if inRing {
 				c.ackedHash = ev.Hash
 			}
+			c.ring.clearPayloadsUpTo(c.ackedSeq)
 			persistSeq = c.ackedSeq
 			persistHash = c.ackedHash
 			c.notifyAckLocked()
@@ -2018,8 +2033,12 @@ func (c *NodeClient) writeConn(ctx context.Context, conn *websocket.Conn, env En
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, defaultWSWriteTimeout)
-	defer cancel()
+	writeCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		writeCtx, cancel = context.WithTimeout(ctx, defaultWSWriteTimeout)
+		defer cancel()
+	}
 	return wsjson.Write(writeCtx, conn, env)
 }
 

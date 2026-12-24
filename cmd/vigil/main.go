@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
 	"vigil/internal/app"
+	"vigil/internal/core"
 )
 
 // Build metadata injected via -ldflags.
@@ -21,6 +23,30 @@ var (
 	Commit    = "none"
 	BuildDate = "unknown"
 )
+
+const (
+	defaultNodeGoMemLimitBytes int64 = 128 << 20
+	defaultHubGoMemLimitBytes  int64 = 384 << 20
+)
+
+func goMemLimitBytesForRole(role core.Role) int64 {
+	if role == core.RoleNode {
+		return defaultNodeGoMemLimitBytes
+	}
+	return defaultHubGoMemLimitBytes
+}
+
+// applyRoleMemoryLimit sets Go's soft memory limit according to role when
+// GOMEMLIMIT is not explicitly set in the environment, preventing cgroup OOM kills
+// under MemoryMax on constrained VPS hosts.
+func applyRoleMemoryLimit(role core.Role) (limit int64, applied bool) {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return 0, false
+	}
+	limit = goMemLimitBytesForRole(role)
+	debug.SetMemoryLimit(limit)
+	return limit, true
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -117,6 +143,7 @@ func run(args []string) error {
 			st := newStyler(os.Stdout)
 			st.warn(os.Stdout, "no config at %s; running with defaults (run 'vigil setup' to persist)", cfgPath)
 		}
+		applyRoleMemoryLimit(cfg.Role)
 		return app.Run(ctx, cfg, cfgPath)
 	case "setup":
 		return runSetup(cfgPath, cmdArgs)

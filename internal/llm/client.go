@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -464,11 +465,22 @@ type apiErrorBody struct {
 	Code    any    `json:"code"`
 }
 
+const (
+	maxRateLimitCooldown  = 10 * time.Minute
+	maxSanitizedErrMsgLen = 240
+)
+
+var (
+	reUpstreamURL     = regexp.MustCompile(`https?://[^\s"'<>()]+`)
+	reResetWindowText = regexp.MustCompile(`(?i)(?:resets?|retry|try\s+again)\s+(?:in|after)\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?`)
+)
+
 // HTTPStatusError reports a non-2xx HTTP response from the LLM provider.
 type HTTPStatusError struct {
 	StatusCode int
 	Message    string
 	rawMessage string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) diagnosticMessage() string {
@@ -483,6 +495,52 @@ func (e *HTTPStatusError) Error() string {
 		return fmt.Sprintf("LLM API HTTP %d: %s", e.StatusCode, e.Message)
 	}
 	return fmt.Sprintf("LLM API HTTP %d", e.StatusCode)
+}
+
+func sanitizeUpstreamErrorMessage(msg string) string {
+	cleaned := reUpstreamURL.ReplaceAllString(msg, "[url omitted]")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if len(cleaned) > maxSanitizedErrMsgLen {
+		cleaned = strings.TrimSpace(cleaned[:maxSanitizedErrMsgLen]) + "..."
+	}
+	return cleaned
+}
+
+func parseRateLimitReset(retryAfterHeader, rawMsg string) time.Duration {
+	var parsed time.Duration
+	if hdr := strings.TrimSpace(retryAfterHeader); hdr != "" {
+		if secs, err := strconv.Atoi(hdr); err == nil && secs > 0 {
+			parsed = time.Duration(secs) * time.Second
+		} else if ts, err := http.ParseTime(hdr); err == nil {
+			if d := time.Until(ts); d > 0 {
+				parsed = d
+			}
+		}
+	}
+	if parsed <= 0 && rawMsg != "" {
+		if m := reResetWindowText.FindStringSubmatch(rawMsg); len(m) == 4 {
+			var h, mins, secs int
+			if m[1] != "" {
+				h, _ = strconv.Atoi(m[1])
+			}
+			if m[2] != "" {
+				mins, _ = strconv.Atoi(m[2])
+			}
+			if m[3] != "" {
+				secs, _ = strconv.Atoi(m[3])
+			}
+			if h > 0 || mins > 0 || secs > 0 {
+				parsed = time.Duration(h)*time.Hour + time.Duration(mins)*time.Minute + time.Duration(secs)*time.Second
+			}
+		}
+	}
+	if parsed <= 0 {
+		return 0
+	}
+	if parsed > maxRateLimitCooldown {
+		return maxRateLimitCooldown
+	}
+	return parsed
 }
 
 func isBadRequestOrUnprocessable(err error) (*HTTPStatusError, bool) {
@@ -799,15 +857,21 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 
 		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 			rawMsg := extractRawErrorMessage(body)
+			redactedRaw := c.redact(rawMsg)
+			retryAfterHeader := httpResp.Header.Get("Retry-After")
+			var retryReset time.Duration
+			if httpResp.StatusCode == http.StatusTooManyRequests {
+				retryReset = parseRateLimitReset(retryAfterHeader, rawMsg)
+			}
 			statusErr := &HTTPStatusError{
 				StatusCode: httpResp.StatusCode,
-				Message:    c.redact(rawMsg),
+				Message:    sanitizeUpstreamErrorMessage(redactedRaw),
 				rawMessage: rawMsg,
+				RetryAfter: retryReset,
 			}
 			lastErr = statusErr
 			if isRetryableStatus(httpResp.StatusCode) && attempt+1 < maxAttempts {
-				retryAfter := httpResp.Header.Get("Retry-After")
-				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, retryAfter)); sleepErr != nil {
+				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, retryAfterHeader)); sleepErr != nil {
 					return nil, sleepErr
 				}
 				continue

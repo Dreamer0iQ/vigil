@@ -44,6 +44,19 @@ func (s *Server) ListNodes() []core.NodeInfo {
 		nodes, err := s.cfg.Store.ListNodes(ctx)
 		cancel()
 		if err == nil {
+			s.mu.RLock()
+			for i := range nodes {
+				if mem, ok := s.nodes[nodes[i].ID]; ok {
+					if mem.LastHeartbeat.After(nodes[i].LastHeartbeat) {
+						nodes[i].LastHeartbeat = mem.LastHeartbeat
+						nodes[i].UptimeSec = mem.UptimeSec
+					}
+					if mem.UpdatedAt.After(nodes[i].UpdatedAt) {
+						nodes[i].UpdatedAt = mem.UpdatedAt
+					}
+				}
+			}
+			s.mu.RUnlock()
 			sort.Slice(nodes, func(i, j int) bool {
 				if nodes[i].Name != nodes[j].Name {
 					return nodes[i].Name < nodes[j].Name

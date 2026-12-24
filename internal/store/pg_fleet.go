@@ -122,6 +122,29 @@ func (s *PostgresStore) DeleteNode(ctx context.Context, id string) error {
 	return nil
 }
 
+// TouchNodeHeartbeat performs a lightweight heartbeat timestamp and uptime update
+// for an existing node without rewriting static metadata columns.
+func (s *PostgresStore) TouchNodeHeartbeat(ctx context.Context, nodeID string, hb time.Time, uptimeSec int64) error {
+	if hb.IsZero() {
+		hb = time.Now().UTC()
+	} else {
+		hb = hb.UTC()
+	}
+	now := time.Now().UTC()
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE nodes
+		SET last_heartbeat = $1, uptime_sec = $2, updated_at = $3
+		WHERE id = $4
+	`, hb, uptimeSec, now, nodeID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.ErrNotFound
+	}
+	return nil
+}
+
 // --- Event chain (append-only, enforced by DB trigger) ---
 
 func (s *PostgresStore) AppendSignedEvent(ctx context.Context, ev *core.SignedEvent) error {
@@ -254,7 +277,13 @@ func (s *PostgresStore) SaveMetrics(ctx context.Context, m *core.SurvivalMetrics
 	if m.Timestamp.IsZero() {
 		m.Timestamp = time.Now().UTC()
 	}
-	payload, err := json.Marshal(m)
+	stored := *m
+	if stored.Status == core.SurvivalOK {
+		stored.TopCPU = nil
+		stored.TopMem = nil
+		stored.TopIO = nil
+	}
+	payload, err := json.Marshal(&stored)
 	if err != nil {
 		return fmt.Errorf("marshal metrics: %w", err)
 	}
@@ -454,8 +483,10 @@ func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string
 // --- Retention / pruning ---
 
 const (
-	pruneBatchSize            = 1000
-	expiredTrustRuleGraceDays = 7
+	pruneBatchSize             = 1000
+	expiredTrustRuleGraceDays  = 7
+	fixedVulnsRetentionDays    = 14
+	staleDDOSIncidentIdleHours = 24
 )
 
 const (
@@ -513,6 +544,24 @@ const (
 			  AND expires_at < $1
 			LIMIT 1000
 		)`
+	pruneFixedVulnsBatchSQL = `
+		DELETE FROM vulns
+		WHERE ctid IN (
+			SELECT ctid FROM vulns
+			WHERE status = 'fixed'
+			  AND updated_at < $1
+			LIMIT 1000
+		)`
+	resolveStaleDDOSIncidentsBatchSQL = `
+		UPDATE incidents
+		SET status = 'resolved', updated_at = $2
+		WHERE ctid IN (
+			SELECT ctid FROM incidents
+			WHERE source = 'ddos_logs'
+			  AND status = 'open'
+			  AND updated_at < $1
+			LIMIT 1000
+		)`
 )
 
 func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args ...any) (int64, error) {
@@ -534,8 +583,9 @@ func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args 
 }
 
 // PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
-// closed/ignored/muted incidents, expired trust_rules, and orphaned evidence/node_snapshots
-// in bounded 1000-row batches according to policy. It NEVER modifies event_chain.
+// closed/ignored/muted incidents, fixed vulns (>14d), stale idle ddos_logs open incidents (>24h),
+// expired trust_rules, and orphaned evidence/node_snapshots in bounded 1000-row batches
+// according to policy. It NEVER modifies event_chain.
 func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
 	now := time.Now().UTC()
 	var stats core.PruneStats
@@ -590,6 +640,16 @@ func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionP
 			return stats, fmt.Errorf("prune expired trust_rules: %w", err)
 		}
 		stats.ExpiredTrustRules = n
+
+		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
+		if _, err := s.deleteInBatches(ctx, pruneFixedVulnsBatchSQL, fixedVulnCutoff); err != nil {
+			return stats, fmt.Errorf("prune fixed vulns: %w", err)
+		}
+
+		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
+		if _, err := s.deleteInBatches(ctx, resolveStaleDDOSIncidentsBatchSQL, ddosCutoff, now); err != nil {
+			return stats, fmt.Errorf("resolve stale ddos_logs incidents: %w", err)
+		}
 	}
 
 	return stats, nil

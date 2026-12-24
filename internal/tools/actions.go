@@ -817,18 +817,36 @@ func registerActionTools(r *Registry, deps Deps) {
 	})
 }
 
-const maxResolvedAptTargets = 12
+const (
+	maxResolvedAptTargets      = 12
+	maxBatchResolvedAptTargets = 48
+)
 
 // resolveAptTargets maps a Debian/Ubuntu package name (which may be a source package
 // like "glibc" or "brotli" from OSV advisories) to up to 12 installed binary packages.
 // Falls back to []string{pkg} if dpkg-query is unavailable or finds no match.
 func resolveAptTargets(ctx context.Context, pkg string) []string {
-	out, err := runCmdFn(ctx, "dpkg-query", "-W", "-f=${Status}\t${Package}\t${Source}\n")
-	if err != nil || len(out) == 0 {
+	resolved, _ := resolveAptTargetsBatch(ctx, []string{pkg})
+	if len(resolved) == 0 {
 		return []string{pkg}
 	}
-	var srcMatches []string
-	seen := make(map[string]struct{})
+	return resolved
+}
+
+// resolveAptTargetsBatch resolves one or more Debian/Ubuntu package or source package names
+// to installed binary packages in a single dpkg-query call. Returns deduplicated resolved
+// targets plus human-readable source->binary mapping notes for any source name that expanded
+// to different binary package names.
+func resolveAptTargetsBatch(ctx context.Context, pkgs []string) ([]string, []string) {
+	if len(pkgs) == 0 {
+		return nil, nil
+	}
+	out, err := runCmdFn(ctx, "dpkg-query", "-W", "-f=${Status}\t${Package}\t${Source}\n")
+	if err != nil || len(out) == 0 {
+		return append([]string(nil), pkgs...), nil
+	}
+	byBin := make(map[string]struct{})
+	bySrc := make(map[string][]string)
 	for _, line := range strings.Split(string(out), "\n") {
 		parts := strings.Split(line, "\t")
 		if len(parts) < 2 {
@@ -842,30 +860,56 @@ func resolveAptTargets(ctx context.Context, pkg string) []string {
 		if binName == "" || !reValidAptPkg.MatchString(binName) {
 			continue
 		}
-		if binName == pkg {
-			if _, dup := seen[binName]; !dup && len(srcMatches) < maxResolvedAptTargets {
-				seen[binName] = struct{}{}
-				srcMatches = append(srcMatches, binName)
-			}
-			continue
-		}
+		byBin[binName] = struct{}{}
 		if len(parts) >= 3 {
 			src := strings.TrimSpace(parts[2])
 			if idx := strings.IndexByte(src, ' '); idx > 0 {
 				src = strings.TrimSpace(src[:idx])
 			}
-			if src == pkg {
-				if _, dup := seen[binName]; !dup && len(srcMatches) < maxResolvedAptTargets {
-					seen[binName] = struct{}{}
-					srcMatches = append(srcMatches, binName)
-				}
+			if src != "" {
+				bySrc[src] = append(bySrc[src], binName)
 			}
 		}
 	}
-	if len(srcMatches) > 0 {
-		return srcMatches
+
+	var allResolved []string
+	var mappings []string
+	seenGlobal := make(map[string]struct{})
+
+	for _, pkg := range pkgs {
+		var matches []string
+		seenPkg := make(map[string]struct{})
+		if _, ok := byBin[pkg]; ok {
+			seenPkg[pkg] = struct{}{}
+			matches = append(matches, pkg)
+		}
+		for _, binName := range bySrc[pkg] {
+			if _, dup := seenPkg[binName]; dup {
+				continue
+			}
+			if len(matches) >= maxResolvedAptTargets {
+				break
+			}
+			seenPkg[binName] = struct{}{}
+			matches = append(matches, binName)
+		}
+		if len(matches) == 0 {
+			matches = []string{pkg}
+		} else if len(matches) > 1 || matches[0] != pkg {
+			mappings = append(mappings, fmt.Sprintf("%s->%s", pkg, strings.Join(matches, ",")))
+		}
+		for _, m := range matches {
+			if _, dup := seenGlobal[m]; dup {
+				continue
+			}
+			if len(allResolved) >= maxBatchResolvedAptTargets {
+				break
+			}
+			seenGlobal[m] = struct{}{}
+			allResolved = append(allResolved, m)
+		}
 	}
-	return []string{pkg}
+	return allResolved, mappings
 }
 
 func registerDefaultReverters(j *policy.Journal) {

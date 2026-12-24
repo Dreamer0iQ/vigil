@@ -184,6 +184,13 @@ func closeSessionsNow(sessions []*nodeSession) {
 	closeWG.Wait()
 }
 
+type vulnChunkBatch struct {
+	expected int
+	received map[int]struct{}
+	failed   bool
+	ids      []string
+}
+
 type pendingCommand struct {
 	nodeID string
 	sessID string
@@ -201,6 +208,7 @@ type Server struct {
 
 	mu                    sync.RWMutex
 	closed                bool
+	startedAt             time.Time
 	tlsFP                 string
 	tokens                map[string]*joinToken
 	nodes                 map[string]core.NodeInfo
@@ -210,6 +218,9 @@ type Server struct {
 	pending               map[string]pendingCommand
 	alertedBinaryMismatch map[string]string
 	identityAlertAt       map[string]time.Time
+	lastHeartbeatDBWrite  map[string]time.Time
+	heartbeatDBInterval   time.Duration
+	vulnChunkBatches      map[string]*vulnChunkBatch
 
 	nodeLocks    [256]sync.Mutex
 	handshakeSem chan struct{}
@@ -274,6 +285,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pending:               make(map[string]pendingCommand),
 		alertedBinaryMismatch: make(map[string]string),
 		identityAlertAt:       make(map[string]time.Time),
+		lastHeartbeatDBWrite:  make(map[string]time.Time),
+		heartbeatDBInterval:   heartbeatDBWriteInterval,
+		vulnChunkBatches:      make(map[string]*vulnChunkBatch),
 		handshakeSem:          make(chan struct{}, maxConcurrentHandshakes),
 	}
 
@@ -347,6 +361,7 @@ func (s *Server) Start(ctx context.Context) {
 			s.mu.Unlock()
 			return
 		}
+		s.startedAt = time.Now().UTC()
 		wctx, cancel := context.WithCancel(ctx)
 		s.cancel = cancel
 		s.wg.Add(1)
@@ -570,6 +585,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	old := s.conns[nodeID]
 	s.conns[nodeID] = sess
+	delete(s.lastHeartbeatDBWrite, nodeID)
+	delete(s.vulnChunkBatches, nodeID)
 	s.mu.Unlock()
 	if old != nil && old.id != sess.id {
 		old.markReady(ErrNodeNotConnected)
@@ -602,7 +619,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.markReady(nil)
 
-	// Mark node online/dispatchable only after MsgHelloAck is sent and session is registered.
+	// Mark node online/dispatchable only after MsgHelloAck is sent and session is registered,
+	// and auto-resolve any active NODE_HEARTBEAT_TIMEOUT incident whenever the node is online
+	// (including already-online reconnects where a pre-existing timeout incident stayed open).
+	resolvedHeartbeatTimeout := false
 	if targetStatus != "" && node.Status != targetStatus {
 		lock := s.getNodeLock(nodeID)
 		lock.Lock()
@@ -614,8 +634,31 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			s.saveNode(dbCtx, cur)
 			node = cur
 		}
+		if s.cfg.Store != nil && node.Status == core.NodeStatusOnline {
+			s.resolveHeartbeatTimeoutIncident(dbCtx, nodeID)
+			resolvedHeartbeatTimeout = true
+		}
 		dbCancel()
 		lock.Unlock()
+	}
+	if !resolvedHeartbeatTimeout && s.cfg.Store != nil && node.Status == core.NodeStatusOnline {
+		s.mu.Lock()
+		closed := s.closed
+		if !closed {
+			s.wg.Add(1)
+		}
+		s.mu.Unlock()
+		if !closed {
+			go func(id string) {
+				defer s.wg.Done()
+				rCtx, rCancel := context.WithTimeout(context.WithoutCancel(wsCtx), defaultIngestDBTimeout)
+				defer rCancel()
+				lock := s.getNodeLock(id)
+				lock.Lock()
+				s.resolveHeartbeatTimeoutIncident(rCtx, id)
+				lock.Unlock()
+			}(nodeID)
+		}
 	}
 
 	s.publishBus(core.BusEvent{
@@ -1283,10 +1326,31 @@ func (s *Server) sendError(ctx context.Context, sess *nodeSession, code, msg str
 	_ = sess.send(wctx, env)
 }
 
+func (s *Server) resolveHeartbeatTimeoutIncident(ctx context.Context, nodeID string) {
+	if s.cfg.Store == nil || strings.TrimSpace(nodeID) == "" {
+		return
+	}
+	hbFP := "heartbeat_timeout:" + nodeID
+	if resolver, ok := s.cfg.Store.(incidentLifecycleStore); ok {
+		if _, rErr := resolver.ResolveIncidentsByFingerprint(ctx, nodeID, hbFP); rErr != nil {
+			s.log.Warn("failed to auto-resolve heartbeat_timeout incident on reconnect", "node_id", nodeID, "err", rErr)
+		}
+		return
+	}
+	if existing, gErr := s.cfg.Store.GetIncidentByFingerprint(ctx, nodeID, hbFP); gErr == nil && existing != nil &&
+		(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
+		if uErr := s.cfg.Store.UpdateIncidentStatus(ctx, existing.ID, core.IncidentStatusResolved); uErr != nil {
+			s.log.Warn("failed to auto-resolve heartbeat_timeout incident on reconnect", "node_id", nodeID, "incident_id", existing.ID, "err", uErr)
+		}
+	}
+}
+
 func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 	s.mu.Lock()
 	if cur, ok := s.conns[nodeID]; ok && cur.id == sess.id {
 		delete(s.conns, nodeID)
+		delete(s.vulnChunkBatches, nodeID)
+		delete(s.lastHeartbeatDBWrite, nodeID)
 	}
 	for id, p := range s.pending {
 		if p.nodeID == nodeID && p.sessID == sess.id {
