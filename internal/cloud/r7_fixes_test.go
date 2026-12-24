@@ -2,11 +2,13 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
+
+	"vigil/internal/netguard"
 )
 
 func TestNewSafeHTTPTransportClearsProxy(t *testing.T) {
@@ -42,8 +44,8 @@ func TestNewSafeHTTPTransportClearsProxy(t *testing.T) {
 		_ = resp.Body.Close()
 		t.Fatal("expected IMDS request to be blocked even with HTTP_PROXY set")
 	}
-	if !strings.Contains(err.Error(), "egress SSRF blocked") {
-		t.Fatalf("expected egress SSRF blocked error, got: %v", err)
+	if !errors.Is(err, netguard.ErrBlockedIP) {
+		t.Fatalf("expected netguard.ErrBlockedIP error, got: %v", err)
 	}
 	if hits := proxyHits.Load(); hits != 0 {
 		t.Fatalf("HTTP_PROXY bypassed safeEgressDialContext: proxy received %d hits", hits)

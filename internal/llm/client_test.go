@@ -391,14 +391,23 @@ func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
 }
 
 func TestCalculateCostZeroCachedRateAndTemperatureZero(t *testing.T) {
-	// CachedInputCostPerM == 0 must stay 0 (free cached tokens), not fall back to InputCostPerM.
+	// CachedInputCostPerM == 0 with InputCostPerM > 0 must fall back to InputCostPerM (not $0.00 free).
 	cost := CalculateCost(1_000_000, 0, 500_000, Pricing{
 		InputCostPerM:       1.0,
 		OutputCostPerM:      2.0,
 		CachedInputCostPerM: 0.0,
 	})
-	if math.Abs(cost-0.5) > 1e-9 {
-		t.Fatalf("CalculateCost with 0 cached rate = %f, want 0.5", cost)
+	if math.Abs(cost-1.0) > 1e-9 {
+		t.Fatalf("CalculateCost with 0 cached rate = %f, want 1.0", cost)
+	}
+	// Explicit positive cached rate is honored.
+	costDiscount := CalculateCost(1_000_000, 0, 500_000, Pricing{
+		InputCostPerM:       1.0,
+		OutputCostPerM:      2.0,
+		CachedInputCostPerM: 0.10,
+	})
+	if math.Abs(costDiscount-0.55) > 1e-9 {
+		t.Fatalf("CalculateCost with 0.10 cached rate = %f, want 0.55", costDiscount)
 	}
 	// Negative CachedInputCostPerM triggers fallback to InputCostPerM.
 	costFallback := CalculateCost(1_000_000, 0, 500_000, Pricing{
@@ -604,7 +613,8 @@ func TestRouterConcurrentBudgetEnforcement(t *testing.T) {
 			defer wg.Done()
 			<-startCh
 			_, err := router.Complete(context.Background(), core.LLMRequest{
-				Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
+				Messages:  []core.ChatMessage{{Role: "user", Content: "check"}},
+				MaxTokens: 512,
 			}, "triage", false)
 			if err == nil {
 				succeeded.Add(1)
@@ -1311,9 +1321,9 @@ func TestRouterZeroCostCallsRunConcurrently(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// DailyBudgetUSD > 0 with $0 pricing (local/free model): must NEVER serialize concurrent calls!
+	// DailyBudgetUSD > 0 with $0 pricing on a local keyless loopback provider: must NEVER serialize concurrent calls!
 	router := NewRouter(config.ProviderConfig{
-		Preset:         "custom",
+		Preset:         "local",
 		BaseURL:        srv.URL,
 		Model:          "local-llama",
 		DailyBudgetUSD: 5.0,
@@ -2504,7 +2514,8 @@ func TestRouterReserveBudgetDoesNotHoldBudgetMuAcrossDBIO(t *testing.T) {
 				defer wg.Done()
 				<-startCh
 				_, err := router.Complete(context.Background(), core.LLMRequest{
-					Messages: []core.ChatMessage{{Role: "user", Content: "race check"}},
+					Messages:  []core.ChatMessage{{Role: "user", Content: "race check"}},
+					MaxTokens: 512,
 				}, "triage", false)
 				if err == nil {
 					succeeded.Add(1)

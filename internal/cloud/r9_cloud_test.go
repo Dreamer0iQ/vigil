@@ -3,6 +3,7 @@ package cloud
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 func TestIsBlockedEgressIPOracleAndNAT64(t *testing.T) {
@@ -24,11 +26,16 @@ func TestIsBlockedEgressIPOracleAndNAT64(t *testing.T) {
 		"64:ff9b::169.254.169.254",
 		"64:ff9b::a9fe:a9fe",
 		"64:ff9b::c000:c0",
+		"64:ff9b:1::1",
 		"169.254.169.254",
 		"100.100.100.200",
 		"fd00:ec2::254",
 		"fe80::1",
 		"0.0.0.0",
+		"224.0.0.1",
+		"2002::1",
+		"2001::1",
+		"fec0::1",
 	}
 	for _, raw := range blocked {
 		addr := netip.MustParseAddr(raw)
@@ -96,8 +103,8 @@ func TestEnsureSafeHTTPClientAlwaysBlocksRedirectsAndWrapsDefaultTransport(t *te
 				WebhookURL: target,
 			}, tc.client)
 			err := wh.PowerOff(ctx, node)
-			if err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
-				t.Fatalf("%s targeting %s: expected egress SSRF blocked error, got: %v", tc.name, target, err)
+			if !errors.Is(err, netguard.ErrBlockedIP) {
+				t.Fatalf("%s targeting %s: expected netguard.ErrBlockedIP, got: %v", tc.name, target, err)
 			}
 		}
 	}
@@ -127,8 +134,8 @@ func TestEnsureSafeHTTPClientAlwaysBlocksRedirectsAndWrapsDefaultTransport(t *te
 		Provider:   "webhook",
 		WebhookURL: "http://192.0.0.192/opc/v2/instance/",
 	}, &http.Client{Transport: customTr})
-	if err := whBlocked.PowerOff(ctx, node); err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
-		t.Fatalf("custom DialContext targeting Oracle IMDS: expected SSRF error, got %v", err)
+	if err := whBlocked.PowerOff(ctx, node); !errors.Is(err, netguard.ErrBlockedIP) {
+		t.Fatalf("custom DialContext targeting Oracle IMDS: expected netguard.ErrBlockedIP, got %v", err)
 	}
 	if calls := customDialCalls.Load(); calls != 0 {
 		t.Fatalf("custom DialContext should not have been called for blocked IP, got %d calls", calls)

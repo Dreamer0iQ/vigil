@@ -36,12 +36,17 @@ const (
 	chatHistoryTTL            = 30 * time.Minute
 	maxChatNodes              = 256
 	maxChatAnswerBytes        = 4096
+	maxToolCallsPerTurn       = 8
+	maxReplayedReasoningBytes = 2048
+	maxAskChatPromptBytes     = 4096
+	maxLoopContextBytes       = 128 * 1024
 )
 
 // untrustedContentTools return raw attacker-controlled content (logs, HTTP bodies,
 // arbitrary config snippets, or /proc/<pid>/cmdline argv).
-// They are excluded during action-capable phases (PhaseResolve) and wrapped inside
-// escaped <untrusted_tool_output> delimiters in read-only phases.
+// They are excluded during action-capable phases (PhaseResolve), wrapped inside
+// escaped <untrusted_tool_output> delimiters in read-only phases, and taint AskChat
+// responses so those replies are never replayed as trusted assistant history.
 var untrustedContentTools = map[string]struct{}{
 	"read_logs":           {},
 	"http_probe":          {},
@@ -49,10 +54,24 @@ var untrustedContentTools = map[string]struct{}{
 	"inspect_process":     {},
 }
 
+// phaseResolveExcludedReadTools are read-only tools excluded from action-capable
+// PhaseResolve because they expose raw or high-risk attacker-influenced free-text
+// fields (paths, cron/unit details, HTTP status lines, OSV summaries, logs, argv).
+var phaseResolveExcludedReadTools = map[string]struct{}{
+	"read_logs":           {},
+	"http_probe":          {},
+	"read_config_snippet": {},
+	"inspect_process":     {},
+	"check_persistence":   {},
+	"audit_isolation":     {},
+	"check_proxy":         {},
+	"list_vulns":          {},
+}
+
 // partialUntrustedTools return structured telemetry that can still carry
-// attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, container Name/Image/WorkingDir, cron/unit paths, mount labels, OSV summaries, HTTP proxy status lines).
-// They remain callable during PhaseResolve for operational context (with cmdline stripped during PhaseResolve),
-// and their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
+// attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, container Name/Image/WorkingDir,
+// cron/unit paths, mount labels, OSV summaries, HTTP proxy status lines, firewall rule comments).
+// Their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
 var partialUntrustedTools = map[string]struct{}{
 	"get_survival":       {},
 	"list_ports":         {},
@@ -62,6 +81,7 @@ var partialUntrustedTools = map[string]struct{}{
 	"list_vulns":         {},
 	"check_proxy":        {},
 	"inspect_disk_usage": {},
+	"firewall_status":    {},
 }
 
 type chatScopeContextKey struct{}
@@ -107,6 +127,7 @@ type loopParams struct {
 	targetScope              *actionTargetScope
 	mutatingActionsSucceeded *atomic.Int32
 	readOnlyToolsExecuted    *atomic.Int32
+	usedUntrustedTool        *atomic.Bool
 	requireReadOnlyToolCall  bool
 	evidenceCollector        *collectorEvidenceAccumulator
 	escalate                 bool
@@ -124,6 +145,11 @@ func isJSONVerdictPhase(phase string) bool {
 
 // ErrPaused is returned when a workflow is invoked while the agent kill switch is paused.
 var ErrPaused = errors.New("agent engine is paused")
+
+// ErrMutatedThenFailed indicates ExecuteResolve already succeeded in at least one
+// mutating action before a subsequent LLM, verification, or context error occurred.
+// Callers (such as hubRoutingEngine) MUST NOT execute a Tier-0 fallback after this error.
+var ErrMutatedThenFailed = errors.New("resolve failed after host mutation already occurred")
 
 // SanitizedEvidence is the typed, instruction-stripped output of Pass 1 (PhaseSanitize).
 type SanitizedEvidence struct {
@@ -145,6 +171,7 @@ type VerdictResult struct {
 	CanResolve        bool                   `json:"can_resolve"`
 	RecommendedAction core.RecommendedAction `json:"recommended_action"`
 	ProposedPlan      string                 `json:"proposed_plan"`
+	PlannedActions    []core.PlannedAction   `json:"planned_actions,omitempty"`
 	RiskLevel         string                 `json:"risk_level"`
 }
 
@@ -421,7 +448,7 @@ func (e *Engine) runLoop(
 	if e.tools != nil {
 		for _, sp := range e.tools.List(core.ToolModeReadOnly) {
 			if excludeUntrusted {
-				if _, blocked := untrustedContentTools[sp.Name]; blocked {
+				if _, blocked := phaseResolveExcludedReadTools[sp.Name]; blocked {
 					continue
 				}
 			}
@@ -438,7 +465,7 @@ func (e *Engine) runLoop(
 	}
 
 	// Prompt-cache-friendly order without consecutive user messages:
-	// combine stable system prompt + stable host/trust prefix in System, keep Tools identical across turns.
+	// combine stable system prompt + stable minimal node_id prefix in System, keep Tools identical across turns.
 	fullSystem := p.systemPrompt
 	if strings.TrimSpace(p.hostPrefix) != "" {
 		fullSystem = p.systemPrompt + "\n\n" + p.hostPrefix
@@ -478,6 +505,9 @@ func (e *Engine) runLoop(
 			})
 		}
 
+		// Enforce cumulative context byte budget across system + messages to prevent context-window overflow.
+		messages = compactMessagesToBudget(len(fullSystem), messages, maxLoopContextBytes)
+
 		reqCtx := ctx
 		if jsonPhase && (isFinalTurn || len(toolSpecs) == 0) {
 			reqCtx = llm.WithJSONObjectFormat(ctx)
@@ -500,13 +530,15 @@ func (e *Engine) runLoop(
 			StepNum:      nextStep(stepNum),
 			Phase:        p.phase,
 			ToolOutput:   truncateString(resp.Content, e.maxToolOutputBytes),
-			Reasoning:    resp.ReasoningContent,
+			Reasoning:    truncateString(resp.ReasoningContent, maxReplayedReasoningBytes),
 			TokensIn:     resp.TokensIn,
 			TokensOut:    resp.TokensOut,
 			CachedTokens: resp.CachedTokens,
 			CostUSD:      resp.CostUSD,
 			DurationMS:   dur,
 		})
+
+		replayedReasoning := truncateString(resp.ReasoningContent, maxReplayedReasoningBytes)
 
 		if len(resp.ToolCalls) == 0 {
 			if p.requireReadOnlyToolCall &&
@@ -521,7 +553,7 @@ func (e *Engine) runLoop(
 					core.ChatMessage{
 						Role:             "assistant",
 						Content:          resp.Content,
-						ReasoningContent: resp.ReasoningContent,
+						ReasoningContent: replayedReasoning,
 					},
 					core.ChatMessage{
 						Role:    "user",
@@ -537,21 +569,27 @@ func (e *Engine) runLoop(
 			break
 		}
 
-		// Preserve ReasoningContent verbatim on multi-turn tool-call exchanges.
+		// Cap tool calls per turn so a single LLM response cannot fan out unboundedly.
+		turnCalls := resp.ToolCalls
+		if len(turnCalls) > maxToolCallsPerTurn {
+			turnCalls = turnCalls[:maxToolCallsPerTurn]
+		}
+
+		// Preserve bounded ReasoningContent on multi-turn tool-call exchanges.
 		messages = append(messages, core.ChatMessage{
 			Role:             "assistant",
 			Content:          resp.Content,
-			ReasoningContent: resp.ReasoningContent,
-			ToolCalls:        resp.ToolCalls,
+			ReasoningContent: replayedReasoning,
+			ToolCalls:        turnCalls,
 		})
 
 		toolCtx := ctx
 		if p.phase == core.PhaseVerify {
 			toolCtx = tools.WithFreshCollect(ctx)
 		}
-		results := e.executeToolsParallel(toolCtx, p.incidentID, resp.ToolCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted)
+		results := e.executeToolsParallel(toolCtx, p.incidentID, turnCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted, p.usedUntrustedTool)
 		for i, res := range results {
-			call := resp.ToolCalls[i]
+			call := turnCalls[i]
 			rawOut := res.Content
 			if !res.IsError && p.evidenceCollector != nil && !p.allowAction {
 				p.evidenceCollector.ObserveToolOutput(call.Name, rawOut)
@@ -593,6 +631,57 @@ func (e *Engine) runLoop(
 	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, p.phase)
 }
 
+func messageByteSize(m core.ChatMessage) int {
+	n := len(m.Role) + len(m.Content) + len(m.ReasoningContent) + len(m.ToolCallID) + len(m.Name)
+	for _, tc := range m.ToolCalls {
+		n += len(tc.ID) + len(tc.Name) + len(tc.Arguments)
+	}
+	return n
+}
+
+func totalMessagesByteSize(systemBytes int, msgs []core.ChatMessage) int {
+	total := systemBytes
+	for _, m := range msgs {
+		total += messageByteSize(m)
+	}
+	return total
+}
+
+// compactMessagesToBudget trims older tool outputs and reasoning content when cumulative
+// context size exceeds maxBytes while preserving the most recent turn intact.
+func compactMessagesToBudget(systemBytes int, msgs []core.ChatMessage, maxBytes int) []core.ChatMessage {
+	if maxBytes <= 0 || totalMessagesByteSize(systemBytes, msgs) <= maxBytes {
+		return msgs
+	}
+	// Find start of the most recent assistant/tool exchange so we preserve it if possible.
+	recentStart := len(msgs)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			recentStart = i
+			break
+		}
+	}
+	// Pass 1: compact older tool outputs (before recentStart) to 512 bytes and drop older reasoning.
+	for i := 0; i < recentStart && totalMessagesByteSize(systemBytes, msgs) > maxBytes; i++ {
+		if msgs[i].Role == "tool" && len(msgs[i].Content) > 512 {
+			msgs[i].Content = "[compacted earlier tool output] " + truncateString(msgs[i].Content, 512)
+		}
+		if msgs[i].ReasoningContent != "" {
+			msgs[i].ReasoningContent = ""
+		}
+	}
+	// Pass 2: if still over budget, compact even recent tool outputs down to 2 KiB each.
+	for i := 0; i < len(msgs) && totalMessagesByteSize(systemBytes, msgs) > maxBytes; i++ {
+		if msgs[i].Role == "tool" && len(msgs[i].Content) > 2048 {
+			msgs[i].Content = truncateString(msgs[i].Content, 2048)
+		}
+		if msgs[i].ReasoningContent != "" {
+			msgs[i].ReasoningContent = ""
+		}
+	}
+	return msgs
+}
+
 func (e *Engine) executeToolsParallel(
 	ctx context.Context,
 	incidentID string,
@@ -602,6 +691,7 @@ func (e *Engine) executeToolsParallel(
 	targetScope *actionTargetScope,
 	mutatingSucceeded *atomic.Int32,
 	readOnlyExecuted *atomic.Int32,
+	usedUntrustedTool *atomic.Bool,
 ) []core.ToolResult {
 	results := make([]core.ToolResult, len(calls))
 	if e.tools == nil {
@@ -631,7 +721,7 @@ func (e *Engine) executeToolsParallel(
 				return nil
 			}
 			if excludeUntrusted {
-				if _, blocked := untrustedContentTools[c.Name]; blocked {
+				if _, blocked := phaseResolveExcludedReadTools[c.Name]; blocked {
 					results[i] = core.ToolResult{
 						CallID:  c.ID,
 						Name:    c.Name,
@@ -639,6 +729,11 @@ func (e *Engine) executeToolsParallel(
 						IsError: true,
 					}
 					return nil
+				}
+			}
+			if usedUntrustedTool != nil {
+				if _, isUntrusted := untrustedContentTools[c.Name]; isUntrusted {
+					usedUntrustedTool.Store(true)
 				}
 			}
 			callAllow := allowAction
@@ -660,6 +755,20 @@ func (e *Engine) executeToolsParallel(
 							return nil
 						}
 					}
+					// Strictly decode & canonicalize lowercase JSON keys ONCE before validation and dispatch,
+					// preventing case-folding / duplicate-key parser differentials.
+					_, canonArgs, argErr := decodeCanonicalLowerActionArgs(c.Arguments)
+					if argErr != nil {
+						results[i] = core.ToolResult{
+							CallID:  c.ID,
+							Name:    c.Name,
+							Content: fmt.Sprintf("error: action tool %q rejected arguments: %v", c.Name, argErr),
+							IsError: true,
+						}
+						return nil
+					}
+					c.Arguments = canonArgs
+
 					if targetScope != nil {
 						if err := targetScope.verifyActionCall(gctx, e.store, incidentID, c); err != nil {
 							results[i] = core.ToolResult{
@@ -672,7 +781,17 @@ func (e *Engine) executeToolsParallel(
 						}
 					}
 					if incidentID != "" {
-						c.Arguments = injectIncidentIDArg(c.Arguments, incidentID)
+						injected, injErr := injectIncidentIDArg(c.Arguments, incidentID)
+						if injErr != nil {
+							results[i] = core.ToolResult{
+								CallID:  c.ID,
+								Name:    c.Name,
+								Content: fmt.Sprintf("error: action tool %q rejected incident_id injection: %v", c.Name, injErr),
+								IsError: true,
+							}
+							return nil
+						}
+						c.Arguments = injected
 					}
 				}
 			}
@@ -691,33 +810,21 @@ func (e *Engine) executeToolsParallel(
 	return results
 }
 
-func injectIncidentIDArg(rawArgs, incidentID string) string {
+func injectIncidentIDArg(rawArgs, incidentID string) (string, error) {
 	incidentID = strings.TrimSpace(incidentID)
+	obj, canon, err := decodeCanonicalLowerActionArgs(rawArgs)
+	if err != nil {
+		return "", err
+	}
 	if incidentID == "" {
-		return rawArgs
-	}
-	trimmed := strings.TrimSpace(rawArgs)
-	var obj map[string]any
-	if trimmed == "" {
-		obj = make(map[string]any, 1)
-	} else {
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		dec.UseNumber()
-		if err := dec.Decode(&obj); err != nil || obj == nil {
-			return rawArgs
-		}
-	}
-	for k := range obj {
-		if strings.EqualFold(k, "incident_id") {
-			delete(obj, k)
-		}
+		return canon, nil
 	}
 	obj["incident_id"] = incidentID
 	b, err := json.Marshal(obj)
 	if err != nil {
-		return rawArgs
+		return "", err
 	}
-	return string(b)
+	return string(b), nil
 }
 
 // --- Persistence & event helpers ---
@@ -770,6 +877,48 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 				slog.Debug("agent: save incident canceled", "incident_id", inc.ID, "err", err)
 			} else {
 				slog.Warn("agent: save incident failed", "incident_id", inc.ID, "err", err)
+			}
+		}
+	}
+	if e.bus != nil {
+		e.bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         inc.UpdatedAt,
+		})
+	}
+}
+
+// saveTriageAndPublishIncident persists triage/assessment updates using narrow
+// IncidentAtomicStore.SaveTriageResult when the incident already exists so concurrent
+// Resolve, Mute, Escalation, or TGMessageID writes are never clobbered.
+func (e *Engine) saveTriageAndPublishIncident(ctx context.Context, inc *core.Incident) {
+	if inc.UpdatedAt.IsZero() {
+		inc.UpdatedAt = time.Now().UTC()
+	}
+	if e.store != nil {
+		usedAtomic := false
+		if atomicStore, ok := e.store.(core.IncidentAtomicStore); ok {
+			if existing, getErr := e.store.GetIncident(ctx, inc.ID); getErr == nil && existing != nil {
+				usedAtomic = true
+				if err := atomicStore.SaveTriageResult(ctx, *inc); err != nil {
+					if errors.Is(err, context.Canceled) {
+						slog.Debug("agent: atomic save triage canceled", "incident_id", inc.ID, "err", err)
+					} else {
+						slog.Warn("agent: atomic save triage failed", "incident_id", inc.ID, "err", err)
+					}
+				}
+			}
+		}
+		if !usedAtomic {
+			if err := e.store.SaveIncident(ctx, inc); err != nil {
+				if errors.Is(err, context.Canceled) {
+					slog.Debug("agent: save incident canceled", "incident_id", inc.ID, "err", err)
+				} else {
+					slog.Warn("agent: save incident failed", "incident_id", inc.ID, "err", err)
+				}
 			}
 		}
 	}
