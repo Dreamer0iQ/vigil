@@ -1356,3 +1356,167 @@ func TestEndToEndHubNodeRemoteToolWorkAndTelemetry(t *testing.T) {
 	cancel()
 	<-clientDone
 }
+
+func TestAssessVulnsNoFlapOnSubsetAndUrgentBypass(t *testing.T) {
+	if pool := newTriagePool(1, 4); pool.survivalReTriageCooldown != 24*time.Hour {
+		t.Fatalf("expected default survivalReTriageCooldown=24h, got %v", pool.survivalReTriageCooldown)
+	}
+
+	baseTime := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	curTime := baseTime
+	var mu sync.Mutex
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		curTime = curTime.Add(d)
+		mu.Unlock()
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-1"
+	cfg.Provider.APIKey = "test-key"
+	mockEng := &mockAssessEngine{}
+	a := &App{
+		cfg:                   cfg,
+		routedEngine:          &hubRoutingEngine{inner: mockEng},
+		vulnAssessMinInterval: 6 * time.Hour,
+		vulnAssessNow:         nowFn,
+	}
+
+	setABC := []core.VulnFinding{
+		{ID: "v-a", CVE: "CVE-2026-1001", Pkg: "openssl", CVSS: 7.5, Exposed: true, Status: core.VulnStatusOpen},
+		{ID: "v-b", CVE: "CVE-2026-1002", Pkg: "nginx", CVSS: 7.2, Exposed: true, Status: core.VulnStatusOpen},
+		{ID: "v-c", CVE: "CVE-2026-1003", Pkg: "glibc", CVSS: 5.5, Exposed: true, Status: core.VulnStatusOpen},
+	}
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setABC)
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 1 {
+		t.Fatalf("expected initial AssessVulns call=1, got %d", mockEng.calls)
+	}
+
+	// Subset (simulating OSV oscillation 339 -> 254) MUST NOT re-trigger even after cooldown.
+	advance(12 * time.Hour)
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setABC[:2])
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 1 {
+		t.Fatalf("expected subset of seen vulns to be suppressed, got calls=%d", mockEng.calls)
+	}
+
+	// Adding a non-urgent exposed CVE within minInterval is deferred until cooldown elapses.
+	setWithNonUrgent := append(append([]core.VulnFinding(nil), setABC...), core.VulnFinding{
+		ID: "v-d", CVE: "CVE-2026-1004", Pkg: "libxml2", CVSS: 5.5, Exposed: true, Status: core.VulnStatusOpen,
+	})
+	// Reset reference time to 1h after initial assessment.
+	mu.Lock()
+	curTime = baseTime.Add(1 * time.Hour)
+	mu.Unlock()
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setWithNonUrgent)
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 1 {
+		t.Fatalf("expected non-urgent new vuln within cooldown to be suppressed, got calls=%d", mockEng.calls)
+	}
+
+	// After minInterval passes, the previously deferred non-urgent CVE triggers AssessVulns.
+	advance(6 * time.Hour)
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setWithNonUrgent)
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 2 {
+		t.Fatalf("expected non-urgent new vuln after cooldown to trigger call=2, got %d", mockEng.calls)
+	}
+
+	// Urgent new finding (KEV or CVSS>=9.0) bypasses cooldown immediately.
+	advance(10 * time.Minute)
+	setWithKEV := append(append([]core.VulnFinding(nil), setWithNonUrgent...), core.VulnFinding{
+		ID: "v-kev", CVE: "CVE-2026-9999", Pkg: "openssh", CVSS: 8.1, KEV: true, Exposed: true, Status: core.VulnStatusOpen,
+	})
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setWithKEV)
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 3 {
+		t.Fatalf("expected new KEV vuln to bypass cooldown (call=3), got %d", mockEng.calls)
+	}
+
+	advance(10 * time.Minute)
+	setWithCrit := append(append([]core.VulnFinding(nil), setWithKEV...), core.VulnFinding{
+		ID: "v-crit", CVE: "CVE-2026-9998", Pkg: "curl", CVSS: 9.8, Exposed: true, Status: core.VulnStatusOpen,
+	})
+	a.maybeAssessVulns(context.Background(), "msk-node-1", setWithCrit)
+	a.vulnAssessWG.Wait()
+	if mockEng.calls != 4 {
+		t.Fatalf("expected new CVSS>=9.0 vuln to bypass cooldown (call=4), got %d", mockEng.calls)
+	}
+}
+
+func TestIngestSignalDDOSWarnUsesTier0WithoutLLM(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mem := store.NewMemoryStore()
+	defer mem.Close()
+
+	var llmTriages atomic.Int32
+	pool := newTriagePool(1, 8)
+	pool.start(ctx, func(_ context.Context, _ *core.Incident) {
+		llmTriages.Add(1)
+	})
+
+	var notified atomic.Int32
+	a := &App{
+		cfg: config.DefaultConfig(),
+		sub: &Subsystems{
+			Store: mem,
+			Bus:   bus.New(),
+		},
+		triage:     pool,
+		notifierFn: func(context.Context, *core.Incident) { notified.Add(1) },
+	}
+
+	// Routine ddos_logs warn must be handled deterministically on Tier-0 without invoking LLM triage.
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "ddos_logs",
+		NodeID:      "msk-node-1",
+		Fingerprint: "ssh_brute:msk-node-1:203.0.113.10",
+		Title:       "SSH brute-force from 203.0.113.10 (12 failed attempts)",
+		Severity:    core.SeverityWarn,
+		RawData:     map[string]any{"ip": "203.0.113.10", "failures": 12},
+	}, false)
+
+	// High severity ddos_logs must still go to LLM triagePool.
+	a.ingestSignal(ctx, core.Signal{
+		Source:      "ddos_logs",
+		NodeID:      "msk-node-1",
+		Fingerprint: "path_traversal:msk-node-1:203.0.113.20",
+		Title:       "Path traversal attempts from 203.0.113.20 (1 hits)",
+		Severity:    core.SeverityHigh,
+		RawData:     map[string]any{"ip": "203.0.113.20", "hits": 1, "success_hits": 1},
+	}, false)
+
+	close(pool.ch)
+	pool.wait()
+
+	if llmTriages.Load() != 1 {
+		t.Fatalf("expected exactly 1 LLM triage (high only, warn handled on Tier-0), got %d", llmTriages.Load())
+	}
+	if notified.Load() != 1 {
+		t.Fatalf("expected Tier-0 ddos_logs warn notification=1, got %d", notified.Load())
+	}
+	incs, err := mem.ListIncidents(context.Background(), core.IncidentFilter{NodeID: "msk-node-1"})
+	if err != nil {
+		t.Fatalf("ListIncidents: %v", err)
+	}
+	var foundWarn bool
+	for _, inc := range incs {
+		if inc.Fingerprint == "ssh_brute:msk-node-1:203.0.113.10" {
+			foundWarn = true
+			if inc.Verdict != core.VerdictAttack || inc.RecommendedAction != core.ActionContain {
+				t.Fatalf("expected deterministic VerdictAttack + ActionContain for warn, got verdict=%q action=%q", inc.Verdict, inc.RecommendedAction)
+			}
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected persisted ddos_logs warn incident, got %+v", incs)
+	}
+}

@@ -356,9 +356,16 @@ type App struct {
 	triage        *triagePool
 	triageTimeout time.Duration
 
-	vulnAssessMu   sync.Mutex
-	vulnAssessSeen map[string]string
-	vulnAssessWG   sync.WaitGroup
+	vulnAssessMu          sync.Mutex
+	vulnAssessState       map[string]*vulnAssessNodeState
+	vulnAssessMinInterval time.Duration
+	vulnAssessNow         func() time.Time
+	vulnAssessWG          sync.WaitGroup
+}
+
+type vulnAssessNodeState struct {
+	seenKeys     map[string]struct{}
+	lastAssessed time.Time
 }
 
 func (a *App) intrusionCollector() *collector.IntrusionCollector {

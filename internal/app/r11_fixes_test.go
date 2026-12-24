@@ -38,20 +38,24 @@ func TestForceImmediateReTriageCooldownPreventsSpendLoop(t *testing.T) {
 	}
 	drainOne()
 
-	// 2. Repeated !isNew survival signal is suppressed for 2h.
+	// 2. Repeated !isNew survival signal is suppressed for 24h.
 	now = now.Add(2 * time.Minute)
 	if p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew survival signal within 2h cooldown to be suppressed")
+		t.Fatal("expected repeated !isNew survival signal within 24h cooldown to be suppressed")
 	}
-	now = now.Add(117 * time.Minute) // 119m elapsed total
+	now = now.Add(118 * time.Minute) // 2h elapsed total
 	if p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew survival signal at 119m to still be suppressed")
+		t.Fatal("expected repeated !isNew survival signal at 2h to still be suppressed")
+	}
+	now = now.Add(21*time.Hour + 59*time.Minute) // 23h59m elapsed total
+	if p.enqueueWithCooldown(inc, false) {
+		t.Fatal("expected repeated !isNew survival signal at 23h59m to still be suppressed")
 	}
 
-	// 3. After 2h cooldown expires, !isNew survival re-enqueues.
-	now = now.Add(1 * time.Minute) // 120m elapsed total
+	// 3. After 24h cooldown expires, !isNew survival re-enqueues.
+	now = now.Add(1 * time.Minute) // 24h elapsed total
 	if !p.enqueueWithCooldown(inc, false) {
-		t.Fatal("expected repeated !isNew survival signal at 2h to re-enqueue")
+		t.Fatal("expected repeated !isNew survival signal at 24h to re-enqueue")
 	}
 	drainOne()
 

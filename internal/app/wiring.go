@@ -341,8 +341,14 @@ func (a *App) initHub(ctx context.Context) error {
 		OnNodeVulnsSynced: func(tCtx context.Context, nodeID string, vulns []core.VulnFinding) {
 			// Fired once per synced batch (after the final chunk is persisted), preventing
 			// duplicate partial AssessVulns runs when large vuln lists are chunked across frames.
-			if len(vulns) > 0 {
-				a.maybeAssessVulns(tCtx, nodeID, vulns)
+			canonical := vulns
+			if a.sub != nil && a.sub.Store != nil {
+				if openVulns, err := a.sub.Store.ListVulns(tCtx, nodeID, core.VulnStatusOpen); err == nil && len(openVulns) > 0 {
+					canonical = openVulns
+				}
+			}
+			if len(canonical) > 0 {
+				a.maybeAssessVulns(tCtx, nodeID, canonical)
 			}
 		},
 	})
