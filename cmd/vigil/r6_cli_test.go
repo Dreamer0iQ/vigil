@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -206,6 +208,12 @@ func TestRunStatusTextDisplaysOpenIncidents(t *testing.T) {
 	cfg.Role = core.RoleSolo
 	cfg.NodeName = "status-text-node"
 	cfg.DataDir = filepath.Join(tmp, "data")
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		t.Fatalf("mkdir data dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "vigil.db"), nil, 0o600); err != nil {
+		t.Fatalf("touch vigil.db: %v", err)
+	}
 	if err := cfg.Save(cfgPath); err != nil {
 		t.Fatalf("save config: %v", err)
 	}

@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   go-test:
-    name: Go Lint, Vet & Race Tests (PostgreSQL 16)
+    name: Go Lint, Vet & Race Tests (PostgreSQL 16 + SQLite)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -57,13 +57,15 @@ jobs:
       - name: Run staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
-      - name: Check install script syntax
-        run: sh -n scripts/install.sh
-
-      - name: Verify PostgreSQL-only policy (zero SQLite remnants)
+      - name: Check install script syntax and lint (sh -n + shellcheck)
         run: |
-          if grep -rnE 'modernc\.org/sqlite|mattn/go-sqlite3|vigil\.db' go.mod cmd internal; then
-            echo "ERROR: SQLite reference detected (vigil must use PostgreSQL 16 exclusively)"
+          sh -n scripts/install.sh
+          shellcheck -s sh scripts/install.sh
+
+      - name: Verify zero-CGO SQLite policy (forbid mattn/go-sqlite3)
+        run: |
+          if grep -rnE 'mattn/go-sqlite3' go.mod go.sum cmd internal; then
+            echo "ERROR: CGO SQLite driver (mattn/go-sqlite3) detected (vigil must remain CGO_ENABLED=0 with pure-Go modernc.org/sqlite)"
             exit 1
           fi
 
@@ -249,12 +251,27 @@ jobs:
             vigil:ci
 
   build:
-    name: Static Cross-Build (${{ matrix.goarch }})
+    name: Static Cross-Build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        goarch: [amd64, arm64]
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -265,21 +282,46 @@ jobs:
           go-version: "1.26"
           cache: true
 
-      - name: Build static linux/${{ matrix.goarch }} binary
+      - name: Build static ${{ matrix.goos }}/${{ matrix.goarch }} binary
         env:
-          GOOS: linux
+          GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          OUT="vigil-linux-${{ matrix.goarch }}"
+          OUT="vigil-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+          go vet ./cmd/vigil
           go build -trimpath \
             -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME:-ci} -X main.Commit=${GITHUB_SHA::7} -X main.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -o "${OUT}" ./cmd/vigil
           ls -lh "${OUT}"
-          if [ "${{ matrix.goarch }}" = "amd64" ]; then
-            if ldd "${OUT}" >/dev/null 2>&1; then
-              echo "ERROR: ${OUT} is dynamically linked"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            readelf -h "${OUT}" >/dev/null
+            if readelf -d "${OUT}" | grep -q '(NEEDED)'; then
+              echo "ERROR: ${OUT} is dynamically linked (unexpected NEEDED entries):"
+              readelf -d "${OUT}" | grep '(NEEDED)'
               exit 1
             fi
-            echo "Verified: ${OUT} is statically linked"
+            echo "Verified: ${OUT} is statically linked (zero NEEDED entries)"
           fi
+
+  client-cross-test:
+    name: Client Cross-OS Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Run client & CLI tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./internal/remote/... ./internal/tui/... ./cmd/vigil/...

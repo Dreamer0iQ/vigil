@@ -1,3 +1,10 @@
+# Usage:
+#   docker compose up -d postgres            # PostgreSQL 16 only (for native Linux hub or Postgres-backed solo)
+#   docker compose --profile app up -d       # Hub-only control plane + PostgreSQL 16 on shared vigil_net
+#
+# Note: The distroless vigil container image is Hub-only.
+#       `solo` and `node` roles require native Linux systemd installation.
+
 services:
   postgres:
     image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
@@ -11,6 +18,8 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - vigil_pgdata:/var/lib/postgresql/data
+    networks:
+      - vigil_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigil} -d ${POSTGRES_DB:-vigil}"]
       interval: 5s
@@ -18,23 +27,33 @@ services:
       retries: 10
       start_period: 5s
 
-  # Optional profiled vigil service example:
-  #   docker compose --profile app up -d
-  # vigil:
-  #   image: ghcr.io/dreamer0iq/vigil:latest
-  #   container_name: vigil
-  #   profiles: ["app"]
-  #   restart: unless-stopped
-  #   depends_on:
-  #     postgres:
-  #       condition: service_healthy
-  #   environment:
-  #     VIGIL_DATABASE_URL: postgres://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD:-vigil}@postgres:5432/${POSTGRES_DB:-vigil}?sslmode=disable
-  #     VIGIL_API_KEY: ${VIGIL_API_KEY:-}
-  #     VIGIL_TG_TOKEN: ${VIGIL_TG_TOKEN:-}
-  #     VIGIL_WEB_TOKEN: ${VIGIL_WEB_TOKEN:-}
-  #   ports:
-  #     - "127.0.0.1:9090:9090"
+  vigil:
+    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.0}
+    container_name: vigil
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      VIGIL_ROLE: hub
+      VIGIL_WEB_LISTEN: 0.0.0.0:9090
+      VIGIL_DATABASE_URL: postgres://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD:-vigil}@postgres:5432/${POSTGRES_DB:-vigil}?sslmode=disable
+      VIGIL_API_KEY: ${VIGIL_API_KEY:-}
+      VIGIL_TG_TOKEN: ${VIGIL_TG_TOKEN:-}
+      VIGIL_WEB_TOKEN: ${VIGIL_WEB_TOKEN:-}
+    volumes:
+      - vigil_state:/var/lib/vigil
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    networks:
+      - vigil_net
+
+networks:
+  vigil_net:
+    driver: bridge
 
 volumes:
   vigil_pgdata:
+  vigil_state:

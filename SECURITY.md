@@ -5,8 +5,8 @@
 **vigil** assumes individual components — including a monitored host OS, an LLM provider, or log inputs — can fail or turn hostile. Four independent layers contain blast radius:
 
 1. **Perimeter (`UFW` / `nftables` + CrowdSec)** — Stops opportunistic scans and known bad sources before they reach application sockets.
-2. **Outbound Sensor (`vigil-node`)** — Holds zero database credentials, zero LLM API keys, and zero Telegram tokens. Initiates outbound-only WebSocket connections and signs append-only hash-chained events with Ed25519. Watches canary paths and `/etc/vigil` with Linux `fanotify` (kernel PID attribution, graceful `inotify` fallback).
-3. **Witness Hub (`vigil-hub`)** — Verifies node key identity, binary SHA256 drift, sequence monotonicity, and heartbeat liveness on a separate host backed by PostgreSQL 16.
+2. **Outbound Sensor (`vigil-node`)** — Holds zero database credentials, zero LLM API keys, and zero Telegram tokens. Initiates outbound-only WebSocket connections and signs append-only hash-chained events with Ed25519. Watches canary paths, `/etc/vigil`, and `/etc/vigil/vigil.env` with Linux `fanotify` (kernel PID attribution, graceful `inotify` fallback).
+3. **Witness Hub (`vigil-hub`)** — Verifies node key identity, binary SHA256 drift, sequence monotonicity, and heartbeat liveness on a separate host backed by PostgreSQL 16 (default for `hub`; pure-Go SQLite WAL is the default for `solo` and opt-in for small homelabs `<= ~10` nodes).
 4. **Cloud Kill-Switch (Hetzner / Proxmox / Webhook)** — Out-of-band containment (Firewall Lock, Snapshot, Power Off) that remains effective even after full `root` compromise on a monitored node.
 
 ### Out of Scope
@@ -16,12 +16,12 @@ An attacker who already owns `root` on a monitored host can kill or tamper with 
 ## Cryptographic Integrity & Tamper Resistance
 
 - **Ed25519 Key Pinning** (`internal/hub/`): Hub and node identities use Ed25519 keypairs. During enrollment, nodes pin the hub fingerprint (`hub.pinned_hub_fp`) and prove key possession over a single-use random challenge nonce alongside a one-time join token. Hub commands (`MsgCommand`) are signed by the hub before dispatch.
-- **Append-Only Witness Chain** (`internal/store/`): Every node event links to the prior event hash with monotonic `seq`. PostgreSQL enforces immutability at the database layer via trigger `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE ON event_chain`), raising an exception on any mutation attempt.
-- **Binary & Boot Drift Detection**: Nodes include `boot_id`, `uptime_sec`, and the running executable's `binary_sha256` on handshake and heartbeats. Drift raises critical witness alerts.
+- **Append-Only Witness Chain** (`internal/store/`): Every node event links to the prior event hash with monotonic `seq`. Immutability is enforced at the database layer via append-only triggers on both PostgreSQL 16 (`trg_event_chain_append_only` `BEFORE UPDATE OR DELETE` + `trg_event_chain_no_truncate` `BEFORE TRUNCATE`) and pure-Go SQLite WAL (`trg_event_chain_no_update` + `trg_event_chain_no_delete`). Operators can cryptographically verify chains via `vigil chain verify <node-id>` and export immutable slices via `vigil archive-chain <node-id> --through-seq <N> --out <file>`.
+- **Binary & Boot Drift Detection**: Nodes include `boot_id`, `uptime_sec`, and the running executable's `binary_sha256` on handshake and heartbeats. Unexpected drift raises critical witness alerts; planned upgrades are authorized ahead of restart with `vigil nodes re-pin <node-id> --sha256 <hex>` or bulk `vigil nodes re-pin --all --sha256 <hex>`.
 
 ## AI & Tool Safety
 
-- **No Arbitrary Shell Tool** (`internal/tools/`): The AI engine can only invoke 15 typed read-only inspection tools and 8 guarded, reversible action tools. No shell/bash/exec passthrough tool exists.
+- **No Arbitrary Shell Tool** (`internal/tools/`): The AI engine can only invoke **16 typed read-only inspection tools** and **10 guarded, reversible action tools** (**26 typed tools total**). No shell/bash/exec passthrough tool exists.
 - **Dual-Pass Prompt-Injection Guard** (`internal/agent/`):
   - **Pass 1 (`PhaseSanitize`)** receives redacted evidence wrapped inside `<untrusted_evidence>` tags (with closing-tag escaping) and runs **strictly tool-free** (`Tools: nil`). It produces structured `SanitizedEvidence` JSON.
   - **Pass 2** operates exclusively on typed `SanitizedEvidence` JSON and read-only tools — malformed Pass 1 output never leaks raw untrusted text into Pass 2.
@@ -36,14 +36,15 @@ An attacker who already owns `root` on a monitored host can kill or tamper with 
 - **Fail-Closed Control Planes**:
   - Telegram (`internal/telegram/`): Empty `telegram.allowed_chat_ids` denies all chats.
   - Web UI (`internal/web/`): If `web.auth_token` / `VIGIL_WEB_TOKEN` is unset, a random ephemeral token is generated on startup; all API routes except `/api/health`, `/api/login`, and `/api/logout` require authentication.
-  - Config & Keys: Saved atomically with `0600` permissions inside `0700` directories.
+  - Config, Secrets & Keys: Saved atomically with `0600` permissions inside `0700` directories; store runtime secrets in `/etc/vigil/vigil.env` (`0600`, loaded via systemd `EnvironmentFile=-/etc/vigil/vigil.env` and watched by `fanotify`/`inotify` tamper traps).
 
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No (upgrade to `0.2.x`) |
+| `0.3.x` | Yes |
+| `0.2.x` | Security fixes |
+| `< 0.2.0` | No (upgrade to latest) |
 
 ## Reporting a Vulnerability
 

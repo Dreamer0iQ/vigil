@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | 1 | Perimeter (`UFW` / `nftables` + CrowdSec) | Drop abusive traffic and automated scanners at the kernel/network boundary | Host firewall |
 | 2 | `vigil-node` (`internal/collector/`, `internal/policy/`, `internal/tools/`) | Zero-token deterministic collectors, `fanotify`/`inotify` canaries, `PolicyGuard`, typed action runner, local undo journal | Zero DB creds, zero LLM keys, zero Telegram tokens, no inbound ports |
-| 3 | `vigil-hub` (`internal/hub/`, `internal/store/`, `internal/agent/`, `internal/web/`, `internal/telegram/`) | Witness verification, PostgreSQL 16 append-only ledger, dual-pass AI triage, Telegram bot, embedded Vercel/Geist Web UI | Separate witness host with isolated secrets |
+| 3 | `vigil-hub` (`internal/hub/`, `internal/store/`, `internal/agent/`, `internal/web/`, `internal/telegram/`) | Witness verification, append-only ledger (PostgreSQL 16 default for `hub`; pure-Go SQLite WAL default for `solo`, opt-in for small homelabs `<= ~10` nodes), dual-pass AI triage, Telegram bot, embedded Vercel/Geist Web UI | Separate witness host with isolated secrets (`/etc/vigil/vigil.env`) |
 | 4 | Cloud Kill-Switch (`internal/cloud/`) | Out-of-band Firewall Lock, Snapshot, and Power Off via Hetzner, Proxmox, or signed Webhook | Independent cloud control plane outside the monitored OS |
 
 ## Collectors (0-Token Deterministic Layer)
@@ -17,12 +17,12 @@ Collectors in `internal/collector/` run on configurable intervals (`intervals.*`
 
 | Collector | Default Interval | Signals |
 | :--- | :--- | :--- |
-| Survival | `10s` (`survival_sec`) | Linux PSI (CPU/mem/IO stall), load average, CPU steal, memory trend, disk and inode exhaustion |
-| Exposure | `30s` (`exposure_sec`) | Listening sockets, unexpected public binds, firewall drift |
-| Services | `30s` (`services_sec`) | `systemd` unit health and Docker container states |
-| Intrusion | `60s` (`intrusion_sec`) | Persistence checks, SSH key acceptance vs owner whitelist, `fanotify`/`inotify` canary and `/etc/vigil` tamper watchers |
+| Survival | `10s` (`survival_sec`) | Linux PSI (CPU/mem/IO stall), load average, CPU steal, memory trend, OOM kills, disk and inode exhaustion |
+| Exposure | `30s` (`exposure_sec`) | Listening TCP/UDP sockets, unexpected public binds, open-proxy/SSRF checks, firewall drift |
+| Services | `30s` (`services_sec`) | `systemd` unit health and Docker container states/risks |
+| Intrusion | `60s` (`intrusion_sec`) | Persistence checks, SSH key acceptance vs owner whitelist, `fanotify`/`inotify` canary, `/etc/vigil`, and `/etc/vigil/vigil.env` tamper watchers |
 | DDoS / Logs | `15s` (`ddos_sec`) | Rate spikes, auth brute-force bursts, log integrity gaps |
-| Vulnerabilities | `6h` (`vulns_hours`) | `dpkg`/`apk` packages and Go binaries parsed via `debug/buildinfo` (without executing them), queried directly against `api.osv.dev/v1/querybatch` and the CISA KEV catalog, correlated against exposed listening ports |
+| Vulnerabilities | `6h` (`vulns_hours`) | `dpkg`/`apk`/`rpm` packages and Go binaries parsed via `debug/buildinfo` (without executing them), queried directly against `api.osv.dev/v1/querybatch` and the CISA KEV catalog, correlated against exposed listening ports |
 
 ## Hub ↔ Node Wire Protocol
 
@@ -50,7 +50,7 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 | `event` | Node → Hub | Single hash-chained, Ed25519-signed telemetry or security event |
 | `event_ack` | Hub → Node | Confirms durable persistence of `seq` / `hash` on the hub so the node can advance its local spool |
 | `node_telemetry` | Node → Hub | Periodic signed snapshot of listening ports, service states, and survival metrics for the Defense Graph and `/metrics` |
-| `mayday` | Node → Hub | Highest-priority signed tamper/security alert (e.g., `fanotify` hit on `/etc/vigil` or canary path) |
+| `mayday` | Node → Hub | Highest-priority signed tamper/security alert (e.g., `fanotify` hit on `/etc/vigil`, `/etc/vigil/vigil.env`, or canary path) |
 | `command` | Hub → Node | Hub-signed `CommandRequest` executed strictly through the node's typed `ToolRegistry` |
 | `command_ack` | Node → Hub | Correlated `CommandResponse` returned to the hub |
 | `error` | Either | Protocol, authentication, or integrity validation error (`code`, `message`) |
@@ -60,15 +60,15 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 1. **Bootstrap enrollment**: Operator mints a one-time join token via Telegram (`/addnode`) or the Web UI. The node enrolls with `vigil setup --join <hub-url> --token <one-time-token> --hub-fp <hub-ed25519-fp> --tls-fp <hub-ca-tls-fp>`.
 2. **Mutual identity**: Nodes pin the hub's Ed25519 public key fingerprint (`hub.pinned_hub_fp`). The hub records the node's public key on enrollment and rejects any subsequent key mismatch.
 3. **Chained events**: Every `event` carries a strictly increasing `seq` per `node_id` and hashes the previous event's digest.
-4. **Database immutability**: On `solo` and `hub`, PostgreSQL 16 stores events in `event_chain` protected by triggers `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE ON event_chain`) and `trg_event_chain_no_truncate` (`BEFORE TRUNCATE ON event_chain`), raising an exception if any process attempts to rewrite, delete, or truncate witness history.
-5. **Witness alerts**: Key drift, `binary_sha256` changes, sequence gaps, or missed heartbeats beyond `hub.heartbeat_timeout_sec` (default `60s`) generate critical incidents on the hub.
+4. **Database immutability**: On `solo` (pure-Go SQLite `modernc.org/sqlite` WAL default, opt-in `--db-driver postgres`) and `hub` (PostgreSQL 16 default, opt-in `--db-driver sqlite` for small homelabs `<= ~10` nodes), `event_chain` is protected by append-only database triggers — PostgreSQL `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE`) + `trg_event_chain_no_truncate` (`BEFORE TRUNCATE`), and SQLite `trg_event_chain_no_update` + `trg_event_chain_no_delete` — raising an error if any process attempts to rewrite, delete, or truncate witness history.
+5. **Verification, archival & witness alerts**: Verify a node's full Ed25519 hash chain with `vigil chain verify <node-id>`, export immutable cold-storage slices with `vigil archive-chain <node-id> --through-seq <N> --out <file>`, and authorize planned fleet binary upgrades with `vigil nodes re-pin <node-id> --sha256 <hex>` or bulk `vigil nodes re-pin --all --sha256 <hex>`. Unexpected key drift, `binary_sha256` changes, sequence gaps, or missed heartbeats beyond `hub.heartbeat_timeout_sec` (default `60s`) generate critical incidents on the hub.
 
 ## Dual-Pass AI Engine & Typed Tools
 
 When deterministic rules escalate an event (or an operator runs `/hunt` / `/ask`), `internal/agent/` runs a two-pass loop:
 
 1. **Pass 1 (`PhaseSanitize`)**: Secrets are redacted first (`internal/policy/`), closing XML-style delimiters are escaped, and raw evidence is wrapped in `<untrusted_evidence>`. The LLM call runs with `Tools: nil` and emits structured `SanitizedEvidence` JSON.
-2. **Pass 2 (Investigation)**: Operates strictly on typed `SanitizedEvidence` JSON with access to the 15 read-only tools in `internal/tools/`. Remediation actions (8 guarded tools) require explicit approval (unless opt-in `auto_freeze_enabled` applies to a non-protected, non-interactive process) and record reversible journal entries with Dead-Man's Switch rollback.
+2. **Pass 2 (Investigation & Guarded Remediation)**: Operates strictly on typed `SanitizedEvidence` JSON with access to **16 read-only tools** and **10 guarded action tools** (**26 typed tools total**, zero arbitrary shell execution) in `internal/tools/`. Remediation actions require explicit approval (unless opt-in `auto_freeze_enabled` applies to a non-protected, non-interactive process) and record reversible journal entries with Dead-Man's Switch rollback.
 
 ## Cloud Kill-Switch
 

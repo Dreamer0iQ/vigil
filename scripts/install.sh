@@ -4,13 +4,23 @@ set -eu
 REPO="Dreamer0iQ/vigil"
 INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
-RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+VIGIL_VERSION="${VIGIL_VERSION:-}"
+if [ -n "${VIGIL_VERSION}" ]; then
+  RELEASE_BASE="https://github.com/${REPO}/releases/download/${VIGIL_VERSION}"
+else
+  RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+fi
 SKIP_SETUP=0
 NO_RESTART=0
 AUTO_RESTART=0
+FROM_SOURCE=0
 CONFIG_PATH="/etc/vigil/config.yaml"
+SETUP_ARG_COUNT=0
 
-# Filter installer-only flags (--skip-setup, --no-restart, --auto-restart) while preserving remaining args verbatim for vigil setup.
+# Filter installer-only flags (--skip-setup, --no-restart, --auto-restart, --from-source)
+# while preserving remaining args verbatim for vigil setup.
+# Exclude --config/-c from SETUP_ARG_COUNT so upgrades passing --config <path>
+# do not accidentally re-run interactive setup while the daemon is live.
 NEXT_IS_CONFIG=0
 ARG_COUNT=$#
 i=0
@@ -32,6 +42,9 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
       --auto-restart)
         AUTO_RESTART=1
         ;;
+      --from-source)
+        FROM_SOURCE=1
+        ;;
       --config|-c)
         NEXT_IS_CONFIG=1
         set -- "$@" "${arg}"
@@ -45,6 +58,7 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
         set -- "$@" "${arg}"
         ;;
       *)
+        SETUP_ARG_COUNT=$((SETUP_ARG_COUNT + 1))
         set -- "$@" "${arg}"
         ;;
     esac
@@ -52,13 +66,21 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
   i=$((i + 1))
 done
 
+if [ "${NEXT_IS_CONFIG}" -eq 1 ]; then
+  printf '✕ --config/-c requires a path argument\n' >&2
+  exit 1
+fi
+
 printf '◎ vigil installer\n'
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-if [ "${OS}" != "linux" ]; then
-  printf '✕ unsupported OS: %s (vigil targets Linux)\n' "${OS}" >&2
-  exit 1
-fi
+case "${OS}" in
+  linux|darwin) ;;
+  *)
+    printf '✕ unsupported OS: %s (vigil supports Linux and macOS)\n' "${OS}" >&2
+    exit 1
+    ;;
+esac
 
 RAW_ARCH="$(uname -m)"
 case "${RAW_ARCH}" in
@@ -70,10 +92,34 @@ case "${RAW_ARCH}" in
     ;;
 esac
 
-if ! command -v curl >/dev/null 2>&1; then
+if [ "${OS}" = "darwin" ]; then
+  if [ -n "${VIGIL_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="${VIGIL_INSTALL_DIR}"
+  elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
+    INSTALL_DIR="/usr/local/bin"
+  elif [ "$(id -u)" -eq 0 ]; then
+    INSTALL_DIR="/usr/local/bin"
+  else
+    INSTALL_DIR="${HOME}/.local/bin"
+  fi
+  BIN_PATH="${INSTALL_DIR}/vigil"
+elif [ -n "${VIGIL_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="${VIGIL_INSTALL_DIR}"
+  BIN_PATH="${INSTALL_DIR}/vigil"
+fi
+
+if [ "${FROM_SOURCE}" -eq 0 ] && ! command -v curl >/dev/null 2>&1; then
   printf '✕ curl is required\n' >&2
   exit 1
 fi
+
+has_controlling_tty() {
+  (exec </dev/tty) 2>/dev/null
+}
+
+fetch_https() {
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 "$1" -o "$2"
+}
 
 run_priv() {
   if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -81,6 +127,26 @@ run_priv() {
   else
     "$@"
   fi
+}
+
+dir_writable_or_creatable() {
+  _d="$1"
+  while [ ! -e "${_d}" ]; do
+    _next="$(dirname "${_d}")"
+    if [ "${_next}" = "${_d}" ]; then
+      return 1
+    fi
+    _d="${_next}"
+  done
+  [ -d "${_d}" ] && [ -w "${_d}" ]
+}
+
+run_install_cmd() {
+  if dir_writable_or_creatable "${INSTALL_DIR}"; then
+    "$@"
+    return $?
+  fi
+  run_priv "$@"
 }
 
 path_exists() {
@@ -152,26 +218,75 @@ file_sha256() {
   fi
 }
 
-TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "${TMPDIR}"; }
-trap cleanup EXIT INT TERM
+STAGED_BIN=""
+WORK_DIR="$(mktemp -d)"
+cleanup() {
+  if [ -n "${STAGED_BIN}" ] && [ -e "${STAGED_BIN}" ]; then
+    run_install_cmd rm -f "${STAGED_BIN}" 2>/dev/null || true
+  fi
+  if [ -n "${WORK_DIR}" ] && [ -d "${WORK_DIR}" ]; then
+    rm -rf "${WORK_DIR}"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
-TARBALL="vigil-linux-${ARCH}.tar.gz"
-DOWNLOADED=0
+TARBALL="vigil-${OS}-${ARCH}.tar.gz"
 
-printf '● checking release binary (%s/%s)\n' "${OS}" "${ARCH}"
-if curl -fsSL "${RELEASE_BASE}/${TARBALL}" -o "${TMPDIR}/${TARBALL}" 2>/dev/null \
-  && curl -fsSL "${RELEASE_BASE}/checksums.txt" -o "${TMPDIR}/checksums.txt" 2>/dev/null; then
-  EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${TMPDIR}/checksums.txt")"
+if [ "${FROM_SOURCE}" -eq 1 ]; then
+  if ! command -v go >/dev/null 2>&1; then
+    printf '✕ Go 1.26+ is required for --from-source builds\n' >&2
+    exit 1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    printf '✕ git is required for --from-source builds\n' >&2
+    exit 1
+  fi
+  if [ -n "${VIGIL_VERSION}" ]; then
+    printf '● cloning %s at pinned ref %s (--from-source)\n' "${REPO}" "${VIGIL_VERSION}"
+    if ! git clone --depth 1 --branch "${VIGIL_VERSION}" "https://github.com/${REPO}.git" "${WORK_DIR}/src"; then
+      printf '✕ failed to clone https://github.com/%s.git at ref %s\n' "${REPO}" "${VIGIL_VERSION}" >&2
+      exit 1
+    fi
+    BUILD_VERSION="${VIGIL_VERSION}"
+  else
+    printf '▲ WARNING: --from-source without VIGIL_VERSION clones unpinned default branch HEAD; set VIGIL_VERSION=vX.Y.Z for a pinned tag\n' >&2
+    if ! git clone --depth 1 "https://github.com/${REPO}.git" "${WORK_DIR}/src"; then
+      printf '✕ failed to clone https://github.com/%s.git (for private repos, authenticate with gh auth login or SSH and run make build)\n' "${REPO}" >&2
+      exit 1
+    fi
+    BUILD_VERSION="source"
+  fi
+  (
+    cd "${WORK_DIR}/src"
+    COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
+    DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X main.Version=${BUILD_VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${DATE}" \
+      -o "${WORK_DIR}/vigil" ./cmd/vigil
+  )
+  printf '✓ built from source (%s)\n' "${BUILD_VERSION}"
+else
+  printf '● downloading release binary (%s/%s)\n' "${OS}" "${ARCH}"
+  if ! fetch_https "${RELEASE_BASE}/${TARBALL}" "${WORK_DIR}/${TARBALL}" 2>/dev/null; then
+    printf '✕ failed to download %s from %s\n' "${TARBALL}" "${RELEASE_BASE}" >&2
+    printf '  If %s is private or the release asset is unavailable, download it with an authenticated token\n' "${REPO}" >&2
+    printf '  (e.g. gh release download) or opt in explicitly to a source build with --from-source\n' >&2
+    exit 1
+  fi
+  if ! fetch_https "${RELEASE_BASE}/checksums.txt" "${WORK_DIR}/checksums.txt" 2>/dev/null; then
+    printf '✕ failed to download checksums.txt from %s; refusing to install unverified binary\n' "${RELEASE_BASE}" >&2
+    printf '  Re-run once checksums.txt is reachable, or opt in explicitly to a source build with --from-source\n' >&2
+    exit 1
+  fi
+  EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${WORK_DIR}/checksums.txt")"
   if [ -z "${EXPECTED}" ]; then
     printf '✕ checksum entry missing for %s in checksums.txt\n' "${TARBALL}" >&2
     exit 1
   fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMPDIR}/${TARBALL}" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${TMPDIR}/${TARBALL}" | awk '{print $1}')"
-  else
+  ACTUAL="$(file_sha256 "${WORK_DIR}/${TARBALL}" || true)"
+  if [ -z "${ACTUAL}" ]; then
     printf '✕ cannot verify SHA256 checksum: neither sha256sum nor shasum is available\n' >&2
     exit 1
   fi
@@ -180,48 +295,15 @@ if curl -fsSL "${RELEASE_BASE}/${TARBALL}" -o "${TMPDIR}/${TARBALL}" 2>/dev/null
     exit 1
   fi
   printf '✓ checksum verified\n'
-  tar -xzf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}"
-  if [ -f "${TMPDIR}/vigil" ]; then
-    DOWNLOADED=1
-  elif [ -f "${TMPDIR}/vigil-linux-${ARCH}" ]; then
-    mv "${TMPDIR}/vigil-linux-${ARCH}" "${TMPDIR}/vigil"
-    DOWNLOADED=1
-  fi
-fi
-
-if [ "${DOWNLOADED}" -eq 0 ]; then
-  printf '▲ prebuilt release not accessible (missing release or private repository) — falling back to source build\n'
-  printf '  If %s is private, download the release tarball with an authenticated token (e.g. gh release download)\n' "${REPO}" >&2
-  printf '  or build from a local authenticated clone with: make build\n' >&2
-  if ! command -v go >/dev/null 2>&1; then
-    printf '✕ Go is not installed and no release tarball is available.\n' >&2
-    printf '  Install Go 1.26+ or authenticate to clone:\n' >&2
-    printf '    git clone https://github.com/%s.git && cd vigil && make build\n' "${REPO}" >&2
+  tar -xzf "${WORK_DIR}/${TARBALL}" -C "${WORK_DIR}"
+  if [ -f "${WORK_DIR}/vigil" ]; then
+    :
+  elif [ -f "${WORK_DIR}/vigil-${OS}-${ARCH}" ]; then
+    mv "${WORK_DIR}/vigil-${OS}-${ARCH}" "${WORK_DIR}/vigil"
+  else
+    printf '✕ unexpected release archive layout for %s (missing vigil binary); aborting\n' "${TARBALL}" >&2
     exit 1
   fi
-  if ! command -v git >/dev/null 2>&1; then
-    printf '✕ git is required for source fallback build\n' >&2
-    exit 1
-  fi
-  if ! git clone --depth 1 "https://github.com/${REPO}.git" "${TMPDIR}/src"; then
-    printf '✕ failed to clone https://github.com/%s.git (for private repos, authenticate with gh auth login or SSH and run make build)\n' "${REPO}" >&2
-    exit 1
-  fi
-  (
-    cd "${TMPDIR}/src"
-    COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
-    DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    CGO_ENABLED=0 go build -trimpath \
-      -ldflags "-s -w -X main.Version=source -X main.Commit=${COMMIT} -X main.BuildDate=${DATE}" \
-      -o "${TMPDIR}/vigil" ./cmd/vigil
-  )
-  printf '✓ built from source\n'
-fi
-
-chmod 0755 "${TMPDIR}/vigil"
-if ! "${TMPDIR}/vigil" version >/dev/null 2>&1; then
-  printf '✕ staged binary failed self-check (vigil version); aborting install\n' >&2
-  exit 1
 fi
 
 BACKUP_PATH=""
@@ -230,28 +312,57 @@ NODE_ROLE=""
 NODE_ID=""
 if [ -f "${BIN_PATH}" ]; then
   IS_UPGRADE=1
-  detect_installed_identity
-  BACKUP_PATH="${TMPDIR}/vigil.prev"
+  if [ "${OS}" = "linux" ]; then
+    detect_installed_identity
+  fi
+  BACKUP_PATH="${WORK_DIR}/vigil.prev"
   cp -p "${BIN_PATH}" "${BACKUP_PATH}"
   printf '● backed up existing %s for safe upgrade\n' "${BIN_PATH}"
 fi
 
 rollback_binary() {
   if [ -n "${BACKUP_PATH}" ] && [ -f "${BACKUP_PATH}" ]; then
-    run_priv install -m 0755 "${BACKUP_PATH}" "${BIN_PATH}"
+    run_install_cmd install -m 0755 "${BACKUP_PATH}" "${BIN_PATH}"
     printf '▲ rolled back %s to previous binary\n' "${BIN_PATH}" >&2
     return 0
   fi
   return 1
 }
 
-run_priv mkdir -p "${INSTALL_DIR}"
-run_priv install -m 0755 "${TMPDIR}/vigil" "${BIN_PATH}"
+# Stage inside ${INSTALL_DIR} (never execute from /tmp, which may be mounted noexec)
+# and self-test before atomically moving into place.
+run_install_cmd mkdir -p "${INSTALL_DIR}"
+STAGED_BIN="${INSTALL_DIR}/.vigil.new.$$"
+run_install_cmd install -m 0755 "${WORK_DIR}/vigil" "${STAGED_BIN}"
+
+if ! "${STAGED_BIN}" version >/dev/null 2>&1; then
+  printf '✕ staged binary failed self-check (vigil version); aborting install\n' >&2
+  exit 1
+fi
+
+run_install_cmd mv -f "${STAGED_BIN}" "${BIN_PATH}"
+STAGED_BIN=""
 
 if ! "${BIN_PATH}" version >/dev/null 2>&1; then
   printf '✕ installed %s failed verification (vigil version)\n' "${BIN_PATH}" >&2
   rollback_binary || true
   exit 1
+fi
+
+if [ "${OS}" = "darwin" ]; then
+  VERSION_OUT="$("${BIN_PATH}" version 2>/dev/null || true)"
+  printf '✓ installed %s (%s)\n' "${BIN_PATH}" "${VERSION_OUT}"
+  case ":${PATH:-}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+      printf '▲ %s is not in your PATH; add it with:\n' "${INSTALL_DIR}"
+      # shellcheck disable=SC2016
+      printf '  export PATH="%s:$PATH"\n' "${INSTALL_DIR}"
+      ;;
+  esac
+  printf '● macOS client installed (no daemon or systemd unit required)\n'
+  printf "  Run 'vigil connect' to connect to your Linux Hub over SSH key\n"
+  exit 0
 fi
 
 # On upgrade, keep the backup intact until systemctl restart vigil succeeds (if running).
@@ -295,7 +406,7 @@ if [ "${IS_UPGRADE}" -eq 1 ]; then
         case "${REPIN_REPLY}" in
           n|N|no|NO) DO_RESTART=0 ;;
         esac
-      elif [ -r /dev/tty ]; then
+      elif has_controlling_tty; then
         printf '  Have you run "%s" on the hub? Press Enter to restart vigil (or type "n" to skip restart): ' "${REPIN_CMD}" >/dev/tty
         IFS= read -r REPIN_REPLY </dev/tty || REPIN_REPLY="n"
         case "${REPIN_REPLY}" in
@@ -342,18 +453,18 @@ if [ "${SKIP_SETUP}" -eq 1 ]; then
   exit 0
 fi
 
-if [ "${IS_UPGRADE}" -eq 1 ] && [ "$#" -eq 0 ] && config_exists; then
+if [ "${IS_UPGRADE}" -eq 1 ] && [ "${SETUP_ARG_COUNT}" -eq 0 ] && config_exists; then
   printf '● existing config found at %s; skipping setup on upgrade (run "vigil setup" to reconfigure)\n' "${CONFIG_PATH}"
   exit 0
 fi
 
 # Run vigil setup as root (via sudo when invoked unprivileged) so /etc/vigil/config.yaml
 # and /etc/systemd/system/vigil.service are installed cleanly.
-# Do NOT use exec so the EXIT trap always cleans up TMPDIR.
+# Do NOT use exec so the EXIT trap always cleans up WORK_DIR.
 if [ "$(id -u)" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then
     printf '● elevating setup via sudo to write config and systemd unit\n'
-    if [ ! -t 0 ] && [ -r /dev/tty ]; then
+    if [ ! -t 0 ] && has_controlling_tty; then
       sudo "${BIN_PATH}" setup "$@" </dev/tty
     else
       sudo "${BIN_PATH}" setup "$@"
@@ -364,7 +475,7 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 fi
 
-if [ ! -t 0 ] && [ -r /dev/tty ]; then
+if [ ! -t 0 ] && has_controlling_tty; then
   "${BIN_PATH}" setup "$@" </dev/tty
 else
   "${BIN_PATH}" setup "$@"

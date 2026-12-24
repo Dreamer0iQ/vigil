@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -7,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +31,7 @@ import (
 	"vigil/internal/collector"
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/hub"
 	"vigil/internal/llm"
 	"vigil/internal/policy"
 	"vigil/internal/store"
@@ -39,8 +44,42 @@ type statusStore interface {
 	Close() error
 }
 
-var statusStoreOpenFn = func(ctx context.Context, dsn string) (statusStore, error) {
-	return store.Open(ctx, dsn, 2)
+var statusStoreOpenFn = func(ctx context.Context, target string) (statusStore, error) {
+	return store.OpenTargetReadOnly(ctx, target, 2)
+}
+
+func dbDriverDisplayName(driver string) string {
+	switch strings.ToLower(strings.TrimSpace(driver)) {
+	case "sqlite", "sqlite3":
+		return "SQLite"
+	case "postgres", "postgresql", "pg":
+		return "PostgreSQL"
+	default:
+		return "Database"
+	}
+}
+
+// resolveLocalWebToken resolves the bearer token for local CLI calls to the vigil daemon:
+// cfg.Web.AuthToken -> env VIGIL_WEB_TOKEN -> <DataDir>/ephemeral_web_token.
+func resolveLocalWebToken(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+		return tok
+	}
+	if env := strings.TrimSpace(os.Getenv("VIGIL_WEB_TOKEN")); env != "" {
+		return env
+	}
+	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+		if root, rErr := os.OpenRoot(filepath.Clean(dataDir)); rErr == nil {
+			defer func() { _ = root.Close() }()
+			if b, readErr := root.ReadFile("ephemeral_web_token"); readErr == nil {
+				return strings.TrimSpace(string(b))
+			}
+		}
+	}
+	return ""
 }
 
 type statusJSONReport struct {
@@ -56,15 +95,6 @@ type statusJSONReport struct {
 	OpenIncidents  *int      `json:"open_incidents,omitempty"`
 	DailySpendUSD  *float64  `json:"daily_spend_usd,omitempty"`
 	DailyBudgetUSD float64   `json:"daily_budget_usd,omitempty"`
-}
-
-func isHelpFlag(arg string) bool {
-	switch strings.TrimSpace(arg) {
-	case "-h", "--help", "-help":
-		return true
-	default:
-		return false
-	}
 }
 
 func runStatus(cfgPath string, args []string) error {
@@ -111,21 +141,33 @@ func runStatus(cfgPath string, args []string) error {
 		openIncidents *int
 		dailySpend    *core.DailySpend
 	)
-	// Best-effort read of open incidents and today's LLM spend from PostgreSQL for solo/hub roles.
+	// Best-effort read-only lookup of open incidents and today's LLM spend for solo/hub roles.
+	// When driver is sqlite and the DB file does not exist yet, skip opening so `vigil status`
+	// never creates an empty SQLite file.
 	if cfg.Role != core.RoleNode {
-		stCtx, stCancel := context.WithTimeout(ctx, 3*time.Second)
-		if pgStore, oErr := statusStoreOpenFn(stCtx, cfg.Database.EffectiveDSN()); oErr == nil {
-			if counts, cErr := pgStore.CountIncidentsByStatus(stCtx); cErr == nil {
-				n := counts[core.IncidentStatusOpen] + counts[core.IncidentStatusResolving]
-				openIncidents = &n
+		shouldOpenDB := true
+		if cfg.EffectiveDBDriver() == "sqlite" {
+			dbPath := filepath.Clean(cfg.EffectiveDBPath())
+			// #nosec G703 -- local SQLite DB path from operator config
+			if _, statErr := os.Stat(dbPath); statErr != nil {
+				shouldOpenDB = false
 			}
-			today := time.Now().UTC().Format("2006-01-02")
-			if spend, sErr := pgStore.GetDailySpend(stCtx, today); sErr == nil && spend != nil {
-				dailySpend = spend
-			}
-			_ = pgStore.Close()
 		}
-		stCancel()
+		if shouldOpenDB {
+			stCtx, stCancel := context.WithTimeout(ctx, 3*time.Second)
+			if dbStore, oErr := statusStoreOpenFn(stCtx, cfg.EffectiveDBTarget()); oErr == nil {
+				if counts, cErr := dbStore.CountIncidentsByStatus(stCtx); cErr == nil {
+					n := counts[core.IncidentStatusOpen] + counts[core.IncidentStatusResolving]
+					openIncidents = &n
+				}
+				today := time.Now().UTC().Format("2006-01-02")
+				if spend, sErr := dbStore.GetDailySpend(stCtx, today); sErr == nil && spend != nil {
+					dailySpend = spend
+				}
+				_ = dbStore.Close()
+			}
+			stCancel()
+		}
 	}
 
 	if jsonOut {
@@ -196,7 +238,7 @@ func runStatus(cfgPath string, args []string) error {
 				continue
 			}
 			shown[p.PID] = struct{}{}
-			fmt.Fprintf(tw, "  %d\t%s\t%.1f\t%s\n", p.PID, truncate(p.Name, 24), p.CPUPct, humanBytes(p.RSSBytes))
+			fmt.Fprintf(tw, "  %d\t%s\t%.1f\t%s\n", p.PID, truncate(cleanTerm(p.Name), 24), p.CPUPct, humanBytes(p.RSSBytes))
 		}
 		_ = tw.Flush()
 	}
@@ -219,7 +261,7 @@ func runStatus(cfgPath string, args []string) error {
 			} else if p.LoopbackSSRF {
 				flags = st.red("SSRF")
 			}
-			fmt.Fprintf(tw, "  %s:%d\t%s\t%d\t%s\t%s\n", p.LocalAddr, p.Port, scope, p.PID, truncate(p.ProcessName, 20), flags)
+			fmt.Fprintf(tw, "  %s:%d\t%s\t%d\t%s\t%s\n", p.LocalAddr, p.Port, scope, p.PID, truncate(cleanTerm(p.ProcessName), 20), cleanTerm(flags))
 		}
 		_ = tw.Flush()
 	}
@@ -236,7 +278,7 @@ func runStatus(cfgPath string, args []string) error {
 			limit = 15
 		}
 		for _, s := range svcs[:limit] {
-			state := s.State
+			state := cleanTerm(s.State)
 			if s.Active && s.Healthy {
 				state = st.green(state)
 			} else if !s.Active {
@@ -249,7 +291,7 @@ func runStatus(cfgPath string, args []string) error {
 			if s.DockerSockMounted {
 				fl = append(fl, "docker.sock")
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", s.Kind, truncate(s.Name, 32), state, strings.Join(fl, ","))
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", cleanTerm(s.Kind), truncate(cleanTerm(s.Name), 32), state, strings.Join(fl, ","))
 		}
 		_ = tw.Flush()
 	}
@@ -299,13 +341,37 @@ func runScan(cfgPath string) error {
 	}
 
 	var all []core.Signal
+	var vulnErr error
 	for _, c := range cols {
 		sigs, cErr := c.Collect(ctx)
 		if cErr != nil {
+			if c.Name() == vulns.Name() {
+				vulnErr = cErr
+			}
 			st.warn(os.Stdout, "%s collector error: %v", c.Name(), cErr)
 			continue
 		}
 		all = append(all, sigs...)
+	}
+
+	// Best-effort reconcile vuln findings into the local store when running solo/hub.
+	if cfg.Role != core.RoleNode {
+		findings := vulns.LatestVulns()
+		if len(findings) > 0 || vulnErr == nil {
+			dbCtx, dbCancel := context.WithTimeout(ctx, 5*time.Second)
+			if dbStore, oErr := store.OpenTarget(dbCtx, cfg.EffectiveDBTarget(), 2); oErr == nil {
+				if syncer, ok := dbStore.(core.VulnSyncStore); ok {
+					_, _ = syncer.SyncNodeVulns(dbCtx, cfg.NodeName, findings, vulnErr == nil)
+				} else {
+					for i := range findings {
+						f := findings[i]
+						_ = dbStore.UpsertVuln(dbCtx, &f)
+					}
+				}
+				_ = dbStore.Close()
+			}
+			dbCancel()
+		}
 	}
 
 	if len(all) == 0 {
@@ -316,7 +382,7 @@ func runScan(cfgPath string) error {
 	tw := newTable(os.Stdout)
 	fmt.Fprintf(tw, "  %s\t%s\t%s\n", st.dim("SEVERITY"), st.dim("SOURCE"), st.dim("FINDING"))
 	for _, sig := range all {
-		fmt.Fprintf(tw, "  %s\t%s\t%s\n", severityBadge(st, string(sig.Severity)), sig.Source, truncate(sig.Title, 72))
+		fmt.Fprintf(tw, "  %s\t%s\t%s\n", severityBadge(st, cleanTerm(string(sig.Severity))), cleanTerm(sig.Source), truncate(cleanTerm(sig.Title), 72))
 	}
 	_ = tw.Flush()
 	fmt.Fprintf(os.Stdout, "\n  %d finding(s)\n", len(all))
@@ -395,12 +461,12 @@ func runHunt(cfgPath string) error {
 		return nil
 	}
 
-	fmt.Fprintf(os.Stdout, "\n  %s  %s\n", severityBadge(st, string(inc.Severity)), st.bold(inc.Title))
+	fmt.Fprintf(os.Stdout, "\n  %s  %s\n", severityBadge(st, cleanTerm(string(inc.Severity))), st.bold(cleanTerm(inc.Title)))
 	if inc.Verdict != "" {
-		fmt.Fprintf(os.Stdout, "  verdict: %s  action: %s\n", inc.Verdict, inc.RecommendedAction)
+		fmt.Fprintf(os.Stdout, "  verdict: %s  action: %s\n", cleanTerm(string(inc.Verdict)), cleanTerm(string(inc.RecommendedAction)))
 	}
 	if inc.Summary != "" {
-		fmt.Fprintf(os.Stdout, "\n  %s\n", inc.Summary)
+		fmt.Fprintf(os.Stdout, "\n  %s\n", cleanTermMultiline(inc.Summary))
 	}
 	return nil
 }
@@ -445,32 +511,44 @@ func runVulns(cfgPath string) error {
 			if f.Exposed {
 				scope = st.red("exposed")
 			}
-			patch := f.PatchVersion
+			patch := cleanTerm(f.PatchVersion)
 			if patch == "" {
 				patch = st.dim("none")
 			}
 			fmt.Fprintf(tw, "  %s\t%.1f\t%s\t%s\t%s@%s\t%s\n",
-				f.CVE, f.CVSS, kev, scope, f.Pkg, f.Version, patch)
+				cleanTerm(f.CVE), f.CVSS, kev, scope, cleanTerm(f.Pkg), cleanTerm(f.Version), patch)
 		}
 		_ = tw.Flush()
+	}
 
-		if cfg.Role != core.RoleNode {
-			dbCtx, dbCancel := context.WithTimeout(ctx, 5*time.Second)
-			if pgStore, oErr := store.Open(dbCtx, cfg.Database.EffectiveDSN(), 2); oErr == nil {
+	if cfg.Role != core.RoleNode && (len(findings) > 0 || cErr == nil) {
+		driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
+		dbCtx, dbCancel := context.WithTimeout(ctx, 5*time.Second)
+		if dbStore, oErr := store.OpenTarget(dbCtx, cfg.EffectiveDBTarget(), 2); oErr == nil {
+			if syncer, ok := dbStore.(core.VulnSyncStore); ok {
+				reconciled, sErr := syncer.SyncNodeVulns(dbCtx, cfg.NodeName, findings, cErr == nil)
+				if sErr != nil {
+					st.warn(os.Stdout, "failed to sync findings to %s: %v", driverName, sErr)
+				} else if len(findings) > 0 || reconciled > 0 {
+					st.ok(os.Stdout, "synced %d finding(s) to %s (reconciled %d fixed)", len(findings), driverName, reconciled)
+				}
+			} else {
 				saved := 0
 				for i := range findings {
 					f := findings[i]
-					if err := pgStore.UpsertVuln(dbCtx, &f); err == nil {
+					if err := dbStore.UpsertVuln(dbCtx, &f); err == nil {
 						saved++
 					}
 				}
-				_ = pgStore.Close()
-				st.ok(os.Stdout, "persisted %d finding(s) to PostgreSQL", saved)
-			} else {
-				st.warn(os.Stdout, "PostgreSQL unavailable — findings not persisted (%s)", cfg.Database.RedactedDSN())
+				if saved > 0 {
+					st.ok(os.Stdout, "persisted %d finding(s) to %s", saved, driverName)
+				}
 			}
-			dbCancel()
+			_ = dbStore.Close()
+		} else if len(findings) > 0 {
+			st.warn(os.Stdout, "%s unavailable — findings not persisted (%s)", driverName, cfg.DisplayDBTarget())
 		}
+		dbCancel()
 	}
 
 	// Highlight older binaries bound to public ports.
@@ -483,7 +561,7 @@ func runVulns(cfgPath string) error {
 	if len(aged) > 0 {
 		st.section(os.Stdout, "Aged Exposed Binaries (>=90d)")
 		for _, p := range aged {
-			fmt.Fprintf(os.Stdout, "  %s :%d %s (%.0f days old)\n", st.yellow(glyphWarn), p.Port, p.ProcessName, p.BinaryAgeDays)
+			fmt.Fprintf(os.Stdout, "  %s :%d %s (%.0f days old)\n", st.yellow(glyphWarn), p.Port, cleanTerm(p.ProcessName), p.BinaryAgeDays)
 		}
 	}
 	return nil
@@ -522,8 +600,40 @@ func runDoctor(cfgPath string) error {
 		}
 	}
 
-	// Config & permissions.
+	failures := 0
+
+	// Config, directories, & private key permissions.
 	st.section(os.Stdout, "Config & Keys")
+	checkDirPerms := func(dir, label string) {
+		cleanDir := filepath.Clean(dir)
+		// #nosec G703 -- local directory path from operator config
+		fi, sErr := os.Stat(cleanDir)
+		if sErr != nil || !fi.IsDir() {
+			return
+		}
+		mode := fi.Mode().Perm()
+		if mode&0o077 == 0 {
+			st.ok(os.Stdout, "%s %s (mode %04o)", label, cleanDir, mode)
+		} else {
+			st.warn(os.Stdout, "%s %s permissions %04o (recommend 0700)", label, cleanDir, mode)
+		}
+	}
+	checkPrivateKeyPerms := func(keyPath, label string) {
+		cleanKey := filepath.Clean(keyPath)
+		// #nosec G703 -- local private key path from operator config
+		kfi, kErr := os.Stat(cleanKey)
+		if kErr != nil || kfi.IsDir() {
+			return
+		}
+		mode := kfi.Mode().Perm()
+		if mode == 0o600 || mode == 0o400 {
+			st.ok(os.Stdout, "%s %s (mode %04o)", label, cleanKey, mode)
+		} else {
+			failures++
+			st.fail(os.Stdout, "%s %s permissions %04o (expected 0600 or 0400)", label, cleanKey, mode)
+		}
+	}
+
 	if exists {
 		cleanCfg := filepath.Clean(cfgPath)
 		// #nosec G703 -- operator-supplied local CLI config path
@@ -536,9 +646,37 @@ func runDoctor(cfgPath string) error {
 				st.warn(os.Stdout, "config %s permissions %04o (recommend 0600)", cfgPath, mode)
 			}
 		}
+		cfgDir := filepath.Dir(cleanCfg)
+		if cfgDir == "/etc/vigil" || strings.HasSuffix(cfgDir, "/vigil") {
+			checkDirPerms(cfgDir, "config dir")
+		}
 	} else {
 		st.warn(os.Stdout, "config %s not found (run 'vigil setup')", cfgPath)
 	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		checkDirPerms(cfg.DataDir, "data dir")
+	}
+	if cfg.Role == core.RoleHub {
+		checkPrivateKeyPerms(app.HubKeyPath(cfg), "hub Ed25519 key")
+	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		tlsDir := filepath.Join(filepath.Clean(cfg.DataDir), "tls")
+		// #nosec G703 -- tls dir under operator-configured DataDir
+		if entries, rErr := os.ReadDir(tlsDir); rErr == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() && strings.HasSuffix(strings.ToLower(ent.Name()), ".key") {
+					checkPrivateKeyPerms(filepath.Join(tlsDir, ent.Name()), "TLS private key")
+				}
+			}
+		}
+	}
+	if p := strings.TrimSpace(cfg.Web.TLSKeyPath); p != "" {
+		checkPrivateKeyPerms(p, "web TLS key")
+	}
+	if p := strings.TrimSpace(cfg.Hub.TLSKeyPath); p != "" {
+		checkPrivateKeyPerms(p, "hub TLS key")
+	}
+
 	if n := len(cfg.Security.OwnerSSHFingerprints); n > 0 {
 		st.ok(os.Stdout, "owner SSH fingerprints configured: %d", n)
 	} else {
@@ -560,9 +698,8 @@ func runDoctor(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	failures := 0
 	if cfg.Role == core.RoleNode {
-		st.info(os.Stdout, "PostgreSQL not required for node role")
+		st.info(os.Stdout, "Database not required for node role")
 
 		// Check 1: hub.url configured & parseable.
 		hubURL := strings.TrimSpace(cfg.Hub.URL)
@@ -616,9 +753,42 @@ func runDoctor(cfgPath string) error {
 				st.ok(os.Stdout, "hub endpoint %s reachable (TCP)", hubTCPAddr)
 			}
 		}
+	} else if cfg.EffectiveDBDriver() == "sqlite" {
+		if cfg.Role == core.RoleHub {
+			st.warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
+		}
+		dbPath := filepath.Clean(cfg.EffectiveDBPath())
+		target := cfg.EffectiveDBTarget()
+		// #nosec G703 -- local SQLite DB path from operator config
+		fi, statErr := os.Stat(dbPath)
+		var (
+			dbStore core.Store
+			openErr error
+		)
+		if statErr == nil {
+			mode := fi.Mode().Perm()
+			if mode&0o077 != 0 {
+				st.warn(os.Stdout, "SQLite database %s permissions %04o (recommend 0600)", dbPath, mode)
+			}
+			dbStore, openErr = store.OpenTargetReadOnly(ctx, target, 2)
+		} else {
+			dbStore, openErr = store.OpenTarget(ctx, target, 2)
+		}
+		if openErr != nil {
+			failures++
+			st.fail(os.Stdout, "SQLite (%s): %v", dbPath, openErr)
+		} else {
+			if pingErr := dbStore.Ping(ctx); pingErr != nil {
+				failures++
+				st.fail(os.Stdout, "SQLite ping (%s): %v", dbPath, pingErr)
+			} else {
+				st.ok(os.Stdout, "SQLite reachable (%s, WAL mode)", dbPath)
+			}
+			_ = dbStore.Close()
+		}
 	} else {
-		redacted := cfg.Database.RedactedDSN()
-		if pgStore, pErr := store.Open(ctx, cfg.Database.EffectiveDSN(), 2); pErr != nil {
+		redacted := cfg.DisplayDBTarget()
+		if pgStore, pErr := store.OpenTargetReadOnly(ctx, cfg.EffectiveDBTarget(), 2); pErr != nil {
 			failures++
 			st.fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
 			fmt.Fprintf(os.Stdout, "  %s start with: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine  (or pass --db-url)\n", glyphArrow)
@@ -740,22 +910,45 @@ func isLoopbackDialAddr(dialAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+type failClosedRoundTripper struct {
+	err error
+}
+
+func (f failClosedRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // localWebAPIClient returns the base URL, dial address, and HTTP client for talking to
 // the local vigil daemon web API, automatically using HTTPS when web.tls_cert_path is set.
+// Never uses environment HTTP proxies, never follows redirects, and fails closed if
+// web.tls_cert_path is configured but unreadable or invalid.
 func localWebAPIClient(cfg *config.Config, timeout time.Duration) (baseURL, dialAddr string, client *http.Client) {
 	dialAddr = localDialAddr(cfg.Web.Listen)
 	certPath := strings.TrimSpace(cfg.Web.TLSCertPath)
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+
 	if certPath == "" {
-		return "http://" + dialAddr, dialAddr, &http.Client{Timeout: timeout}
+		return "http://" + dialAddr, dialAddr, &http.Client{
+			Timeout:       timeout,
+			Transport:     tr,
+			CheckRedirect: noRedirect,
+		}
 	}
 
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-	}
-
-	var pinnedLeaf []byte
+	var (
+		pinnedLeaf  []byte
+		certLoadErr error
+	)
 	// #nosec G703 -- operator-configured local TLS certificate path
-	if rawPEM, err := os.ReadFile(filepath.Clean(certPath)); err == nil {
+	rawPEM, err := os.ReadFile(filepath.Clean(certPath))
+	if err != nil {
+		certLoadErr = err
+	} else {
 		for rest := rawPEM; len(rest) > 0; {
 			var block *pem.Block
 			block, rest = pem.Decode(rest)
@@ -769,30 +962,42 @@ func localWebAPIClient(cfg *config.Config, timeout time.Duration) (baseURL, dial
 				}
 			}
 		}
+		if len(pinnedLeaf) == 0 {
+			certLoadErr = errors.New("no valid PEM CERTIFICATE block found")
+		}
 	}
 
-	if len(pinnedLeaf) > 0 {
-		// Pin directly to the configured local TLS leaf certificate so domain certs
-		// (e.g. Let's Encrypt for vigil.example.com) validate cleanly over 127.0.0.1.
+	if len(pinnedLeaf) == 0 {
+		// Fail closed: never fall back to InsecureSkipVerify when web.tls_cert_path is unreadable.
+		return "https://" + dialAddr, dialAddr, &http.Client{
+			Timeout: timeout,
+			Transport: failClosedRoundTripper{
+				err: fmt.Errorf("refusing unverified TLS connection to %s: cannot load web.tls_cert_path %q: %w", dialAddr, certPath, certLoadErr),
+			},
+			CheckRedirect: noRedirect,
+		}
+	}
+
+	// Pin directly to the configured local TLS leaf certificate so domain certs
+	// (e.g. Let's Encrypt for vigil.example.com) validate cleanly over 127.0.0.1.
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
 		// #nosec G402 -- peer leaf certificate is verified byte-for-byte via VerifyConnection
-		tlsCfg.InsecureSkipVerify = true
-		tlsCfg.SessionTicketsDisabled = true
-		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		InsecureSkipVerify:     true,
+		SessionTicketsDisabled: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, pinnedLeaf) {
 				return fmt.Errorf("local daemon TLS certificate does not match %s", certPath)
 			}
 			return nil
-		}
-	} else if isLoopbackDialAddr(dialAddr) {
-		// #nosec G402 -- loopback-only CLI connection when root-owned cert file is unreadable
-		tlsCfg.InsecureSkipVerify = true
+		},
 	}
 
-	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = tlsCfg
 	return "https://" + dialAddr, dialAddr, &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: noRedirect,
 	}
 }
 
@@ -844,7 +1049,7 @@ func runWork(cfgPath string, args []string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+	if tok := resolveLocalWebToken(cfg); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
@@ -892,11 +1097,13 @@ var (
 	rePinFallbackTimeout = 25 * time.Second
 )
 
+const offlinePendingBinaryTTL = 24 * time.Hour
+
 func runUndo(cfgPath string, args []string) error {
 	if len(args) > 0 && isHelpFlag(args[0]) {
 		fmt.Fprintln(os.Stdout, "Usage: vigil undo <actionID>")
 		fmt.Fprintln(os.Stdout)
-		fmt.Fprintln(os.Stdout, "Revert a journaled remediation action (falls back to local disk journal if PostgreSQL is unreachable).")
+		fmt.Fprintln(os.Stdout, "Revert a journaled remediation action (falls back to local disk journal if the database is unreachable).")
 		return nil
 	}
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
@@ -935,28 +1142,89 @@ func runUndo(cfgPath string, args []string) error {
 	return nil
 }
 
+func runDeadmanRevert(cfgPath string, args []string) error {
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		fmt.Fprintln(os.Stdout, "Usage: vigil deadman-revert <actionID>")
+		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(os.Stdout, "Execute Dead-Man's Switch auto-revert for an unconfirmed local action (invoked by systemd-run timers).")
+		return nil
+	}
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return fmt.Errorf("usage: vigil deadman-revert <actionID>")
+	}
+	actionID := strings.TrimSpace(args[0])
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), undoPrimaryTimeout)
+	sub, err := undoBuildSubsystems(dbCtx, cfg, cfgPath, true)
+	dbCancel()
+
+	opCtx, opCancel := context.WithTimeout(context.Background(), undoFallbackTimeout)
+	defer opCancel()
+
+	if err != nil {
+		slog.Warn("deadman-revert: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
+		stErr := newStyler(os.Stderr)
+		stErr.warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
+		sub, err = undoBuildSubsystems(opCtx, cfg, cfgPath, false)
+		if err != nil {
+			return err
+		}
+	}
+	defer sub.Close()
+
+	rec, err := sub.Journal.DeadmanRevertAction(opCtx, actionID)
+	if err != nil {
+		return fmt.Errorf("deadman-revert %s: %w", actionID, err)
+	}
+	st.ok(os.Stdout, "auto-reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	return nil
+}
+
 var (
-	migrateOpenFn = func(ctx context.Context, dsn string) (interface{ Close() error }, error) {
-		return store.Open(ctx, dsn, 2)
+	migrateOpenFn = func(ctx context.Context, target string) (interface{ Close() error }, error) {
+		return store.OpenTarget(ctx, target, 2)
 	}
 	nodeHealthcheckProcRoot = "/proc"
 )
 
 func runMigrate(cfgPath string, args []string) error {
 	timeout := 5 * time.Minute
+	dbDriverOverride := ""
+	dbPathOverride := ""
 	dbURLOverride := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case isHelpFlag(a):
-			fmt.Fprintln(os.Stdout, "Usage: vigil migrate [--db-url <dsn>] [--timeout 5m]")
+			fmt.Fprintln(os.Stdout, "Usage: vigil migrate [--db-driver <sqlite|postgres>] [--db-path <path>] [--db-url <dsn>] [--timeout 5m]")
 			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, "Run PostgreSQL schema migrations under advisory lock and print the schema version.")
+			fmt.Fprintln(os.Stdout, "Run SQLite or PostgreSQL schema migrations and print the schema version.")
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Flags:")
-			fmt.Fprintln(os.Stdout, "  --db-url, --dsn <dsn>   Override PostgreSQL connection URL/DSN")
+			fmt.Fprintln(os.Stdout, "  --db-driver <driver>    Override database driver (sqlite or postgres)")
+			fmt.Fprintln(os.Stdout, "  --db-path <path>        Override SQLite database file path (implies sqlite)")
+			fmt.Fprintln(os.Stdout, "  --db-url, --dsn <dsn>   Override PostgreSQL connection URL/DSN (implies postgres)")
 			fmt.Fprintln(os.Stdout, "  --timeout <duration>    Migration timeout (default 5m)")
 			return nil
+		case a == "--db-driver" && i+1 < len(args):
+			dbDriverOverride = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--db-driver="):
+			dbDriverOverride = strings.TrimSpace(strings.TrimPrefix(a, "--db-driver="))
+		case a == "--db-driver":
+			return fmt.Errorf("--db-driver requires a value (sqlite or postgres)")
+		case a == "--db-path" && i+1 < len(args):
+			dbPathOverride = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--db-path="):
+			dbPathOverride = strings.TrimSpace(strings.TrimPrefix(a, "--db-path="))
+		case a == "--db-path":
+			return fmt.Errorf("--db-path requires a file path")
 		case (a == "--db-url" || a == "--dsn") && i+1 < len(args):
 			dbURLOverride = strings.TrimSpace(args[i+1])
 			i++
@@ -983,8 +1251,22 @@ func runMigrate(cfgPath string, args []string) error {
 		case a == "--timeout":
 			return fmt.Errorf("--timeout requires a duration value")
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil migrate [--db-url <dsn>] [--timeout 5m])", a)
+			return fmt.Errorf("unknown argument %q (usage: vigil migrate [--db-driver <sqlite|postgres>] [--db-path <path>] [--db-url <dsn>] [--timeout 5m])", a)
 		}
+	}
+
+	normDriver, err := normalizeSetupDBDriver(dbDriverOverride)
+	if err != nil {
+		return err
+	}
+	if dbPathOverride != "" && dbURLOverride != "" {
+		return errors.New("--db-path cannot be combined with --db-url/--dsn")
+	}
+	if normDriver == "sqlite" && dbURLOverride != "" {
+		return errors.New("--db-driver sqlite cannot be combined with --db-url/--dsn")
+	}
+	if normDriver == "postgres" && dbPathOverride != "" {
+		return errors.New("--db-driver postgres cannot be combined with --db-path")
 	}
 
 	st := newStyler(os.Stdout)
@@ -992,23 +1274,39 @@ func runMigrate(cfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	hasExplicitTarget := normDriver != "" || dbPathOverride != "" || dbURLOverride != ""
+	if normDriver != "" {
+		cfg.Database.Driver = normDriver
+	}
+	if dbPathOverride != "" {
+		cfg.Database.Driver = "sqlite"
+		cfg.Database.Path = dbPathOverride
+		cfg.Database.DSN = ""
+	}
 	if dbURLOverride != "" {
+		cfg.Database.Driver = "postgres"
 		cfg.Database.DSN = dbURLOverride
-	} else if cfg.Role == core.RoleNode {
-		return fmt.Errorf("role=node does not use PostgreSQL (pass --db-url explicitly to migrate a database)")
+	}
+	if !hasExplicitTarget && cfg.Role == core.RoleNode {
+		return fmt.Errorf("role=node does not use a database (pass --db-path or --db-url explicitly to migrate a database)")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	pgStore, err := migrateOpenFn(ctx, cfg.Database.EffectiveDSN())
+	target := cfg.EffectiveDBTarget()
+	display := cfg.DisplayDBTarget()
+	driverLabel := dbDriverDisplayName(cfg.EffectiveDBDriver())
+
+	dbStore, err := migrateOpenFn(ctx, target)
 	if err != nil {
-		return fmt.Errorf("migrate postgres (%s): %w", cfg.Database.RedactedDSN(), err)
+		return fmt.Errorf("migrate %s (%s): %w", strings.ToLower(driverLabel), display, err)
 	}
-	_ = pgStore.Close()
+	_ = dbStore.Close()
 
 	ver := store.LatestSchemaVersion()
-	st.ok(os.Stdout, "PostgreSQL schema up to date (version=%d, dsn=%s)", ver, cfg.Database.RedactedDSN())
+	st.ok(os.Stdout, "%s schema up to date (version=%d, target=%s)", driverLabel, ver, display)
 	return nil
 }
 
@@ -1079,12 +1377,13 @@ func runHealthcheck(cfgPath string, args []string) error {
 	// retry over loopback HTTPS if plain HTTP fails or hits an HTTPS-only listener (HTTP 400).
 	if (err != nil || status == http.StatusBadRequest) && strings.TrimSpace(cfg.Web.TLSCertPath) == "" && isLoopbackDialAddr(dialAddr) {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		// #nosec G402 -- loopback-only healthcheck fallback when TLS cert path is unavailable
+		tr.Proxy = nil
+		// #nosec G402 -- loopback-only unauthenticated healthcheck fallback when TLS cert path is unavailable
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true,
 		}
-		httpsClient := &http.Client{Timeout: timeout, Transport: tr}
+		httpsClient := &http.Client{Timeout: timeout, Transport: tr, CheckRedirect: noRedirect}
 		httpsEndpoint := "https://" + dialAddr + "/api/health"
 		if hStatus, hErr := probe(httpsEndpoint, httpsClient); hErr == nil && hStatus == http.StatusOK {
 			return nil
@@ -1187,25 +1486,94 @@ func hasLiveVigilDaemon(procRoot string, selfPID int) bool {
 
 func runNodes(cfgPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: vigil nodes <re-pin|set-cloud> <args>")
+		return runNodesList(cfgPath, nil)
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	if isHelpFlag(sub) || sub == "help" {
 		fmt.Fprintln(os.Stdout, "Usage: vigil nodes <subcommand> [args]")
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Subcommands:")
-		fmt.Fprintln(os.Stdout, "  re-pin <node-id> [--sha256 <hex>]                                         Authorize planned node binary upgrade")
+		fmt.Fprintln(os.Stdout, "  ls [--json]                                                               List enrolled fleet nodes")
+		fmt.Fprintln(os.Stdout, "  re-pin (<node-id> | --all) [--sha256 <hex>]                               Authorize planned node binary upgrade(s)")
 		fmt.Fprintln(os.Stdout, "  set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>  Bind Layer-4 cloud kill-switch target (or --clear)")
 		return nil
 	}
 	switch sub {
+	case "ls", "list":
+		return runNodesList(cfgPath, args[1:])
+	case "--json":
+		return runNodesList(cfgPath, args)
 	case "re-pin", "repin":
 		return runNodesRePin(cfgPath, args[1:])
 	case "set-cloud", "setcloud":
 		return runNodesSetCloud(cfgPath, args[1:])
 	default:
-		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes <re-pin|set-cloud> <args>)", args[0])
+		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes <ls|re-pin|set-cloud> <args>)", args[0])
 	}
+}
+
+func runNodesList(cfgPath string, args []string) error {
+	jsonOut := false
+	for _, a := range args {
+		switch strings.TrimSpace(a) {
+		case "-h", "--help", "-help":
+			fmt.Fprintln(os.Stdout, "Usage: vigil nodes [ls] [--json]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "List fleet nodes enrolled on the local hub.")
+			return nil
+		case "--json":
+			jsonOut = true
+		default:
+			return fmt.Errorf("unknown argument %q (usage: vigil nodes [ls] [--json])", a)
+		}
+	}
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("nodes ls must be run on the hub (current role=%s)", cfg.Role)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var nodes []core.NodeInfo
+	dbStore, err := store.OpenTargetReadOnly(ctx, cfg.EffectiveDBTarget(), 2)
+	if err != nil {
+		return fmt.Errorf("load nodes from %s (%s): %w", dbDriverDisplayName(cfg.EffectiveDBDriver()), cfg.DisplayDBTarget(), err)
+	}
+	nodes, err = dbStore.ListNodes(ctx)
+	_ = dbStore.Close()
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(nodes)
+	}
+
+	st := newStyler(os.Stdout)
+	st.header(os.Stdout, fmt.Sprintf("fleet nodes (%d)", len(nodes)))
+	if len(nodes) == 0 {
+		st.info(os.Stdout, "no enrolled remote nodes")
+		return nil
+	}
+	tw := newTable(os.Stdout)
+	fmt.Fprintf(tw, "  ID\tNAME\tSTATUS\tUPTIME\tADDR\tCLOUD\n")
+	for _, n := range nodes {
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
+			cleanTerm(n.ID),
+			cleanTerm(nonEmptyStr(n.Name, n.ID)),
+			formatNodeStatus(st, n.Status),
+			formatUptimeShort(n.UptimeSec),
+			cleanTerm(nonEmptyStr(n.RemoteAddr, "-")),
+			cleanTerm(nonEmptyStr(n.CloudProvider, "-")))
+	}
+	_ = tw.Flush()
+	return nil
 }
 
 type rePinStore interface {
@@ -1216,8 +1584,12 @@ type rePinStore interface {
 	Close() error
 }
 
-var rePinStoreOpenFn = func(ctx context.Context, dsn string) (rePinStore, error) {
-	return store.Open(ctx, dsn, 2)
+type nodeLister interface {
+	ListNodes(ctx context.Context) ([]core.NodeInfo, error)
+}
+
+var rePinStoreOpenFn = func(ctx context.Context, target string) (rePinStore, error) {
+	return store.OpenTarget(ctx, target, 2)
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -1241,12 +1613,13 @@ func isNonBinaryTamperIncident(inc core.Incident, nodeID string) bool {
 	return strings.HasPrefix(fp, "log_tampering:") || strings.HasPrefix(fp, "node_identity_tampered:")
 }
 
-// rePinNodeOffline updates a node's binary pin directly in PostgreSQL when the
+// rePinNodeOffline updates a node's binary pin directly in the store when the
 // hub daemon is unreachable. It strictly validates 64-hex SHA-256 values,
-// resolves both open and resolving binary_sha256 incidents, preserves
-// NodeStatusTampered whenever any non-binary tamper incident (log_tampering or
-// node_identity_tampered) is open/resolving, and fails closed on any DB error.
-func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex string) (*core.NodeInfo, int, bool, error) {
+// stages PendingBinarySHA256 (24h TTL) for healthy already-pinned nodes to allow
+// zero-alert rolling upgrades, resolves both open and resolving binary_sha256
+// incidents, preserves NodeStatusTampered whenever any unresolved (including
+// muted/ignored) non-binary tamper incident exists, and fails closed on DB error.
+func rePinNodeOffline(ctx context.Context, dbStore rePinStore, nodeID, sha256Hex string) (*core.NodeInfo, int, bool, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
 		return nil, 0, false, fmt.Errorf("node_id is required")
@@ -1256,7 +1629,7 @@ func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex
 		return nil, 0, false, fmt.Errorf("invalid --sha256 %q: expected 64-character hex string", sha256Hex)
 	}
 
-	node, err := pgStore.GetNode(ctx, nodeID)
+	node, err := dbStore.GetNode(ctx, nodeID)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("load node %s: %w", nodeID, err)
 	}
@@ -1266,8 +1639,8 @@ func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex
 	seenInc := make(map[string]struct{})
 	hasNonBinaryTamper := false
 
-	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
-		incs, lErr := pgStore.ListIncidents(ctx, core.IncidentFilter{
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving, core.IncidentStatusMuted, core.IncidentStatusIgnored} {
+		incs, lErr := dbStore.ListIncidents(ctx, core.IncidentFilter{
 			NodeID: nodeID,
 			Status: status,
 		})
@@ -1279,7 +1652,7 @@ func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex
 			if isNonBinaryTamperIncident(inc, nodeID) {
 				hasNonBinaryTamper = true
 			}
-			if inc.Fingerprint == binFP {
+			if inc.Fingerprint == binFP && (status == core.IncidentStatusOpen || status == core.IncidentStatusResolving) {
 				if _, dup := seenInc[inc.ID]; !dup {
 					seenInc[inc.ID] = struct{}{}
 					binaryIncidentIDs = append(binaryIncidentIDs, inc.ID)
@@ -1290,19 +1663,29 @@ func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex
 
 	resolved := 0
 	for _, incID := range binaryIncidentIDs {
-		if uErr := pgStore.UpdateIncidentStatus(ctx, incID, core.IncidentStatusResolved); uErr != nil {
+		if uErr := dbStore.UpdateIncidentStatus(ctx, incID, core.IncidentStatusResolved); uErr != nil {
 			// Fail closed: keep NodeStatusTampered intact if resolving a binary tamper incident fails.
 			return nil, resolved, hasNonBinaryTamper, fmt.Errorf("refusing to clear tamper status for node %s: resolve incident %s: %w", nodeID, incID, uErr)
 		}
 		resolved++
 	}
 
-	node.BinarySHA256 = sha256Hex
+	now := time.Now().UTC()
+	curPinned := strings.ToLower(strings.TrimSpace(node.BinarySHA256))
+	if node.Status != core.NodeStatusTampered && curPinned != "" && sha256Hex != "" && sha256Hex != curPinned {
+		until := now.Add(offlinePendingBinaryTTL)
+		node.PendingBinarySHA256 = sha256Hex
+		node.PendingBinaryUntil = &until
+	} else {
+		node.BinarySHA256 = sha256Hex
+		node.PendingBinarySHA256 = ""
+		node.PendingBinaryUntil = nil
+	}
 	if node.Status == core.NodeStatusTampered && !hasNonBinaryTamper {
 		node.Status = core.NodeStatusOffline
 	}
-	node.UpdatedAt = time.Now().UTC()
-	if err := pgStore.UpsertNode(ctx, node); err != nil {
+	node.UpdatedAt = now
+	if err := dbStore.UpsertNode(ctx, node); err != nil {
 		return nil, resolved, hasNonBinaryTamper, fmt.Errorf("update node %s: %w", nodeID, err)
 	}
 	return node, resolved, hasNonBinaryTamper, nil
@@ -1310,17 +1693,22 @@ func rePinNodeOffline(ctx context.Context, pgStore rePinStore, nodeID, sha256Hex
 
 func runNodesRePin(cfgPath string, args []string) error {
 	var nodeID, sha256Hex string
+	repinAll := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case isHelpFlag(a):
 			fmt.Fprintln(os.Stdout, "Usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+			fmt.Fprintln(os.Stdout, "       vigil nodes re-pin --all --sha256 <hex>")
 			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, "Authorize a planned node binary upgrade on the hub (clears pin if --sha256 is omitted).")
+			fmt.Fprintln(os.Stdout, "Authorize a planned node binary upgrade on the hub (stages PendingBinarySHA256 for zero-alert rolling upgrades; clears pin if --sha256 is omitted).")
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --all             Re-pin all enrolled nodes across the fleet")
 			fmt.Fprintln(os.Stdout, "  --sha256 <hex>    Expected 64-character SHA-256 hex digest of the new node binary")
 			return nil
+		case a == "--all":
+			repinAll = true
 		case a == "--sha256" && i+1 < len(args):
 			sha256Hex = strings.TrimSpace(args[i+1])
 			i++
@@ -1329,15 +1717,18 @@ func runNodesRePin(cfgPath string, args []string) error {
 		case a == "--sha256":
 			return fmt.Errorf("--sha256 requires a value")
 		case strings.HasPrefix(a, "-"):
-			return fmt.Errorf("unknown flag %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", a)
+			return fmt.Errorf("unknown flag %q (usage: vigil nodes re-pin (<node-id> | --all) [--sha256 <hex>])", a)
 		case nodeID == "":
 			nodeID = strings.TrimSpace(a)
 		default:
-			return fmt.Errorf("unexpected argument %q (usage: vigil nodes re-pin <node-id> [--sha256 <hex>])", a)
+			return fmt.Errorf("unexpected argument %q (usage: vigil nodes re-pin (<node-id> | --all) [--sha256 <hex>])", a)
 		}
 	}
-	if nodeID == "" {
-		return fmt.Errorf("usage: vigil nodes re-pin <node-id> [--sha256 <hex>]")
+	if repinAll && nodeID != "" {
+		return fmt.Errorf("--all cannot be combined with a specific node ID (%q)", nodeID)
+	}
+	if !repinAll && nodeID == "" {
+		return fmt.Errorf("usage: vigil nodes re-pin (<node-id> | --all) [--sha256 <hex>]")
 	}
 	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
 	if sha256Hex != "" && !isValidSHA256Hex(sha256Hex) {
@@ -1353,9 +1744,48 @@ func runNodesRePin(cfgPath string, args []string) error {
 		return fmt.Errorf("nodes re-pin must be run on the hub (current role=%s)", cfg.Role)
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
+	if repinAll {
+		st.header(os.Stdout, "nodes re-pin  --all")
+		return runNodesRePinAll(st, cfg, sha256Hex)
+	}
 
+	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
 	baseURL, dialAddr, client := localWebAPIClient(cfg, rePinPrimaryTimeout)
+	webTok := resolveLocalWebToken(cfg)
+
+	node, httpStatus, bodyText, reqErr := postSingleNodeRePin(baseURL, client, webTok, nodeID, sha256Hex, rePinPrimaryTimeout)
+	if reqErr == nil {
+		if httpStatus < 200 || httpStatus >= 300 {
+			return fmt.Errorf("POST %s/api/nodes/%s/repin returned %d: %s", baseURL, url.PathEscape(nodeID), httpStatus, bodyText)
+		}
+		printRePinOutcome(st, nodeID, node, "", -1)
+		return nil
+	}
+
+	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
+	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
+	fbCtx, fbCancel := context.WithTimeout(context.Background(), rePinFallbackTimeout)
+	defer fbCancel()
+
+	dbStore, pErr := rePinStoreOpenFn(fbCtx, cfg.EffectiveDBTarget())
+	if pErr != nil {
+		return fmt.Errorf("hub daemon unreachable (%v) and %s unavailable (%s): %w", reqErr, driverName, cfg.DisplayDBTarget(), pErr)
+	}
+	defer func() { _ = dbStore.Close() }()
+
+	updated, resolved, keptTampered, err := rePinNodeOffline(fbCtx, dbStore, nodeID, sha256Hex)
+	if err != nil {
+		return err
+	}
+	if keptTampered && updated.Status == core.NodeStatusTampered {
+		st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident (log_tampering / node_identity_tampered)", nodeID)
+	}
+	printRePinOutcome(st, nodeID, *updated, driverName, resolved)
+	return nil
+}
+
+func postSingleNodeRePin(baseURL string, client *http.Client, token, nodeID, sha256Hex string, timeout time.Duration) (core.NodeInfo, int, string, error) {
 	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/repin"
 	bodyMap := map[string]any{}
 	if sha256Hex != "" {
@@ -1363,73 +1793,158 @@ func runNodesRePin(cfgPath string, args []string) error {
 	}
 	payload, _ := json.Marshal(bodyMap)
 
-	httpCtx, httpCancel := context.WithTimeout(context.Background(), rePinPrimaryTimeout)
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), timeout)
+	defer httpCancel()
 
 	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
 	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		httpCancel()
-		return err
+		return core.NodeInfo{}, 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
-	resp, reqErr := client.Do(req)
-	if reqErr == nil {
-		defer httpCancel()
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			msg := strings.TrimSpace(string(body))
-			if msg == "" {
-				msg = resp.Status
-			}
-			return fmt.Errorf("POST %s returned %d: %s", endpoint, resp.StatusCode, msg)
-		}
-		var result struct {
-			OK   bool          `json:"ok"`
-			Node core.NodeInfo `json:"node"`
-		}
-		_ = json.Unmarshal(body, &result)
-		if result.Node.BinarySHA256 != "" {
-			st.ok(os.Stdout, "node %s re-pinned to sha256=%s (status=%s)", nodeID, result.Node.BinarySHA256, result.Node.Status)
-		} else {
-			st.ok(os.Stdout, "node %s binary hash cleared; next authenticated handshake/heartbeat will pin it (status=%s)", nodeID, result.Node.Status)
-		}
-		return nil
+	resp, err := client.Do(req)
+	if err != nil {
+		return core.NodeInfo{}, 0, "", err
 	}
-	httpCancel()
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = resp.Status
+	}
+	var result struct {
+		OK   bool          `json:"ok"`
+		Node core.NodeInfo `json:"node"`
+	}
+	_ = json.Unmarshal(body, &result)
+	return result.Node, resp.StatusCode, msg, nil
+}
 
-	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly with a fresh timeout.
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
+func printRePinOutcome(st styler, nodeID string, node core.NodeInfo, offlineDriver string, resolved int) {
+	where := ""
+	if offlineDriver != "" {
+		where = " in " + offlineDriver
+	}
+	resolvedNote := ""
+	if resolved >= 0 {
+		resolvedNote = fmt.Sprintf(", resolved %d incident(s)", resolved)
+	}
+	switch {
+	case node.PendingBinarySHA256 != "":
+		st.ok(os.Stdout, "node %s staged rolling upgrade%s pending_sha256=%s (current=%s, status=%s%s)",
+			nodeID, where, node.PendingBinarySHA256, node.BinarySHA256, node.Status, resolvedNote)
+	case node.BinarySHA256 != "":
+		st.ok(os.Stdout, "node %s re-pinned%s to sha256=%s (status=%s%s)",
+			nodeID, where, node.BinarySHA256, node.Status, resolvedNote)
+	default:
+		st.ok(os.Stdout, "node %s binary hash cleared%s (status=%s%s)",
+			nodeID, where, node.Status, resolvedNote)
+	}
+}
+
+func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
+	baseURL, dialAddr, client := localWebAPIClient(cfg, rePinPrimaryTimeout)
+	webTok := resolveLocalWebToken(cfg)
+
+	listCtx, listCancel := context.WithTimeout(context.Background(), rePinPrimaryTimeout)
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	listReq, err := http.NewRequestWithContext(listCtx, http.MethodGet, baseURL+"/api/nodes", nil)
+	if err != nil {
+		listCancel()
+		return err
+	}
+	if webTok != "" {
+		listReq.Header.Set("Authorization", "Bearer "+webTok)
+	}
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	listResp, listErr := client.Do(listReq)
+	if listErr == nil {
+		defer listCancel()
+		body, _ := io.ReadAll(io.LimitReader(listResp.Body, 2<<20))
+		_ = listResp.Body.Close()
+		if listResp.StatusCode < 200 || listResp.StatusCode >= 300 {
+			return fmt.Errorf("GET %s/api/nodes returned %d: %s", baseURL, listResp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var nodes []core.NodeInfo
+		if jErr := json.Unmarshal(body, &nodes); jErr != nil {
+			var wrapped struct {
+				Nodes []core.NodeInfo `json:"nodes"`
+			}
+			if wErr := json.Unmarshal(body, &wrapped); wErr != nil {
+				return fmt.Errorf("decode /api/nodes response: %w", jErr)
+			}
+			nodes = wrapped.Nodes
+		}
+		if len(nodes) == 0 {
+			st.info(os.Stdout, "no enrolled nodes found on hub")
+			return nil
+		}
+		var errs []error
+		succeeded := 0
+		for _, n := range nodes {
+			updated, status, msg, reqErr := postSingleNodeRePin(baseURL, client, webTok, n.ID, sha256Hex, rePinPrimaryTimeout)
+			if reqErr != nil {
+				errs = append(errs, fmt.Errorf("node %s: %w", n.ID, reqErr))
+				continue
+			}
+			if status < 200 || status >= 300 {
+				errs = append(errs, fmt.Errorf("node %s: HTTP %d: %s", n.ID, status, msg))
+				continue
+			}
+			succeeded++
+			printRePinOutcome(st, n.ID, updated, "", -1)
+		}
+		st.info(os.Stdout, "bulk re-pin complete: %d/%d node(s) updated", succeeded, len(nodes))
+		return errors.Join(errs...)
+	}
+	listCancel()
+
+	// Offline DB fallback for bulk re-pin.
+	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating all nodes in %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), rePinFallbackTimeout)
 	defer fbCancel()
 
-	pgStore, pErr := rePinStoreOpenFn(fbCtx, cfg.Database.EffectiveDSN())
+	dbStore, pErr := rePinStoreOpenFn(fbCtx, cfg.EffectiveDBTarget())
 	if pErr != nil {
-		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
+		return fmt.Errorf("hub daemon unreachable (%v) and %s unavailable (%s): %w", listErr, driverName, cfg.DisplayDBTarget(), pErr)
 	}
-	defer func() { _ = pgStore.Close() }()
+	defer func() { _ = dbStore.Close() }()
 
-	node, resolved, keptTampered, err := rePinNodeOffline(fbCtx, pgStore, nodeID, sha256Hex)
+	lister, ok := dbStore.(nodeLister)
+	if !ok {
+		return errors.New("store does not support ListNodes for bulk re-pin")
+	}
+	nodes, err := lister.ListNodes(fbCtx)
 	if err != nil {
-		return err
+		return fmt.Errorf("list nodes: %w", err)
+	}
+	if len(nodes) == 0 {
+		st.info(os.Stdout, "no enrolled nodes found in %s", driverName)
+		return nil
 	}
 
-	if keptTampered && node.Status == core.NodeStatusTampered {
-		st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident (log_tampering / node_identity_tampered)", nodeID)
+	var errs []error
+	succeeded := 0
+	for _, n := range nodes {
+		updated, resolved, keptTampered, rErr := rePinNodeOffline(fbCtx, dbStore, n.ID, sha256Hex)
+		if rErr != nil {
+			errs = append(errs, fmt.Errorf("node %s: %w", n.ID, rErr))
+			continue
+		}
+		if keptTampered && updated.Status == core.NodeStatusTampered {
+			st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident", n.ID)
+		}
+		succeeded++
+		printRePinOutcome(st, n.ID, *updated, driverName, resolved)
 	}
-	if node.BinarySHA256 != "" {
-		st.ok(os.Stdout, "node %s re-pinned in PostgreSQL to sha256=%s (status=%s, resolved %d incident(s))",
-			nodeID, node.BinarySHA256, node.Status, resolved)
-	} else {
-		st.ok(os.Stdout, "node %s binary hash cleared in PostgreSQL (status=%s, resolved %d incident(s))",
-			nodeID, node.Status, resolved)
-	}
-	return nil
+	st.info(os.Stdout, "bulk re-pin complete in %s: %d/%d node(s) updated", driverName, succeeded, len(nodes))
+	return errors.Join(errs...)
 }
 
 type setCloudStore interface {
@@ -1441,8 +1956,8 @@ type setCloudStore interface {
 var (
 	setCloudPrimaryTimeout  = 5 * time.Second
 	setCloudFallbackTimeout = 25 * time.Second
-	setCloudStoreOpenFn     = func(ctx context.Context, dsn string) (setCloudStore, error) {
-		return store.Open(ctx, dsn, 2)
+	setCloudStoreOpenFn     = func(ctx context.Context, target string) (setCloudStore, error) {
+		return store.OpenTarget(ctx, target, 2)
 	}
 )
 
@@ -1452,6 +1967,18 @@ func isValidCloudProviderFlag(p string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func warnStaticCloudBinding(st styler, cfg *config.Config, cfgPath, nodeID string) {
+	if cfg == nil || len(cfg.Hub.NodeCloudBindings) == 0 {
+		return
+	}
+	for k := range cfg.Hub.NodeCloudBindings {
+		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(nodeID)) {
+			st.warn(os.Stdout, "note: %s still has a static hub.node_cloud_bindings.%s entry in %s; remove it from YAML to clear permanently", nodeID, k, cfgPath)
+			return
+		}
 	}
 }
 
@@ -1513,6 +2040,9 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		if instanceID == "" {
 			return fmt.Errorf("--instance is required when --provider is set (%s)", usage)
 		}
+		if err := config.ValidateCloudInstanceID(provider, instanceID); err != nil {
+			return fmt.Errorf("invalid --instance: %w", err)
+		}
 	}
 
 	st := newStyler(os.Stdout)
@@ -1542,7 +2072,7 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(cfg.Web.AuthToken); tok != "" {
+	if tok := resolveLocalWebToken(cfg); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
@@ -1561,6 +2091,7 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		}
 		if clearBinding {
 			st.ok(os.Stdout, "node %s cloud binding cleared", nodeID)
+			warnStaticCloudBinding(st, cfg, cfgPath, nodeID)
 		} else {
 			st.ok(os.Stdout, "node %s bound to cloud provider=%s instance=%s", nodeID, provider, instanceID)
 		}
@@ -1568,25 +2099,284 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 	}
 	httpCancel()
 
-	// Hub daemon unreachable locally — fall back to updating PostgreSQL directly with a fresh timeout.
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating PostgreSQL directly", dialAddr)
+	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
+	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), setCloudFallbackTimeout)
 	defer fbCancel()
 
-	pgStore, pErr := setCloudStoreOpenFn(fbCtx, cfg.Database.EffectiveDSN())
+	dbStore, pErr := setCloudStoreOpenFn(fbCtx, cfg.EffectiveDBTarget())
 	if pErr != nil {
-		return fmt.Errorf("hub daemon unreachable (%v) and PostgreSQL unavailable (%s): %w", reqErr, cfg.Database.RedactedDSN(), pErr)
+		return fmt.Errorf("hub daemon unreachable (%v) and %s unavailable (%s): %w", reqErr, driverName, cfg.DisplayDBTarget(), pErr)
 	}
-	defer func() { _ = pgStore.Close() }()
+	defer func() { _ = dbStore.Close() }()
 
-	if err := pgStore.SetNodeCloudBinding(fbCtx, nodeID, provider, instanceID); err != nil {
+	if err := dbStore.SetNodeCloudBinding(fbCtx, nodeID, provider, instanceID); err != nil {
 		return fmt.Errorf("set cloud binding for node %s: %w", nodeID, err)
 	}
 	if clearBinding {
-		st.ok(os.Stdout, "node %s cloud binding cleared in PostgreSQL", nodeID)
+		st.ok(os.Stdout, "node %s cloud binding cleared in %s", nodeID, driverName)
+		warnStaticCloudBinding(st, cfg, cfgPath, nodeID)
 	} else {
-		st.ok(os.Stdout, "node %s bound in PostgreSQL to cloud provider=%s instance=%s", nodeID, provider, instanceID)
+		st.ok(os.Stdout, "node %s bound in %s to cloud provider=%s instance=%s", nodeID, driverName, provider, instanceID)
 	}
+	return nil
+}
+
+// --- vigil chain verify <node-id> ---
+
+const hubNodePubkeyBaselinePrefix = "hub:node_pubkey:"
+
+func runChain(cfgPath string, args []string) error {
+	if len(args) == 0 || isHelpFlag(args[0]) || strings.EqualFold(args[0], "help") {
+		fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--allow-truncated]")
+		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(os.Stdout, "Verify Ed25519 signatures and hash-chain continuity of event_chain rows for a node.")
+		if len(args) == 0 {
+			return fmt.Errorf("usage: vigil chain verify <node-id>")
+		}
+		return nil
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "verify":
+		return runChainVerify(cfgPath, args[1:])
+	default:
+		return fmt.Errorf("unknown chain subcommand %q (usage: vigil chain verify <node-id>)", args[0])
+	}
+}
+
+func runChainVerify(cfgPath string, args []string) error {
+	var nodeID string
+	requireGenesis := true
+	for _, a := range args {
+		switch strings.TrimSpace(a) {
+		case "-h", "--help", "-help":
+			fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--allow-truncated]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Verify every Ed25519 signature and hash link in event_chain for <node-id> against its pinned public key.")
+			return nil
+		case "--allow-truncated":
+			requireGenesis = false
+		default:
+			if strings.HasPrefix(a, "-") {
+				return fmt.Errorf("unknown flag %q (usage: vigil chain verify <node-id> [--allow-truncated])", a)
+			}
+			if nodeID != "" {
+				return fmt.Errorf("unexpected argument %q (usage: vigil chain verify <node-id>)", a)
+			}
+			nodeID = strings.TrimSpace(a)
+		}
+	}
+	if nodeID == "" {
+		return fmt.Errorf("usage: vigil chain verify <node-id>")
+	}
+
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("chain verify must be run on a solo or hub host with a database (current role=%s)", cfg.Role)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dbStore, err := store.OpenTargetReadOnly(ctx, cfg.EffectiveDBTarget(), 2)
+	if err != nil {
+		return fmt.Errorf("open %s (%s): %w", dbDriverDisplayName(cfg.EffectiveDBDriver()), cfg.DisplayDBTarget(), err)
+	}
+	defer func() { _ = dbStore.Close() }()
+
+	baseline, err := dbStore.GetBaseline(ctx, hubNodePubkeyBaselinePrefix+nodeID)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return fmt.Errorf("no pinned Ed25519 public key found for node %q", nodeID)
+		}
+		return fmt.Errorf("load pinned pubkey for node %q: %w", nodeID, err)
+	}
+	pub, err := hub.DecodePublicKey(baseline.ValueJSON)
+	if err != nil {
+		return fmt.Errorf("decode pinned pubkey for node %q: %w", nodeID, err)
+	}
+
+	const pageSize = 1000
+	var (
+		allEvents []core.SignedEvent
+		afterSeq  int64
+	)
+	for {
+		batch, lErr := dbStore.ListSignedEvents(ctx, nodeID, afterSeq, pageSize)
+		if lErr != nil {
+			return fmt.Errorf("list event_chain for node %q: %w", nodeID, lErr)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		allEvents = append(allEvents, batch...)
+		lastSeq := batch[len(batch)-1].Seq
+		if lastSeq <= afterSeq || len(batch) < pageSize {
+			break
+		}
+		afterSeq = lastSeq
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("chain verify  %s", cleanTerm(nodeID)))
+	if len(allEvents) == 0 {
+		st.info(os.Stdout, "no event_chain records found for node %s (pubkey=%s)", cleanTerm(nodeID), hub.PubKeyFingerprint(pub))
+		return nil
+	}
+
+	if err := hub.VerifySignedChain(pub, allEvents, requireGenesis); err != nil {
+		return fmt.Errorf("chain verification failed for %s: %w", nodeID, err)
+	}
+
+	first := allEvents[0]
+	last := allEvents[len(allEvents)-1]
+	st.ok(os.Stdout, "verified %d signed event(s) for %s (seq %d..%d, pubkey=%s, tip=%s)",
+		len(allEvents), cleanTerm(nodeID), first.Seq, last.Seq, hub.PubKeyFingerprint(pub), last.Hash)
+	return nil
+}
+
+// --- vigil archive-chain <node-id> --through-seq <N> --out <file> ---
+
+func runArchiveChain(cfgPath string, args []string) error {
+	var (
+		nodeID     string
+		throughSeq int64
+		outPath    string
+		jsonOut    bool
+	)
+	const usage = "usage: vigil archive-chain <node-id> --through-seq <N> --out <file> [--json]"
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil archive-chain <node-id> [--through-seq <N>] --out <file> [--json]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Export append-only event_chain rows for <node-id> as a SHA-256 checksummed JSONL archive.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --through-seq <N>   Export events with seq <= N (0 exports all events)")
+			fmt.Fprintln(os.Stdout, "  --out <file>        Output JSONL archive file path (written atomically, mode 0600)")
+			fmt.Fprintln(os.Stdout, "  --json              Print archive metadata as JSON")
+			return nil
+		case a == "--through-seq" && i+1 < len(args):
+			n, err := strconv.ParseInt(strings.TrimSpace(args[i+1]), 10, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid --through-seq %q (expected non-negative integer)", args[i+1])
+			}
+			throughSeq = n
+			i++
+		case strings.HasPrefix(a, "--through-seq="):
+			raw := strings.TrimSpace(strings.TrimPrefix(a, "--through-seq="))
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid --through-seq %q (expected non-negative integer)", raw)
+			}
+			throughSeq = n
+		case a == "--through-seq":
+			return fmt.Errorf("--through-seq requires an integer value")
+		case a == "--out" && i+1 < len(args):
+			outPath = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--out="):
+			outPath = strings.TrimSpace(strings.TrimPrefix(a, "--out="))
+		case a == "--out":
+			return fmt.Errorf("--out requires a file path")
+		case a == "--json":
+			jsonOut = true
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (%s)", a, usage)
+		case nodeID == "":
+			nodeID = strings.TrimSpace(a)
+		default:
+			return fmt.Errorf("unexpected argument %q (%s)", a, usage)
+		}
+	}
+	if nodeID == "" || outPath == "" {
+		return fmt.Errorf("%s", usage)
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("archive-chain must be run on a solo or hub host with a database (current role=%s)", cfg.Role)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dbStore, err := store.OpenTargetReadOnly(ctx, cfg.EffectiveDBTarget(), 2)
+	if err != nil {
+		return fmt.Errorf("open %s (%s): %w", dbDriverDisplayName(cfg.EffectiveDBDriver()), cfg.DisplayDBTarget(), err)
+	}
+	defer func() { _ = dbStore.Close() }()
+
+	archiver, ok := dbStore.(store.EventChainArchiver)
+	if !ok {
+		return errors.New("store backend does not implement EventChainArchiver")
+	}
+
+	cleanOut := filepath.Clean(outPath)
+	outDir := filepath.Dir(cleanOut)
+	// #nosec G703 -- operator-supplied archive output path
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return fmt.Errorf("create output directory %s: %w", outDir, err)
+	}
+	tmpFile, err := os.CreateTemp(outDir, ".vigil-archive-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp archive file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	abortTmp := func() {
+		_ = tmpFile.Close()
+		// #nosec G703 -- cleanup temp archive file created in operator-supplied output dir
+		_ = os.Remove(tmpName)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		abortTmp()
+		return err
+	}
+
+	res, err := archiver.ArchiveEventChain(ctx, nodeID, throughSeq, tmpFile)
+	if err != nil {
+		abortTmp()
+		return fmt.Errorf("archive event_chain for %s: %w", nodeID, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		abortTmp()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		// #nosec G703 -- cleanup temp archive file created in operator-supplied output dir
+		_ = os.Remove(tmpName)
+		return err
+	}
+	// #nosec G703 -- atomic rename to operator-supplied archive output path
+	if err := os.Rename(tmpName, cleanOut); err != nil {
+		// #nosec G703 -- cleanup temp archive file created in operator-supplied output dir
+		_ = os.Remove(tmpName)
+		return err
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"output": cleanOut,
+			"result": res,
+		})
+	}
+
+	st := newStyler(os.Stdout)
+	st.header(os.Stdout, fmt.Sprintf("archive-chain  %s", cleanTerm(nodeID)))
+	st.ok(os.Stdout, "archived %d event(s) (seq %d..%d) to %s (sha256=%s, tip=%s)",
+		res.Count, res.MinSeq, res.MaxSeq, cleanOut, res.SHA256, res.TipHash)
 	return nil
 }
 
@@ -1601,20 +2391,7 @@ func runToken(cfgPath string) error {
 	if cfg.Role == core.RoleNode {
 		return fmt.Errorf("node role does not run a Web UI (run 'sudo vigil token' on your hub or solo host)")
 	}
-	tok := strings.TrimSpace(cfg.Web.AuthToken)
-	if tok == "" {
-		if env := strings.TrimSpace(os.Getenv("VIGIL_WEB_TOKEN")); env != "" {
-			tok = env
-		}
-	}
-	if tok == "" && strings.TrimSpace(cfg.DataDir) != "" {
-		if root, rErr := os.OpenRoot(filepath.Clean(cfg.DataDir)); rErr == nil {
-			if b, readErr := root.ReadFile("ephemeral_web_token"); readErr == nil {
-				tok = strings.TrimSpace(string(b))
-			}
-			_ = root.Close()
-		}
-	}
+	tok := resolveLocalWebToken(cfg)
 	if tok == "" {
 		return fmt.Errorf("web.auth_token is unset in %s and no active ephemeral session token was found; run 'vigil setup' or set web.auth_token", cfgPath)
 	}

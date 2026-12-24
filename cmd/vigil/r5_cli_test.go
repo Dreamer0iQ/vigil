@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -248,6 +250,7 @@ func TestStatusJSONIncludesDBMetricsAndInstallShCompat(t *testing.T) {
 	cfg.Role = core.RoleSolo
 	cfg.NodeName = "prod-eu-1"
 	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.Database.Driver = "postgres"
 	cfg.Provider.DailyBudgetUSD = 5.0
 	if err := cfg.Save(cfgPath); err != nil {
 		t.Fatal(err)
