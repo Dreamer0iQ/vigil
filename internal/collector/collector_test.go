@@ -715,3 +715,47 @@ func TestStartCanaryWatcherTriggersAndCancelsCleanly(t *testing.T) {
 		t.Fatal("StartCanaryWatcher did not exit cleanly after context cancellation")
 	}
 }
+
+func TestPathTraversalSeverityTiers(t *testing.T) {
+	dc := NewDDOSLogsCollector("node-1", time.Minute, nil, nil, nil)
+	now := time.Now().UTC()
+	var lines []string
+	// 1 hit with 200 OK -> High
+	lines = append(lines, `198.51.100.1 - - [24/Dec/2026:12:00:00 +0000] "GET /download?file=../../etc/passwd HTTP/1.1" 200 1024`)
+	// 5 hits with 404 -> Info
+	for i := 0; i < 5; i++ {
+		lines = append(lines, `198.51.100.2 - - [24/Dec/2026:12:00:01 +0000] "GET /static/%2e%2e/etc/passwd HTTP/1.1" 404 128`)
+	}
+	// 12 hits with 404 -> Warn
+	for i := 0; i < 12; i++ {
+		lines = append(lines, `198.51.100.3 - - [24/Dec/2026:12:00:02 +0000] "GET /static/../etc/passwd HTTP/1.1" 404 128`)
+	}
+	// 50 hits with 404 -> High
+	for i := 0; i < 50; i++ {
+		lines = append(lines, `198.51.100.4 - - [24/Dec/2026:12:00:03 +0000] "GET /static/../etc/shadow HTTP/1.1" 404 128`)
+	}
+
+	sigs := dc.AnalyzeAccessLogLines(lines, now)
+	gotSev := make(map[string]core.Severity)
+	gotSuccess := make(map[string]int)
+	for _, s := range sigs {
+		ip, _ := s.RawData["ip"].(string)
+		gotSev[ip] = s.Severity
+		if sh, ok := s.RawData["success_hits"].(int); ok {
+			gotSuccess[ip] = sh
+		}
+	}
+
+	if gotSev["198.51.100.1"] != core.SeverityHigh || gotSuccess["198.51.100.1"] != 1 {
+		t.Fatalf("expected 1x 200 traversal -> high with success_hits=1, got sev=%q success=%d", gotSev["198.51.100.1"], gotSuccess["198.51.100.1"])
+	}
+	if gotSev["198.51.100.2"] != core.SeverityInfo {
+		t.Fatalf("expected 5x 404 traversal -> info, got %q", gotSev["198.51.100.2"])
+	}
+	if gotSev["198.51.100.3"] != core.SeverityWarn {
+		t.Fatalf("expected 12x 404 traversal -> warn, got %q", gotSev["198.51.100.3"])
+	}
+	if gotSev["198.51.100.4"] != core.SeverityHigh {
+		t.Fatalf("expected 50x 404 traversal -> high, got %q", gotSev["198.51.100.4"])
+	}
+}

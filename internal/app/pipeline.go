@@ -28,7 +28,8 @@ const (
 	defaultTriageWorkers                  = 2
 	defaultTriageBufSize                  = 32
 	defaultForceImmediateReTriageCooldown = 30 * time.Minute
-	defaultSurvivalReTriageCooldown       = 2 * time.Hour
+	defaultSurvivalReTriageCooldown       = 24 * time.Hour
+	defaultVulnAssessMinInterval          = 6 * time.Hour
 	maxTriageHistoryEntries               = 4096
 )
 
@@ -482,7 +483,39 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 	if sig.Severity == core.SeverityInfo {
 		return
 	}
+	if sig.Source == "ddos_logs" && sig.Severity == core.SeverityWarn {
+		a.triageDeterministic(sCtx, inc)
+		return
+	}
 	a.triage.enqueueWithCooldown(inc, isNew)
+}
+
+func (a *App) triageDeterministic(ctx context.Context, inc *core.Incident) {
+	if inc == nil {
+		return
+	}
+	applyDeterministicTriage(inc)
+	if a.sub != nil && a.sub.Store != nil {
+		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if err := a.sub.Store.SaveIncident(sCtx, inc); err != nil {
+			slog.Warn("save tier-0 triaged incident failed", "incident", inc.ID, "err", err)
+		}
+		sCancel()
+	}
+	if a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         inc.UpdatedAt,
+		})
+	}
+	if a.notifierFn != nil {
+		nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer nCancel()
+		a.notifierFn(nCtx, inc)
+	}
 }
 
 func upsertVulns(ctx context.Context, st core.Store, findings []core.VulnFinding) error {
@@ -691,17 +724,15 @@ func qualifyingVulnsForAssess(findings []core.VulnFinding) []core.VulnFinding {
 	return out
 }
 
-func vulnDigest(findings []core.VulnFinding) string {
-	keys := make([]string, 0, len(findings))
-	for _, f := range findings {
-		keys = append(keys, fmt.Sprintf("%s:%s:%s:%v:%.1f:%v", f.ID, f.CVE, f.Pkg, f.KEV, f.CVSS, f.Exposed))
-	}
-	sort.Strings(keys)
-	return strings.Join(keys, "|")
+func vulnAssessKey(f core.VulnFinding) string {
+	return fmt.Sprintf("%s|%s|%t|%t", f.CVE, f.Pkg, f.KEV, f.Exposed)
 }
 
 // maybeAssessVulns dispatches an asynchronous AssessVulns run when findings include
-// high/critical/KEV/exposed vulnerabilities and an LLM provider is configured.
+// new high/critical/KEV/exposed vulnerabilities and an LLM provider is configured.
+// Already-assessed subsets (e.g. OSV enrichment oscillating between 254 and 339 findings)
+// are suppressed, and non-urgent new findings respect a minimum interval (default 6h)
+// while new KEV or CVSS>=9.0 findings bypass the cooldown immediately.
 // Daily budget exhaustion is NOT pre-skipped so AssessVulns can execute its
 // KEV/reachability-aware deterministic fallback instead of falling back to generic triage.
 // It returns true when AssessVulns handled (or already assessed) the finding set.
@@ -718,16 +749,74 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 	if nodeID == "" {
 		nodeID = a.localNodeName()
 	}
-	digest := vulnDigest(qualifying)
+
 	a.vulnAssessMu.Lock()
-	if a.vulnAssessSeen == nil {
-		a.vulnAssessSeen = make(map[string]string)
+	if a.vulnAssessState == nil {
+		a.vulnAssessState = make(map[string]*vulnAssessNodeState)
 	}
-	if a.vulnAssessSeen[nodeID] == digest {
-		a.vulnAssessMu.Unlock()
-		return true
+	now := time.Now().UTC()
+	if a.vulnAssessNow != nil {
+		now = a.vulnAssessNow().UTC()
 	}
-	a.vulnAssessSeen[nodeID] = digest
+	minInterval := a.vulnAssessMinInterval
+	if minInterval <= 0 {
+		minInterval = defaultVulnAssessMinInterval
+	}
+
+	st := a.vulnAssessState[nodeID]
+	hasNew := false
+	hasUrgentNew := false
+	for _, f := range qualifying {
+		key := vulnAssessKey(f)
+		if st == nil {
+			hasNew = true
+			if f.KEV || f.CVSS >= 9.0 {
+				hasUrgentNew = true
+			}
+			continue
+		}
+		if _, seen := st.seenKeys[key]; !seen {
+			hasNew = true
+			if f.KEV || f.CVSS >= 9.0 {
+				hasUrgentNew = true
+			}
+		}
+	}
+	if st != nil {
+		if !hasNew {
+			a.vulnAssessMu.Unlock()
+			return true
+		}
+		if !hasUrgentNew && minInterval > 0 && now.Sub(st.lastAssessed) < minInterval {
+			a.vulnAssessMu.Unlock()
+			return true
+		}
+	}
+
+	hadPrev := st != nil
+	var prevSeen map[string]struct{}
+	var prevLast time.Time
+	addedKeys := make([]string, 0, len(qualifying))
+	if st != nil {
+		prevLast = st.lastAssessed
+		prevSeen = make(map[string]struct{}, len(st.seenKeys))
+		for k := range st.seenKeys {
+			prevSeen[k] = struct{}{}
+		}
+	} else {
+		st = &vulnAssessNodeState{
+			seenKeys: make(map[string]struct{}, len(qualifying)),
+		}
+		a.vulnAssessState[nodeID] = st
+	}
+	for _, f := range qualifying {
+		key := vulnAssessKey(f)
+		if _, exists := st.seenKeys[key]; !exists {
+			st.seenKeys[key] = struct{}{}
+			addedKeys = append(addedKeys, key)
+		}
+	}
+	st.lastAssessed = now
 	a.vulnAssessMu.Unlock()
 
 	copied := make([]core.VulnFinding, len(qualifying))
@@ -743,10 +832,22 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 			if !errors.Is(err, agent.ErrPaused) {
 				slog.Warn("vuln assessment failed", "node", nodeID, "count", len(copied), "err", err)
 			}
-			// Clear digest on failure so a future scan can retry.
+			// Restore prior state on failure so a future scan can retry.
 			a.vulnAssessMu.Lock()
-			if a.vulnAssessSeen[nodeID] == digest {
-				delete(a.vulnAssessSeen, nodeID)
+			cur := a.vulnAssessState[nodeID]
+			if cur != nil {
+				if !hadPrev && cur.lastAssessed.Equal(now) {
+					delete(a.vulnAssessState, nodeID)
+				} else if cur.lastAssessed.Equal(now) {
+					cur.seenKeys = prevSeen
+					cur.lastAssessed = prevLast
+				} else {
+					for _, k := range addedKeys {
+						if _, existed := prevSeen[k]; !existed {
+							delete(cur.seenKeys, k)
+						}
+					}
+				}
 			}
 			a.vulnAssessMu.Unlock()
 			return

@@ -522,6 +522,7 @@ func parseAccessLogLine(line string) (ip, uri, statusStr string, bytesSent int64
 // and high 200 OK bytes_sent across a bounded 5-minute sliding window.
 func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time) []core.Signal {
 	traversalByIP := make(map[string]int)
+	traversalSuccessByIP := make(map[string]int)
 	batchBytes200ByIP := make(map[string]int64)
 	batchSeqIDsByIP := make(map[string][]int)
 	var httpFailIPs []string
@@ -537,6 +538,9 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 		lowerURI := strings.ToLower(uri)
 		if strings.Contains(lowerURI, "../") || strings.Contains(lowerURI, "%2e%2e") {
 			traversalByIP[ip]++
+			if strings.HasPrefix(statusStr, "2") {
+				traversalSuccessByIP[ip]++
+			}
 		}
 		if statusStr == "401" || statusStr == "403" {
 			httpFailIPs = append(httpFailIPs, ip)
@@ -645,9 +649,15 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 
 	var signals []core.Signal
 	for ip, cnt := range traversalByIP {
+		successHits := traversalSuccessByIP[ip]
 		sev := core.SeverityInfo
-		if cnt >= 3 {
+		switch {
+		case successHits > 0:
 			sev = core.SeverityHigh
+		case cnt >= 50:
+			sev = core.SeverityHigh
+		case cnt >= 10:
+			sev = core.SeverityWarn
 		}
 		signals = append(signals, core.Signal{
 			Source:      "ddos_logs",
@@ -655,7 +665,7 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			Fingerprint: fmt.Sprintf("path_traversal:%s:%s", c.nodeID, ip),
 			Title:       fmt.Sprintf("Path traversal attempts from %s (%d hits)", ip, cnt),
 			Severity:    sev,
-			RawData:     map[string]any{"ip": ip, "hits": cnt},
+			RawData:     map[string]any{"ip": ip, "hits": cnt, "success_hits": successHits},
 			TS:          now,
 		})
 	}
