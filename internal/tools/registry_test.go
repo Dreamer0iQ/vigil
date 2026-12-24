@@ -213,13 +213,17 @@ func TestRegistryParameterConfusionAndSecurityHardening(t *testing.T) {
 			t.Fatalf("expected read_config_snippet(%s) denied, got %+v", p, r)
 		}
 	}
-	// docker_action reverter must be registered (no "no reverter registered" error on restart no-op undo).
-	rec, err := j.RecordAndArm(ctx, "inc-d", "n1", "docker_action", "web", map[string]any{"op": "restart", "container": "web"}, map[string]any{"op": "restart", "container": "web"}, false)
+	// docker_action restart is non-reversible (returns ErrActionNotUndoable without flipping status to failed);
+	// docker_action stop on a running container IS reversible via registered reverter.
+	recRestart, err := j.RecordAndArm(ctx, "inc-d", "n1", "docker_action", "web", map[string]any{"op": "restart", "container": "web"}, map[string]any{"op": "restart", "container": "web", "prev_state": "running"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.UndoAction(ctx, rec.ID); err != nil {
-		t.Fatalf("expected docker_action reverter registered, got err: %v", err)
+	if _, err := j.UndoAction(ctx, recRestart.ID); err == nil || !strings.Contains(err.Error(), "not reversible") {
+		t.Fatalf("expected docker_action restart undo rejected as non-reversible, got err: %v", err)
+	}
+	if recAfter, gErr := st.GetAction(ctx, recRestart.ID); gErr != nil || recAfter.Status != core.ActionStatusApplied {
+		t.Fatalf("expected non-reversible undo rejection to preserve status=applied, got %+v err=%v", recAfter, gErr)
 	}
 }
 
@@ -290,6 +294,31 @@ func TestSecurityHardeningTools(t *testing.T) {
 	}
 }
 
+func makeSyntheticProcRoot(t *testing.T, procs map[int]struct {
+	comm string
+	exe  string
+	uid  int
+}) string {
+	t.Helper()
+	procDir := t.TempDir()
+	for pid, info := range procs {
+		d := filepath.Join(procDir, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		status := fmt.Sprintf("Name:\t%s\nPPid:\t1\nUid:\t%d\t%d\t%d\t%d\n", info.comm, info.uid, info.uid, info.uid, info.uid)
+		if err := os.WriteFile(filepath.Join(d, "status"), []byte(status), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if info.exe != "" {
+			if err := os.Symlink(info.exe, filepath.Join(d, "exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return procDir
+}
+
 func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	ctx := context.Background()
 	origLook := lookPathFn
@@ -308,6 +337,8 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	hasDockerUser := true
 	ufwStatusOut := "Status: active\n"
 	nftChainOut := ""
+	iptRules := map[string]bool{}
+	nftElems := map[string]bool{}
 
 	lookPathFn = func(file string) (string, error) {
 		if avail[file] {
@@ -321,14 +352,57 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 		if name == "ufw" && joined == "status" {
 			return []byte(ufwStatusOut), nil
 		}
-		if (name == "iptables" || name == "ip6tables") && joined == "-L DOCKER-USER -n" {
-			if !hasDockerUser {
-				return nil, fmt.Errorf("iptables: No chain/target/match by that name")
+		if name == "iptables" || name == "ip6tables" {
+			if joined == "-L DOCKER-USER -n" {
+				if !hasDockerUser {
+					return nil, fmt.Errorf("iptables: No chain/target/match by that name")
+				}
+				return []byte("Chain DOCKER-USER"), nil
 			}
-			return []byte("Chain DOCKER-USER"), nil
+			if len(args) >= 2 {
+				ruleKey := name + ":" + strings.Join(args[1:], " ")
+				// Normalize "-I DOCKER-USER 1 ..." -> "DOCKER-USER ..." for -C/-D state parity.
+				if args[0] == "-I" && len(args) >= 3 && args[1] == "DOCKER-USER" && args[2] == "1" {
+					ruleKey = name + ":DOCKER-USER " + strings.Join(args[3:], " ")
+				}
+				switch args[0] {
+				case "-C":
+					if iptRules[ruleKey] {
+						return []byte(""), nil
+					}
+					return nil, fmt.Errorf("iptables: Bad rule (does a matching rule exist in that chain?)")
+				case "-I":
+					iptRules[ruleKey] = true
+					return []byte("ok"), nil
+				case "-D":
+					if !iptRules[ruleKey] {
+						return nil, fmt.Errorf("iptables: Bad rule")
+					}
+					delete(iptRules, ruleKey)
+					return []byte("ok"), nil
+				}
+			}
 		}
-		if name == "nft" && joined == "list chain inet vigil input" {
-			return []byte(nftChainOut), nil
+		if name == "nft" {
+			if strings.HasPrefix(joined, "list chain inet vigil ") {
+				return []byte(nftChainOut), nil
+			}
+			if len(args) >= 6 && args[1] == "element" {
+				elemKey := args[4] + ":" + args[5]
+				switch args[0] {
+				case "get":
+					if nftElems[elemKey] {
+						return []byte("ok"), nil
+					}
+					return nil, fmt.Errorf("nft: element not found")
+				case "add":
+					nftElems[elemKey] = true
+					return []byte("ok"), nil
+				case "delete":
+					delete(nftElems, elemKey)
+					return []byte("ok"), nil
+				}
+			}
 		}
 		return []byte("ok"), nil
 	}
@@ -360,8 +434,10 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("ufw block_ip failed: %+v", res)
 	}
-	if !hasCall("ufw", "status") || !hasCall("ufw", "insert 1 deny from 203.0.113.50 to any") || !hasCall("iptables", "-I DOCKER-USER 1 -s 203.0.113.50 -j DROP") {
-		t.Fatalf("expected ufw status + insert 1 + DOCKER-USER calls, got %+v", calls)
+	if !hasCall("ufw", "status") || !hasCall("ufw", "insert 1 deny from 203.0.113.50 to any") ||
+		!hasCall("iptables", "-C DOCKER-USER -s 203.0.113.50 -j DROP") ||
+		!hasCall("iptables", "-I DOCKER-USER 1 -s 203.0.113.50 -j DROP") {
+		t.Fatalf("expected ufw status + insert 1 + DOCKER-USER -C/-I calls, got %+v", calls)
 	}
 	var outMap struct {
 		ActionID     string             `json:"action_id"`
@@ -384,11 +460,11 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 
 	// 1b. Active UFW close_port uses `insert 1 deny <port>`.
 	calls = nil
-	if _, err := applyFirewall(ctx, "close_port", "", 8443); err != nil {
+	if _, err := applyFirewall(ctx, "close_port", "", 8081); err != nil {
 		t.Fatalf("ufw close_port: %v", err)
 	}
-	if !hasCall("ufw", "insert 1 deny 8443") {
-		t.Fatalf("expected ufw insert 1 deny 8443, got %+v", calls)
+	if !hasCall("ufw", "insert 1 deny 8081") {
+		t.Fatalf("expected ufw insert 1 deny 8081, got %+v", calls)
 	}
 
 	// 1c. Installed but INACTIVE UFW MUST fall through to nftables cleanly.
@@ -432,8 +508,10 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	if resPort.IsError {
 		t.Fatalf("nft close_port failed: %+v", resPort)
 	}
-	if !hasCall("nft", "add element inet vigil blocked_ports { 8080 }") {
-		t.Fatalf("expected nft blocked_ports add, got %+v", calls)
+	if !hasCall("nft", `add rule inet vigil input iifname != "lo" tcp dport @blocked_ports drop`) ||
+		!hasCall("nft", `add rule inet vigil vigil_forward ct status dnat tcp dport @blocked_ports drop`) ||
+		!hasCall("nft", "add element inet vigil blocked_ports { 8080 }") {
+		t.Fatalf("expected nft lo-exempt input + dnat vigil_forward + blocked_ports add, got %+v", calls)
 	}
 	outMap.ActionID = ""
 	outMap.ActionRecord = nil
@@ -460,15 +538,19 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 	if _, err := applyFirewall(ctx, "close_port", "", 9000); err != nil {
 		t.Fatalf("iptables+ip6tables close_port: %v", err)
 	}
-	if !hasCall("iptables", "-I INPUT -p tcp --dport 9000 -j DROP") || !hasCall("ip6tables", "-I INPUT -p tcp --dport 9000 -j DROP") {
-		t.Fatalf("expected both iptables and ip6tables close_port, got %+v", calls)
+	if !hasCall("iptables", "-I INPUT ! -i lo -p tcp --dport 9000 -j DROP") ||
+		!hasCall("ip6tables", "-I INPUT ! -i lo -p tcp --dport 9000 -j DROP") ||
+		!hasCall("iptables", "-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p tcp --dport 9000 -j DROP") {
+		t.Fatalf("expected lo-exempt INPUT + DNAT DOCKER-USER close_port on iptables and ip6tables, got %+v", calls)
 	}
 	calls = nil
 	if _, err := applyFirewall(ctx, "open_port", "", 9000); err != nil {
 		t.Fatalf("iptables+ip6tables open_port: %v", err)
 	}
-	if !hasCall("iptables", "-D INPUT -p tcp --dport 9000 -j DROP") || !hasCall("ip6tables", "-D INPUT -p tcp --dport 9000 -j DROP") {
-		t.Fatalf("expected both iptables and ip6tables open_port, got %+v", calls)
+	if !hasCall("iptables", "-D INPUT ! -i lo -p tcp --dport 9000 -j DROP") ||
+		!hasCall("ip6tables", "-D INPUT ! -i lo -p tcp --dport 9000 -j DROP") ||
+		!hasCall("iptables", "-D DOCKER-USER -m conntrack --ctstate DNAT -p tcp --dport 9000 -j DROP") {
+		t.Fatalf("expected lo-exempt INPUT + DNAT DOCKER-USER open_port on iptables and ip6tables, got %+v", calls)
 	}
 
 	// 4. No firewall CLI available returns error and marks journal failed.
@@ -494,6 +576,20 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 		killFn = origKill
 	})
 
+	// Use real synthetic /proc entries for non-protected UID 1000 processes instead of nonexistent fake PIDs.
+	const (
+		minerPID = 41001
+		roguePID = 41002
+	)
+	procRoot := makeSyntheticProcRoot(t, map[int]struct {
+		comm string
+		exe  string
+		uid  int
+	}{
+		minerPID: {comm: "miner", exe: "/tmp/miner", uid: 1000},
+		roguePID: {comm: "rogue", exe: "/tmp/rogue", uid: 1000},
+	})
+
 	var signals []string
 	var cmds []string
 	killFn = func(pid int, sig syscall.Signal) error {
@@ -512,6 +608,9 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 		if name == "systemctl" && len(args) > 0 && args[0] == "is-enabled" {
 			return []byte("enabled\n"), nil
 		}
+		if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+			return []byte("/app-worker|myapp:latest|11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff|running\n"), nil
+		}
 		return []byte("ok"), nil
 	}
 
@@ -522,16 +621,41 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 	j.SetUseSystemdRun(false)
 	defer j.Close()
 
-	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig()), Journal: j})
+	guard := policy.NewGuard(config.DefaultConfig())
+	guard.SetProcRoot(procRoot)
+	guard.SetDockerInspectFunc(func(_ context.Context, target string) (string, string, string, error) {
+		return "/app-worker", "myapp:latest", "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", nil
+	})
+	reg := NewRegistry(Deps{NodeID: "n1", DataDir: tmp, Store: st, Guard: guard, Journal: j})
 
-	// 1. kill_process must record audit journal entry and return action_id.
+	hasCmd := func(want string) bool {
+		for _, c := range cmds {
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+	hasSignal := func(want string) bool {
+		for _, s := range signals {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. kill_process must send SIGKILL to verified non-protected PID and record audit journal entry.
 	killRes := reg.Execute(ctx, core.ToolCall{
 		ID:        "k1",
 		Name:      "kill_process",
-		Arguments: `{"pid":99999,"force":true,"name":"miner","incident_id":"inc-kill"}`,
+		Arguments: fmt.Sprintf(`{"pid":%d,"force":true,"name":"miner","incident_id":"inc-kill"}`, minerPID),
 	}, true)
 	if killRes.IsError {
 		t.Fatalf("kill_process failed: %+v", killRes)
+	}
+	if !hasSignal(fmt.Sprintf("%d:%s", minerPID, syscall.SIGKILL.String())) {
+		t.Fatalf("expected SIGKILL signal recorded for pid %d, got signals=%v", minerPID, signals)
 	}
 	var killOut map[string]any
 	_ = json.Unmarshal([]byte(killRes.Content), &killOut)
@@ -540,11 +664,11 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 		t.Fatalf("expected non-empty action_id from kill_process, got %+v", killOut)
 	}
 	killRec, err := st.GetAction(ctx, killActID)
-	if err != nil || killRec.ActionType != "kill_process" || killRec.Target != "99999" {
+	if err != nil || killRec.ActionType != "kill_process" || killRec.Target != fmt.Sprintf("%d", minerPID) {
 		t.Fatalf("expected persisted kill_process action record, got rec=%+v err=%v", killRec, err)
 	}
 
-	// 2. crowdsec_ban must record audit journal entry AND support UndoAction rollback.
+	// 2. crowdsec_ban must arm Dead-Man's Switch, record audit journal entry, AND support UndoAction rollback.
 	csRes := reg.Execute(ctx, core.ToolCall{
 		ID:        "cs1",
 		Name:      "crowdsec_ban",
@@ -556,39 +680,42 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 	var csOut map[string]any
 	_ = json.Unmarshal([]byte(csRes.Content), &csOut)
 	csActID, _ := csOut["action_id"].(string)
-	if csActID == "" {
-		t.Fatalf("expected action_id from crowdsec_ban, got %+v", csOut)
+	if csActID == "" || csOut["deadman_armed"] != true {
+		t.Fatalf("expected action_id and deadman_armed=true from crowdsec_ban, got %+v", csOut)
 	}
 	csRec, err := st.GetAction(ctx, csActID)
-	if err != nil || csRec.ActionType != "crowdsec_ban" || csRec.Target != "203.0.113.88" {
-		t.Fatalf("unexpected crowdsec_ban record: %+v err=%v", csRec, err)
+	if err != nil || csRec.ActionType != "crowdsec_ban" || csRec.Target != "203.0.113.88" || csRec.DeadmanExpiresAt == nil {
+		t.Fatalf("expected crowdsec_ban record with DeadmanExpiresAt set: %+v err=%v", csRec, err)
+	}
+	if !hasCmd("cscli decisions add --ip 203.0.113.88 --duration 2h --reason bruteforce") {
+		t.Fatalf("expected cscli decisions add in cmds=%v", cmds)
 	}
 	if _, err := j.UndoAction(ctx, csActID); err != nil {
 		t.Fatalf("undo crowdsec_ban: %v", err)
 	}
-	foundCSDel := false
-	for _, c := range cmds {
-		if c == "cscli decisions delete --ip 203.0.113.88" {
-			foundCSDel = true
-		}
-	}
-	if !foundCSDel {
+	if !hasCmd("cscli decisions delete --ip 203.0.113.88") {
 		t.Fatalf("expected cscli decisions delete on undo, got cmds=%v", cmds)
 	}
 
-	// 3. freeze_process + undo sends SIGCONT.
+	// 3. freeze_process sends SIGSTOP and undo sends SIGCONT.
 	frRes := reg.Execute(ctx, core.ToolCall{
 		ID:        "fr1",
 		Name:      "freeze_process",
-		Arguments: `{"pid":88888,"op":"freeze","name":"rogue"}`,
+		Arguments: fmt.Sprintf(`{"pid":%d,"op":"freeze","name":"rogue"}`, roguePID),
 	}, true)
 	if frRes.IsError {
 		t.Fatalf("freeze_process failed: %+v", frRes)
+	}
+	if !hasSignal(fmt.Sprintf("%d:%s", roguePID, syscall.SIGSTOP.String())) {
+		t.Fatalf("expected SIGSTOP signal for pid %d, got signals=%v", roguePID, signals)
 	}
 	var frOut map[string]any
 	_ = json.Unmarshal([]byte(frRes.Content), &frOut)
 	if _, err := j.UndoAction(ctx, frOut["action_id"].(string)); err != nil {
 		t.Fatalf("undo freeze_process: %v", err)
+	}
+	if !hasSignal(fmt.Sprintf("%d:%s", roguePID, syscall.SIGCONT.String())) {
+		t.Fatalf("expected SIGCONT signal on undo for pid %d, got signals=%v", roguePID, signals)
 	}
 
 	// 4. systemd_action stop + undo starts unit back.
@@ -600,10 +727,16 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 	if syRes.IsError {
 		t.Fatalf("systemd_action stop failed: %+v", syRes)
 	}
+	if !hasCmd("systemctl stop nginx.service") {
+		t.Fatalf("expected systemctl stop nginx.service in cmds=%v", cmds)
+	}
 	var syOut map[string]any
 	_ = json.Unmarshal([]byte(syRes.Content), &syOut)
 	if _, err := j.UndoAction(ctx, syOut["action_id"].(string)); err != nil {
 		t.Fatalf("undo systemd_action: %v", err)
+	}
+	if !hasCmd("systemctl start nginx.service") {
+		t.Fatalf("expected systemctl start nginx.service on undo in cmds=%v", cmds)
 	}
 
 	// 5. docker_action pause + undo unpauses container.
@@ -615,10 +748,16 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 	if dkRes.IsError {
 		t.Fatalf("docker_action pause failed: %+v", dkRes)
 	}
+	if !hasCmd("docker pause app-worker") {
+		t.Fatalf("expected docker pause app-worker in cmds=%v", cmds)
+	}
 	var dkOut map[string]any
 	_ = json.Unmarshal([]byte(dkRes.Content), &dkOut)
 	if _, err := j.UndoAction(ctx, dkOut["action_id"].(string)); err != nil {
 		t.Fatalf("undo docker_action: %v", err)
+	}
+	if !hasCmd("docker unpause app-worker") {
+		t.Fatalf("expected docker unpause app-worker on undo in cmds=%v", cmds)
 	}
 }
 
@@ -776,18 +915,36 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 		killFn = origKill
 	})
 
+	const targetPID = 42001
+	procRoot := makeSyntheticProcRoot(t, map[int]struct {
+		comm string
+		exe  string
+		uid  int
+	}{
+		targetPID: {comm: "miner", exe: "/tmp/miner", uid: 1000},
+	})
+
 	mutatingCalls := 0
 	lookPathFn = func(file string) (string, error) {
 		return "/usr/bin/" + file, nil
 	}
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
-		// Allow read-only pre-checks (systemctl is-active/is-enabled, ufw status)
+		// Allow read-only pre-checks (systemctl is-active/is-enabled, ufw status, docker inspect, iptables -L/-C).
 		if name == "systemctl" && (joined == "is-active nginx.service" || joined == "is-enabled nginx.service") {
 			return []byte("active\n"), nil
 		}
 		if name == "ufw" && joined == "status" {
 			return []byte("Status: active\n"), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "inspect" {
+			return []byte("/app-worker|myapp:latest|11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff|running\n"), nil
+		}
+		if (name == "iptables" || name == "ip6tables") && len(args) > 0 && (args[0] == "-L" || args[0] == "-C") {
+			if args[0] == "-L" {
+				return []byte("Chain DOCKER-USER"), nil
+			}
+			return nil, fmt.Errorf("rule not present")
 		}
 		mutatingCalls++
 		return []byte("ok"), nil
@@ -795,6 +952,15 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 	killFn = func(_ int, _ syscall.Signal) error {
 		mutatingCalls++
 		return nil
+	}
+
+	makeGuard := func() *policy.Guard {
+		g := policy.NewGuard(config.DefaultConfig())
+		g.SetProcRoot(procRoot)
+		g.SetDockerInspectFunc(func(_ context.Context, _ string) (string, string, string, error) {
+			return "/app-worker", "myapp:latest", "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", nil
+		})
+		return g
 	}
 
 	// Create a regular file at <tmp>/snapshots so Journal.RecordAndArm MUST fail
@@ -810,7 +976,7 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 	badReg := NewRegistry(Deps{
 		NodeID:  "edge-fail",
 		DataDir: badDir,
-		Guard:   policy.NewGuard(config.DefaultConfig()),
+		Guard:   makeGuard(),
 		Journal: badJournal,
 	})
 
@@ -821,8 +987,8 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 		{"systemd_action", `{"op":"restart","unit":"nginx.service","incident_id":"inc-1"}`},
 		{"docker_action", `{"op":"restart","container":"app-worker","incident_id":"inc-1"}`},
 		{"firewall_action", `{"op":"block_ip","ip":"203.0.113.77","incident_id":"inc-1"}`},
-		{"freeze_process", `{"pid":77777,"op":"freeze","name":"miner","incident_id":"inc-1"}`},
-		{"kill_process", `{"pid":77777,"force":true,"name":"miner","incident_id":"inc-1"}`},
+		{"freeze_process", fmt.Sprintf(`{"pid":%d,"op":"freeze","name":"miner","incident_id":"inc-1"}`, targetPID)},
+		{"kill_process", fmt.Sprintf(`{"pid":%d,"force":true,"name":"miner","incident_id":"inc-1"}`, targetPID)},
 		{"crowdsec_ban", `{"ip":"203.0.113.77","duration":"1h","incident_id":"inc-1"}`},
 	}
 
@@ -846,7 +1012,7 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 	goodReg := NewRegistry(Deps{
 		NodeID:  "edge-ok",
 		DataDir: goodDir,
-		Guard:   policy.NewGuard(config.DefaultConfig()),
+		Guard:   makeGuard(),
 		Journal: goodJournal,
 	})
 

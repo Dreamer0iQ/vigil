@@ -486,45 +486,175 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 		}
 	}
 
-	// Resolve incident.
+	// Ports, services, and vulns GET endpoints.
+	r = doReq(t, http.MethodGet, env.ts.URL+"/api/ports", "tok", nil)
+	var gotPorts []core.PortExposure
+	if err := json.NewDecoder(r.Body).Decode(&gotPorts); err != nil {
+		t.Fatalf("decode /api/ports: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || len(gotPorts) != 2 || gotPorts[0].Port != 443 {
+		t.Fatalf("unexpected /api/ports: status=%d ports=%+v", r.StatusCode, gotPorts)
+	}
+
+	r = doReq(t, http.MethodGet, env.ts.URL+"/api/services", "tok", nil)
+	var gotServices []core.ServiceStatus
+	if err := json.NewDecoder(r.Body).Decode(&gotServices); err != nil {
+		t.Fatalf("decode /api/services: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || len(gotServices) != 1 || gotServices[0].Name != "nginx" {
+		t.Fatalf("unexpected /api/services: status=%d services=%+v", r.StatusCode, gotServices)
+	}
+
+	// Resolve incident (decode JSON + check agent call).
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/incidents/inc-1/resolve", "tok", map[string]string{"action": "contain"})
+	var resolvedInc core.Incident
+	if err := json.NewDecoder(r.Body).Decode(&resolvedInc); err != nil {
+		t.Fatalf("decode resolve response: %v", err)
+	}
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK || env.agent.lastAction != core.ActionContain {
-		t.Fatalf("resolve failed: status=%d action=%s", r.StatusCode, env.agent.lastAction)
+	if r.StatusCode != http.StatusOK || env.agent.lastAction != core.ActionContain || resolvedInc.Status != core.IncidentStatusContained {
+		t.Fatalf("resolve failed: status=%d action=%s inc=%+v", r.StatusCode, env.agent.lastAction, resolvedInc)
 	}
 
-	// Trust & mute incident.
+	// Trust & mute incident (decode JSON + verify store side effects).
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/incidents/inc-1/trust", "tok", map[string]any{"ttl_days": 30, "note": "known"})
-	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("trust incident failed: %d", r.StatusCode)
+	var trustResp struct {
+		TrustRule core.TrustRule `json:"trust_rule"`
+		Incident  core.Incident  `json:"incident"`
 	}
-	r = doReq(t, http.MethodPost, env.ts.URL+"/api/incidents/inc-1/mute", "tok", map[string]any{"hours": 24})
+	if err := json.NewDecoder(r.Body).Decode(&trustResp); err != nil {
+		t.Fatalf("decode trust incident response: %v", err)
+	}
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("mute incident failed: %d", r.StatusCode)
+	if r.StatusCode != http.StatusOK || trustResp.Incident.Status != core.IncidentStatusIgnored || trustResp.TrustRule.ID == "" {
+		t.Fatalf("trust incident failed: status=%d resp=%+v", r.StatusCode, trustResp)
+	}
+	if storedInc, err := env.store.GetIncident(ctx, "inc-1"); err != nil || storedInc.Status != core.IncidentStatusIgnored {
+		t.Fatalf("expected inc-1 status=ignored in store, got %+v (err=%v)", storedInc, err)
+	}
+	if rules, err := env.store.ListTrustRules(ctx, "fingerprint"); err != nil || len(rules) == 0 {
+		t.Fatalf("expected persisted fingerprint trust rule in store, got %+v (err=%v)", rules, err)
 	}
 
-	// Vulns scan + quarantine + restore + accept.
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/incidents/inc-1/mute", "tok", map[string]any{"hours": 24})
+	var muteResp struct {
+		TrustRule core.TrustRule `json:"trust_rule"`
+		Incident  core.Incident  `json:"incident"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&muteResp); err != nil {
+		t.Fatalf("decode mute incident response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || muteResp.Incident.Status != core.IncidentStatusMuted || muteResp.TrustRule.ID == "" {
+		t.Fatalf("mute incident failed: status=%d resp=%+v", r.StatusCode, muteResp)
+	}
+	if storedInc, err := env.store.GetIncident(ctx, "inc-1"); err != nil || storedInc.Status != core.IncidentStatusMuted {
+		t.Fatalf("expected inc-1 status=muted in store, got %+v (err=%v)", storedInc, err)
+	}
+
+	// Trust CRUD: GET /api/trust + POST /api/trust + DELETE /api/trust/{id}.
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/trust", "tok", map[string]any{
+		"scope":      "ip",
+		"match_expr": "198.51.100.7",
+		"note":       "office vpn",
+		"ttl_days":   14,
+	})
+	var createdRule core.TrustRule
+	if err := json.NewDecoder(r.Body).Decode(&createdRule); err != nil {
+		t.Fatalf("decode create trust rule: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusCreated || createdRule.ID == "" || createdRule.Scope != "ip" {
+		t.Fatalf("create trust failed: status=%d rule=%+v", r.StatusCode, createdRule)
+	}
+	r = doReq(t, http.MethodGet, env.ts.URL+"/api/trust?scope=ip", "tok", nil)
+	var listedRules []core.TrustRule
+	if err := json.NewDecoder(r.Body).Decode(&listedRules); err != nil {
+		t.Fatalf("decode GET /api/trust: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || len(listedRules) != 1 || listedRules[0].ID != createdRule.ID {
+		t.Fatalf("GET /api/trust mismatch: status=%d rules=%+v", r.StatusCode, listedRules)
+	}
+	r = doReq(t, http.MethodDelete, env.ts.URL+"/api/trust/"+createdRule.ID, "tok", nil)
+	var delResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&delResp); err != nil {
+		t.Fatalf("decode DELETE /api/trust: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || delResp["ok"] != true {
+		t.Fatalf("DELETE /api/trust failed: status=%d resp=%+v", r.StatusCode, delResp)
+	}
+	if remaining, _ := env.store.ListTrustRules(ctx, "ip"); len(remaining) != 0 {
+		t.Fatalf("expected deleted trust rule removed from store, got %+v", remaining)
+	}
+
+	// Vulns scan + GET /api/vulns + quarantine + restore + accept (decode JSON + check store effects).
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/vulns/scan", "tok", nil)
-	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("vuln scan failed: %d", r.StatusCode)
+	var scanResp struct {
+		OK    bool               `json:"ok"`
+		Count int                `json:"count"`
+		Vulns []core.VulnFinding `json:"vulns"`
 	}
+	if err := json.NewDecoder(r.Body).Decode(&scanResp); err != nil {
+		t.Fatalf("decode vuln scan response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || !scanResp.OK || scanResp.Count != 1 || len(scanResp.Vulns) != 1 || scanResp.Vulns[0].ID != "v-1" {
+		t.Fatalf("vuln scan failed: status=%d resp=%+v", r.StatusCode, scanResp)
+	}
+	r = doReq(t, http.MethodGet, env.ts.URL+"/api/vulns", "tok", nil)
+	var listedVulns []core.VulnFinding
+	if err := json.NewDecoder(r.Body).Decode(&listedVulns); err != nil {
+		t.Fatalf("decode GET /api/vulns: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || len(listedVulns) != 1 || listedVulns[0].ID != "v-1" {
+		t.Fatalf("GET /api/vulns failed: status=%d vulns=%+v", r.StatusCode, listedVulns)
+	}
+
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/vulns/v-1/quarantine", "tok", nil)
-	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("quarantine failed: %d", r.StatusCode)
+	var qVuln core.VulnFinding
+	if err := json.NewDecoder(r.Body).Decode(&qVuln); err != nil {
+		t.Fatalf("decode quarantine response: %v", err)
 	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || qVuln.Status != core.VulnStatusQuarantined {
+		t.Fatalf("quarantine failed: status=%d vuln=%+v", r.StatusCode, qVuln)
+	}
+	if storedV, err := env.store.GetVuln(ctx, "v-1"); err != nil || storedV.Status != core.VulnStatusQuarantined {
+		t.Fatalf("expected v-1 quarantined in store, got %+v (err=%v)", storedV, err)
+	}
+
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/vulns/v-1/restore", "tok", nil)
-	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("restore failed: %d", r.StatusCode)
+	var restVuln core.VulnFinding
+	if err := json.NewDecoder(r.Body).Decode(&restVuln); err != nil {
+		t.Fatalf("decode restore response: %v", err)
 	}
-	r = doReq(t, http.MethodPost, env.ts.URL+"/api/vulns/v-1/accept", "tok", map[string]any{"days": 7})
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("accept failed: %d", r.StatusCode)
+	if r.StatusCode != http.StatusOK || restVuln.Status != core.VulnStatusOpen {
+		t.Fatalf("restore failed: status=%d vuln=%+v", r.StatusCode, restVuln)
+	}
+	if storedV, err := env.store.GetVuln(ctx, "v-1"); err != nil || storedV.Status != core.VulnStatusOpen {
+		t.Fatalf("expected v-1 restored to open in store, got %+v (err=%v)", storedV, err)
+	}
+
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/vulns/v-1/accept", "tok", map[string]any{"days": 7})
+	var accResp struct {
+		Vuln      core.VulnFinding `json:"vuln"`
+		TrustRule core.TrustRule   `json:"trust_rule"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&accResp); err != nil {
+		t.Fatalf("decode accept response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || accResp.Vuln.Status != core.VulnStatusAccepted || accResp.TrustRule.Scope != "cve" || accResp.TrustRule.MatchExpr != "CVE-2026-0001" {
+		t.Fatalf("accept failed: status=%d resp=%+v", r.StatusCode, accResp)
+	}
+	if storedV, err := env.store.GetVuln(ctx, "v-1"); err != nil || storedV.Status != core.VulnStatusAccepted {
+		t.Fatalf("expected v-1 accepted in store, got %+v (err=%v)", storedV, err)
 	}
 
 	// Nodes + join token + cloud action.
@@ -559,28 +689,47 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 		t.Fatalf("unexpected cloud response: %d %+v", r.StatusCode, cloudResp)
 	}
 
-	// Providers GET never exposes raw API key, PUT preserves masked/empty key.
+	// Providers GET never exposes raw API key; same-host PUT preserves keys;
+	// changing preset/base_url host WITHOUT a new key MUST CLEAR saved keys (never exfil!).
 	r = doReq(t, http.MethodGet, env.ts.URL+"/api/providers", "tok", nil)
 	rawProv, _ := io.ReadAll(r.Body)
 	r.Body.Close()
 	if strings.Contains(string(rawProv), "sk-super-secret-initial-key") {
 		t.Fatalf("GET /api/providers leaked raw api_key")
 	}
+	// Same preset & same host preserves masked/omitted keys.
+	r = doReq(t, http.MethodPut, env.ts.URL+"/api/providers", "tok", map[string]any{
+		"api_key":          maskedSecretDisplay,
+		"tier2_api_key":    "",
+		"daily_budget_usd": 4.25,
+	})
+	var sameHostProv map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&sameHostProv)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || env.cfg.Provider.APIKey != "sk-super-secret-initial-key" || env.cfg.Provider.Tier2APIKey != "sk-tier2-secret-key" {
+		t.Fatalf("same-host PUT /api/providers unexpectedly altered keys: status=%d cfg=%+v", r.StatusCode, env.cfg.Provider)
+	}
+	// Changing preset to deepseek without a newly supplied non-masked key MUST clear saved API keys!
 	r = doReq(t, http.MethodPut, env.ts.URL+"/api/providers", "tok", map[string]any{
 		"preset":           "deepseek",
 		"api_key":          maskedSecretDisplay,
 		"tier2_api_key":    "",
 		"daily_budget_usd": 5.5,
 	})
+	var changedProv map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&changedProv)
 	r.Body.Close()
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /api/providers failed: %d", r.StatusCode)
 	}
-	if env.cfg.Provider.APIKey != "sk-super-secret-initial-key" {
-		t.Fatalf("masked api_key wiped existing key: %q", env.cfg.Provider.APIKey)
+	if env.cfg.Provider.APIKey != "" {
+		t.Fatalf("preset change carried over saved APIKey (key exfil bug): %q", env.cfg.Provider.APIKey)
 	}
-	if env.cfg.Provider.Tier2APIKey != "sk-tier2-secret-key" {
-		t.Fatalf("empty tier2_api_key wiped existing key: %q", env.cfg.Provider.Tier2APIKey)
+	if env.cfg.Provider.Tier2APIKey != "" {
+		t.Fatalf("preset change carried over inherited Tier2APIKey (key exfil bug): %q", env.cfg.Provider.Tier2APIKey)
+	}
+	if changedProv["has_api_key"] != false || changedProv["has_tier2_api_key"] != false {
+		t.Fatalf("expected has_api_key=false and has_tier2_api_key=false after preset switch, got %+v", changedProv)
 	}
 	if env.cfg.Provider.Preset != "deepseek" || env.cfg.Provider.DailyBudgetUSD != 5.5 {
 		t.Fatalf("PUT /api/providers did not apply updates: %+v", env.cfg.Provider)
@@ -593,7 +742,7 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 		t.Fatalf("provider test failed: %d %+v", r.StatusCode, testResp)
 	}
 
-	// Audit list + confirm + undo.
+	// Audit list + confirm + undo (decode JSON + verify store effects).
 	r = doReq(t, http.MethodGet, env.ts.URL+"/api/audit", "tok", nil)
 	var acts []core.ActionRecord
 	_ = json.NewDecoder(r.Body).Decode(&acts)
@@ -602,43 +751,111 @@ func TestEndpointsCRUDAndWorkflows(t *testing.T) {
 		t.Fatalf("expected audit actions")
 	}
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/audit/act-1/confirm", "tok", nil)
-	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("audit confirm failed: %d", r.StatusCode)
+	var confirmResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&confirmResp); err != nil {
+		t.Fatalf("decode audit confirm: %v", err)
 	}
-	r = doReq(t, http.MethodPost, env.ts.URL+"/api/audit/act-1/undo", "tok", nil)
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("audit undo failed: %d", r.StatusCode)
+	if r.StatusCode != http.StatusOK || confirmResp["ok"] != true || confirmResp["status"] != core.ActionStatusConfirmed {
+		t.Fatalf("audit confirm failed: status=%d resp=%+v", r.StatusCode, confirmResp)
+	}
+	if actsAfter, _ := env.store.ListActions(ctx, "inc-1", "", 10); len(actsAfter) != 1 || actsAfter[0].Status != core.ActionStatusConfirmed {
+		t.Fatalf("expected act-1 confirmed in store, got %+v", actsAfter)
 	}
 
-	// Kill switch stop/resume.
-	r = doReq(t, http.MethodPost, env.ts.URL+"/api/killswitch", "tok", map[string]string{"action": "stop"})
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/audit/act-1/undo", "tok", nil)
+	var undoResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&undoResp); err != nil {
+		t.Fatalf("decode audit undo: %v", err)
+	}
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK || !env.agent.IsPaused() || env.agent.canceled != 1 {
-		t.Fatalf("killswitch stop failed: status=%d paused=%v canceled=%d", r.StatusCode, env.agent.IsPaused(), env.agent.canceled)
+	if r.StatusCode != http.StatusOK || undoResp["ok"] != true || undoResp["status"] != core.ActionStatusUndone {
+		t.Fatalf("audit undo failed: status=%d resp=%+v", r.StatusCode, undoResp)
+	}
+	if actsAfter, _ := env.store.ListActions(ctx, "inc-1", "", 10); len(actsAfter) != 1 || actsAfter[0].Status != core.ActionStatusUndone {
+		t.Fatalf("expected act-1 undone in store, got %+v", actsAfter)
+	}
+
+	// Kill switch stop/get/resume.
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/killswitch", "tok", map[string]string{"action": "stop"})
+	var ksResp map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&ksResp)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || ksResp["paused"] != true || !env.agent.IsPaused() || env.agent.canceled != 1 {
+		t.Fatalf("killswitch stop failed: status=%d resp=%+v paused=%v canceled=%d", r.StatusCode, ksResp, env.agent.IsPaused(), env.agent.canceled)
+	}
+	r = doReq(t, http.MethodGet, env.ts.URL+"/api/killswitch", "tok", nil)
+	ksResp = nil
+	_ = json.NewDecoder(r.Body).Decode(&ksResp)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || ksResp["paused"] != true {
+		t.Fatalf("GET /api/killswitch failed: status=%d resp=%+v", r.StatusCode, ksResp)
 	}
 	r = doReq(t, http.MethodPost, env.ts.URL+"/api/killswitch", "tok", map[string]string{"action": "resume"})
+	ksResp = nil
+	_ = json.NewDecoder(r.Body).Decode(&ksResp)
 	r.Body.Close()
-	if r.StatusCode != http.StatusOK || env.agent.IsPaused() {
-		t.Fatalf("killswitch resume failed")
+	if r.StatusCode != http.StatusOK || ksResp["paused"] != false || env.agent.IsPaused() {
+		t.Fatalf("killswitch resume failed: status=%d resp=%+v", r.StatusCode, ksResp)
 	}
 
-	// Work window, scan, hunt, ask.
-	for _, tc := range []struct {
-		path string
-		body any
-	}{
-		{"/api/work", map[string]any{"minutes": 30}},
-		{"/api/scan", nil},
-		{"/api/hunt", map[string]any{"node_id": "edge-1"}},
-		{"/api/ask", map[string]any{"prompt": "status?"}},
-	} {
-		rr := doReq(t, http.MethodPost, env.ts.URL+tc.path, "tok", tc.body)
-		rr.Body.Close()
-		if rr.StatusCode != http.StatusOK {
-			t.Fatalf("%s returned %d", tc.path, rr.StatusCode)
+	// Work window, scan, hunt, ask (decode JSON + verify state/agent side effects).
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/work", "tok", map[string]any{"minutes": 30})
+	var workResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&workResp); err != nil {
+		t.Fatalf("decode /api/work: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || workResp["ok"] != true || workResp["phase"] != string(core.DeployDeploying) || workResp["until"] == "" {
+		t.Fatalf("/api/work unexpected response: status=%d resp=%+v", r.StatusCode, workResp)
+	}
+
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/scan", "tok", nil)
+	var scanOK map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&scanOK); err != nil {
+		t.Fatalf("decode /api/scan: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || scanOK["ok"] != true {
+		t.Fatalf("/api/scan unexpected response: status=%d resp=%+v", r.StatusCode, scanOK)
+	}
+
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/hunt", "tok", map[string]any{"node_id": "edge-1"})
+	var huntResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&huntResp); err != nil {
+		t.Fatalf("decode /api/hunt: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || huntResp["ok"] != true || env.agent.lastHuntID != "edge-1" {
+		t.Fatalf("/api/hunt unexpected response: status=%d resp=%+v lastHuntID=%q", r.StatusCode, huntResp, env.agent.lastHuntID)
+	}
+
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/ask", "tok", map[string]any{"prompt": "status?"})
+	var askResp map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&askResp); err != nil {
+		t.Fatalf("decode /api/ask: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || askResp["answer"] != "2 exposed ports checked" || env.agent.lastPrompt != "status?" {
+		t.Fatalf("/api/ask unexpected response: status=%d resp=%+v lastPrompt=%q", r.StatusCode, askResp, env.agent.lastPrompt)
+	}
+
+	// Logout clears auth cookie with MaxAge=-1.
+	r = doReq(t, http.MethodPost, env.ts.URL+"/api/logout", "", nil)
+	var logoutResp map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&logoutResp)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || logoutResp["ok"] != true {
+		t.Fatalf("POST /api/logout failed: status=%d resp=%+v", r.StatusCode, logoutResp)
+	}
+	clearedCookie := false
+	for _, c := range r.Cookies() {
+		if c.Name == authCookieName && c.MaxAge < 0 && c.Value == "" {
+			clearedCookie = true
 		}
+	}
+	if !clearedCookie {
+		t.Fatalf("expected POST /api/logout to expire %s cookie, got %+v", authCookieName, r.Cookies())
 	}
 }
 
@@ -778,6 +995,7 @@ func TestSecureCookieBehindProxyAndPerNodeCloudSnapOff(t *testing.T) {
 	defer st.Close()
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "proxy-tok"
+	cfg.Web.TrustedProxies = []string{"127.0.0.1", "::1"}
 	cfg.Role = core.RoleHub
 
 	perNodeCloud := &fakeCloud{}
@@ -1228,6 +1446,7 @@ func TestTrustRuleTTLDaysAndFallback(t *testing.T) {
 func TestLoginRateLimiting429AndBoundedMap(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "real-secret-tok"
+	cfg.Web.TrustedProxies = []string{"127.0.0.1", "::1"}
 	srv := New(Deps{Config: cfg})
 	defer srv.Close()
 
@@ -1639,6 +1858,7 @@ func TestGraphIPAndCIDRTargetsNeverPromotedToServices(t *testing.T) {
 func TestAPIBearerAndCookieAuthRateLimiting429(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "api-real-secret"
+	cfg.Web.TrustedProxies = []string{"127.0.0.1", "::1"}
 	srv := New(Deps{Config: cfg})
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
@@ -1666,23 +1886,36 @@ func TestAPIBearerAndCookieAuthRateLimiting429(t *testing.T) {
 		}
 	}
 
-	// 11th request from same IP must return 429 with Retry-After even with a valid Bearer token.
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
-	req.Header.Set("X-Real-IP", "198.51.100.77")
-	req.Header.Set("Authorization", "Bearer api-real-secret")
-	resp, err := http.DefaultClient.Do(req)
+	// 11th invalid/unauthenticated request from same IP must return 429 with Retry-After.
+	reqBad, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+	reqBad.Header.Set("X-Real-IP", "198.51.100.77")
+	reqBad.Header.Set("Authorization", "Bearer still-wrong")
+	respBad, err := http.DefaultClient.Do(reqBad)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 after %d failed API auth attempts, got %d", loginRateLimitMax, resp.StatusCode)
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after %d failed API auth attempts, got %d", loginRateLimitMax, respBad.StatusCode)
 	}
-	if resp.Header.Get("Retry-After") == "" {
+	if respBad.Header.Get("Retry-After") == "" {
 		t.Fatalf("expected Retry-After header on 429 response")
 	}
 
-	// A separate IP with a few failures followed by valid auth must reset its failure count.
+	// Valid Bearer and Cookie requests from the same IP MUST remain unaffected (no pre-auth lockout DoS).
+	reqValid, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+	reqValid.Header.Set("X-Real-IP", "198.51.100.77")
+	reqValid.Header.Set("Authorization", "Bearer api-real-secret")
+	respValid, err := http.DefaultClient.Do(reqValid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respValid.Body.Close()
+	if respValid.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid Bearer despite unauthenticated 429 flood, got %d", respValid.StatusCode)
+	}
+
+	// A separate IP with a few failures followed by valid auth must succeed.
 	for i := 0; i < 3; i++ {
 		badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
 		badReq.Header.Set("X-Real-IP", "198.51.100.88")

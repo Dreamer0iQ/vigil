@@ -23,10 +23,12 @@ func (s *Server) redact(input string) string {
 }
 
 var (
-	reBearer     = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-]+`)
-	reAPIKey     = regexp.MustCompile(`(?i)\b(sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
-	reSecretPair = regexp.MustCompile(`(?i)((?:api[_-]?key|token|secret|password)\s*[=:]\s*["']?)[^\s"',;]{6,}`)
-	rePEMBlock   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----`)
+	reBearer        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-]+`)
+	reAPIKey        = regexp.MustCompile(`(?i)\b(sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
+	reSecretPair    = regexp.MustCompile(`(?i)((?:api[_-]?key|token|secret|password)\s*[=:]\s*["']?)[^\s"',;]{6,}`)
+	rePEMBlock      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----`)
+	reDSNUserinfo   = regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|redis|mongodb|amqp|https?)://[^/\s:@]+:)[^/\s@]+(@)`)
+	reCLISecretFlag = regexp.MustCompile(`(?i)(--?(?:api[-_]?key|tg[-_]?token|bot[-_]?token|db[-_]?pass(?:word)?|db[-_]?url|web[-_]?token|cloud[-_]?token|token|secret|password)(?:\s*=|\s+)["']?)[^\s"']+`)
 )
 
 func defaultRedactSecrets(s string) string {
@@ -34,8 +36,10 @@ func defaultRedactSecrets(s string) string {
 		return s
 	}
 	s = rePEMBlock.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
+	s = reDSNUserinfo.ReplaceAllString(s, "${1}[REDACTED]${2}")
 	s = reBearer.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reAPIKey.ReplaceAllString(s, "[REDACTED_KEY]")
+	s = reCLISecretFlag.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reSecretPair.ReplaceAllString(s, "${1}[REDACTED]")
 	return s
 }

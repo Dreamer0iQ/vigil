@@ -19,8 +19,10 @@ import (
 )
 
 func TestClientIPRightmostXFFAndRateLimitSpoofResistance(t *testing.T) {
+	loopbackTrusted := []string{"127.0.0.1", "::1"}
 	cases := []struct {
 		name       string
+		trusted    []string
 		remoteAddr string
 		xff        []string
 		xRealIP    string
@@ -28,37 +30,51 @@ func TestClientIPRightmostXFFAndRateLimitSpoofResistance(t *testing.T) {
 	}{
 		{
 			name:       "spoofed leftmost behind Caddy resolves rightmost real client",
+			trusted:    loopbackTrusted,
 			remoteAddr: "127.0.0.1:42100",
 			xff:        []string{"1.2.3.4, 203.0.113.9"},
 			want:       "203.0.113.9",
 		},
 		{
-			name:       "skips trailing loopback hops in XFF",
+			name:       "skips trailing trusted loopback hops in XFF",
+			trusted:    loopbackTrusted,
 			remoteAddr: "[::1]:42100",
 			xff:        []string{"1.2.3.4, 203.0.113.9, 127.0.0.1"},
 			want:       "203.0.113.9",
 		},
 		{
-			name:       "multiple XFF header lines uses rightmost non-loopback",
+			name:       "multiple XFF header lines uses rightmost non-trusted",
+			trusted:    loopbackTrusted,
 			remoteAddr: "127.0.0.1:42100",
 			xff:        []string{"198.51.100.1", "198.51.100.2, 203.0.113.42"},
 			want:       "203.0.113.42",
 		},
 		{
 			name:       "spoofed X-Real-IP ignored when XFF present behind Caddy",
+			trusted:    loopbackTrusted,
 			remoteAddr: "127.0.0.1:42100",
 			xff:        []string{"1.2.3.4, 203.0.113.9"},
 			xRealIP:    "9.9.9.9",
 			want:       "203.0.113.9",
 		},
 		{
-			name:       "falls back to X-Real-IP when XFF absent",
+			name:       "falls back to X-Real-IP when XFF absent behind trusted proxy",
+			trusted:    loopbackTrusted,
 			remoteAddr: "127.0.0.1:42100",
 			xRealIP:    "198.51.100.55",
 			want:       "198.51.100.55",
 		},
 		{
+			name:       "loopback peer WITHOUT trusted_proxies ignores spoofed forwarded headers",
+			trusted:    nil,
+			remoteAddr: "127.0.0.1:42100",
+			xff:        []string{"1.2.3.4, 203.0.113.9"},
+			xRealIP:    "198.51.100.55",
+			want:       "127.0.0.1",
+		},
+		{
 			name:       "direct non-loopback peer ignores forwarded headers",
+			trusted:    loopbackTrusted,
 			remoteAddr: "198.51.100.8:55555",
 			xff:        []string{"1.2.3.4, 203.0.113.9"},
 			xRealIP:    "198.51.100.55",
@@ -76,8 +92,8 @@ func TestClientIPRightmostXFFAndRateLimitSpoofResistance(t *testing.T) {
 			if tc.xRealIP != "" {
 				req.Header.Set("X-Real-IP", tc.xRealIP)
 			}
-			if got := clientIP(req); got != tc.want {
-				t.Fatalf("clientIP() = %q, want %q", got, tc.want)
+			if got := clientIPWithTrustedProxies(req, tc.trusted); got != tc.want {
+				t.Fatalf("clientIPWithTrustedProxies() = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -86,6 +102,7 @@ func TestClientIPRightmostXFFAndRateLimitSpoofResistance(t *testing.T) {
 	// must still hit HTTP 429 on the real client IP (203.0.113.9).
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "real-secret-tok"
+	cfg.Web.TrustedProxies = []string{"127.0.0.1", "::1"}
 	srv := New(Deps{Config: cfg})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -237,6 +254,7 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 	const secretTok = "super-secret-web-token-999"
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = secretTok
+	cfg.Web.TrustedProxies = []string{"127.0.0.1", "::1"}
 	ag := &scopeCapturingAgent{}
 	srv := New(Deps{
 		Config:      cfg,
@@ -273,7 +291,7 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 		return ag.ctxReprs[len(ag.ctxReprs)-1]
 	}
 
-	// Verify unit helper determinism and distinctness.
+	// Verify unit helper determinism and distinctness behind trusted proxy.
 	rBearerA1 := httptest.NewRequest(http.MethodPost, "/api/ask", nil)
 	rBearerA1.RemoteAddr = "127.0.0.1:1234"
 	rBearerA1.Header.Set("Authorization", "Bearer "+secretTok)
@@ -294,10 +312,10 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 	rCookieB.AddCookie(&http.Cookie{Name: authCookieName, Value: secretTok})
 	rCookieB.Header.Set("X-Forwarded-For", "203.0.113.20")
 
-	scopeBearerA1 := webChatScope(rBearerA1)
-	scopeBearerA2 := webChatScope(rBearerA2)
-	scopeCookieA := webChatScope(rCookieA)
-	scopeCookieB := webChatScope(rCookieB)
+	scopeBearerA1 := srv.webChatScope(rBearerA1)
+	scopeBearerA2 := srv.webChatScope(rBearerA2)
+	scopeCookieA := srv.webChatScope(rCookieA)
+	scopeCookieB := srv.webChatScope(rCookieB)
 
 	if scopeBearerA1 != scopeBearerA2 {
 		t.Fatalf("same operator should get stable scope: %q != %q", scopeBearerA1, scopeBearerA2)

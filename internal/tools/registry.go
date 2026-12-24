@@ -185,7 +185,15 @@ func (r *Registry) ListAll() []core.ToolSpec {
 	return specs
 }
 
-// Execute invokes a registered tool enforcing allowAction, PolicyGuard checks, and secret redaction.
+// DecodeStrictLowerArgs validates raw JSON tool arguments strictly as a single JSON object
+// with strictly lowercase keys and zero EqualFold duplicates, returning decoded params and
+// canonical lowercase JSON bytes.
+func DecodeStrictLowerArgs(raw json.RawMessage) (map[string]any, json.RawMessage, error) {
+	return policy.DecodeStrictLowerArgs(raw)
+}
+
+// Execute invokes a registered tool enforcing allowAction, strict lowercase JSON argument
+// canonicalization, PolicyGuard checks, and secret redaction.
 func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
 	start := time.Now()
 	t, ok := r.Get(call.Name)
@@ -215,21 +223,22 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		rawArgs = json.RawMessage("{}")
 	}
 
+	params, canonicalArgs, err := DecodeStrictLowerArgs(rawArgs)
+	if err != nil {
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    fmt.Sprintf("error: invalid JSON arguments: %v", err),
+			IsError:    true,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
 	// Check PolicyGuard before invoking any action tool.
 	if r.guard != nil && spec.Mode == core.ToolModeAction {
-		var params map[string]any
-		if err := json.Unmarshal(rawArgs, &params); err != nil {
-			return core.ToolResult{
-				CallID:     call.ID,
-				Name:       call.Name,
-				Content:    fmt.Sprintf("error: invalid JSON arguments: %v", err),
-				IsError:    true,
-				DurationMS: time.Since(start).Milliseconds(),
-			}
-		}
 		var targets []string
 		seenTarget := make(map[string]struct{})
-		for _, k := range []string{"target", "ip", "unit", "service", "container", "pid", "port", "path"} {
+		for _, k := range []string{"target", "ip", "unit", "service", "container", "pid", "port", "path", "package"} {
 			if v, ok := params[k]; ok && v != nil {
 				tval := fmt.Sprintf("%v", v)
 				if tval == "" {
@@ -257,7 +266,7 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		}
 	}
 
-	output, err := t.Execute(ctx, rawArgs)
+	output, err := t.Execute(ctx, canonicalArgs)
 	redacted, _ := r.redactor.Redact(output)
 	if allowAction || scrubCmdlineFromContext(ctx) {
 		redacted = stripCmdlineFromOutput(redacted)

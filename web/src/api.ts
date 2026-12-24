@@ -159,7 +159,7 @@ export function humanizeActionLabel(raw?: string): string {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return "Policy action";
   const key = trimmed.toLowerCase();
-  if (ACTION_LABEL_MAP[key]) return ACTION_LABEL_MAP[key];
+  if (Object.hasOwn(ACTION_LABEL_MAP, key)) return ACTION_LABEL_MAP[key];
   const words = trimmed.split("_").filter(Boolean);
   if (words.length === 0) return trimmed;
   return words
@@ -212,6 +212,7 @@ export const SSE_EVENTS = [
 export const NON_RESOLVABLE_INCIDENT_STATUSES = new Set([
   "resolved",
   "contained",
+  "muted",
   "ignored",
   "false_positive",
   "resolving",

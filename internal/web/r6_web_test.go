@@ -101,10 +101,10 @@ func TestUpdateProvidersCustomLoopbackZeroesPricingImmediately(t *testing.T) {
 			payload["input_cost_per_m"], payload["output_cost_per_m"], payload["cached_input_cost_per_m"])
 	}
 
-	// Switching to a named preset (ollama) while providing an explicit custom base_url must preserve the explicit base_url and $0 pricing.
+	// Switching to a named preset (ollama) while providing an explicit custom HTTPS base_url must preserve the explicit base_url and $0 pricing.
 	resp2 := doReq(t, http.MethodPut, ts.URL+"/api/providers", "prov-order-tok", map[string]any{
 		"preset":   "ollama",
-		"base_url": "http://192.168.1.50:11434/v1",
+		"base_url": "https://192.168.1.50:11434/v1",
 		"model":    "qwen2.5:14b",
 	})
 	defer resp2.Body.Close()
@@ -115,13 +115,24 @@ func TestUpdateProvidersCustomLoopbackZeroesPricingImmediately(t *testing.T) {
 	if err := json.NewDecoder(resp2.Body).Decode(&payload2); err != nil {
 		t.Fatalf("decode response2: %v", err)
 	}
-	if payload2["preset"] != "ollama" || payload2["base_url"] != "http://192.168.1.50:11434/v1" {
-		t.Fatalf("expected preset=ollama base_url=http://192.168.1.50:11434/v1, got preset=%v base_url=%v",
+	if payload2["preset"] != "ollama" || payload2["base_url"] != "https://192.168.1.50:11434/v1" {
+		t.Fatalf("expected preset=ollama base_url=https://192.168.1.50:11434/v1, got preset=%v base_url=%v",
 			payload2["preset"], payload2["base_url"])
 	}
 	if payload2["input_cost_per_m"].(float64) != 0 || payload2["output_cost_per_m"].(float64) != 0 {
 		t.Fatalf("expected $0 pricing for ollama preset, got in=%v out=%v",
 			payload2["input_cost_per_m"], payload2["output_cost_per_m"])
+	}
+
+	// Plaintext http:// on a non-loopback host must be rejected with 400 Bad Request.
+	respBad := doReq(t, http.MethodPut, ts.URL+"/api/providers", "prov-order-tok", map[string]any{
+		"preset":   "ollama",
+		"base_url": "http://192.168.1.50:11434/v1",
+		"model":    "qwen2.5:14b",
+	})
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT /api/providers non-loopback http:// status = %d, want 400", respBad.StatusCode)
 	}
 }
 
@@ -323,20 +334,30 @@ func TestIsHTTPSTrustedProxyGate(t *testing.T) {
 		t.Fatalf("untrusted peer 203.0.113.9 must not be trusted for X-Forwarded-Proto: https")
 	}
 
-	// 2. Loopback proxy peer with X-Forwarded-Proto: https is trusted.
+	// 2. Loopback peer is NOT implicitly trusted when trusted_proxies is empty,
+	// and IS trusted once explicitly listed in trusted_proxies.
 	loopbackReq := httptest.NewRequest(http.MethodPost, "/api/login", nil)
 	loopbackReq.RemoteAddr = "127.0.0.1:44321"
 	loopbackReq.Header.Set("X-Forwarded-Proto", "https")
-	if !isHTTPSWithTrustedProxies(loopbackReq, nil) {
-		t.Fatalf("loopback peer 127.0.0.1 should be trusted for X-Forwarded-Proto: https")
+	if isHTTPSWithTrustedProxies(loopbackReq, nil) {
+		t.Fatalf("loopback peer 127.0.0.1 must NOT be implicitly trusted when trusted_proxies is empty")
+	}
+	if !isHTTPSWithTrustedProxies(loopbackReq, []string{"127.0.0.1"}) {
+		t.Fatalf("loopback peer 127.0.0.1 should be trusted when explicitly listed in trusted_proxies")
 	}
 
-	// 3. Explicitly configured trusted proxy CIDR is trusted.
+	// 3. Explicitly configured trusted proxy CIDR uses RIGHTMOST X-Forwarded-Proto hop.
 	proxyReq := httptest.NewRequest(http.MethodPost, "/api/login", nil)
 	proxyReq.RemoteAddr = "10.10.0.5:55555"
-	proxyReq.Header.Set("X-Forwarded-Proto", "https, http")
+	proxyReq.Header.Set("X-Forwarded-Proto", "http, https")
 	if !isHTTPSWithTrustedProxies(proxyReq, []string{"10.10.0.0/24"}) {
-		t.Fatalf("configured trusted proxy 10.10.0.5 should be trusted for X-Forwarded-Proto: https")
+		t.Fatalf("configured trusted proxy 10.10.0.5 should treat rightmost hop https as HTTPS")
+	}
+	proxyDowngraded := httptest.NewRequest(http.MethodPost, "/api/login", nil)
+	proxyDowngraded.RemoteAddr = "10.10.0.5:55555"
+	proxyDowngraded.Header.Set("X-Forwarded-Proto", "https, http")
+	if isHTTPSWithTrustedProxies(proxyDowngraded, []string{"10.10.0.0/24"}) {
+		t.Fatalf("rightmost hop http must NOT be treated as HTTPS even if client spoofed leftmost https")
 	}
 
 	// 4. Direct TLS is always HTTPS regardless of peer IP.
@@ -347,7 +368,7 @@ func TestIsHTTPSTrustedProxyGate(t *testing.T) {
 		t.Fatalf("direct TLS request must be treated as HTTPS")
 	}
 
-	// 5. End-to-end /api/login cookie Secure attribute respects trusted_proxies.
+	// 5. End-to-end /api/login cookie Secure attribute + HSTS respects trusted_proxies.
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "https-gate-tok"
 	cfg.Web.TrustedProxies = []string{"10.10.0.0/24"}
@@ -356,7 +377,7 @@ func TestIsHTTPSTrustedProxyGate(t *testing.T) {
 	srv := New(Deps{Config: cfg, Store: st, EventBus: bus.New()})
 	defer srv.Close()
 
-	// Untrusted peer spoofing X-Forwarded-Proto -> Secure must be false.
+	// Untrusted peer spoofing X-Forwarded-Proto -> Secure must be false, no HSTS.
 	w1 := httptest.NewRecorder()
 	r1 := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"token":"https-gate-tok"}`))
 	r1.RemoteAddr = "203.0.113.9:41000"
@@ -369,18 +390,24 @@ func TestIsHTTPSTrustedProxyGate(t *testing.T) {
 	if len(cookies1) == 0 || cookies1[0].Secure {
 		t.Fatalf("expected Secure=false cookie for untrusted peer spoofing X-Forwarded-Proto, got %+v", cookies1)
 	}
+	if hsts := w1.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Fatalf("expected no HSTS for untrusted HTTP peer, got %q", hsts)
+	}
 
-	// Trusted proxy peer forwarding X-Forwarded-Proto: https -> Secure must be true.
+	// Trusted proxy peer forwarding X-Forwarded-Proto: http, https -> Secure must be true + HSTS emitted.
 	w2 := httptest.NewRecorder()
 	r2 := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"token":"https-gate-tok"}`))
 	r2.RemoteAddr = "10.10.0.5:41001"
-	r2.Header.Set("X-Forwarded-Proto", "https")
+	r2.Header.Set("X-Forwarded-Proto", "http, https")
 	srv.Handler().ServeHTTP(w2, r2)
 	if w2.Code != http.StatusOK {
 		t.Fatalf("login from trusted proxy status = %d, want 200", w2.Code)
 	}
 	cookies2 := w2.Result().Cookies()
 	if len(cookies2) == 0 || !cookies2[0].Secure {
-		t.Fatalf("expected Secure=true cookie for trusted proxy with X-Forwarded-Proto: https, got %+v", cookies2)
+		t.Fatalf("expected Secure=true cookie for trusted proxy with rightmost X-Forwarded-Proto: https, got %+v", cookies2)
+	}
+	if hsts := w2.Header().Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=") {
+		t.Fatalf("expected Strict-Transport-Security header for HTTPS request, got %q", hsts)
 	}
 }

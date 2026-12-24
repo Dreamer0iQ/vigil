@@ -134,7 +134,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeGauge("vigil_up", "Whether the vigil daemon and backing store are healthy (1 = up, 0 = degraded/db unreachable).", fmt.Sprintf("%d", vigilUp))
-	writeGauge("vigil_db_up", "Whether the PostgreSQL backing store is reachable (1 = reachable, 0 = unreachable).", fmt.Sprintf("%d", dbUp))
+	writeGauge("vigil_db_up", "Whether the configured Vigil database is reachable (1 = reachable, 0 = unreachable).", fmt.Sprintf("%d", dbUp))
 	writeGauge("vigil_cpu_pct", "Current host CPU utilization percentage.", fmt.Sprintf("%.2f", survival.CPUPct))
 	writeGauge("vigil_mem_avail_bytes", "Available host memory in bytes.", fmt.Sprintf("%d", survival.MemAvailBytes))
 	writeGauge("vigil_disk_pct", "Root filesystem disk usage percentage.", fmt.Sprintf("%.2f", survival.DiskPct))

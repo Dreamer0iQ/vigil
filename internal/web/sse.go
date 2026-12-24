@@ -95,7 +95,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sanitizeEventName(evType), data); err != nil {
+			redacted := s.redact(string(data))
+			redacted = strings.ReplaceAll(redacted, "\r", "")
+			redacted = strings.ReplaceAll(redacted, "\n", " ")
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sanitizeEventName(evType), redacted); err != nil {
 				return
 			}
 			flusher.Flush()

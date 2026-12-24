@@ -51,6 +51,10 @@ test("humanizeActionLabel formats known actions and preserves acronyms", () => {
   assert.equal(humanizeActionLabel("verify_ssh_pid"), "Verify SSH PID");
   assert.equal(humanizeActionLabel(""), "Policy action");
   assert.equal(humanizeActionLabel(undefined), "Policy action");
+  assert.equal(humanizeActionLabel("constructor"), "Constructor");
+  assert.equal(humanizeActionLabel("toString"), "Tostring");
+  assert.equal(humanizeActionLabel("__proto__"), "Proto");
+  assert.equal(typeof humanizeActionLabel("valueOf"), "string");
 });
 
 test("formatting and severity helpers return deterministic values", () => {
@@ -270,7 +274,7 @@ test("embedded static build artifacts exist, lazily split xyflow/GraphView JS+CS
 });
 
 test("isIncidentResolutionDisabled blocks closed, resolving, and in-flight incidents", () => {
-  for (const closed of ["resolved", "contained", "ignored", "false_positive", "resolving", "RESOLVED"]) {
+  for (const closed of ["resolved", "contained", "muted", "ignored", "false_positive", "resolving", "RESOLVED"]) {
     assert.equal(
       isIncidentResolutionDisabled(closed, "inc-1", new Set()),
       true,

@@ -37,6 +37,8 @@ func TestIsAllowedPkgCachePath(t *testing.T) {
 		"relative/.cache/pip",
 		"/root/.cache/pip/",
 		"/root/.cache/unknown",
+		"/root/.cache/playwright",
+		"/home/alice/.cache/cypress",
 		"/home/Alice/.cache/pip",
 	}
 	for _, p := range rejected {
@@ -51,11 +53,13 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 	oldRoot := diskHygieneFSRoot
 	oldOpenFDs := readOpenFDsFn
 	oldRunCmd := runCmdFn
+	oldNow := diskHygieneNowFn
 	diskHygieneFSRoot = root
 	defer func() {
 		diskHygieneFSRoot = oldRoot
 		readOpenFDsFn = oldOpenFDs
 		runCmdFn = oldRunCmd
+		diskHygieneNowFn = oldNow
 	}()
 
 	// Create >= 1 MiB APT .deb archive.
@@ -78,6 +82,11 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 	}
 
 	// Create stale, fresh, vigil-prefixed, systemd-private, and open-FD files in /tmp.
+	// Advance diskHygieneNowFn +10d so files created at real time T0 have authentic
+	// max(mtime, atime, ctime) == T0 < cutoff (T0+3d), while freshFile is bumped to T0+9d.
+	t0 := time.Now()
+	diskHygieneNowFn = func() time.Time { return t0.Add(10 * 24 * time.Hour) }
+
 	tmpDir := filepath.Join(root, "tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -96,11 +105,9 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	oldTime := time.Now().Add(-10 * 24 * time.Hour)
-	for _, f := range []string{staleFile, vigilFile, openFile, systemdPrivFile} {
-		if err := os.Chtimes(f, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
+	freshTime := t0.Add(9 * 24 * time.Hour)
+	if err := os.Chtimes(freshFile, freshTime, freshTime); err != nil {
+		t.Fatal(err)
 	}
 
 	readOpenFDsFn = func() (map[string]struct{}, bool) {
@@ -219,9 +226,6 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 	if err := os.WriteFile(varStale, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(varStale, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
 	if vr, _, vErr := cleanStaleTmp(context.Background(), "/var/tmp", 7); vErr != nil || vr != 1 {
 		t.Fatalf("cleanStaleTmp(/var/tmp) = (removed=%d, err=%v), want (1, nil)", vr, vErr)
 	}
@@ -247,7 +251,7 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 	if !ok {
 		t.Fatal("patch_package tool not registered")
 	}
-	for _, bad := range []string{`; rm -rf /`, `-y`, `../foo`, `curl;id`} {
+	for _, bad := range []string{`; rm -rf /`, `-y`, `../foo`, `curl;id`, `openssh-server-`, `a.+`, `nginx+`} {
 		args, _ := json.Marshal(map[string]string{"package": bad})
 		if _, err := patchTool.Execute(context.Background(), args); err == nil || !strings.Contains(err.Error(), "invalid package name") {
 			t.Fatalf("expected patch_package(%q) invalid package error, got %v", bad, err)
@@ -264,19 +268,28 @@ func TestResolveAptTargetsSourceToBinary(t *testing.T) {
 			"install ok installed\tlibc-bin\tglibc",
 			"install ok installed\topenssl\t",
 			"install ok installed\tlibssl3\topenssl (3.0.2-0ubuntu1)",
-			"install ok installed\tnginx\t",
+			"hold ok installed\tnginx\t",
 		}, "\n") + "\n"), nil
 	}
-	gotSrc := resolveAptTargets(context.Background(), "glibc")
-	if !slices.Equal(gotSrc, []string{"libc6", "libc-bin"}) {
-		t.Fatalf("resolveAptTargets(glibc) = %v, want [libc6 libc-bin]", gotSrc)
+	gotSrc, err := resolveAptTargets(context.Background(), "glibc")
+	if err != nil || !slices.Equal(gotSrc, []string{"libc6", "libc-bin"}) {
+		t.Fatalf("resolveAptTargets(glibc) = (%v, %v), want ([libc6 libc-bin], nil)", gotSrc, err)
 	}
-	gotOpenSSL := resolveAptTargets(context.Background(), "openssl")
-	if !slices.Equal(gotOpenSSL, []string{"openssl", "libssl3"}) {
-		t.Fatalf("resolveAptTargets(openssl) = %v, want [openssl libssl3]", gotOpenSSL)
+	gotOpenSSL, err := resolveAptTargets(context.Background(), "openssl")
+	if err != nil || !slices.Equal(gotOpenSSL, []string{"openssl", "libssl3"}) {
+		t.Fatalf("resolveAptTargets(openssl) = (%v, %v), want ([openssl libssl3], nil)", gotOpenSSL, err)
 	}
-	gotBin := resolveAptTargets(context.Background(), "libc6")
-	if !slices.Equal(gotBin, []string{"libc6"}) {
-		t.Fatalf("resolveAptTargets(libc6) = %v, want [libc6]", gotBin)
+	gotBin, err := resolveAptTargets(context.Background(), "libc6")
+	if err != nil || !slices.Equal(gotBin, []string{"libc6"}) {
+		t.Fatalf("resolveAptTargets(libc6) = (%v, %v), want ([libc6], nil)", gotBin, err)
+	}
+	// Held packages (hold ok installed) MUST also resolve cleanly.
+	gotHeld, err := resolveAptTargets(context.Background(), "nginx")
+	if err != nil || !slices.Equal(gotHeld, []string{"nginx"}) {
+		t.Fatalf("resolveAptTargets(held nginx) = (%v, %v), want ([nginx], nil)", gotHeld, err)
+	}
+	// Uninstalled / unknown package MUST FAIL CLOSED (never fall back to raw []string{pkg}).
+	if gotUnk, err := resolveAptTargets(context.Background(), "not-installed-pkg"); err == nil || len(gotUnk) != 0 {
+		t.Fatalf("expected fail-closed error for uninstalled package, got (%v, %v)", gotUnk, err)
 	}
 }

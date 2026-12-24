@@ -11,19 +11,60 @@ import (
 
 	"vigil/internal/agent"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Store != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := s.deps.Store.Ping(ctx); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"ok": false,
-				"db": "unreachable",
-			})
-			return
+const defaultAgentRequestTimeout = 90 * time.Second
+
+func (s *Server) pingStoreCached() bool {
+	if s.deps.Store == nil {
+		return true
+	}
+	ttl := s.healthPingTTL
+	now := time.Now()
+	s.healthPingMu.Lock()
+	defer s.healthPingMu.Unlock()
+	if ttl > 0 && !s.healthPingAt.IsZero() && now.Sub(s.healthPingAt) < ttl {
+		return s.healthPingOK
+	}
+	// Use a detached bounded context so an abrupt client disconnect cannot poison
+	// the shared 2s health cache with a spurious context.Canceled failure.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ok := s.deps.Store.Ping(ctx) == nil
+	s.healthPingAt = time.Now()
+	s.healthPingOK = ok
+	return ok
+}
+
+func (s *Server) redactProcessList(in []core.ProcessUsage) []core.ProcessUsage {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]core.ProcessUsage, len(in))
+	for i, p := range in {
+		if p.Cmdline != "" {
+			p.Cmdline = s.redact(p.Cmdline)
 		}
+		out[i] = p
+	}
+	return out
+}
+
+func (s *Server) redactSurvivalMetrics(m core.SurvivalMetrics) core.SurvivalMetrics {
+	m.TopCPU = s.redactProcessList(m.TopCPU)
+	m.TopMem = s.redactProcessList(m.TopMem)
+	m.TopIO = s.redactProcessList(m.TopIO)
+	return m
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	if !s.pingStoreCached() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok": false,
+			"db": "unreachable",
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -43,6 +84,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if survival.Status == "" {
 		survival.Status = core.SurvivalOK
 	}
+	survival = s.redactSurvivalMetrics(survival)
 
 	var ports []core.PortExposure
 	if s.deps.PortsFn != nil {
@@ -140,7 +182,7 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 
 	items, err := s.deps.Store.ListMetrics(r.Context(), nodeID, since, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	// ListMetrics returns newest-first; sort ascending for sparkline rendering.
@@ -149,6 +191,9 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	})
 	if items == nil {
 		items = []core.SurvivalMetrics{}
+	}
+	for i := range items {
+		items[i] = s.redactSurvivalMetrics(items[i])
 	}
 	writeJSON(w, http.StatusOK, items)
 }
@@ -183,14 +228,19 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID string `json:"node_id"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 	nodeID := strings.TrimSpace(req.NodeID)
 	if nodeID == "" {
 		nodeID = s.localNodeID()
 	}
-	inc, err := s.deps.AgentEngine.RunThreatHunt(r.Context(), nodeID)
+	huntCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
+	defer cancel()
+	inc, err := s.deps.AgentEngine.RunThreatHunt(huntCtx, nodeID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	s.publish("hunt", nodeID, "", inc)
@@ -209,14 +259,19 @@ func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID string `json:"node_id"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 	nodeID := strings.TrimSpace(req.NodeID)
 	if nodeID == "" {
 		nodeID = s.localNodeID()
 	}
-	inc, err := s.deps.AgentEngine.AnalyzeDiskHygiene(r.Context(), nodeID)
+	cleanCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
+	defer cancel()
+	inc, err := s.deps.AgentEngine.AnalyzeDiskHygiene(cleanCtx, nodeID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	s.publish("disk_hygiene", nodeID, "", inc)
@@ -233,7 +288,7 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.ScanFn(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	s.publish("scan", "", "", map[string]any{"ok": true})
@@ -244,7 +299,10 @@ func (s *Server) handleWorkWindow(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Minutes int `json:"minutes"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 	minutes := req.Minutes
 	if minutes <= 0 {
 		minutes = 30
@@ -277,10 +335,6 @@ func (s *Server) handleWorkWindow(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publish("deploy_phase", "", "", payload)
 	writeJSON(w, http.StatusOK, payload)
-}
-
-func webChatScope(r *http.Request) string {
-	return webChatScopeForIP(r, clientIP(r))
 }
 
 func (s *Server) webChatScope(r *http.Request) string {
@@ -320,8 +374,8 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		NodeID string `json:"node_id"`
 		Prompt string `json:"prompt"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	prompt := strings.TrimSpace(req.Prompt)
@@ -333,10 +387,12 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	if nodeID == "" {
 		nodeID = s.localNodeID()
 	}
-	askCtx := agent.WithChatScope(r.Context(), s.webChatScope(r))
+	askTimeoutCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
+	defer cancel()
+	askCtx := agent.WithChatScope(askTimeoutCtx, s.webChatScope(r))
 	answer, err := s.deps.AgentEngine.AskChat(askCtx, nodeID, prompt)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -356,8 +412,8 @@ func (s *Server) handleSetKillSwitch(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 		Paused *bool  `json:"paused"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
