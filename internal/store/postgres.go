@@ -1,5 +1,6 @@
-// Package store implements persistent PostgreSQL storage (via pgx/v5)
-// and an in-memory Store implementation for fast unit tests.
+// Package store implements persistent PostgreSQL (via pgx/v5) and pure-Go
+// SQLite (via modernc.org/sqlite) storage backends, plus an in-memory Store
+// implementation for fast unit tests.
 package store
 
 import (
@@ -15,14 +16,15 @@ import (
 	"vigil/internal/core"
 )
 
-const defaultMaxConns int32 = 10
+const (
+	defaultMaxConns int32 = 10
+	rollbackTimeout       = 5 * time.Second
+)
 
 // PostgresStore implements core.Store backed by a pgxpool connection pool.
 type PostgresStore struct {
 	pool *pgxpool.Pool
 }
-
-var _ core.Store = (*PostgresStore)(nil)
 
 func parsePoolConfig(dsn string, maxConns int32) (*pgxpool.Config, error) {
 	if strings.TrimSpace(dsn) == "" {
@@ -65,9 +67,23 @@ func parsePoolConfig(dsn string, maxConns int32) (*pgxpool.Config, error) {
 // Open connects to PostgreSQL using dsn, configures pool size, pings the database,
 // and runs idempotent schema migrations (including the append-only event_chain trigger).
 func Open(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, error) {
+	return openPostgresWithOptions(ctx, dsn, maxConns, false, false)
+}
+
+// OpenPostgresReadOnly connects to PostgreSQL in read-only session mode
+// (default_transaction_read_only=on) without running DDL schema migrations.
+// Suitable for vigil_runtime roles and read-only CLI inspection commands.
+func OpenPostgresReadOnly(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, error) {
+	return openPostgresWithOptions(ctx, dsn, maxConns, true, true)
+}
+
+func openPostgresWithOptions(ctx context.Context, dsn string, maxConns int32, skipMigrate, readOnly bool) (*PostgresStore, error) {
 	cfg, err := parsePoolConfig(dsn, maxConns)
 	if err != nil {
 		return nil, err
+	}
+	if readOnly {
+		cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -80,9 +96,11 @@ func Open(ctx context.Context, dsn string, maxConns int32) (*PostgresStore, erro
 	}
 
 	s := &PostgresStore{pool: pool}
-	if err := s.migrate(ctx); err != nil {
-		pool.Close()
-		return nil, err
+	if !skipMigrate && !readOnly {
+		if err := s.migrate(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -96,6 +114,12 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 func (s *PostgresStore) Close() error {
 	s.pool.Close()
 	return nil
+}
+
+func rollbackPGXTx(tx pgx.Tx) {
+	rbCtx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	_ = tx.Rollback(rbCtx)
 }
 
 func mapErr(err error) error {

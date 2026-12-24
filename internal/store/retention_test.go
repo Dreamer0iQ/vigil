@@ -52,14 +52,26 @@ func TestParsePoolConfigTuning(t *testing.T) {
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion != 8 || LatestSchemaVersion() != 8 {
-		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 8", latestSchemaVersion, LatestSchemaVersion())
+	if latestSchemaVersion != 9 || LatestSchemaVersion() != 9 {
+		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 9", latestSchemaVersion, LatestSchemaVersion())
 	}
 	if migrationDisableTimeoutSQL != "SET LOCAL statement_timeout = '0'" {
 		t.Fatalf("migrationDisableTimeoutSQL = %q, want SET LOCAL statement_timeout = '0'", migrationDisableTimeoutSQL)
 	}
-	var foundV3, foundV4, foundV5, foundV6, foundV7, foundV8 bool
-	var joinedV3, joinedV4, joinedV5, joinedV6, joinedV7, joinedV8 string
+	if migrationLockTimeoutSQL != "SET LOCAL lock_timeout = '5s'" {
+		t.Fatalf("migrationLockTimeoutSQL = %q, want SET LOCAL lock_timeout = '5s'", migrationLockTimeoutSQL)
+	}
+	if len(sqliteSchemaMigrations) != len(schemaMigrations) {
+		t.Fatalf("SQLite migrations count = %d, PG migrations count = %d (must stay in lockstep)", len(sqliteSchemaMigrations), len(schemaMigrations))
+	}
+	for i := range schemaMigrations {
+		if sqliteSchemaMigrations[i].version != schemaMigrations[i].version {
+			t.Fatalf("migration index %d version mismatch: sqlite=%d pg=%d", i, sqliteSchemaMigrations[i].version, schemaMigrations[i].version)
+		}
+	}
+
+	var foundV3, foundV4, foundV5, foundV6, foundV7, foundV8, foundV9 bool
+	var joinedV3, joinedV4, joinedV5, joinedV6, joinedV7, joinedV8, joinedV9 string
 	for _, m := range schemaMigrations {
 		switch m.version {
 		case 3:
@@ -80,6 +92,9 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 		case 8:
 			foundV8 = true
 			joinedV8 = strings.Join(m.stmts, "\n")
+		case 9:
+			foundV9 = true
+			joinedV9 = strings.Join(m.stmts, "\n")
 		}
 	}
 	if !foundV3 {
@@ -121,6 +136,9 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	if !foundV7 {
 		t.Fatal("migration v7 missing from schemaMigrations")
 	}
+	if !strings.Contains(joinedV7, "DROP INDEX IF EXISTS idx_metrics_node_ts") {
+		t.Errorf("migration v7 missing DROP INDEX IF EXISTS idx_metrics_node_ts: %s", joinedV7)
+	}
 	if !foundV8 {
 		t.Fatal("migration v8 missing from schemaMigrations")
 	}
@@ -135,12 +153,30 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 			t.Errorf("migration v8 missing %q", needle)
 		}
 	}
-	if !strings.Contains(joinedV7, "DROP INDEX IF EXISTS idx_metrics_node_ts") {
-		t.Errorf("migration v7 missing DROP INDEX IF EXISTS idx_metrics_node_ts: %s", joinedV7)
+	if !foundV9 {
+		t.Fatal("migration v9 missing from schemaMigrations")
+	}
+	for _, needle := range []string{
+		"planned_actions_json",
+		"pending_binary_sha256",
+		"pending_binary_until",
+		"idx_audit_actions_created_at",
+		"idx_incidents_node_created",
+		"idx_vulns_node_status_rank",
+		"text_pattern_ops",
+	} {
+		if !strings.Contains(joinedV9, needle) {
+			t.Errorf("migration v9 missing %q", needle)
+		}
+	}
+
+	// Verify LatestMetricsAllNodes PG query uses LATERAL loose index scan instead of DISTINCT ON.
+	if !strings.Contains(pgLatestMetricsAllNodesSQL, "LATERAL") || strings.Contains(pgLatestMetricsAllNodesSQL, "DISTINCT ON") {
+		t.Errorf("pgLatestMetricsAllNodesSQL must use LATERAL instead of full-table DISTINCT ON scan: %s", pgLatestMetricsAllNodesSQL)
 	}
 
 	// Ensure migrate() executes SET LOCAL statement_timeout = '0' BEFORE pg_advisory_xact_lock
-	// so waiting on a concurrent migration lock never aborts under the 15s runtime timeout.
+	// and enforces lock_timeout + fresh rollback context.
 	migSrc, err := os.ReadFile("migrations.go")
 	if err != nil {
 		t.Fatalf("read migrations.go: %v", err)
@@ -155,12 +191,18 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	if timeoutPos < 0 || lockPos < 0 || timeoutPos > lockPos {
 		t.Fatalf("expected migrationDisableTimeoutSQL before pg_advisory_xact_lock in migrate(); timeoutPos=%d lockPos=%d", timeoutPos, lockPos)
 	}
+	if !strings.Contains(fnBody, "migrationLockTimeoutSQL") {
+		t.Fatal("expected migrationLockTimeoutSQL in PostgresStore.migrate")
+	}
+	if !strings.Contains(fnBody, "rollbackPGXTx") {
+		t.Fatal("expected fresh-context rollbackPGXTx in PostgresStore.migrate")
+	}
 }
 
 func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
-	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	dsn := testPostgresDSN()
 	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL migration statement_timeout test")
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL migration statement_timeout test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -186,7 +228,7 @@ func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin tx: %v", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { rollbackPGXTx(tx) }()
 	if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
 		t.Fatalf("exec migrationDisableTimeoutSQL: %v", err)
 	}
@@ -207,6 +249,9 @@ func TestPostgresMigrationStatementTimeoutAndIndexes(t *testing.T) {
 	}{
 		{table: "trust_rules", name: "idx_trust_rules_expires_at"},
 		{table: "metrics_history", name: "idx_metrics_node_ts_id"},
+		{table: "audit_actions", name: "idx_audit_actions_created_at"},
+		{table: "incidents", name: "idx_incidents_node_created"},
+		{table: "vulns", name: "idx_vulns_node_status_rank"},
 	} {
 		var idxCount int
 		if err := st.pool.QueryRow(ctx,
@@ -232,9 +277,9 @@ func TestMemoryStoreSnapshotsAndRetention(t *testing.T) {
 }
 
 func TestPostgresStoreSnapshotsAndRetention(t *testing.T) {
-	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	dsn := testPostgresDSN()
 	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL snapshot/retention tests")
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL snapshot/retention tests")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -572,7 +617,7 @@ func runSnapshotAndRetentionTests(t *testing.T, st core.Store) {
 }
 
 func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
-	queries := map[string]string{
+	pgQueries := map[string]string{
 		"metrics":     pruneMetricsBatchSQL,
 		"steps":       pruneAgentStepsBatchSQL,
 		"usage":       pruneLLMUsageBatchSQL,
@@ -580,10 +625,30 @@ func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
 		"evidence":    pruneOrphanEvidenceBatchSQL,
 		"snapshots":   pruneOrphanSnapshotsBatchSQL,
 		"trust_rules": pruneExpiredTrustRulesBatchSQL,
+		"vulns":       pruneFixedVulnsBatchSQL,
+		"actions":     pruneTerminalActionsBatchSQL,
+		"ddos":        resolveStaleDDOSIncidentsBatchSQL,
 	}
-	for name, q := range queries {
+	for name, q := range pgQueries {
 		if !strings.Contains(q, "ctid IN (") || !strings.Contains(q, "LIMIT 1000") {
-			t.Errorf("%s prune SQL must use batched ctid LIMIT 1000 delete: %s", name, q)
+			t.Errorf("pg %s prune SQL must use batched ctid LIMIT 1000 delete/update: %s", name, q)
+		}
+	}
+	sqliteQueries := map[string]string{
+		"metrics":     sqlitePruneMetricsBatchSQL,
+		"steps":       sqlitePruneAgentStepsBatchSQL,
+		"usage":       sqlitePruneLLMUsageBatchSQL,
+		"incidents":   sqlitePruneIncidentsBatchSQL,
+		"evidence":    sqlitePruneOrphanEvidenceBatchSQL,
+		"snapshots":   sqlitePruneOrphanSnapshotsBatchSQL,
+		"trust_rules": sqlitePruneExpiredTrustRulesBatchSQL,
+		"vulns":       sqlitePruneFixedVulnsBatchSQL,
+		"actions":     sqlitePruneTerminalActionsBatchSQL,
+		"ddos":        sqliteResolveStaleDDOSIncidentsBatchSQL,
+	}
+	for name, q := range sqliteQueries {
+		if !strings.Contains(q, "rowid IN (") || !strings.Contains(q, "LIMIT 1000") {
+			t.Errorf("sqlite %s prune SQL must use batched rowid LIMIT 1000 delete/update: %s", name, q)
 		}
 	}
 	if !strings.Contains(pruneIncidentsBatchSQL, "'ignored'") || !strings.Contains(pruneIncidentsBatchSQL, "'muted'") {
@@ -592,11 +657,20 @@ func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
 	if strings.Contains(pruneIncidentsBatchSQL, "false_positive") {
 		t.Errorf("incidents prune SQL must not reference non-existent 'false_positive': %s", pruneIncidentsBatchSQL)
 	}
+	if !strings.Contains(pruneOrphanEvidenceBatchSQL, "e.incident_id = ''") {
+		t.Errorf("orphan evidence prune SQL must also prune detached incident_id = '' rows: %s", pruneOrphanEvidenceBatchSQL)
+	}
 	if !strings.Contains(pruneOrphanSnapshotsBatchSQL, "NOT EXISTS") || !strings.Contains(pruneOrphanSnapshotsBatchSQL, "'local'") {
 		t.Errorf("orphan snapshots prune SQL must check NOT EXISTS against nodes and preserve 'local': %s", pruneOrphanSnapshotsBatchSQL)
 	}
 	if !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at IS NOT NULL") || !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at < $1") {
 		t.Errorf("trust_rules prune SQL must filter expires_at IS NOT NULL AND expires_at < $1: %s", pruneExpiredTrustRulesBatchSQL)
+	}
+	if !strings.Contains(pruneFixedVulnsBatchSQL, "'accepted'") || !strings.Contains(pruneFixedVulnsBatchSQL, "'quarantined'") {
+		t.Errorf("vulns prune SQL must include stale accepted/quarantined cleanup: %s", pruneFixedVulnsBatchSQL)
+	}
+	if !strings.Contains(pruneTerminalActionsBatchSQL, "'confirmed'") || strings.Contains(pruneTerminalActionsBatchSQL, "'applied'") {
+		t.Errorf("audit_actions prune SQL must prune terminal statuses only (never applied): %s", pruneTerminalActionsBatchSQL)
 	}
 }
 
@@ -643,9 +717,9 @@ func TestMemoryStoreMultiBatchPrune(t *testing.T) {
 }
 
 func TestPostgresStoreMultiBatchPrune(t *testing.T) {
-	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	dsn := testPostgresDSN()
 	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL multi-batch prune test")
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL multi-batch prune test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

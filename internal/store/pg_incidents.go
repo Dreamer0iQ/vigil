@@ -27,13 +27,17 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 	if inc.RecommendedAction == "" {
 		inc.RecommendedAction = core.ActionNone
 	}
+	plannedJSON, err := marshalPlannedActions(inc.PlannedActions)
+	if err != nil {
+		return err
+	}
 
-	_, err := s.pool.Exec(ctx, `
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO incidents (
 			id, node_id, source, title, severity, verdict, summary, evidence,
-			can_resolve, recommended_action, proposed_plan, risk_level, status,
+			can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status,
 			tg_message_id, fingerprint, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		ON CONFLICT(id) DO UPDATE SET
 			node_id = EXCLUDED.node_id,
 			source = EXCLUDED.source,
@@ -45,6 +49,7 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 			can_resolve = EXCLUDED.can_resolve,
 			recommended_action = EXCLUDED.recommended_action,
 			proposed_plan = EXCLUDED.proposed_plan,
+			planned_actions_json = EXCLUDED.planned_actions_json,
 			risk_level = EXCLUDED.risk_level,
 			status = EXCLUDED.status,
 			tg_message_id = EXCLUDED.tg_message_id,
@@ -53,15 +58,17 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 	`,
 		inc.ID, inc.NodeID, inc.Source, inc.Title, string(inc.Severity), string(inc.Verdict),
 		inc.Summary, inc.Evidence, inc.CanResolve, string(inc.RecommendedAction),
-		inc.ProposedPlan, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
+		inc.ProposedPlan, plannedJSON, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
 		inc.CreatedAt.UTC(), inc.UpdatedAt.UTC(),
 	)
 	return err
 }
 
 // UpsertSignalIncident atomically inserts a new open incident or updates only
-// (title, evidence, updated_at, monotonic severity) on an existing open/resolving
-// incident with the same (node_id, fingerprint), preserving concurrent triage and Telegram fields.
+// (title, evidence, updated_at, monotonic severity) on an existing open incident
+// with the same (node_id, fingerprint), preserving concurrent triage and Telegram fields.
+// Actively resolving rows and newer/higher-severity evidence are never overwritten
+// by delayed or lower-severity signals.
 func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Incident) (*core.Incident, bool, error) {
 	now := time.Now().UTC()
 	if inc.CreatedAt.IsZero() {
@@ -81,23 +88,82 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 			return nil, false, err
 		}
 		cp := *inc
+		cp.PlannedActions = clonePlannedActions(inc.PlannedActions)
 		cp.CreatedAt = cp.CreatedAt.UTC()
 		cp.UpdatedAt = cp.UpdatedAt.UTC()
 		return &cp, true, nil
+	}
+	plannedJSON, err := marshalPlannedActions(inc.PlannedActions)
+	if err != nil {
+		return nil, false, err
 	}
 
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO incidents (
 			id, node_id, source, title, severity, verdict, summary, evidence,
-			can_resolve, recommended_action, proposed_plan, risk_level, status,
+			can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status,
 			tg_message_id, fingerprint, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		ON CONFLICT (node_id, fingerprint)
 		WHERE fingerprint <> '' AND status IN ('open', 'resolving')
 		DO UPDATE SET
-			title = EXCLUDED.title,
-			evidence = EXCLUDED.evidence,
-			updated_at = EXCLUDED.updated_at,
+			title = CASE
+				WHEN incidents.status = 'open'
+				 AND EXCLUDED.updated_at >= incidents.updated_at
+				 AND (CASE EXCLUDED.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END) >= (CASE incidents.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END)
+				THEN EXCLUDED.title
+				ELSE incidents.title
+			END,
+			evidence = CASE
+				WHEN incidents.status = 'open'
+				 AND EXCLUDED.updated_at >= incidents.updated_at
+				 AND (CASE EXCLUDED.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END) >= (CASE incidents.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END)
+				THEN EXCLUDED.evidence
+				ELSE incidents.evidence
+			END,
+			updated_at = CASE
+				WHEN incidents.status = 'open'
+				 AND EXCLUDED.updated_at >= incidents.updated_at
+				 AND (CASE EXCLUDED.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END) >= (CASE incidents.severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				 END)
+				THEN EXCLUDED.updated_at
+				ELSE incidents.updated_at
+			END,
 			severity = CASE
 				WHEN (CASE EXCLUDED.severity
 					WHEN 'critical' THEN 4
@@ -117,7 +183,7 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 		RETURNING `+incidentCols,
 		inc.ID, inc.NodeID, inc.Source, inc.Title, string(inc.Severity), string(inc.Verdict),
 		inc.Summary, inc.Evidence, inc.CanResolve, string(inc.RecommendedAction),
-		inc.ProposedPlan, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
+		inc.ProposedPlan, plannedJSON, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
 		inc.CreatedAt.UTC(), inc.UpdatedAt.UTC(),
 	)
 	saved, err := scanIncident(row)
@@ -129,16 +195,21 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 
 func scanIncident(row pgx.Row) (*core.Incident, error) {
 	var inc core.Incident
-	var sev, verdict, recAction string
+	var sev, verdict, recAction, plannedRaw string
 	err := row.Scan(
 		&inc.ID, &inc.NodeID, &inc.Source, &inc.Title, &sev, &verdict,
 		&inc.Summary, &inc.Evidence, &inc.CanResolve, &recAction,
-		&inc.ProposedPlan, &inc.RiskLevel, &inc.Status, &inc.TGMessageID,
+		&inc.ProposedPlan, &plannedRaw, &inc.RiskLevel, &inc.Status, &inc.TGMessageID,
 		&inc.Fingerprint, &inc.CreatedAt, &inc.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapErr(err)
 	}
+	planned, err := unmarshalPlannedActions(plannedRaw)
+	if err != nil {
+		return nil, err
+	}
+	inc.PlannedActions = planned
 	inc.Severity = core.Severity(sev)
 	inc.Verdict = core.VerdictType(verdict)
 	inc.RecommendedAction = core.RecommendedAction(recAction)
@@ -147,7 +218,10 @@ func scanIncident(row pgx.Row) (*core.Incident, error) {
 	return &inc, nil
 }
 
-const incidentCols = `id, node_id, source, title, severity, verdict, summary, evidence, can_resolve, recommended_action, proposed_plan, risk_level, status, tg_message_id, fingerprint, created_at, updated_at`
+const (
+	incidentCols           = `id, node_id, source, title, severity, verdict, summary, evidence, can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status, tg_message_id, fingerprint, created_at, updated_at`
+	incidentColsNoEvidence = `id, node_id, source, title, severity, verdict, summary, '' AS evidence, can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status, tg_message_id, fingerprint, created_at, updated_at`
+)
 
 func (s *PostgresStore) GetIncident(ctx context.Context, id string) (*core.Incident, error) {
 	row := s.pool.QueryRow(ctx, `SELECT `+incidentCols+` FROM incidents WHERE id = $1`, id)
@@ -280,6 +354,133 @@ func (s *PostgresStore) ResolveIncidentsByFingerprint(ctx context.Context, nodeI
 	return tag.RowsAffected(), nil
 }
 
+// UpdateIncidentTGMessageID updates only tg_message_id for an incident without
+// clobbering concurrent status, severity, triage, or evidence updates.
+func (s *PostgresStore) UpdateIncidentTGMessageID(ctx context.Context, id string, msgID int) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE incidents SET tg_message_id = $1 WHERE id = $2`, int64(msgID), id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.ErrNotFound
+	}
+	return nil
+}
+
+// ClaimIncidentForResolve atomically transitions an incident from 'open' to
+// 'resolving' using compare-and-swap so concurrent Web/Telegram clicks cannot
+// execute duplicate remediation.
+func (s *PostgresStore) ClaimIncidentForResolve(ctx context.Context, id string) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET status = $1, updated_at = $2
+		WHERE id = $3 AND status = $4
+	`, core.IncidentStatusResolving, time.Now().UTC(), id, core.IncidentStatusOpen)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ResetOrphanedResolvingIncidents resets any crash-wedged 'resolving' incidents
+// back to 'open' on startup.
+func (s *PostgresStore) ResetOrphanedResolvingIncidents(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET status = $1, updated_at = $2
+		WHERE status = $3
+	`, core.IncidentStatusOpen, time.Now().UTC(), core.IncidentStatusResolving)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// SaveTriageResult persists only triage/planning fields (with monotonic severity
+// upgrade) for an active ('open'/'resolving') incident, never reopening closed,
+// muted, or ignored rows and never clobbering status, evidence, or tg_message_id.
+func (s *PostgresStore) SaveTriageResult(ctx context.Context, inc core.Incident) error {
+	updatedAt := inc.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	recAction := inc.RecommendedAction
+	if recAction == "" {
+		recAction = core.ActionNone
+	}
+	plannedJSON, err := marshalPlannedActions(inc.PlannedActions)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET summary = $2,
+			verdict = $3,
+			can_resolve = $4,
+			recommended_action = $5,
+			proposed_plan = $6,
+			planned_actions_json = $7,
+			risk_level = $8,
+			updated_at = CASE WHEN $9 > updated_at THEN $9 ELSE updated_at END,
+			severity = CASE
+				WHEN (CASE $10
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				END) > (CASE severity
+					WHEN 'critical' THEN 4
+					WHEN 'high' THEN 3
+					WHEN 'warn' THEN 2
+					WHEN 'info' THEN 1
+					ELSE 0
+				END) THEN $10
+				ELSE severity
+			END
+		WHERE id = $1
+		  AND status IN ('open', 'resolving')
+	`,
+		inc.ID, inc.Summary, string(inc.Verdict), inc.CanResolve, string(recAction),
+		inc.ProposedPlan, plannedJSON, inc.RiskLevel, updatedAt, string(inc.Severity),
+	)
+	return err
+}
+
+// ListActiveTamperIncidents loads active ('open'/'resolving') incidents matching
+// nodeID and any fingerprint in fingerprints without fetching full evidence blobs.
+func (s *PostgresStore) ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]core.Incident, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	fps := dedupeStrings(fingerprints)
+	if nodeID == "" || len(fps) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+incidentColsNoEvidence+`
+		FROM incidents
+		WHERE node_id = $1
+		  AND status IN ('open', 'resolving')
+		  AND fingerprint = ANY($2)
+		ORDER BY created_at DESC
+	`, nodeID, fps)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []core.Incident
+	for rows.Next() {
+		inc, err := scanIncident(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inc)
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) DeleteIncident(ctx context.Context, id string) error {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM incidents WHERE id = $1`, id)
 	if err != nil {
@@ -353,15 +554,22 @@ func (s *PostgresStore) SaveEvidence(ctx context.Context, ev *core.EvidenceItem)
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO evidence (id, incident_id, node_id, kind, path, summary, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT(id) DO UPDATE SET
 			kind = EXCLUDED.kind,
 			path = EXCLUDED.path,
 			summary = EXCLUDED.summary
+		WHERE evidence.node_id = EXCLUDED.node_id
 	`, ev.ID, ev.IncidentID, ev.NodeID, ev.Kind, ev.Path, ev.Summary, ev.CreatedAt.UTC())
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: evidence %q belongs to another node", ErrCrossNodeConflict, ev.ID)
+	}
+	return nil
 }
 
 func (s *PostgresStore) ListEvidence(ctx context.Context, incidentID string) ([]core.EvidenceItem, error) {

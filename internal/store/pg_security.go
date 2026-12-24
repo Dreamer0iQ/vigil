@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,7 +23,7 @@ func (s *PostgresStore) SaveAction(ctx context.Context, rec *core.ActionRecord) 
 	if rec.Status == "" {
 		rec.Status = core.ActionStatusApplied
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_actions (
 			id, incident_id, node_id, action_type, target, params_json,
 			snapshot_json, status, deadman_expires_at, undo_expires_at, created_at
@@ -32,13 +33,20 @@ func (s *PostgresStore) SaveAction(ctx context.Context, rec *core.ActionRecord) 
 			snapshot_json = EXCLUDED.snapshot_json,
 			deadman_expires_at = EXCLUDED.deadman_expires_at,
 			undo_expires_at = EXCLUDED.undo_expires_at
+		WHERE audit_actions.node_id = EXCLUDED.node_id
 	`,
 		rec.ID, rec.IncidentID, rec.NodeID, rec.ActionType, rec.Target,
 		rec.ParamsJSON, rec.SnapshotJSON, rec.Status,
 		utcTimePtr(rec.DeadmanExpiresAt), utcTimePtr(rec.UndoExpiresAt),
 		rec.CreatedAt.UTC(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: action %q belongs to another node", ErrCrossNodeConflict, rec.ID)
+	}
+	return nil
 }
 
 func scanAction(row pgx.Row) (*core.ActionRecord, error) {
@@ -243,8 +251,10 @@ func (s *PostgresStore) DeleteTrustRule(ctx context.Context, id string) error {
 func (s *PostgresStore) IsTrusted(ctx context.Context, scope, value string) (bool, error) {
 	now := time.Now().UTC()
 	rows, err := s.pool.Query(ctx,
-		`SELECT match_expr, expires_at FROM trust_rules WHERE scope = $1 OR scope = '*'`,
-		scope,
+		`SELECT match_expr FROM trust_rules
+		 WHERE (scope = $1 OR scope = '*')
+		   AND (expires_at IS NULL OR expires_at > $2)`,
+		scope, now,
 	)
 	if err != nil {
 		return false, err
@@ -260,12 +270,8 @@ func (s *PostgresStore) IsTrusted(ctx context.Context, scope, value string) (boo
 
 	for rows.Next() {
 		var expr string
-		var exp *time.Time
-		if err := rows.Scan(&expr, &exp); err != nil {
+		if err := rows.Scan(&expr); err != nil {
 			return false, err
-		}
-		if t := utcTimePtr(exp); t != nil && !t.After(now) {
-			continue
 		}
 		if matchTrustExpr(expr, value, valAddr, valIsIP) {
 			return true, nil
@@ -383,6 +389,7 @@ const upsertVulnSQL = `
 			ELSE EXCLUDED.status
 		END,
 		updated_at = EXCLUDED.updated_at
+	WHERE vulns.node_id = EXCLUDED.node_id
 `
 
 func (s *PostgresStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) error {
@@ -397,30 +404,48 @@ func (s *PostgresStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) err
 		v.Status = core.VulnStatusOpen
 	}
 
-	_, err := s.pool.Exec(ctx, upsertVulnSQL,
+	tag, err := s.pool.Exec(ctx, upsertVulnSQL,
 		v.ID, v.NodeID, v.CVE, v.KEV, v.CVSS, v.Pkg, v.Version,
 		v.Ecosystem, v.Service, v.Exposed, v.PatchAvailable,
 		v.PatchVersion, v.Summary, v.Status, v.DetectedAt.UTC(), v.UpdatedAt.UTC(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, v.ID)
+	}
+	return nil
 }
 
 // UpsertVulnsBatch upserts all vulnerability findings in a single pgx.Batch
-// transaction round-trip, preserving accepted/quarantined statuses on re-detection.
+// transaction round-trip (sorted by ID to prevent lock-order deadlocks),
+// preserving accepted/quarantined statuses on re-detection.
 func (s *PostgresStore) UpsertVulnsBatch(ctx context.Context, vulns []core.VulnFinding) error {
 	if len(vulns) == 0 {
 		return nil
 	}
+	sorted := make([]core.VulnFinding, len(vulns))
+	copy(sorted, vulns)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin vuln batch tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackPGXTx(tx)
+		}
+	}()
 
 	now := time.Now().UTC()
 	batch := &pgx.Batch{}
-	for i := range vulns {
-		v := vulns[i]
+	for i := range sorted {
+		v := sorted[i]
 		if v.DetectedAt.IsZero() {
 			v.DetectedAt = now
 		}
@@ -438,10 +463,15 @@ func (s *PostgresStore) UpsertVulnsBatch(ctx context.Context, vulns []core.VulnF
 	}
 
 	br := tx.SendBatch(ctx, batch)
-	for i := range vulns {
-		if _, err := br.Exec(); err != nil {
+	for i := range sorted {
+		tag, err := br.Exec()
+		if err != nil {
 			_ = br.Close()
-			return fmt.Errorf("upsert vuln batch item %d (%s): %w", i, vulns[i].ID, err)
+			return fmt.Errorf("upsert vuln batch item %d (%s): %w", i, sorted[i].ID, err)
+		}
+		if tag.RowsAffected() == 0 {
+			_ = br.Close()
+			return fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, sorted[i].ID)
 		}
 	}
 	if err := br.Close(); err != nil {
@@ -450,6 +480,7 @@ func (s *PostgresStore) UpsertVulnsBatch(ctx context.Context, vulns []core.VulnF
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit vuln batch tx: %w", err)
 	}
+	committed = true
 	return nil
 }
 
@@ -490,7 +521,8 @@ func (s *PostgresStore) ListVulns(ctx context.Context, nodeID, status string) ([
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY kev DESC, cvss DESC, detected_at DESC"
+	args = append(args, defaultListVulnsLimit)
+	q += fmt.Sprintf(" ORDER BY kev DESC, cvss DESC, detected_at DESC LIMIT $%d", len(args))
 
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -597,4 +629,111 @@ func (s *PostgresStore) ReconcileNodeVulns(ctx context.Context, nodeID string, a
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// SyncNodeVulns atomically upserts findings (sorted by ID to avoid deadlocks)
+// and, when complete is true, reconciles any previously-open findings for nodeID
+// absent from findings to 'fixed' (even when len(findings) == 0).
+func (s *PostgresStore) SyncNodeVulns(ctx context.Context, nodeID string, findings []core.VulnFinding, complete bool) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	sorted := make([]core.VulnFinding, len(findings))
+	copy(sorted, findings)
+	for i := range sorted {
+		if sorted[i].NodeID == "" {
+			sorted[i].NodeID = nodeID
+		} else if sorted[i].NodeID != nodeID {
+			return 0, fmt.Errorf("%w: vuln %q node_id %q does not match sync node %q", ErrCrossNodeConflict, sorted[i].ID, sorted[i].NodeID, nodeID)
+		}
+		if sorted[i].DetectedAt.IsZero() {
+			sorted[i].DetectedAt = now
+		}
+		if sorted[i].UpdatedAt.IsZero() {
+			sorted[i].UpdatedAt = now
+		}
+		if sorted[i].Status == "" {
+			sorted[i].Status = core.VulnStatusOpen
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin sync node vulns tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackPGXTx(tx)
+		}
+	}()
+
+	activeIDs := make([]string, 0, len(sorted))
+	if len(sorted) > 0 {
+		batch := &pgx.Batch{}
+		for i := range sorted {
+			v := sorted[i]
+			activeIDs = append(activeIDs, v.ID)
+			batch.Queue(upsertVulnSQL,
+				v.ID, v.NodeID, v.CVE, v.KEV, v.CVSS, v.Pkg, v.Version,
+				v.Ecosystem, v.Service, v.Exposed, v.PatchAvailable,
+				v.PatchVersion, v.Summary, v.Status, v.DetectedAt.UTC(), v.UpdatedAt.UTC(),
+			)
+		}
+		br := tx.SendBatch(ctx, batch)
+		for i := range sorted {
+			tag, err := br.Exec()
+			if err != nil {
+				_ = br.Close()
+				return 0, fmt.Errorf("sync vuln batch item %d (%s): %w", i, sorted[i].ID, err)
+			}
+			if tag.RowsAffected() == 0 {
+				_ = br.Close()
+				return 0, fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, sorted[i].ID)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return 0, fmt.Errorf("close sync vuln batch: %w", err)
+		}
+	}
+
+	var reconciled int64
+	if complete {
+		activeIDs = dedupeStrings(activeIDs)
+		if len(activeIDs) == 0 {
+			tag, err := tx.Exec(ctx, `
+				UPDATE vulns
+				SET status = $1, updated_at = $2
+				WHERE node_id = $3 AND status = $4
+			`, core.VulnStatusFixed, now, nodeID, core.VulnStatusOpen)
+			if err != nil {
+				return 0, fmt.Errorf("reconcile empty node vulns: %w", err)
+			}
+			reconciled = tag.RowsAffected()
+		} else {
+			tag, err := tx.Exec(ctx, `
+				UPDATE vulns
+				SET status = $1, updated_at = $2
+				WHERE node_id = $3
+				  AND status = $4
+				  AND NOT (id = ANY($5))
+			`, core.VulnStatusFixed, now, nodeID, core.VulnStatusOpen, activeIDs)
+			if err != nil {
+				return 0, fmt.Errorf("reconcile node vulns: %w", err)
+			}
+			reconciled = tag.RowsAffected()
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit sync node vulns tx: %w", err)
+	}
+	committed = true
+	return reconciled, nil
 }

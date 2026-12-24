@@ -3,12 +3,16 @@
 package config
 
 import (
+	"bytes"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -45,9 +49,9 @@ var Presets = map[string]PresetDef{
 	"opencode": {
 		BaseURL:             "https://opencode.ai/zen/go/v1",
 		Model:               "deepseek-v4.1-flash-fast",
-		InputCostPerM:       0.15,
-		OutputCostPerM:      0.60,
-		CachedInputCostPerM: 0.003,
+		InputCostPerM:       0.45,
+		OutputCostPerM:      1.80,
+		CachedInputCostPerM: 0.045,
 	},
 	"ollama": {
 		BaseURL:             "http://127.0.0.1:11434/v1",
@@ -99,21 +103,39 @@ type Config struct {
 }
 
 type envOverrides struct {
+	hasDatabaseDriver     bool
+	origDatabaseDriver    string
+	appliedDatabaseDriver string
+	hasDatabasePath       bool
+	origDatabasePath      string
+	appliedDatabasePath   string
 	hasDatabaseDSN        bool
 	origDatabaseDSN       string
 	appliedDatabaseDSN    string
+	hasDatabasePassword   bool
+	origDatabasePassword  string
+	appliedDatabasePass   string
 	hasProviderAPIKey     bool
 	origProviderAPIKey    string
 	appliedProviderKey    string
+	hasTier2APIKey        bool
+	origTier2APIKey       string
+	appliedTier2Key       string
 	hasFallbackAPIKey     bool
 	origFallbackAPIKey    string
 	appliedFallbackKey    string
 	hasTelegramBotToken   bool
 	origTelegramToken     string
 	appliedTelegramTok    string
+	hasWebListen          bool
+	origWebListen         string
+	appliedWebListen      string
 	hasWebAuthToken       bool
 	origWebAuthToken      string
 	appliedWebAuthToken   string
+	hasRole               bool
+	origRole              core.Role
+	appliedRole           core.Role
 	hasCloudAPIToken      bool
 	origCloudAPIToken     string
 	appliedCloudToken     string
@@ -125,8 +147,10 @@ type envOverrides struct {
 	appliedAlertWebSec    string
 }
 
-// DatabaseConfig configures PostgreSQL connectivity, pooling, and retention.
+// DatabaseConfig configures SQLite or PostgreSQL connectivity, pooling, and retention.
 type DatabaseConfig struct {
+	Driver                 string `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Path                   string `yaml:"path,omitempty" json:"path,omitempty"`
 	DSN                    string `yaml:"dsn" json:"dsn"`
 	Host                   string `yaml:"host" json:"host"`
 	Port                   int    `yaml:"port" json:"port"`
@@ -139,6 +163,133 @@ type DatabaseConfig struct {
 	RetentionStepsDays     int    `yaml:"retention_steps_days" json:"retention_steps_days"`
 	RetentionUsageDays     int    `yaml:"retention_usage_days" json:"retention_usage_days"`
 	RetentionIncidentsDays int    `yaml:"retention_incidents_days" json:"retention_incidents_days"`
+}
+
+func normalizeDBDriver(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "sqlite", "sqlite3":
+		return "sqlite", nil
+	case "postgres", "postgresql", "pg":
+		return "postgres", nil
+	default:
+		return "", fmt.Errorf("database.driver %q: unsupported driver (expected sqlite or postgres)", raw)
+	}
+}
+
+func hasExplicitPostgresConfig(d DatabaseConfig) bool {
+	if strings.TrimSpace(d.DSN) != "" || d.Password != "" || strings.TrimSpace(d.SSLMode) != "" {
+		return true
+	}
+	if host := strings.TrimSpace(d.Host); host != "" && host != "127.0.0.1" {
+		return true
+	}
+	if d.Port != 0 && d.Port != 5432 {
+		return true
+	}
+	if user := strings.TrimSpace(d.User); user != "" && user != "vigil" {
+		return true
+	}
+	if name := strings.TrimSpace(d.Name); name != "" && name != "vigil" {
+		return true
+	}
+	return false
+}
+
+// EffectiveDBDriver resolves the active storage backend ("sqlite", "postgres",
+// or "" for DB-free node role):
+//  1. Explicit Database.Driver (normalized: sqlite/sqlite3 -> "sqlite", postgres/postgresql/pg -> "postgres")
+//  2. Explicit PostgreSQL fields (DSN, Password, SSLMode, or non-default Host/Port/User/Name) -> "postgres"
+//  3. Role default: solo/empty -> "sqlite", hub -> "postgres", node -> ""
+func (c *Config) EffectiveDBDriver() string {
+	if c == nil {
+		return ""
+	}
+	if raw := strings.TrimSpace(c.Database.Driver); raw != "" {
+		if norm, err := normalizeDBDriver(raw); err == nil {
+			return norm
+		}
+		return strings.ToLower(raw)
+	}
+	if hasExplicitPostgresConfig(c.Database) {
+		return "postgres"
+	}
+	switch c.Role {
+	case core.RoleHub:
+		return "postgres"
+	case core.RoleNode:
+		return ""
+	default:
+		return "sqlite"
+	}
+}
+
+// EffectiveDBPath returns the resolved SQLite database file path, defaulting to
+// filepath.Join(c.DataDir, "vigil.db") when Database.Path is unset.
+func (c *Config) EffectiveDBPath() string {
+	if c == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(c.Database.Path); p != "" {
+		return p
+	}
+	dataDir := strings.TrimSpace(c.DataDir)
+	if dataDir == "" {
+		dataDir = "/var/lib/vigil"
+	}
+	return filepath.Join(dataDir, "vigil.db")
+}
+
+// EffectiveDBTarget returns the store target string ("sqlite:<path>" for SQLite,
+// EffectiveDSN() for PostgreSQL, or "" when no database is used).
+func (c *Config) EffectiveDBTarget() string {
+	if c == nil {
+		return ""
+	}
+	switch c.EffectiveDBDriver() {
+	case "sqlite":
+		return "sqlite:" + c.EffectiveDBPath()
+	case "postgres":
+		return c.Database.EffectiveDSN()
+	default:
+		return ""
+	}
+}
+
+// DisplayDBTarget returns a safe, redacted display string for logs and CLI output
+// (the SQLite file path or PostgreSQL RedactedDSN).
+func (c *Config) DisplayDBTarget() string {
+	if c == nil {
+		return ""
+	}
+	switch c.EffectiveDBDriver() {
+	case "sqlite":
+		return c.EffectiveDBPath()
+	case "postgres":
+		return c.Database.RedactedDSN()
+	default:
+		return ""
+	}
+}
+
+// EffectiveDBMaxConns returns the effective DB connection pool size.
+// For the hub role it defaults to 25 when MaxConns is unset or left at the
+// solo default of 10, while honoring any explicitly customized value.
+func (c *Config) EffectiveDBMaxConns() int {
+	if c == nil {
+		return 10
+	}
+	if c.Role == core.RoleHub {
+		if c.Database.MaxConns <= 0 || c.Database.MaxConns == 10 {
+			return 25
+		}
+		return c.Database.MaxConns
+	}
+	if c.Database.MaxConns <= 0 {
+		return 10
+	}
+	return c.Database.MaxConns
 }
 
 // RetentionPolicy returns a core.RetentionPolicy populated from the configured retention windows.
@@ -239,6 +390,13 @@ func (d DatabaseConfig) EffectiveDSN() string {
 	return u.String()
 }
 
+var (
+	rePGURI          = regexp.MustCompile(`(?i)^postgres(?:ql)?://`)
+	rePGURIUserPass  = regexp.MustCompile(`(?i)^(postgres(?:ql)?://[^/?#@\r\n]+:)([^/?#\r\n]*)(@)`)
+	rePGURIQueryPass = regexp.MustCompile(`(?i)([?&]password=)([^&#\r\n]*)`)
+	reRawQueryPass   = regexp.MustCompile(`(?i)(^|[&;])(password=)([^&#;\r\n]*)`)
+)
+
 // RedactedDSN returns EffectiveDSN with any password replaced by "***".
 func (d DatabaseConfig) RedactedDSN() string {
 	raw := d.EffectiveDSN()
@@ -253,17 +411,27 @@ func (d DatabaseConfig) RedactedDSN() string {
 			}
 		}
 		if u.RawQuery != "" {
-			q := u.Query()
-			queryModified := false
-			for k := range q {
-				if strings.EqualFold(k, "password") {
-					q.Set(k, placeholder)
-					queryModified = true
+			q, qErr := url.ParseQuery(u.RawQuery)
+			if qErr != nil {
+				// Fallback when RawQuery contains invalid percent-escapes that
+				// url.ParseQuery drops; redact password=... directly on RawQuery.
+				newRawQuery := reRawQueryPass.ReplaceAllString(u.RawQuery, "${1}${2}"+placeholder)
+				if newRawQuery != u.RawQuery {
+					u.RawQuery = newRawQuery
 					redacted = true
 				}
-			}
-			if queryModified {
-				u.RawQuery = q.Encode()
+			} else {
+				queryModified := false
+				for k := range q {
+					if strings.EqualFold(k, "password") {
+						q.Set(k, placeholder)
+						queryModified = true
+						redacted = true
+					}
+				}
+				if queryModified {
+					u.RawQuery = q.Encode()
+				}
 			}
 		}
 		if redacted {
@@ -271,7 +439,115 @@ func (d DatabaseConfig) RedactedDSN() string {
 		}
 		return u.String()
 	}
+	if rePGURI.MatchString(strings.TrimSpace(raw)) {
+		out := rePGURIUserPass.ReplaceAllString(raw, "${1}***${3}")
+		out = rePGURIQueryPass.ReplaceAllString(out, "${1}***")
+		return out
+	}
 	return redactLibpqDSN(raw)
+}
+
+func dsnHasPassword(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" {
+		if u.User != nil {
+			if pass, hasPass := u.User.Password(); hasPass && pass != "" {
+				return true
+			}
+		}
+		if u.RawQuery != "" {
+			q, qErr := url.ParseQuery(u.RawQuery)
+			for k, vals := range q {
+				if strings.EqualFold(k, "password") {
+					for _, v := range vals {
+						if strings.TrimSpace(v) != "" {
+							return true
+						}
+					}
+				}
+			}
+			if qErr != nil {
+				if m := reRawQueryPass.FindStringSubmatch(u.RawQuery); len(m) >= 4 && strings.TrimSpace(m[3]) != "" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if rePGURI.MatchString(s) {
+		if m := rePGURIUserPass.FindStringSubmatch(s); len(m) >= 3 && m[2] != "" {
+			return true
+		}
+		if m := rePGURIQueryPass.FindStringSubmatch(s); len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
+			return true
+		}
+		return false
+	}
+	return libpqDSNHasPassword(s)
+}
+
+func libpqDSNHasPassword(raw string) bool {
+	n := len(raw)
+	i := 0
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		tokStart := i
+		for i < n && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			i++
+		}
+		key := raw[tokStart:i]
+		j := i
+		for j < n && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+			j++
+		}
+		if j >= n || raw[j] != '=' {
+			continue
+		}
+		i = j + 1
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		var val string
+		if i < n && (raw[i] == '\'' || raw[i] == '"') {
+			quote := raw[i]
+			i++
+			valStart := i
+			for i < n {
+				if raw[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if raw[i] == quote {
+					val = raw[valStart:i]
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			valStart := i
+			for i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+				if raw[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			val = raw[valStart:i]
+		}
+		if strings.EqualFold(key, "password") && val != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func redactLibpqDSN(raw string) string {
@@ -370,6 +646,7 @@ type ProviderConfig struct {
 type TelegramConfig struct {
 	BotToken        string  `yaml:"bot_token" json:"bot_token"`
 	AllowedChatIDs  []int64 `yaml:"allowed_chat_ids" json:"allowed_chat_ids"`
+	AllowedUserIDs  []int64 `yaml:"allowed_user_ids,omitempty" json:"allowed_user_ids,omitempty"`
 	QuietHoursStart int     `yaml:"quiet_hours_start" json:"quiet_hours_start"`
 	QuietHoursEnd   int     `yaml:"quiet_hours_end" json:"quiet_hours_end"`
 	DigestHourUTC   int     `yaml:"digest_hour_utc" json:"digest_hour_utc"`
@@ -442,6 +719,9 @@ type CloudConfig struct {
 	WebhookURL             string            `yaml:"webhook_url" json:"webhook_url"`
 	WebhookSecret          string            `yaml:"webhook_secret,omitempty" json:"webhook_secret,omitempty"`
 	WebhookHeaders         map[string]string `yaml:"webhook_headers" json:"webhook_headers"`
+	TLSCAFile              string            `yaml:"tls_ca_file,omitempty" json:"tls_ca_file,omitempty"`
+	TLSCertFP              string            `yaml:"tls_cert_fp,omitempty" json:"tls_cert_fp,omitempty"`
+	HTTPTimeoutSec         int               `yaml:"http_timeout_sec,omitempty" json:"http_timeout_sec,omitempty"`
 }
 
 // AlertingConfig configures optional outbound alert webhook delivery.
@@ -572,6 +852,30 @@ func (c *Config) ApplyPreset(preset string) error {
 
 // ApplyEnvOverrides applies supported VIGIL_* (and DATABASE_URL) environment variables onto the config.
 func (c *Config) ApplyEnvOverrides() {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("VIGIL_ROLE"))); v != "" {
+		if !c.env.hasRole {
+			c.env.hasRole = true
+			c.env.origRole = c.Role
+		}
+		c.Role = core.Role(v)
+		c.env.appliedRole = core.Role(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("VIGIL_DB_DRIVER")); v != "" {
+		if !c.env.hasDatabaseDriver {
+			c.env.hasDatabaseDriver = true
+			c.env.origDatabaseDriver = c.Database.Driver
+		}
+		c.Database.Driver = v
+		c.env.appliedDatabaseDriver = v
+	}
+	if v := strings.TrimSpace(os.Getenv("VIGIL_DB_PATH")); v != "" {
+		if !c.env.hasDatabasePath {
+			c.env.hasDatabasePath = true
+			c.env.origDatabasePath = c.Database.Path
+		}
+		c.Database.Path = v
+		c.env.appliedDatabasePath = v
+	}
 	if v := os.Getenv("VIGIL_DATABASE_URL"); v != "" {
 		if !c.env.hasDatabaseDSN {
 			c.env.hasDatabaseDSN = true
@@ -587,6 +891,14 @@ func (c *Config) ApplyEnvOverrides() {
 		c.Database.DSN = v
 		c.env.appliedDatabaseDSN = v
 	}
+	if v := os.Getenv("VIGIL_DB_PASSWORD"); v != "" {
+		if !c.env.hasDatabasePassword {
+			c.env.hasDatabasePassword = true
+			c.env.origDatabasePassword = c.Database.Password
+		}
+		c.Database.Password = v
+		c.env.appliedDatabasePass = v
+	}
 	if v := os.Getenv("VIGIL_API_KEY"); v != "" {
 		if !c.env.hasProviderAPIKey {
 			c.env.hasProviderAPIKey = true
@@ -594,6 +906,14 @@ func (c *Config) ApplyEnvOverrides() {
 		}
 		c.Provider.APIKey = v
 		c.env.appliedProviderKey = v
+	}
+	if v := os.Getenv("VIGIL_TIER2_API_KEY"); v != "" {
+		if !c.env.hasTier2APIKey {
+			c.env.hasTier2APIKey = true
+			c.env.origTier2APIKey = c.Provider.Tier2APIKey
+		}
+		c.Provider.Tier2APIKey = v
+		c.env.appliedTier2Key = v
 	}
 	if v := os.Getenv("VIGIL_FALLBACK_API_KEY"); v != "" {
 		if !c.env.hasFallbackAPIKey {
@@ -613,6 +933,14 @@ func (c *Config) ApplyEnvOverrides() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("VIGIL_LANG"))); v == "en" || v == "ru" {
 		c.Telegram.Lang = v
+	}
+	if v := strings.TrimSpace(os.Getenv("VIGIL_WEB_LISTEN")); v != "" {
+		if !c.env.hasWebListen {
+			c.env.hasWebListen = true
+			c.env.origWebListen = c.Web.Listen
+		}
+		c.Web.Listen = v
+		c.env.appliedWebListen = v
 	}
 	if v := os.Getenv("VIGIL_WEB_TOKEN"); v != "" {
 		if !c.env.hasWebAuthToken {
@@ -650,17 +978,35 @@ func (c *Config) ApplyEnvOverrides() {
 
 func (c *Config) sanitizedForSave() Config {
 	cp := *c
+	if c.env.hasRole && cp.Role == c.env.appliedRole {
+		cp.Role = c.env.origRole
+	}
+	if c.env.hasDatabaseDriver && cp.Database.Driver == c.env.appliedDatabaseDriver {
+		cp.Database.Driver = c.env.origDatabaseDriver
+	}
+	if c.env.hasDatabasePath && cp.Database.Path == c.env.appliedDatabasePath {
+		cp.Database.Path = c.env.origDatabasePath
+	}
 	if c.env.hasDatabaseDSN && cp.Database.DSN == c.env.appliedDatabaseDSN {
 		cp.Database.DSN = c.env.origDatabaseDSN
 	}
+	if c.env.hasDatabasePassword && cp.Database.Password == c.env.appliedDatabasePass {
+		cp.Database.Password = c.env.origDatabasePassword
+	}
 	if c.env.hasProviderAPIKey && cp.Provider.APIKey == c.env.appliedProviderKey {
 		cp.Provider.APIKey = c.env.origProviderAPIKey
+	}
+	if c.env.hasTier2APIKey && cp.Provider.Tier2APIKey == c.env.appliedTier2Key {
+		cp.Provider.Tier2APIKey = c.env.origTier2APIKey
 	}
 	if c.env.hasFallbackAPIKey && cp.Provider.FallbackAPIKey == c.env.appliedFallbackKey {
 		cp.Provider.FallbackAPIKey = c.env.origFallbackAPIKey
 	}
 	if c.env.hasTelegramBotToken && cp.Telegram.BotToken == c.env.appliedTelegramTok {
 		cp.Telegram.BotToken = c.env.origTelegramToken
+	}
+	if c.env.hasWebListen && cp.Web.Listen == c.env.appliedWebListen {
+		cp.Web.Listen = c.env.origWebListen
 	}
 	if c.env.hasWebAuthToken && cp.Web.AuthToken == c.env.appliedWebAuthToken {
 		cp.Web.AuthToken = c.env.origWebAuthToken
@@ -783,11 +1129,143 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+var (
+	reCloudNumericID    = regexp.MustCompile(`^[0-9]+$`)
+	reProxmoxNodeName   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	reWebhookInstanceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`)
+)
+
+// ValidateCloudInstanceID validates provider-specific cloud instance identifier
+// syntax for CLI, Web API, and config validation:
+//   - hetzner: positive integer server ID
+//   - proxmox: "<node>/(qemu|lxc)/<positive-vmid>"
+//   - webhook: non-empty safe identifier (1..128 chars, no whitespace or "..")
+func ValidateCloudInstanceID(provider, instanceID string) error {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	id := strings.TrimSpace(instanceID)
+	switch prov {
+	case "hetzner":
+		if !reCloudNumericID.MatchString(id) {
+			return fmt.Errorf("hetzner instance_id %q: must be a positive numeric server ID", instanceID)
+		}
+		n, err := strconv.ParseUint(id, 10, 64)
+		if err != nil || n == 0 {
+			return fmt.Errorf("hetzner instance_id %q: must be a positive numeric server ID", instanceID)
+		}
+		return nil
+	case "proxmox":
+		parts := strings.Split(id, "/")
+		if len(parts) != 3 {
+			return fmt.Errorf("proxmox instance_id %q: expected <node>/(qemu|lxc)/<vmid>", instanceID)
+		}
+		nodeName, kind, vmid := parts[0], parts[1], parts[2]
+		if nodeName == "" || nodeName == "." || nodeName == ".." || !reProxmoxNodeName.MatchString(nodeName) {
+			return fmt.Errorf("proxmox instance_id %q: invalid node name %q", instanceID, nodeName)
+		}
+		if kind != "qemu" && kind != "lxc" {
+			return fmt.Errorf("proxmox instance_id %q: invalid guest kind %q (expected qemu or lxc)", instanceID, kind)
+		}
+		if !reCloudNumericID.MatchString(vmid) {
+			return fmt.Errorf("proxmox instance_id %q: invalid numeric vmid %q", instanceID, vmid)
+		}
+		n, err := strconv.ParseUint(vmid, 10, 64)
+		if err != nil || n == 0 {
+			return fmt.Errorf("proxmox instance_id %q: vmid must be positive", instanceID)
+		}
+		return nil
+	case "webhook":
+		if id == "" || strings.Contains(id, "..") || !reWebhookInstanceID.MatchString(id) {
+			return fmt.Errorf("webhook instance_id %q: must be a non-empty safe identifier", instanceID)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported cloud provider %q (expected hetzner, proxmox, or webhook)", provider)
+	}
+}
+
+func validateCloudURL(field, raw string, strictEndpoint bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s: URL must not be whitespace-only", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return fmt.Errorf("%s %q: invalid URL: %w", field, raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("%s %q: unsupported scheme %q (expected https)", field, raw, u.Scheme)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("%s %q: missing host", field, raw)
+	}
+	if scheme == "http" && !isLoopbackBaseURL(trimmed) {
+		return fmt.Errorf("%s %q: non-loopback URL must use https://", field, raw)
+	}
+	if strictEndpoint {
+		if u.User != nil {
+			return fmt.Errorf("%s: URL must not contain embedded userinfo", field)
+		}
+		if u.RawQuery != "" || u.ForceQuery {
+			return fmt.Errorf("%s: URL must not contain query parameters", field)
+		}
+		if u.Fragment != "" || strings.Contains(trimmed, "#") {
+			return fmt.Errorf("%s: URL must not contain a fragment", field)
+		}
+	}
+	return nil
+}
+
+func validateTLSCAFile(field, raw string) error {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s: path contains invalid control characters", field)
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s: path must not be whitespace-only", field)
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("%s %q: path must not contain parent directory traversal", field, raw)
+		}
+	}
+	return nil
+}
+
+func validateCertFingerprintSHA256(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s: fingerprint must not be whitespace-only", field)
+	}
+	lower := strings.ToLower(trimmed)
+	lower = strings.TrimPrefix(lower, "sha256:")
+	lower = strings.ReplaceAll(lower, ":", "")
+	if len(lower) != 64 {
+		return fmt.Errorf("%s: invalid SHA-256 fingerprint length (%d hex chars, want 64)", field, len(lower))
+	}
+	if _, err := hex.DecodeString(lower); err != nil {
+		return fmt.Errorf("%s: invalid SHA-256 hex fingerprint: %w", field, err)
+	}
+	return nil
+}
+
 // Validate checks configuration values for structural correctness, including
-// IP/CIDR syntax for web.trusted_proxies.
+// role, database driver, web.trusted_proxies, cloud settings, and hub cloud bindings.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("config is nil")
+	}
+	switch c.Role {
+	case "", core.RoleSolo, core.RoleHub, core.RoleNode:
+	default:
+		return fmt.Errorf("role %q: unsupported role (expected solo, hub, or node)", c.Role)
+	}
+	if strings.TrimSpace(c.Database.Driver) != "" {
+		if _, err := normalizeDBDriver(c.Database.Driver); err != nil {
+			return err
+		}
 	}
 	for i, raw := range c.Web.TrustedProxies {
 		entry := strings.TrimSpace(raw)
@@ -804,7 +1282,113 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("web.trusted_proxies[%d] %q: invalid IP address: %w", i, raw, err)
 		}
 	}
+
+	// CloudConfig validation.
+	cloudProv := strings.ToLower(strings.TrimSpace(c.Cloud.Provider))
+	switch cloudProv {
+	case "", "none", "noop", "hetzner", "proxmox", "webhook":
+	default:
+		return fmt.Errorf("cloud.provider %q: unsupported provider (expected hetzner, proxmox, webhook, or none)", c.Cloud.Provider)
+	}
+	if c.Cloud.Endpoint != "" {
+		if err := validateCloudURL("cloud.endpoint", c.Cloud.Endpoint, true); err != nil {
+			return err
+		}
+	}
+	if c.Cloud.WebhookURL != "" {
+		if err := validateCloudURL("cloud.webhook_url", c.Cloud.WebhookURL, false); err != nil {
+			return err
+		}
+	}
+	if c.Cloud.TLSCAFile != "" {
+		if err := validateTLSCAFile("cloud.tls_ca_file", c.Cloud.TLSCAFile); err != nil {
+			return err
+		}
+	}
+	if c.Cloud.TLSCertFP != "" {
+		if err := validateCertFingerprintSHA256("cloud.tls_cert_fp", c.Cloud.TLSCertFP); err != nil {
+			return err
+		}
+	}
+	if c.Cloud.HTTPTimeoutSec < 0 || c.Cloud.HTTPTimeoutSec > 600 {
+		return fmt.Errorf("cloud.http_timeout_sec %d: must be between 0 and 600", c.Cloud.HTTPTimeoutSec)
+	}
+
+	// Hub.NodeCloudBindings validation.
+	for nodeID, binding := range c.Hub.NodeCloudBindings {
+		if strings.TrimSpace(nodeID) == "" {
+			return fmt.Errorf("hub.node_cloud_bindings: empty node ID")
+		}
+		prov := strings.ToLower(strings.TrimSpace(binding.Provider))
+		if prov != "hetzner" && prov != "proxmox" && prov != "webhook" {
+			return fmt.Errorf("hub.node_cloud_bindings[%q].provider %q: expected hetzner, proxmox, or webhook", nodeID, binding.Provider)
+		}
+		if err := ValidateCloudInstanceID(prov, binding.InstanceID); err != nil {
+			return fmt.Errorf("hub.node_cloud_bindings[%q]: %w", nodeID, err)
+		}
+	}
 	return nil
+}
+
+// HasPlaintextSecrets reports whether any secret field in c is populated.
+func (c *Config) HasPlaintextSecrets() bool {
+	if c == nil {
+		return false
+	}
+	if strings.TrimSpace(c.Provider.APIKey) != "" ||
+		strings.TrimSpace(c.Provider.Tier2APIKey) != "" ||
+		strings.TrimSpace(c.Provider.FallbackAPIKey) != "" ||
+		strings.TrimSpace(c.Telegram.BotToken) != "" ||
+		strings.TrimSpace(c.Web.AuthToken) != "" ||
+		strings.TrimSpace(c.Database.Password) != "" ||
+		dsnHasPassword(c.Database.DSN) ||
+		strings.TrimSpace(c.Cloud.APIToken) != "" ||
+		strings.TrimSpace(c.Cloud.WebhookSecret) != "" ||
+		strings.TrimSpace(c.Alerting.AlertWebhookURL) != "" ||
+		strings.TrimSpace(c.Alerting.AlertWebhookSecret) != "" {
+		return true
+	}
+	for _, v := range c.Cloud.WebhookHeaders {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ConfigHasPlaintextSecrets parses the YAML config file at path directly (without
+// applying DefaultConfig or environment overrides) and reports whether it contains
+// any plaintext secrets. If the file exists but cannot be read or parsed as YAML,
+// it fails closed (returns true) so IntrusionCollector treats reads as critical.
+func ConfigHasPlaintextSecrets(path string) bool {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return false
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return false
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return true
+	}
+	return cfg.HasPlaintextSecrets()
+}
+
+func isSharedSystemDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	switch clean {
+	case ".", "/", "/etc", "/tmp", "/var", "/var/tmp", "/home", "/root", "/usr":
+		return true
+	}
+	if tmp := filepath.Clean(os.TempDir()); tmp != "" && clean == tmp {
+		return true
+	}
+	return false
 }
 
 // Save writes cfg atomically as YAML to path with 0600 permissions,
@@ -818,6 +1402,14 @@ func (c *Config) Save(path string) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config dir %s: %w", dir, err)
+	}
+	if !isSharedSystemDir(dir) {
+		if info, statErr := os.Stat(dir); statErr == nil && info.Mode().Perm() != 0o700 {
+			// #nosec G302 -- directory requires 0700 (owner rwx) for traversal
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return fmt.Errorf("chmod config dir %s: %w", dir, err)
+			}
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".vigil-config-*.tmp")

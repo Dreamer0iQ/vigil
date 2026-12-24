@@ -11,6 +11,13 @@ import (
 	"vigil/internal/core"
 )
 
+func testPostgresDSN() string {
+	if dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN"); dsn != "" {
+		return dsn
+	}
+	return os.Getenv("VIGIL_TEST_PG_DSN")
+}
+
 func TestMemoryStoreContract(t *testing.T) {
 	st := NewMemoryStore()
 	t.Cleanup(func() { _ = st.Close() })
@@ -21,9 +28,9 @@ func TestMemoryStoreContract(t *testing.T) {
 }
 
 func TestPostgresStoreContract(t *testing.T) {
-	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	dsn := testPostgresDSN()
 	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL contract tests")
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL contract tests")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -519,26 +526,27 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			t.Fatalf("store %T must implement UpsertSignalIncident", s)
 		}
 
-		// Simulate concurrent triage + Telegram fields written onto inc-fp-open.
+		// Simulate concurrent triage + Telegram fields written onto inc-fp-open (still 'open').
 		triaged := *openInc
 		triaged.Verdict = core.VerdictAttack
 		triaged.Summary = "Confirmed attack"
 		triaged.CanResolve = true
 		triaged.RecommendedAction = core.ActionContain
 		triaged.ProposedPlan = "Block IP"
+		triaged.PlannedActions = []core.PlannedAction{{Tool: "firewall_action", Op: "block_ip", Target: "203.0.113.9"}}
 		triaged.RiskLevel = "high"
-		triaged.Status = core.IncidentStatusResolving
+		triaged.Status = core.IncidentStatusOpen
 		triaged.TGMessageID = 98765
 		if err := s.SaveIncident(ctx, &triaged); err != nil {
 			t.Fatalf("SaveIncident triaged: %v", err)
 		}
 
-		// Signal re-emission via UpsertSignalIncident updates evidence/updated_at/severity
-		// without clobbering concurrent triage or Telegram fields.
+		// Signal re-emission on an 'open' row updates title/evidence/updated_at/severity
+		// without clobbering concurrent triage, planned actions, or Telegram fields.
 		t3 := t2.Add(time.Minute)
 		updated, isNew, err := upserter.UpsertSignalIncident(ctx, &core.Incident{
 			ID: "inc-fp-fresh-candidate", NodeID: "node-fp", Source: "exposure", Title: "New signal",
-			Severity: core.SeverityCritical, Evidence: `{"count":42}`, Status: core.IncidentStatusOpen,
+			Severity: core.SeverityHigh, Evidence: `{"count":42}`, Status: core.IncidentStatusOpen,
 			Fingerprint: "fp-active-wins", CreatedAt: t3, UpdatedAt: t3,
 		})
 		if err != nil {
@@ -547,14 +555,44 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if isNew || updated.ID != "inc-fp-open" {
 			t.Fatalf("expected existing incident update, got isNew=%v id=%s", isNew, updated.ID)
 		}
-		if updated.Evidence != `{"count":42}` || updated.Severity != core.SeverityCritical {
-			t.Fatalf("expected updated evidence & critical severity, got %+v", updated)
+		if updated.Title != "New signal" || updated.Evidence != `{"count":42}` || updated.Severity != core.SeverityHigh {
+			t.Fatalf("expected updated title/evidence & high severity, got %+v", updated)
 		}
 		if updated.Verdict != core.VerdictAttack || updated.Summary != "Confirmed attack" ||
 			!updated.CanResolve || updated.RecommendedAction != core.ActionContain ||
-			updated.ProposedPlan != "Block IP" || updated.RiskLevel != "high" ||
-			updated.Status != core.IncidentStatusResolving || updated.TGMessageID != 98765 {
+			updated.ProposedPlan != "Block IP" || len(updated.PlannedActions) != 1 ||
+			updated.RiskLevel != "high" || updated.Status != core.IncidentStatusOpen || updated.TGMessageID != 98765 {
 			t.Fatalf("UpsertSignalIncident clobbered triage/telegram fields: %+v", updated)
+		}
+
+		// Transition inc-fp-open to 'resolving': subsequent signals MUST NOT overwrite
+		// title, evidence, or updated_at (protecting actionTargetScope mid-remediation),
+		// while still deduplicating (isNew=false) and allowing monotonic severity upgrade.
+		if err := s.UpdateIncidentStatus(ctx, "inc-fp-open", core.IncidentStatusResolving); err != nil {
+			t.Fatalf("UpdateIncidentStatus resolving: %v", err)
+		}
+		beforeResolving, err := s.GetIncident(ctx, "inc-fp-open")
+		if err != nil {
+			t.Fatalf("GetIncident resolving: %v", err)
+		}
+		t4 := t3.Add(time.Minute)
+		duringResolving, isNew, err := upserter.UpsertSignalIncident(ctx, &core.Incident{
+			ID: "inc-fp-during-resolve", NodeID: "node-fp", Source: "exposure", Title: "Overwrite attempt",
+			Severity: core.SeverityCritical, Evidence: `{"injected":true}`, Status: core.IncidentStatusOpen,
+			Fingerprint: "fp-active-wins", CreatedAt: t4, UpdatedAt: t4,
+		})
+		if err != nil {
+			t.Fatalf("UpsertSignalIncident during resolving: %v", err)
+		}
+		if isNew || duringResolving.ID != "inc-fp-open" {
+			t.Fatalf("expected existing resolving incident dedup, got isNew=%v id=%s", isNew, duringResolving.ID)
+		}
+		if duringResolving.Title != "New signal" || duringResolving.Evidence != `{"count":42}` || !duringResolving.UpdatedAt.Equal(beforeResolving.UpdatedAt) {
+			t.Fatalf("UpsertSignalIncident mutated resolving row: got title=%q evidence=%q updated_at=%v (want New signal, {\"count\":42}, %v)",
+				duringResolving.Title, duringResolving.Evidence, duringResolving.UpdatedAt, beforeResolving.UpdatedAt)
+		}
+		if duringResolving.Severity != core.SeverityCritical || duringResolving.Status != core.IncidentStatusResolving {
+			t.Fatalf("expected critical severity and resolving status preserved, got %+v", duringResolving)
 		}
 
 		// After closing inc-fp-open, a subsequent UpsertSignalIncident creates a new open incident.
@@ -564,7 +602,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		created, isNew, err := upserter.UpsertSignalIncident(ctx, &core.Incident{
 			ID: "inc-fp-reopened", NodeID: "node-fp", Source: "exposure", Title: "Reopened signal",
 			Severity: core.SeverityHigh, Evidence: `{"count":1}`, Status: core.IncidentStatusOpen,
-			Fingerprint: "fp-active-wins", CreatedAt: t3.Add(time.Second), UpdatedAt: t3.Add(time.Second),
+			Fingerprint: "fp-active-wins", CreatedAt: t4.Add(time.Second), UpdatedAt: t4.Add(time.Second),
 		})
 		if err != nil {
 			t.Fatalf("UpsertSignalIncident after close: %v", err)
@@ -1083,9 +1121,9 @@ func TestMemoryStoreConcurrentUpsertSignalIncidentRace(t *testing.T) {
 }
 
 func TestPostgresConcurrentMigrationAndUpsertSignalIncidentRace(t *testing.T) {
-	dsn := os.Getenv("VIGIL_TEST_POSTGRES_DSN")
+	dsn := testPostgresDSN()
 	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN not set; skipping live PostgreSQL concurrent migration + upsert stress test")
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL concurrent migration + upsert stress test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

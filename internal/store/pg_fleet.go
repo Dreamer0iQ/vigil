@@ -2,8 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -30,9 +34,10 @@ func (s *PostgresStore) UpsertNode(ctx context.Context, node *core.NodeInfo) err
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO nodes (
 			id, name, pubkey_fp, status, last_heartbeat, last_seq, last_hash,
-			binary_sha256, remote_addr, cloud_provider, cloud_instance_id,
+			binary_sha256, pending_binary_sha256, pending_binary_until,
+			remote_addr, cloud_provider, cloud_instance_id,
 			boot_id, uptime_sec, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		ON CONFLICT(id) DO UPDATE SET
 			name = EXCLUDED.name,
 			pubkey_fp = EXCLUDED.pubkey_fp,
@@ -41,14 +46,17 @@ func (s *PostgresStore) UpsertNode(ctx context.Context, node *core.NodeInfo) err
 			last_seq = EXCLUDED.last_seq,
 			last_hash = EXCLUDED.last_hash,
 			binary_sha256 = EXCLUDED.binary_sha256,
+			pending_binary_sha256 = EXCLUDED.pending_binary_sha256,
+			pending_binary_until = EXCLUDED.pending_binary_until,
 			remote_addr = EXCLUDED.remote_addr,
 			boot_id = EXCLUDED.boot_id,
 			uptime_sec = EXCLUDED.uptime_sec,
 			updated_at = EXCLUDED.updated_at
 	`,
 		node.ID, node.Name, node.PubKeyFP, node.Status, node.LastHeartbeat.UTC(),
-		node.LastSeq, node.LastHash, node.BinarySHA256, node.RemoteAddr,
-		node.CloudProvider, node.CloudInstanceID, node.BootID, node.UptimeSec,
+		node.LastSeq, node.LastHash, node.BinarySHA256,
+		node.PendingBinarySHA256, utcTimePtr(node.PendingBinaryUntil),
+		node.RemoteAddr, node.CloudProvider, node.CloudInstanceID, node.BootID, node.UptimeSec,
 		node.UpdatedAt.UTC(),
 	)
 	return err
@@ -56,20 +64,23 @@ func (s *PostgresStore) UpsertNode(ctx context.Context, node *core.NodeInfo) err
 
 func scanNode(row pgx.Row) (*core.NodeInfo, error) {
 	var n core.NodeInfo
+	var pendingUntil *time.Time
 	err := row.Scan(
 		&n.ID, &n.Name, &n.PubKeyFP, &n.Status, &n.LastHeartbeat,
-		&n.LastSeq, &n.LastHash, &n.BinarySHA256, &n.RemoteAddr,
-		&n.CloudProvider, &n.CloudInstanceID, &n.BootID, &n.UptimeSec, &n.UpdatedAt,
+		&n.LastSeq, &n.LastHash, &n.BinarySHA256,
+		&n.PendingBinarySHA256, &pendingUntil,
+		&n.RemoteAddr, &n.CloudProvider, &n.CloudInstanceID, &n.BootID, &n.UptimeSec, &n.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapErr(err)
 	}
+	n.PendingBinaryUntil = utcTimePtr(pendingUntil)
 	n.LastHeartbeat = utcTime(n.LastHeartbeat)
 	n.UpdatedAt = utcTime(n.UpdatedAt)
 	return &n, nil
 }
 
-const nodeCols = `id, name, pubkey_fp, status, last_heartbeat, last_seq, last_hash, binary_sha256, remote_addr, cloud_provider, cloud_instance_id, boot_id, uptime_sec, updated_at`
+const nodeCols = `id, name, pubkey_fp, status, last_heartbeat, last_seq, last_hash, binary_sha256, pending_binary_sha256, pending_binary_until, remote_addr, cloud_provider, cloud_instance_id, boot_id, uptime_sec, updated_at`
 
 func (s *PostgresStore) GetNode(ctx context.Context, id string) (*core.NodeInfo, error) {
 	row := s.pool.QueryRow(ctx, `SELECT `+nodeCols+` FROM nodes WHERE id = $1`, id)
@@ -111,14 +122,51 @@ func (s *PostgresStore) SetNodeCloudBinding(ctx context.Context, nodeID, provide
 	return nil
 }
 
+// DeleteNode removes an enrolled node and cascades cleanup of its hub-scoped
+// baselines (hub:*:<id>), vulns, incidents, and node_snapshots in one transaction.
+// It never touches the append-only event_chain table.
 func (s *PostgresStore) DeleteNode(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM nodes WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete node tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackPGXTx(tx)
+		}
+	}()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM nodes WHERE id = $1`, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return core.ErrNotFound
 	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM node_snapshots WHERE node_id = $1`, id); err != nil {
+		return fmt.Errorf("delete node snapshots for %s: %w", id, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM vulns WHERE node_id = $1`, id); err != nil {
+		return fmt.Errorf("delete vulns for %s: %w", id, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM incidents WHERE node_id = $1`, id); err != nil {
+		return fmt.Errorf("delete incidents for %s: %w", id, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM baselines
+		WHERE substr(key, 1, 4) = 'hub:'
+		  AND length(key) > 5 + length($1)
+		  AND substr(key, length(key) - length($1)) = ':' || $1
+	`, id); err != nil {
+		return fmt.Errorf("delete hub baselines for %s: %w", id, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete node tx: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -195,6 +243,71 @@ func (s *PostgresStore) GetLastSignedEvent(ctx context.Context, nodeID string) (
 	}
 	ev.TS = utcTime(ev.TS)
 	return &ev, nil
+}
+
+// ArchiveEventChain exports event_chain rows for nodeID (seq <= maxSeq, or all rows
+// when maxSeq <= 0) as JSONL to w without modifying event_chain at runtime.
+func (s *PostgresStore) ArchiveEventChain(ctx context.Context, nodeID string, maxSeq int64, w io.Writer) (*EventChainArchiveResult, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, errors.New("node_id is required")
+	}
+	if w == nil {
+		return nil, errors.New("archive writer is required")
+	}
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if maxSeq > 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT seq, node_id, event_type, prev_hash, hash, signature, payload_json, ts
+			FROM event_chain
+			WHERE node_id = $1 AND seq <= $2
+			ORDER BY seq ASC
+		`, nodeID, maxSeq)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT seq, node_id, event_type, prev_hash, hash, signature, payload_json, ts
+			FROM event_chain
+			WHERE node_id = $1
+			ORDER BY seq ASC
+		`, nodeID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(w, hasher)
+	res := &EventChainArchiveResult{NodeID: nodeID}
+	for rows.Next() {
+		var ev core.SignedEvent
+		if err := rows.Scan(&ev.Seq, &ev.NodeID, &ev.EventType, &ev.PrevHash, &ev.Hash, &ev.Signature, &ev.PayloadJSON, &ev.TS); err != nil {
+			return nil, err
+		}
+		ev.TS = utcTime(ev.TS)
+		line, err := json.Marshal(&ev)
+		if err != nil {
+			return nil, fmt.Errorf("marshal event_chain seq %d: %w", ev.Seq, err)
+		}
+		if _, err := mw.Write(append(line, '\n')); err != nil {
+			return nil, fmt.Errorf("write event_chain seq %d: %w", ev.Seq, err)
+		}
+		if res.Count == 0 {
+			res.MinSeq = ev.Seq
+		}
+		res.MaxSeq = ev.Seq
+		res.TipHash = ev.Hash
+		res.Count++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	res.SHA256 = hex.EncodeToString(hasher.Sum(nil))
+	return res, nil
 }
 
 // --- LLM usage ---
@@ -342,14 +455,36 @@ func (s *PostgresStore) ListMetrics(ctx context.Context, nodeID string, since ti
 	return out, rows.Err()
 }
 
+const pgLatestMetricsAllNodesSQL = `
+	WITH RECURSIVE distinct_nodes(node_id) AS (
+		(SELECT node_id FROM metrics_history ORDER BY node_id ASC LIMIT 1)
+		UNION ALL
+		SELECT (
+			SELECT m.node_id
+			FROM metrics_history m
+			WHERE m.node_id > dn.node_id
+			ORDER BY m.node_id ASC
+			LIMIT 1
+		)
+		FROM distinct_nodes dn
+		WHERE dn.node_id IS NOT NULL
+	)
+	SELECT dn.node_id, latest.payload_json
+	FROM (SELECT node_id FROM distinct_nodes WHERE node_id IS NOT NULL) dn
+	CROSS JOIN LATERAL (
+		SELECT m.payload_json
+		FROM metrics_history m
+		WHERE m.node_id = dn.node_id
+		ORDER BY m.ts DESC, m.id DESC
+		LIMIT 1
+	) latest
+`
+
 // LatestMetricsAllNodes returns the most recent SurvivalMetrics sample per node_id
-// in a single DISTINCT ON SQL query.
+// using a recursive loose index scan + LATERAL probe on idx_metrics_node_ts_id
+// so query cost scales with O(nodes) instead of scanning all metrics_history rows.
 func (s *PostgresStore) LatestMetricsAllNodes(ctx context.Context) (map[string]core.SurvivalMetrics, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (node_id) node_id, payload_json
-		FROM metrics_history
-		ORDER BY node_id, ts DESC, id DESC
-	`)
+	rows, err := s.pool.Query(ctx, pgLatestMetricsAllNodesSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -483,10 +618,12 @@ func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string
 // --- Retention / pruning ---
 
 const (
-	pruneBatchSize             = 1000
-	expiredTrustRuleGraceDays  = 7
-	fixedVulnsRetentionDays    = 14
-	staleDDOSIncidentIdleHours = 24
+	pruneBatchSize                  = 1000
+	expiredTrustRuleGraceDays       = 7
+	fixedVulnsRetentionDays         = 14
+	staleAcceptedVulnsRetentionDays = 30
+	terminalActionsRetentionDays    = 90
+	staleDDOSIncidentIdleHours      = 24
 )
 
 const (
@@ -523,9 +660,11 @@ const (
 		DELETE FROM evidence
 		WHERE ctid IN (
 			SELECT e.ctid FROM evidence e
-			WHERE e.incident_id <> ''
-			  AND e.created_at < $1
-			  AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = e.incident_id)
+			WHERE e.created_at < $1
+			  AND (
+				e.incident_id = ''
+				OR NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = e.incident_id)
+			  )
 			LIMIT 1000
 		)`
 	pruneOrphanSnapshotsBatchSQL = `
@@ -548,8 +687,16 @@ const (
 		DELETE FROM vulns
 		WHERE ctid IN (
 			SELECT ctid FROM vulns
-			WHERE status = 'fixed'
-			  AND updated_at < $1
+			WHERE (status = 'fixed' AND updated_at < $1)
+			   OR (status IN ('accepted', 'quarantined') AND updated_at < $2)
+			LIMIT 1000
+		)`
+	pruneTerminalActionsBatchSQL = `
+		DELETE FROM audit_actions
+		WHERE ctid IN (
+			SELECT ctid FROM audit_actions
+			WHERE status IN ('confirmed', 'undone', 'auto_reverted', 'failed')
+			  AND created_at < $1
 			LIMIT 1000
 		)`
 	resolveStaleDDOSIncidentsBatchSQL = `
@@ -566,7 +713,7 @@ const (
 
 func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args ...any) (int64, error) {
 	var total int64
-	for {
+	for batch := 0; batch < maxPruneBatchesPerTable; batch++ {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
@@ -580,77 +727,91 @@ func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args 
 			return total, nil
 		}
 	}
+	return total, nil
 }
 
 // PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
-// closed/ignored/muted incidents, fixed vulns (>14d), stale idle ddos_logs open incidents (>24h),
-// expired trust_rules, and orphaned evidence/node_snapshots in bounded 1000-row batches
-// according to policy. It NEVER modifies event_chain.
+// closed/ignored/muted incidents, terminal audit_actions, fixed/stale vulns,
+// stale idle ddos_logs open incidents (>24h), expired trust_rules, and orphaned
+// evidence/node_snapshots in bounded 1000-row batches with independent per-table
+// error collection. It NEVER modifies event_chain.
 func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
 	now := time.Now().UTC()
 	var stats core.PruneStats
+	var errs []error
 
 	if policy.MetricsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.MetricsDays)
 		n, err := s.deleteInBatches(ctx, pruneMetricsBatchSQL, cutoff)
-		if err != nil {
-			return stats, fmt.Errorf("prune metrics_history: %w", err)
-		}
 		stats.Metrics = n
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune metrics_history: %w", err))
+		}
 	}
 
 	if policy.AgentStepsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.AgentStepsDays)
 		n, err := s.deleteInBatches(ctx, pruneAgentStepsBatchSQL, cutoff)
-		if err != nil {
-			return stats, fmt.Errorf("prune agent_steps: %w", err)
-		}
 		stats.AgentSteps = n
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune agent_steps: %w", err))
+		}
 	}
 
 	if policy.LLMUsageDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.LLMUsageDays)
 		n, err := s.deleteInBatches(ctx, pruneLLMUsageBatchSQL, cutoff)
-		if err != nil {
-			return stats, fmt.Errorf("prune llm_usage: %w", err)
-		}
 		stats.LLMUsage = n
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune llm_usage: %w", err))
+		}
 	}
 
 	if policy.ResolvedIncidentsDays > 0 {
 		cutoff := now.AddDate(0, 0, -policy.ResolvedIncidentsDays)
 		n, err := s.deleteInBatches(ctx, pruneIncidentsBatchSQL, cutoff)
-		if err != nil {
-			return stats, fmt.Errorf("prune incidents: %w", err)
-		}
 		stats.ResolvedIncidents = n
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune incidents: %w", err))
+		}
 
 		if _, err := s.deleteInBatches(ctx, pruneOrphanEvidenceBatchSQL, cutoff); err != nil {
-			return stats, fmt.Errorf("prune orphan evidence: %w", err)
+			errs = append(errs, fmt.Errorf("prune orphan evidence: %w", err))
 		}
 	}
 
 	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
 		if _, err := s.deleteInBatches(ctx, pruneOrphanSnapshotsBatchSQL); err != nil {
-			return stats, fmt.Errorf("prune orphan node_snapshots: %w", err)
+			errs = append(errs, fmt.Errorf("prune orphan node_snapshots: %w", err))
 		}
+
 		trustCutoff := now.AddDate(0, 0, -expiredTrustRuleGraceDays)
 		n, err := s.deleteInBatches(ctx, pruneExpiredTrustRulesBatchSQL, trustCutoff)
-		if err != nil {
-			return stats, fmt.Errorf("prune expired trust_rules: %w", err)
-		}
 		stats.ExpiredTrustRules = n
+		if err != nil {
+			errs = append(errs, fmt.Errorf("prune expired trust_rules: %w", err))
+		}
 
 		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
-		if _, err := s.deleteInBatches(ctx, pruneFixedVulnsBatchSQL, fixedVulnCutoff); err != nil {
-			return stats, fmt.Errorf("prune fixed vulns: %w", err)
+		staleAcceptedCutoff := now.AddDate(0, 0, -staleAcceptedVulnsRetentionDays)
+		if _, err := s.deleteInBatches(ctx, pruneFixedVulnsBatchSQL, fixedVulnCutoff, staleAcceptedCutoff); err != nil {
+			errs = append(errs, fmt.Errorf("prune vulns: %w", err))
+		}
+
+		actionDays := policy.ResolvedIncidentsDays
+		if actionDays <= 0 {
+			actionDays = terminalActionsRetentionDays
+		}
+		actionCutoff := now.AddDate(0, 0, -actionDays)
+		if _, err := s.deleteInBatches(ctx, pruneTerminalActionsBatchSQL, actionCutoff); err != nil {
+			errs = append(errs, fmt.Errorf("prune terminal audit_actions: %w", err))
 		}
 
 		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
 		if _, err := s.deleteInBatches(ctx, resolveStaleDDOSIncidentsBatchSQL, ddosCutoff, now); err != nil {
-			return stats, fmt.Errorf("resolve stale ddos_logs incidents: %w", err)
+			errs = append(errs, fmt.Errorf("resolve stale ddos_logs incidents: %w", err))
 		}
 	}
 
-	return stats, nil
+	return stats, errors.Join(errs...)
 }
