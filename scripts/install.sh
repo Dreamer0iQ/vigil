@@ -465,7 +465,8 @@ if [ "$(id -u)" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then
     printf '● elevating setup via sudo to write config and systemd unit\n'
     if [ ! -t 0 ] && has_controlling_tty; then
-      # shellcheck disable=SC2024 -- /dev/tty is intentionally opened by the caller shell for interactive setup
+      # /dev/tty is intentionally opened by the caller shell for interactive setup
+      # shellcheck disable=SC2024
       sudo "${BIN_PATH}" setup "$@" </dev/tty
     else
       sudo "${BIN_PATH}" setup "$@"
