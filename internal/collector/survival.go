@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 type samplePoint struct {
@@ -27,11 +29,23 @@ type samplePoint struct {
 	diskMount string
 }
 
+type diskHistoryPoint struct {
+	ts        time.Time
+	diskUsedB float64
+}
+
 type cpuTotals struct {
-	total  uint64
-	idle   uint64
-	iowait uint64
-	steal  uint64
+	total     uint64
+	idle      uint64
+	iowait    uint64
+	steal     uint64
+	fields    [8]uint64
+	hasFields bool
+}
+
+type procKey struct {
+	pid       int
+	starttime uint64
 }
 
 type procIOSample struct {
@@ -39,6 +53,10 @@ type procIOSample struct {
 	writeBytes uint64
 	cpuTicks   uint64
 	ts         time.Time
+}
+
+type interactiveOwnerChecker interface {
+	IsInteractiveOwnerProcess(pid int) bool
 }
 
 // StatfsResult abstracts filesystem block and inode counts.
@@ -50,13 +68,19 @@ type StatfsResult struct {
 	InodesFree  uint64
 }
 
-const defaultInitialCPUSampleDelay = 120 * time.Millisecond
+const (
+	defaultInitialCPUSampleDelay   = 120 * time.Millisecond
+	defaultSurvivalTrendRetention  = 30 * time.Minute
+	maxSurvivalRingSamples         = 600
+	maxSurvivalTrackedMountHistory = 64
+)
 
 var defaultDiskPaths = []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"}
 
 // SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
 // file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
 type SurvivalCollector struct {
+	collectMu         sync.Mutex
 	mu                sync.RWMutex
 	nodeID            string
 	interval          time.Duration
@@ -76,10 +100,11 @@ type SurvivalCollector struct {
 	prevSwapT time.Time
 	prevOOM   uint64
 	hasOOM    bool
-	prevProcs map[int]procIOSample
+	prevProcs map[procKey]procIOSample
 
 	ring              []samplePoint
 	ringMax           int
+	diskHistory       map[string][]diskHistoryPoint
 	latest            core.SurvivalMetrics
 	latestDiskMount   string
 	hysteresisSamples int
@@ -105,8 +130,9 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 		statfsFn:          defaultStatfs,
 		nowFn:             time.Now,
 		initialCPUDelay:   defaultInitialCPUSampleDelay,
-		prevProcs:         make(map[int]procIOSample),
+		prevProcs:         make(map[procKey]procIOSample),
 		ringMax:           120,
+		diskHistory:       make(map[string][]diskHistoryPoint),
 		latestDiskMount:   "/",
 		hysteresisSamples: defaultSurvivalHysteresisSamples,
 	}
@@ -114,7 +140,7 @@ func NewSurvivalCollector(nodeID string, interval time.Duration, guard core.Poli
 
 // SetHysteresisSamples configures how many consecutive non-OK samples are required
 // before emitting transient CPU/load/PSI/pressure survival signals (instant critical
-// conditions like OOM, Disk >= 95%, Inodes >= 95%, or ETA OOM < 15m still fire immediately).
+// conditions like OOM, Disk >= 95%, Inodes >= 95%, MemAvail < 5%, or ETA OOM < 15m still fire immediately).
 func (c *SurvivalCollector) SetHysteresisSamples(n int) {
 	if n < 1 {
 		n = 1
@@ -206,6 +232,26 @@ func (c *SurvivalCollector) LatestDiskMount() string {
 }
 
 func computeCPUPercentages(prev, cur cpuTotals) (cpuPct, ioWaitPct, stealPct float64, ok bool) {
+	if prev.hasFields && cur.hasFields {
+		var deltas [8]float64
+		var dt float64
+		for i := 0; i < 8; i++ {
+			if cur.fields[i] > prev.fields[i] {
+				deltas[i] = float64(cur.fields[i] - prev.fields[i])
+				dt += deltas[i]
+			}
+		}
+		if dt <= 0 {
+			return 0, 0, 0, false
+		}
+		dIdle := deltas[3]
+		dIO := deltas[4]
+		dSteal := deltas[7]
+		return clampPct(((dt - dIdle - dIO) / dt) * 100),
+			clampPct((dIO / dt) * 100),
+			clampPct((dSteal / dt) * 100),
+			true
+	}
 	if cur.total <= prev.total {
 		return 0, 0, 0, false
 	}
@@ -220,18 +266,77 @@ func computeCPUPercentages(prev, cur cpuTotals) (cpuPct, ioWaitPct, stealPct flo
 	if cur.steal >= prev.steal {
 		dSteal = float64(cur.steal - prev.steal)
 	}
+	if dIdle+dIO > dt {
+		dt = dIdle + dIO
+	}
+	if dSteal > dt {
+		dt = dSteal
+	}
 	return clampPct(((dt - dIdle - dIO) / dt) * 100),
 		clampPct((dIO / dt) * 100),
 		clampPct((dSteal / dt) * 100),
 		true
 }
 
-// Collect reads kernel metrics, updates trend estimators, and emits pressure/critical signals.
+// Snapshot reads fresh kernel survival metrics without mutating internal collector delta state
+// (prevOOM, prevCPU, prevSwap, prevProcs, ring, diskHistory, or hysteresis counters). Safe for
+// out-of-band read-only queries such as get_survival without swallowing /proc/vmstat OOM deltas.
+func (c *SurvivalCollector) Snapshot(ctx context.Context) (core.SurvivalMetrics, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m, _, _, _ := c.sampleMetrics(ctx, false)
+	return m, nil
+}
+
+// Collect reads kernel metrics, updates trend estimators, and emits per-resource pressure/critical signals.
 func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+
+	m, diskMount, inodeMount, mounts := c.sampleMetrics(ctx, true)
+
 	c.mu.Lock()
+	c.latest = m
+	c.latestDiskMount = diskMount
+	reqSamples := c.hysteresisSamples
+	if reqSamples < 1 {
+		reqSamples = 1
+	}
+	if m.Status == core.SurvivalOK {
+		c.consecNonOK = 0
+	} else {
+		c.consecNonOK++
+	}
+	consec := c.consecNonOK
+	c.mu.Unlock()
+
+	if m.Status == core.SurvivalOK {
+		return nil, nil
+	}
+	instant := isInstantCriticalSurvival(m)
+	if !instant && consec < reqSamples {
+		return nil, nil
+	}
+	sigs := buildSurvivalSignalsWithMounts(m, diskMount, inodeMount, mounts)
+	if consec < reqSamples {
+		// Before hysteresis is satisfied, emit only instant-critical signals.
+		var criticalOnly []core.Signal
+		for _, s := range sigs {
+			if s.Severity == core.SeverityCritical && s.ForceImmediate {
+				criticalOnly = append(criticalOnly, s)
+			}
+		}
+		return criticalOnly, nil
+	}
+	return sigs, nil
+}
+
+func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m core.SurvivalMetrics, diskMount string, inodeMount string, mounts []diskMountSample) {
+	c.mu.RLock()
 	procRoot := c.procRoot
 	procMountsPath := c.procMountsPath
 	diskPaths := append([]string(nil), c.diskPaths...)
@@ -240,9 +345,10 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	statfsFn := c.statfsFn
 	now := c.nowFn().UTC()
 	guard := c.guard
-	c.mu.Unlock()
+	prevSnap := c.latest
+	c.mu.RUnlock()
 
-	m := core.SurvivalMetrics{
+	m = core.SurvivalMetrics{
 		NodeID:    c.nodeID,
 		Timestamp: now,
 		NProc:     runtime.NumCPU(),
@@ -261,11 +367,11 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	// CPU delta from /proc/stat
 	statPath := filepath.Join(procRoot, "stat")
 	if cur, ok := parseProcStatCPU(statPath); ok {
-		c.mu.Lock()
+		c.mu.RLock()
 		hasPrev := c.hasCPU
 		prev := c.prevCPU
 		delay := c.initialCPUDelay
-		c.mu.Unlock()
+		c.mu.RUnlock()
 
 		if !hasPrev && delay > 0 && ctx.Err() == nil {
 			timer := time.NewTimer(delay)
@@ -286,21 +392,34 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				m.CPUPct = cpuPct
 				m.IOWaitPct = ioPct
 				m.StealPct = stealPct
+			} else if !mutate {
+				m.CPUPct = prevSnap.CPUPct
+				m.IOWaitPct = prevSnap.IOWaitPct
+				m.StealPct = prevSnap.StealPct
 			}
 		}
 
-		c.mu.Lock()
-		c.prevCPU = cur
-		c.hasCPU = true
-		c.mu.Unlock()
+		if mutate {
+			c.mu.Lock()
+			c.prevCPU = cur
+			c.hasCPU = true
+			c.mu.Unlock()
+		}
 	}
 
-	// Meminfo
+	// Meminfo (strictly check key presence so genuine MemAvailable: 0 kB is never overwritten).
 	if mem, err := parseMeminfoFile(filepath.Join(procRoot, "meminfo")); err == nil {
 		m.MemTotalBytes = mem["MemTotal"]
-		m.MemAvailBytes = mem["MemAvailable"]
-		if m.MemAvailBytes == 0 && mem["MemFree"] > 0 {
-			m.MemAvailBytes = mem["MemFree"] + mem["Buffers"] + mem["Cached"]
+		if avail, hasAvail := mem["MemAvailable"]; hasAvail {
+			m.MemAvailBytes = avail
+		} else if mem["MemFree"] > 0 {
+			fallback := mem["MemFree"] + mem["Buffers"] + mem["Cached"]
+			if shmem := mem["Shmem"]; fallback > shmem {
+				fallback -= shmem
+			} else if shmem > 0 {
+				fallback = mem["MemFree"]
+			}
+			m.MemAvailBytes = fallback
 		}
 		m.SwapTotalBytes = mem["SwapTotal"]
 		swapFree := mem["SwapFree"]
@@ -315,34 +434,66 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		pswpOut := vm["pswpout"]
 		curOOM := vm["oom_kill"]
 
-		c.mu.Lock()
-		if !c.prevSwapT.IsZero() {
-			dtSec := now.Sub(c.prevSwapT).Seconds()
-			if dtSec > 0 {
-				if pswpIn >= c.prevSwap[0] {
-					m.SwapInPerSec = round2(float64(pswpIn-c.prevSwap[0]) / dtSec)
+		if mutate {
+			c.mu.Lock()
+			if !c.prevSwapT.IsZero() {
+				dtSec := now.Sub(c.prevSwapT).Seconds()
+				if dtSec > 0 {
+					if pswpIn >= c.prevSwap[0] {
+						m.SwapInPerSec = round2(float64(pswpIn-c.prevSwap[0]) / dtSec)
+					}
+					if pswpOut >= c.prevSwap[1] {
+						m.SwapOutPerSec = round2(float64(pswpOut-c.prevSwap[1]) / dtSec)
+					}
 				}
-				if pswpOut >= c.prevSwap[1] {
-					m.SwapOutPerSec = round2(float64(pswpOut-c.prevSwap[1]) / dtSec)
+			}
+			c.prevSwap = [2]uint64{pswpIn, pswpOut}
+			c.prevSwapT = now
+			if c.hasOOM && curOOM >= c.prevOOM {
+				delta := curOOM - c.prevOOM
+				if delta > math.MaxInt {
+					m.OOMKillsRecent = math.MaxInt
+				} else {
+					m.OOMKillsRecent = int(delta)
+				}
+			}
+			c.prevOOM = curOOM
+			c.hasOOM = true
+			c.mu.Unlock()
+		} else {
+			c.mu.RLock()
+			prevSwap := c.prevSwap
+			prevSwapT := c.prevSwapT
+			hasOOM := c.hasOOM
+			prevOOM := c.prevOOM
+			c.mu.RUnlock()
+
+			if !prevSwapT.IsZero() {
+				dtSec := now.Sub(prevSwapT).Seconds()
+				if dtSec >= 1.0 {
+					if pswpIn >= prevSwap[0] {
+						m.SwapInPerSec = round2(float64(pswpIn-prevSwap[0]) / dtSec)
+					}
+					if pswpOut >= prevSwap[1] {
+						m.SwapOutPerSec = round2(float64(pswpOut-prevSwap[1]) / dtSec)
+					}
+				} else {
+					m.SwapInPerSec = prevSnap.SwapInPerSec
+					m.SwapOutPerSec = prevSnap.SwapOutPerSec
+				}
+			}
+			if hasOOM && curOOM >= prevOOM {
+				delta := curOOM - prevOOM
+				if delta > math.MaxInt {
+					m.OOMKillsRecent = math.MaxInt
+				} else {
+					m.OOMKillsRecent = int(delta)
 				}
 			}
 		}
-		c.prevSwap = [2]uint64{pswpIn, pswpOut}
-		c.prevSwapT = now
-		if c.hasOOM && curOOM >= c.prevOOM {
-			delta := curOOM - c.prevOOM
-			if delta > math.MaxInt {
-				m.OOMKillsRecent = math.MaxInt
-			} else {
-				m.OOMKillsRecent = int(delta)
-			}
-		}
-		c.prevOOM = curOOM
-		c.hasOOM = true
-		c.mu.Unlock()
 	}
 
-	// Disk & inodes across dynamically discovered mounted local block filesystems
+	// Disk & inodes across all dynamically discovered writable local block filesystems
 	// (deduplicated by st.Dev), falling back to defaultDiskPaths if /proc/mounts is unreadable/empty.
 	if !diskPathsExplicit {
 		mountsPath := procMountsPath
@@ -353,15 +504,88 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 			diskPaths = discovered
 		}
 	}
-	diskMount := "/"
-	if bestDisk, ok := collectWorstDiskMount(diskPaths, statDevFn, statfsFn); ok {
-		diskMount = bestDisk.mount
-		m.DiskTotalBytes = bestDisk.totalBytes
-		m.DiskFreeBytes = bestDisk.freeBytes
-		m.DiskPct = bestDisk.diskPct
-		m.InodesTotal = bestDisk.inodesTotal
-		m.InodesUsed = bestDisk.inodesUsed
-		m.InodesPct = bestDisk.inodesPct
+	mounts = collectAllDiskMounts(diskPaths, statDevFn, statfsFn)
+
+	// Update per-mount disk history and compute per-mount ETA independently so a fast-filling
+	// secondary mount (e.g. /var/lib/postgresql) is detected immediately without waiting to overtake /.
+	if len(mounts) > 0 {
+		if mutate {
+			c.mu.Lock()
+			if c.diskHistory == nil {
+				c.diskHistory = make(map[string][]diskHistoryPoint)
+			}
+			activeMounts := make(map[string]struct{}, len(mounts))
+			for i := range mounts {
+				mp := mounts[i].mount
+				activeMounts[mp] = struct{}{}
+				usedB := float64(0)
+				if mounts[i].totalBytes > mounts[i].freeBytes {
+					usedB = float64(mounts[i].totalBytes - mounts[i].freeBytes)
+				}
+				pts := append(c.diskHistory[mp], diskHistoryPoint{ts: now, diskUsedB: usedB})
+				pts = trimDiskHistory(pts, now)
+				c.diskHistory[mp] = pts
+				if slope := computeMountDiskSlope(pts); slope > 1024*1024 {
+					mounts[i].etaFullDays = round2(float64(mounts[i].freeBytes) / slope)
+				}
+			}
+			if len(c.diskHistory) > maxSurvivalTrackedMountHistory {
+				for mp := range c.diskHistory {
+					if _, keep := activeMounts[mp]; !keep {
+						delete(c.diskHistory, mp)
+					}
+				}
+			}
+			c.mu.Unlock()
+		} else {
+			c.mu.RLock()
+			for i := range mounts {
+				if pts := c.diskHistory[mounts[i].mount]; len(pts) > 0 {
+					if slope := computeMountDiskSlope(pts); slope > 1024*1024 {
+						mounts[i].etaFullDays = round2(float64(mounts[i].freeBytes) / slope)
+					}
+				}
+			}
+			c.mu.RUnlock()
+		}
+	}
+
+	diskMount = "/"
+	inodeMount = "/"
+	if len(mounts) > 0 {
+		worstDisk := mounts[0]
+		worstInode := mounts[0]
+		for _, cand := range mounts[1:] {
+			if isWorseDiskSpaceMount(cand, worstDisk) {
+				worstDisk = cand
+			}
+			if cand.inodesPct > worstInode.inodesPct ||
+				(cand.inodesPct == worstInode.inodesPct && cand.inodesTotal > worstInode.inodesTotal) {
+				worstInode = cand
+			}
+		}
+		diskMount = worstDisk.mount
+		m.DiskTotalBytes = worstDisk.totalBytes
+		m.DiskFreeBytes = worstDisk.freeBytes
+		m.DiskPct = worstDisk.diskPct
+		m.DiskETAFullDays = worstDisk.etaFullDays
+
+		inodeMount = worstInode.mount
+		m.InodesTotal = worstInode.inodesTotal
+		m.InodesUsed = worstInode.inodesUsed
+		m.InodesPct = worstInode.inodesPct
+
+		// If inode exhaustion severity exceeds disk space severity (e.g. /var/log 97% inodes
+		// while / is healthy at 50% blocks), report inodeMount as the primary worst mount.
+		inodeTier := 0
+		if worstInode.inodesPct >= 95 {
+			inodeTier = 2
+		} else if worstInode.inodesPct >= 85 {
+			inodeTier = 1
+		}
+		if inodeTier > diskSpaceSeverityTier(worstDisk) {
+			diskMount = inodeMount
+		}
 	}
 
 	// file-nr
@@ -381,7 +605,7 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		m.ConntrackMax, _ = strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
 	}
 
-	// Trend estimation from ring buffer (linear regression)
+	// Memory trend estimation from time-bounded ring buffer (linear regression)
 	memUsedMB := 0.0
 	if m.MemTotalBytes > m.MemAvailBytes {
 		memUsedMB = float64(m.MemTotalBytes-m.MemAvailBytes) / (1024 * 1024)
@@ -391,14 +615,20 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		diskUsedB = float64(m.DiskTotalBytes - m.DiskFreeBytes)
 	}
 
-	c.mu.Lock()
-	c.ring = append(c.ring, samplePoint{ts: now, memUsedMB: memUsedMB, diskUsedB: diskUsedB, diskMount: diskMount})
-	if len(c.ring) > c.ringMax {
-		c.ring = c.ring[len(c.ring)-c.ringMax:]
+	var ringCopy []samplePoint
+	if mutate {
+		c.mu.Lock()
+		c.ring = append(c.ring, samplePoint{ts: now, memUsedMB: memUsedMB, diskUsedB: diskUsedB, diskMount: diskMount})
+		c.ring = trimSampleRing(c.ring, now, c.ringMax)
+		ringCopy = make([]samplePoint, len(c.ring))
+		copy(ringCopy, c.ring)
+		c.mu.Unlock()
+	} else {
+		c.mu.RLock()
+		ringCopy = make([]samplePoint, len(c.ring))
+		copy(ringCopy, c.ring)
+		c.mu.RUnlock()
 	}
-	ringCopy := make([]samplePoint, len(c.ring))
-	copy(ringCopy, c.ring)
-	c.mu.Unlock()
 
 	memSlopeMBMin, diskSlopeBDay := computeLinearTrends(ringCopy)
 	if memSlopeMBMin > 0.01 {
@@ -406,35 +636,72 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		availMB := float64(m.MemAvailBytes) / (1024 * 1024)
 		m.ETAOMMMin = round2(availMB / memSlopeMBMin)
 	}
-	if diskSlopeBDay > 1024*1024 {
+	if m.DiskETAFullDays == 0 && diskSlopeBDay > 1024*1024 {
 		m.DiskETAFullDays = round2(float64(m.DiskFreeBytes) / diskSlopeBDay)
 	}
 
 	// Top-5 Offenders from /proc/<pid>
-	m.TopCPU, m.TopMem, m.TopIO = c.collectTopProcesses(procRoot, now, m.NProc, guard)
+	m.TopCPU, m.TopMem, m.TopIO = c.collectTopProcesses(procRoot, now, m.NProc, guard, mutate)
 
 	// Overall survival status
 	m.Status = ComputeSurvivalStatus(m)
+	return m, diskMount, inodeMount, mounts
+}
 
-	c.mu.Lock()
-	c.latest = m
-	c.latestDiskMount = diskMount
-	reqSamples := c.hysteresisSamples
-	if reqSamples < 1 {
-		reqSamples = 1
+func trimSampleRing(ring []samplePoint, now time.Time, ringMax int) []samplePoint {
+	maxCap := maxSurvivalRingSamples
+	if ringMax > maxCap {
+		maxCap = ringMax
 	}
-	if m.Status == core.SurvivalOK {
-		c.consecNonOK = 0
-	} else {
-		c.consecNonOK++
+	cutoff := now.Add(-defaultSurvivalTrendRetention)
+	drop := 0
+	for drop < len(ring)-4 && ring[drop].ts.Before(cutoff) {
+		drop++
 	}
-	emit := m.Status != core.SurvivalOK && (isInstantCriticalSurvival(m) || c.consecNonOK >= reqSamples)
-	c.mu.Unlock()
+	if drop > 0 {
+		ring = append([]samplePoint(nil), ring[drop:]...)
+	}
+	if len(ring) > maxCap {
+		ring = append([]samplePoint(nil), ring[len(ring)-maxCap:]...)
+	}
+	return ring
+}
 
-	if !emit {
-		return nil, nil
+func trimDiskHistory(pts []diskHistoryPoint, now time.Time) []diskHistoryPoint {
+	cutoff := now.Add(-defaultSurvivalTrendRetention)
+	drop := 0
+	for drop < len(pts)-4 && pts[drop].ts.Before(cutoff) {
+		drop++
 	}
-	return buildSurvivalSignals(m, diskMount), nil
+	if drop > 0 {
+		pts = append([]diskHistoryPoint(nil), pts[drop:]...)
+	}
+	if len(pts) > maxSurvivalRingSamples {
+		pts = append([]diskHistoryPoint(nil), pts[len(pts)-maxSurvivalRingSamples:]...)
+	}
+	return pts
+}
+
+func computeMountDiskSlope(diskPts []diskHistoryPoint) float64 {
+	if len(diskPts) < 4 || diskPts[len(diskPts)-1].ts.Sub(diskPts[0].ts) < 15*time.Minute {
+		return 0
+	}
+	dt0 := diskPts[0].ts
+	dn := float64(len(diskPts))
+	var dSumX, dSumXX, dSumD, dSumXD float64
+	for _, p := range diskPts {
+		x := p.ts.Sub(dt0).Minutes()
+		dSumX += x
+		dSumXX += x * x
+		dSumD += p.diskUsedB
+		dSumXD += x * p.diskUsedB
+	}
+	dDenom := dn*dSumXX - dSumX*dSumX
+	if dDenom <= 1e-9 {
+		return 0
+	}
+	diskSlopeMin := (dn*dSumXD - dSumX*dSumD) / dDenom
+	return diskSlopeMin * 1440
 }
 
 // isInstantCriticalSurvival reports severe conditions that bypass hysteresis and alert immediately.
@@ -452,6 +719,7 @@ func isInstantCriticalSurvival(m core.SurvivalMetrics) bool {
 		filePct = (float64(m.FileNR) / float64(m.FileMax)) * 100
 	}
 	return m.OOMKillsRecent > 0 ||
+		(m.MemTotalBytes > 0 && memAvailPct < 5) ||
 		m.DiskPct >= 95 ||
 		m.InodesPct >= 95 ||
 		conntrackPct >= 95 ||
@@ -509,61 +777,319 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 	return core.SurvivalOK
 }
 
+func survivalRawData(m core.SurvivalMetrics, diskMount, inodeMount, resource string) map[string]any {
+	return map[string]any{
+		"status":              m.Status,
+		"resource":            resource,
+		"cpu_pct":             m.CPUPct,
+		"iowait_pct":          m.IOWaitPct,
+		"steal_pct":           m.StealPct,
+		"load1":               m.Load1,
+		"nproc":               m.NProc,
+		"swap_in_per_sec":     m.SwapInPerSec,
+		"swap_out_per_sec":    m.SwapOutPerSec,
+		"oom_kills_recent":    m.OOMKillsRecent,
+		"mem_avail_bytes":     m.MemAvailBytes,
+		"mem_leak_mb_per_min": m.MemLeakMBPerMin,
+		"eta_oom_min":         m.ETAOMMMin,
+		"disk_mount":          diskMount,
+		"disk_free_bytes":     m.DiskFreeBytes,
+		"disk_pct":            m.DiskPct,
+		"disk_eta_full_days":  m.DiskETAFullDays,
+		"inodes_mount":        inodeMount,
+		"inodes_pct":          m.InodesPct,
+		"file_nr":             m.FileNR,
+		"file_max":            m.FileMax,
+		"psi_cpu_10":          m.PSI.CPU.SomeAvg10,
+		"psi_mem_10":          m.PSI.Mem.SomeAvg10,
+		"psi_mem_full_10":     m.PSI.Mem.FullAvg10,
+		"psi_io_10":           m.PSI.IO.SomeAvg10,
+		"psi_io_60":           m.PSI.IO.SomeAvg60,
+		"psi_io_full_10":      m.PSI.IO.FullAvg10,
+		"psi_io_full_60":      m.PSI.IO.FullAvg60,
+		"conntrack_count":     m.ConntrackCount,
+		"conntrack_max":       m.ConntrackMax,
+	}
+}
+
 func buildSurvivalSignals(m core.SurvivalMetrics, diskMount string) []core.Signal {
+	return buildSurvivalSignalsWithMounts(m, diskMount, diskMount, nil)
+}
+
+func buildSurvivalSignalsWithMounts(m core.SurvivalMetrics, diskMount, inodeMount string, mounts []diskMountSample) []core.Signal {
 	if m.Status == core.SurvivalOK {
 		return nil
 	}
 	if diskMount == "" {
 		diskMount = "/"
 	}
-	sev := core.SeverityWarn
-	if m.Status == core.SurvivalCritical {
-		sev = core.SeverityCritical
+	if inodeMount == "" {
+		inodeMount = diskMount
 	}
-	title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%% on %s)",
-		m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct, diskMount)
+
+	memAvailPct := 100.0
+	if m.MemTotalBytes > 0 {
+		memAvailPct = (float64(m.MemAvailBytes) / float64(m.MemTotalBytes)) * 100
+	}
+	conntrackPct := 0.0
+	if m.ConntrackMax > 0 {
+		conntrackPct = (float64(m.ConntrackCount) / float64(m.ConntrackMax)) * 100
+	}
+	filePct := 0.0
+	if m.FileMax > 0 {
+		filePct = (float64(m.FileNR) / float64(m.FileMax)) * 100
+	}
+	loadPerCPU := 0.0
+	if m.NProc > 0 {
+		loadPerCPU = m.Load1 / float64(m.NProc)
+	}
+	swapIO := m.SwapInPerSec + m.SwapOutPerSec
+
+	var sigs []core.Signal
+
+	// 1. OOM kills -> dedicated urgent fingerprint survival:<node>:oom
 	if m.OOMKillsRecent > 0 {
-		title += fmt.Sprintf(" [OOM delta=%d]", m.OOMKillsRecent)
+		raw := survivalRawData(m, diskMount, inodeMount, "oom")
+		raw["status"] = core.SurvivalCritical
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:oom", m.NodeID),
+			Title:          fmt.Sprintf("Host %s OOM killer triggered [OOM delta=%d] (MemAvail %.1fMB)", m.NodeID, m.OOMKillsRecent, float64(m.MemAvailBytes)/(1024*1024)),
+			Severity:       core.SeverityCritical,
+			ForceImmediate: true,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
 	}
-	return []core.Signal{{
-		Source:         "survival",
-		NodeID:         m.NodeID,
-		Fingerprint:    fmt.Sprintf("survival:%s", m.NodeID),
-		Title:          title,
-		Severity:       sev,
-		ForceImmediate: m.Status == core.SurvivalCritical,
-		RawData: map[string]any{
-			"status":              m.Status,
-			"cpu_pct":             m.CPUPct,
-			"iowait_pct":          m.IOWaitPct,
-			"steal_pct":           m.StealPct,
-			"load1":               m.Load1,
-			"nproc":               m.NProc,
-			"swap_in_per_sec":     m.SwapInPerSec,
-			"swap_out_per_sec":    m.SwapOutPerSec,
-			"oom_kills_recent":    m.OOMKillsRecent,
-			"mem_avail_bytes":     m.MemAvailBytes,
-			"mem_leak_mb_per_min": m.MemLeakMBPerMin,
-			"eta_oom_min":         m.ETAOMMMin,
-			"disk_mount":          diskMount,
-			"disk_free_bytes":     m.DiskFreeBytes,
-			"disk_pct":            m.DiskPct,
-			"disk_eta_full_days":  m.DiskETAFullDays,
-			"inodes_pct":          m.InodesPct,
-			"file_nr":             m.FileNR,
-			"file_max":            m.FileMax,
-			"psi_cpu_10":          m.PSI.CPU.SomeAvg10,
-			"psi_mem_10":          m.PSI.Mem.SomeAvg10,
-			"psi_mem_full_10":     m.PSI.Mem.FullAvg10,
-			"psi_io_10":           m.PSI.IO.SomeAvg10,
-			"psi_io_60":           m.PSI.IO.SomeAvg60,
-			"psi_io_full_10":      m.PSI.IO.FullAvg10,
-			"psi_io_full_60":      m.PSI.IO.FullAvg60,
-			"conntrack_count":     m.ConntrackCount,
-			"conntrack_max":       m.ConntrackMax,
-		},
-		TS: m.Timestamp,
-	}}
+
+	// 2. Disk saturation per mount -> survival:<node>:disk:<mount>
+	diskCandidates := mounts
+	if len(diskCandidates) == 0 {
+		diskCandidates = []diskMountSample{{
+			mount:       diskMount,
+			totalBytes:  m.DiskTotalBytes,
+			freeBytes:   m.DiskFreeBytes,
+			diskPct:     m.DiskPct,
+			etaFullDays: m.DiskETAFullDays,
+		}}
+	}
+	for _, dm := range diskCandidates {
+		mp := dm.mount
+		if mp == "" {
+			mp = "/"
+		}
+		diskCrit := dm.diskPct >= 95 || (dm.etaFullDays > 0 && dm.etaFullDays < 1 && dm.diskPct >= 70)
+		diskPress := dm.diskPct >= 85 || (dm.etaFullDays > 0 && dm.etaFullDays < 3 && dm.diskPct >= 50)
+		if !diskCrit && !diskPress {
+			continue
+		}
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if diskCrit {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, mp, inodeMount, "disk")
+		raw["status"] = st
+		raw["disk_mount"] = mp
+		raw["disk_free_bytes"] = dm.freeBytes
+		raw["disk_pct"] = dm.diskPct
+		raw["disk_eta_full_days"] = dm.etaFullDays
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:disk:%s", m.NodeID, mp),
+			Title:          fmt.Sprintf("Host %s disk %s on %s (Disk %.1f%%, Free %.1fMB)", m.NodeID, st, mp, dm.diskPct, float64(dm.freeBytes)/(1024*1024)),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 3. Inode exhaustion -> survival:<node>:inodes
+	if m.InodesPct >= 85 {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if m.InodesPct >= 95 {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "inodes")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:inodes", m.NodeID),
+			Title:          fmt.Sprintf("Host %s inodes %s on %s (Inodes %.1f%%)", m.NodeID, st, inodeMount, m.InodesPct),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 4. Memory pressure / leak / swap thrashing -> survival:<node>:mem
+	memCrit := (m.MemTotalBytes > 0 && memAvailPct < 5) ||
+		m.PSI.Mem.SomeAvg10 >= 40 || m.PSI.Mem.FullAvg10 >= 20 ||
+		swapIO >= 1000 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 15 && memAvailPct < 30)
+	memPress := (m.MemTotalBytes > 0 && memAvailPct < 15) ||
+		m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.Mem.FullAvg10 >= 5 ||
+		swapIO >= 200 ||
+		(m.ETAOMMMin > 0 && m.ETAOMMMin < 60 && memAvailPct < 50)
+	if memCrit || memPress {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if memCrit {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "mem")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:mem", m.NodeID),
+			Title:          fmt.Sprintf("Host %s memory %s (MemAvail %.1fMB, PSI %.1f%%)", m.NodeID, st, float64(m.MemAvailBytes)/(1024*1024), m.PSI.Mem.SomeAvg10),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 5. CPU saturation / steal -> survival:<node>:cpu
+	cpuCrit := m.PSI.CPU.SomeAvg10 >= 80 || loadPerCPU >= 4.0
+	cpuPress := m.PSI.CPU.SomeAvg10 >= 40 || loadPerCPU >= 2.0 || m.StealPct >= 25
+	if cpuCrit || cpuPress {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if cpuCrit {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "cpu")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:cpu", m.NodeID),
+			Title:          fmt.Sprintf("Host %s CPU %s (CPU %.1f%%, Load1 %.2f, Steal %.1f%%)", m.NodeID, st, m.CPUPct, m.Load1, m.StealPct),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 6. IO stall -> survival:<node>:io
+	ioCrit := m.PSI.IO.FullAvg60 >= 30 || m.PSI.IO.SomeAvg60 >= 60 ||
+		((m.PSI.IO.FullAvg10 >= 30 || m.PSI.IO.SomeAvg10 >= 60) && loadPerCPU >= 1.0) ||
+		m.IOWaitPct >= 60
+	ioPress := m.PSI.IO.FullAvg60 >= 10 || m.PSI.IO.SomeAvg60 >= 25 ||
+		((m.PSI.IO.FullAvg10 >= 10 || m.PSI.IO.SomeAvg10 >= 25) && loadPerCPU >= 0.75) ||
+		m.IOWaitPct >= 30
+	if ioCrit || ioPress {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if ioCrit {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "io")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:io", m.NodeID),
+			Title:          fmt.Sprintf("Host %s IO %s (IOWait %.1f%%, PSI full60 %.1f%%)", m.NodeID, st, m.IOWaitPct, m.PSI.IO.FullAvg60),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 7. Conntrack exhaustion -> survival:<node>:conntrack
+	if conntrackPct >= 80 {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if conntrackPct >= 95 {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "conntrack")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:conntrack", m.NodeID),
+			Title:          fmt.Sprintf("Host %s conntrack %s (%d/%d, %.1f%%)", m.NodeID, st, m.ConntrackCount, m.ConntrackMax, conntrackPct),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// 8. File descriptor exhaustion -> survival:<node>:filenr
+	if filePct >= 80 {
+		sev := core.SeverityWarn
+		st := core.SurvivalPressure
+		force := false
+		if filePct >= 95 {
+			sev = core.SeverityCritical
+			st = core.SurvivalCritical
+			force = true
+		}
+		raw := survivalRawData(m, diskMount, inodeMount, "filenr")
+		raw["status"] = st
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:filenr", m.NodeID),
+			Title:          fmt.Sprintf("Host %s file descriptors %s (%d/%d, %.1f%%)", m.NodeID, st, m.FileNR, m.FileMax, filePct),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData:        raw,
+			TS:             m.Timestamp,
+		})
+	}
+
+	// Fallback if caller set m.Status != SurvivalOK without populating numeric fields.
+	if len(sigs) == 0 {
+		sev := core.SeverityWarn
+		if m.Status == core.SurvivalCritical {
+			sev = core.SeverityCritical
+		}
+		title := fmt.Sprintf("Host %s resource %s (CPU %.1f%%, MemAvail %.1fMB, Disk %.1f%% on %s)",
+			m.NodeID, m.Status, m.CPUPct, float64(m.MemAvailBytes)/(1024*1024), m.DiskPct, diskMount)
+		sigs = append(sigs, core.Signal{
+			Source:         "survival",
+			NodeID:         m.NodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s", m.NodeID),
+			Title:          title,
+			Severity:       sev,
+			ForceImmediate: m.Status == core.SurvivalCritical,
+			RawData:        survivalRawData(m, diskMount, inodeMount, "general"),
+			TS:             m.Timestamp,
+		})
+	}
+	return sigs
 }
 
 func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPerDay float64) {
@@ -618,7 +1144,7 @@ func computeLinearTrends(points []samplePoint) (memMBPerMin float64, diskBytesPe
 	return memSlope, diskSlopeDay
 }
 
-func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, nproc int, guard core.PolicyGuard) (topCPU, topMem, topIO []core.ProcessUsage) {
+func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, nproc int, guard core.PolicyGuard, mutate bool) (topCPU, topMem, topIO []core.ProcessUsage) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, nil, nil
@@ -627,10 +1153,16 @@ func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, 
 		nproc = 1
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
 	prevMap := c.prevProcs
-	nextMap := make(map[int]procIOSample, len(prevMap))
-	c.mu.Unlock()
+	c.mu.RUnlock()
+
+	var nextMap map[procKey]procIOSample
+	if mutate {
+		nextMap = make(map[procKey]procIOSample, len(prevMap))
+	}
+
+	icGuard, hasICGuard := guard.(interactiveOwnerChecker)
 
 	var all []core.ProcessUsage
 	for _, e := range entries {
@@ -647,12 +1179,13 @@ func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, 
 			continue
 		}
 		cmdline := readCmdline(filepath.Join(pDir, "cmdline"))
-		ticks := parseProcCPUTicks(filepath.Join(pDir, "stat"))
+		ticks, starttime := parseProcStatProcess(filepath.Join(pDir, "stat"))
 		rb, wb := parseProcIO(filepath.Join(pDir, "io"))
 
+		pk := procKey{pid: pid, starttime: starttime}
 		var cpuPct float64
 		var readBps, writeBps uint64
-		if prev, ok := prevMap[pid]; ok {
+		if prev, ok := prevMap[pk]; ok {
 			dt := now.Sub(prev.ts).Seconds()
 			if dt > 0 {
 				if ticks >= prev.cpuTicks {
@@ -667,13 +1200,17 @@ func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, 
 				}
 			}
 		}
-		nextMap[pid] = procIOSample{readBytes: rb, writeBytes: wb, cpuTicks: ticks, ts: now}
+		if mutate {
+			nextMap[pk] = procIOSample{readBytes: rb, writeBytes: wb, cpuTicks: ticks, ts: now}
+		}
 
 		isProtected := false
 		isInteractive := false
 		if guard != nil {
 			isProtected = guard.IsProtectedProcess(pid, name, false)
-			isInteractive = isProtected && pid > 1 && name != "systemd" && name != "sshd" && name != "vigil"
+			if hasICGuard {
+				isInteractive = icGuard.IsInteractiveOwnerProcess(pid)
+			}
 		}
 		all = append(all, core.ProcessUsage{
 			PID:           pid,
@@ -689,9 +1226,11 @@ func (c *SurvivalCollector) collectTopProcesses(procRoot string, now time.Time, 
 		})
 	}
 
-	c.mu.Lock()
-	c.prevProcs = nextMap
-	c.mu.Unlock()
+	if mutate {
+		c.mu.Lock()
+		c.prevProcs = nextMap
+		c.mu.Unlock()
+	}
 
 	if len(all) == 0 {
 		return nil, nil, nil
@@ -803,15 +1342,19 @@ func parseProcStatCPU(path string) (cpuTotals, bool) {
 			vals[i-1], _ = strconv.ParseUint(fields[i], 10, 64)
 		}
 		var tot uint64
+		var raw8 [8]uint64
 		// Linux /proc/stat already accounts guest in user (vals[0]) and guest_nice in nice (vals[1]).
-		for _, v := range vals[:8] {
+		for i, v := range vals[:8] {
+			raw8[i] = v
 			tot += v
 		}
 		return cpuTotals{
-			total:  tot,
-			idle:   vals[3],
-			iowait: vals[4],
-			steal:  vals[7],
+			total:     tot,
+			idle:      vals[3],
+			iowait:    vals[4],
+			steal:     vals[7],
+			fields:    raw8,
+			hasFields: true,
 		}, true
 	}
 	return cpuTotals{}, false
@@ -897,24 +1440,27 @@ func parseProcStatusBasic(path string) (name string, rssBytes uint64, uid string
 	return name, rssBytes, uid
 }
 
-func parseProcCPUTicks(path string) uint64 {
+func parseProcStatProcess(path string) (ticks uint64, starttime uint64) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	s := string(data)
 	idx := strings.LastIndex(s, ")")
 	if idx < 0 || idx+2 >= len(s) {
-		return 0
+		return 0, 0
 	}
 	fields := strings.Fields(s[idx+2:])
-	// fields[0]=state, fields[11]=utime, fields[12]=stime
+	// fields[0]=state (field 3), fields[11]=utime (14), fields[12]=stime (15), fields[19]=starttime (22)
 	if len(fields) < 13 {
-		return 0
+		return 0, 0
 	}
 	utime, _ := strconv.ParseUint(fields[11], 10, 64)
 	stime, _ := strconv.ParseUint(fields[12], 10, 64)
-	return utime + stime
+	if len(fields) >= 20 {
+		starttime, _ = strconv.ParseUint(fields[19], 10, 64)
+	}
+	return utime + stime, starttime
 }
 
 func parseProcIO(path string) (readBytes, writeBytes uint64) {
@@ -935,12 +1481,21 @@ func parseProcIO(path string) (readBytes, writeBytes uint64) {
 }
 
 func readCmdline(path string) string {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil || len(data) == 0 {
 		return ""
 	}
 	s := strings.ReplaceAll(string(data), "\x00", " ")
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s, _ = policy.Redact(s)
 	if len(s) > 256 {
 		return s[:256]
 	}
@@ -952,19 +1507,47 @@ type diskMountSample struct {
 	totalBytes  uint64
 	freeBytes   uint64
 	diskPct     float64
+	etaFullDays float64
 	inodesTotal uint64
 	inodesUsed  uint64
 	inodesPct   float64
 }
 
 func diskSampleSeverityTier(s diskMountSample) int {
-	if s.diskPct >= 95 || s.inodesPct >= 95 {
+	if s.diskPct >= 95 || s.inodesPct >= 95 || (s.etaFullDays > 0 && s.etaFullDays < 1 && s.diskPct >= 70) {
 		return 2
 	}
-	if s.diskPct >= 85 || s.inodesPct >= 85 {
+	if s.diskPct >= 85 || s.inodesPct >= 85 || (s.etaFullDays > 0 && s.etaFullDays < 3 && s.diskPct >= 50) {
 		return 1
 	}
 	return 0
+}
+
+func diskSpaceSeverityTier(s diskMountSample) int {
+	if s.diskPct >= 95 || (s.etaFullDays > 0 && s.etaFullDays < 1 && s.diskPct >= 70) {
+		return 2
+	}
+	if s.diskPct >= 85 || (s.etaFullDays > 0 && s.etaFullDays < 3 && s.diskPct >= 50) {
+		return 1
+	}
+	return 0
+}
+
+func isWorseDiskSpaceMount(cand, best diskMountSample) bool {
+	ct, bt := diskSpaceSeverityTier(cand), diskSpaceSeverityTier(best)
+	if ct != bt {
+		return ct > bt
+	}
+	if cand.diskPct != best.diskPct {
+		return cand.diskPct > best.diskPct
+	}
+	if cand.etaFullDays > 0 && (best.etaFullDays == 0 || cand.etaFullDays < best.etaFullDays) {
+		return true
+	}
+	if best.etaFullDays > 0 && cand.etaFullDays == 0 {
+		return false
+	}
+	return cand.freeBytes < best.freeBytes
 }
 
 func isWorseDiskMount(cand, best diskMountSample) bool {
@@ -995,6 +1578,15 @@ var localBlockFSTypes = map[string]struct{}{
 	"jfs":      {},
 }
 
+func mountOptionsContainRO(opts string) bool {
+	for _, tok := range strings.Split(opts, ",") {
+		if strings.TrimSpace(tok) == "ro" {
+			return true
+		}
+	}
+	return false
+}
+
 func unescapeProcMountPath(s string) string {
 	if !strings.ContainsRune(s, '\\') {
 		return s
@@ -1016,9 +1608,9 @@ func unescapeProcMountPath(s string) string {
 	return b.String()
 }
 
-// parseProcMounts extracts mounted real local block filesystem mountpoints from a Linux
+// parseProcMounts extracts mounted writable real local block filesystem mountpoints from a Linux
 // /proc/mounts file (plus overlay/overlayfs specifically when mounted at "/" for container
-// rootfs survival checks). Returns nil if the file is unreadable or has no matching mounts.
+// rootfs survival checks). Skips read-only ("ro") mounts and non-directory bind mounts.
 func parseProcMounts(path string) []string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1039,6 +1631,9 @@ func parseProcMounts(path string) []string {
 		if len(fields) < 3 {
 			continue
 		}
+		if len(fields) >= 4 && mountOptionsContainRO(fields[3]) {
+			continue
+		}
 		mp := unescapeProcMountPath(fields[1])
 		if !strings.HasPrefix(mp, "/") {
 			continue
@@ -1053,6 +1648,10 @@ func parseProcMounts(path string) []string {
 				continue
 			}
 		}
+		// Skip non-directory file bind mounts when present on the real filesystem.
+		if fi, serr := os.Stat(clean); serr == nil && !fi.IsDir() {
+			continue
+		}
 		if _, dup := seen[clean]; dup {
 			continue
 		}
@@ -1062,22 +1661,20 @@ func parseProcMounts(path string) []string {
 	return mounts
 }
 
-func collectWorstDiskMount(
+func collectAllDiskMounts(
 	paths []string,
 	statDevFn func(path string) (uint64, error),
 	statfsFn func(path string) (StatfsResult, error),
-) (diskMountSample, bool) {
+) []diskMountSample {
 	if statfsFn == nil {
-		return diskMountSample{}, false
+		return nil
 	}
 	if len(paths) == 0 {
 		paths = defaultDiskPaths
 	}
-	seenDev := make(map[uint64]struct{}, len(paths))
-	seenPath := make(map[string]struct{}, len(paths))
-	var best diskMountSample
-	hasBest := false
 
+	seenPath := make(map[string]struct{}, len(paths))
+	var uniquePaths []string
 	for _, raw := range paths {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -1087,18 +1684,33 @@ func collectWorstDiskMount(
 			continue
 		}
 		seenPath[p] = struct{}{}
+		uniquePaths = append(uniquePaths, p)
+	}
 
-		if statDevFn != nil {
+	var canonicalPaths []string
+	if statDevFn != nil {
+		devIdx := make(map[uint64]int, len(uniquePaths))
+		for _, p := range uniquePaths {
 			dev, err := statDevFn(p)
 			if err != nil {
 				continue
 			}
-			if _, dupDev := seenDev[dev]; dupDev {
+			if idx, exists := devIdx[dev]; exists {
+				// Prefer canonical shorter mountpoint path (e.g. "/" over "/var/lib/docker/bind").
+				if len(p) < len(canonicalPaths[idx]) {
+					canonicalPaths[idx] = p
+				}
 				continue
 			}
-			seenDev[dev] = struct{}{}
+			devIdx[dev] = len(canonicalPaths)
+			canonicalPaths = append(canonicalPaths, p)
 		}
+	} else {
+		canonicalPaths = uniquePaths
+	}
 
+	out := make([]diskMountSample, 0, len(canonicalPaths))
+	for _, p := range canonicalPaths {
 		st, err := statfsFn(p)
 		if err != nil || st.TotalBytes == 0 {
 			continue
@@ -1129,7 +1741,7 @@ func collectWorstDiskMount(
 		if st.InodesTotal > 0 {
 			inodesPct = round2((float64(inodesUsed) / float64(st.InodesTotal)) * 100)
 		}
-		cand := diskMountSample{
+		out = append(out, diskMountSample{
 			mount:       p,
 			totalBytes:  st.TotalBytes,
 			freeBytes:   availBytes,
@@ -1137,19 +1749,36 @@ func collectWorstDiskMount(
 			inodesTotal: st.InodesTotal,
 			inodesUsed:  inodesUsed,
 			inodesPct:   inodesPct,
-		}
-		if !hasBest || isWorseDiskMount(cand, best) {
+		})
+	}
+	return out
+}
+
+func collectWorstDiskMount(
+	paths []string,
+	statDevFn func(path string) (uint64, error),
+	statfsFn func(path string) (StatfsResult, error),
+) (diskMountSample, bool) {
+	mounts := collectAllDiskMounts(paths, statDevFn, statfsFn)
+	if len(mounts) == 0 {
+		return diskMountSample{}, false
+	}
+	best := mounts[0]
+	for _, cand := range mounts[1:] {
+		if isWorseDiskMount(cand, best) {
 			best = cand
-			hasBest = true
 		}
 	}
-	return best, hasBest
+	return best, true
 }
 
 func defaultStatDev(path string) (uint64, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return 0, err
+	}
+	if !fi.IsDir() {
+		return 0, fmt.Errorf("mountpoint %s is not a directory", path)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {

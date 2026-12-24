@@ -44,8 +44,8 @@ func TestR10WatchdogZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 		if conn != nil {
 			_ = conn.Close()
 		}
-		if err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
-			t.Errorf("safeEgressDialContext(%q) = %v, want egress SSRF blocked", hostPort, err)
+		if err == nil || !strings.Contains(err.Error(), "egress IP blocked by netguard") {
+			t.Errorf("safeEgressDialContext(%q) = %v, want netguard blocked", hostPort, err)
 		}
 	}
 
@@ -70,10 +70,12 @@ func TestR10WatchdogZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 		"192.0.0.192:80",
 		"[64:ff9b::a9fe:a9fe]:80",
 		"[64:ff9b:1::1]:80",
+		"http://127.0.0.1:9090/",
+		"http://[::1]:9090/",
 	} {
 		res, probeErr := srv.ProbeNodeExternal(ctx, target)
-		if probeErr == nil || !strings.Contains(probeErr.Error(), "egress SSRF blocked") {
-			t.Errorf("ProbeNodeExternal(%q) err = %v (res=%+v), want egress SSRF blocked", target, probeErr, res)
+		if probeErr == nil || !strings.Contains(probeErr.Error(), "egress IP blocked by netguard") {
+			t.Errorf("ProbeNodeExternal(%q) err = %v (res=%+v), want netguard blocked", target, probeErr, res)
 		}
 	}
 }

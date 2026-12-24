@@ -15,8 +15,10 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +43,9 @@ const (
 	SystemConfigPath = "/etc/vigil/config.yaml"
 	// SystemDataDir is the default root-owned state directory.
 	SystemDataDir = "/var/lib/vigil"
+
+	defaultPGConnectAttempts = 3
+	defaultPGConnectBackoff  = 2 * time.Second
 )
 
 // IsRoot reports whether the current process runs with EUID 0.
@@ -48,29 +53,90 @@ func IsRoot() bool {
 	return os.Geteuid() == 0
 }
 
-func isDirWritable(dir string) bool {
-	fi, err := os.Stat(dir)
-	if err != nil || !fi.IsDir() {
+func isSharedSystemDir(dir string) bool {
+	switch filepath.Clean(dir) {
+	case "/", ".", "/tmp", "/var", "/var/tmp", "/var/lib", "/etc":
+		return true
+	default:
 		return false
 	}
-	tmp, err := os.CreateTemp(dir, ".vigil-write-check-*")
-	if err != nil {
-		return false
-	}
-	name := tmp.Name()
-	_ = tmp.Close()
-	_ = os.Remove(name)
-	return true
 }
 
-// ResolveConfigPath returns explicit if non-empty, otherwise /etc/vigil/config.yaml
-// when running as root or writable, falling back to ~/.config/vigil/config.yaml.
-func ResolveConfigPath(explicit string) string {
-	if strings.TrimSpace(explicit) != "" {
-		return strings.TrimSpace(explicit)
+func tightenDirPerm0700(dir string) {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || isSharedSystemDir(clean) {
+		return
 	}
-	if IsRoot() || isDirWritable(filepath.Dir(SystemConfigPath)) {
+	if fi, err := os.Stat(clean); err == nil && fi.IsDir() && fi.Mode().Perm() != 0o700 {
+		// #nosec G302 -- directory requires 0700 (owner rwx) for traversal
+		if chErr := os.Chmod(clean, 0o700); chErr != nil {
+			slog.Warn("failed to tighten directory permissions to 0700", "dir", clean, "err", chErr)
+		}
+	}
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create dir %s: %w", dir, err)
+	}
+	tightenDirPerm0700(dir)
+
+	tmp, err := os.CreateTemp(dir, ".vigil-ephemeral-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename temp file to %s: %w", path, err)
+	}
+	cleanup = false
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return nil
+}
+
+// ResolveConfigPath returns explicit if non-empty, otherwise checks VIGIL_CONFIG,
+// then /etc/vigil/config.yaml when running as root or when the file already exists
+// and is readable (never mutating /etc/vigil), falling back to ~/.config/vigil/config.yaml.
+func ResolveConfigPath(explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	if env := strings.TrimSpace(os.Getenv("VIGIL_CONFIG")); env != "" {
+		return env
+	}
+	if IsRoot() {
 		return SystemConfigPath
+	}
+	if fi, err := os.Stat(SystemConfigPath); err == nil && !fi.IsDir() {
+		if f, openErr := os.Open(SystemConfigPath); openErr == nil {
+			_ = f.Close()
+			return SystemConfigPath
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".config", "vigil", "config.yaml")
@@ -153,11 +219,157 @@ func newIncidentID() string {
 	return "inc-" + s
 }
 
+func newActionID() string {
+	s, err := GenerateHexToken(8)
+	if err != nil {
+		return fmt.Sprintf("act-%d", time.Now().UnixNano())
+	}
+	return "act-" + s
+}
+
 func safeDuration(sec int, fallback time.Duration) time.Duration {
 	if sec <= 0 {
 		return fallback
 	}
 	return time.Duration(sec) * time.Second
+}
+
+func parseListenPort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func parsePostgresPort(cfg *config.Config) int {
+	if cfg == nil {
+		return 0
+	}
+	dsn := strings.TrimSpace(cfg.Database.EffectiveDSN())
+	if dsn != "" {
+		if u, err := url.Parse(dsn); err == nil && u.Port() != "" {
+			if p, pErr := strconv.Atoi(u.Port()); pErr == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		}
+		for _, tok := range strings.Fields(dsn) {
+			if k, v, ok := strings.Cut(tok, "="); ok && strings.EqualFold(strings.TrimSpace(k), "port") {
+				v = strings.Trim(strings.TrimSpace(v), `"'`)
+				if p, pErr := strconv.Atoi(v); pErr == nil && p > 0 && p <= 65535 {
+					return p
+				}
+			}
+		}
+	}
+	if cfg.Database.Port > 0 && cfg.Database.Port <= 65535 {
+		return cfg.Database.Port
+	}
+	return 5432
+}
+
+func collectProtectedServicePorts(cfg *config.Config) []int {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[int]struct{})
+	var ports []int
+	add := func(p int) {
+		if p <= 0 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		ports = append(ports, p)
+	}
+
+	if p := parseListenPort(cfg.Hub.Listen); p > 0 {
+		add(p)
+	} else if cfg.Role == core.RoleHub {
+		add(8443)
+	}
+
+	if p := parseListenPort(cfg.Web.Listen); p > 0 {
+		add(p)
+	} else if cfg.Role != core.RoleNode {
+		add(9090)
+	}
+
+	if cfg.Role != core.RoleNode && cfg.EffectiveDBDriver() == "postgres" {
+		add(parsePostgresPort(cfg))
+	}
+	return ports
+}
+
+func resetOrphanedResolvingIncidents(ctx context.Context, st core.Store) {
+	if st == nil {
+		return
+	}
+	atomicStore, ok := st.(core.IncidentAtomicStore)
+	if !ok {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	n, err := atomicStore.ResetOrphanedResolvingIncidents(rCtx)
+	if err != nil {
+		slog.Warn("startup orphaned resolving incident recovery failed", "err", err)
+	} else if n > 0 {
+		slog.Warn("reset orphaned resolving incident(s) back to open on startup", "count", n)
+	}
+}
+
+func openStoreWithRetry(ctx context.Context, cfg *config.Config, driver string, maxConns int32) (core.Store, error) {
+	opts := store.OpenOptions{
+		Driver:   driver,
+		Path:     cfg.EffectiveDBPath(),
+		DSN:      cfg.Database.EffectiveDSN(),
+		MaxConns: maxConns,
+	}
+	attempts := 1
+	attemptTimeout := 30 * time.Second
+	if driver == "postgres" {
+		attempts = defaultPGConnectAttempts
+		attemptTimeout = 20 * time.Second
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			slog.Warn("retrying database connection", "driver", driver, "attempt", attempt, "max_attempts", attempts, "err", lastErr)
+			timer := time.NewTimer(defaultPGConnectBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		openCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		st, err := store.OpenStore(openCtx, opts)
+		cancel()
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 // DefaultWatchLogs returns configured auth/security log paths or standard Linux defaults.
@@ -196,7 +408,7 @@ type Subsystems struct {
 }
 
 // BuildSubsystems constructs the core runtime subsystems. When openStore is true
-// and the role is not node, a PostgreSQL connection pool is opened.
+// and the role is not node, the configured SQLite or PostgreSQL store is opened.
 func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, openStore bool) (*Subsystems, error) {
 	if cfg.DataDir == "" {
 		cfg.DataDir = SystemDataDir
@@ -204,28 +416,39 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil && openStore {
 		return nil, fmt.Errorf("create data dir %s: %w", cfg.DataDir, err)
 	}
+	tightenDirPerm0700(cfg.DataDir)
 
 	var st core.Store
 	var dmWrapper *deadmanNotifyStore
 	var journalStore core.Store
 	if openStore && cfg.Role != core.RoleNode {
-		openCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		maxConns := cfg.Database.MaxConns
+		driver := cfg.EffectiveDBDriver()
+		if cfg.Role == core.RoleHub && driver == "sqlite" {
+			slog.Warn("SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale",
+				"path", cfg.EffectiveDBPath())
+		}
+		maxConns := cfg.EffectiveDBMaxConns()
 		if maxConns < 0 {
 			maxConns = 0
 		} else if maxConns > math.MaxInt32 {
 			maxConns = math.MaxInt32
 		}
-		pgStore, err := store.Open(openCtx, cfg.Database.EffectiveDSN(), int32(maxConns))
-		cancel()
+		openedStore, err := openStoreWithRetry(ctx, cfg, driver, int32(maxConns))
 		if err != nil {
+			if driver == "sqlite" {
+				return nil, fmt.Errorf(
+					"open SQLite database (%s): %w\n  → check directory permissions (0700) and disk space for %s\n  → or configure path via: vigil setup --db-driver sqlite --db-path <path> (or switch to PostgreSQL with --db-driver postgres --db-url <postgres://...>)",
+					cfg.EffectiveDBPath(), err, filepath.Dir(cfg.EffectiveDBPath()),
+				)
+			}
 			return nil, fmt.Errorf(
-				"connect PostgreSQL (%s): %w\n  → start PostgreSQL: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine\n  → or set DSN via: vigil setup --db-url <postgres://...> (or VIGIL_DATABASE_URL)",
+				"connect PostgreSQL (%s): %w\n  → start PostgreSQL: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine\n  → or set DSN via: vigil setup --db-url <postgres://...> (or VIGIL_DATABASE_URL)\n  → for single-VPS solo mode without PostgreSQL, use: vigil setup --db-driver sqlite",
 				cfg.Database.RedactedDSN(), err,
 			)
 		}
-		st = pgStore
-		dmWrapper = &deadmanNotifyStore{Store: pgStore}
+		resetOrphanedResolvingIncidents(ctx, openedStore)
+		st = openedStore
+		dmWrapper = &deadmanNotifyStore{Store: openedStore}
 		journalStore = dmWrapper
 	}
 
@@ -236,6 +459,9 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 
 	eventBus := bus.New()
 	guard := policy.NewGuard(cfg)
+	if protectedPorts := collectProtectedServicePorts(cfg); len(protectedPorts) > 0 {
+		guard.AddProtectedPorts(protectedPorts...)
+	}
 	redactor := policy.NewRedactor()
 	journal := policy.NewJournal(cfg.DataDir, journalStore, cfg.Security.DeadmanMinutes)
 	journal.SetLocalNodeID(nodeID)
@@ -256,6 +482,13 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	keyPaths := []string{
 		filepath.Join(cfg.DataDir, "keys"),
 		filepath.Join(cfg.DataDir, "tls"),
+		"/etc/vigil/vigil.env",
+	}
+	if strings.TrimSpace(cfgPath) != "" {
+		envPath := filepath.Join(filepath.Dir(cfgPath), "vigil.env")
+		if filepath.Clean(envPath) != "/etc/vigil/vigil.env" {
+			keyPaths = append(keyPaths, envPath)
+		}
 	}
 	if kp := strings.TrimSpace(cfg.Hub.KeyPath); kp != "" {
 		keyPaths = append(keyPaths, kp)
@@ -497,9 +730,11 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		JoinToken:       joinTok,
 		PrivateKey:      priv,
 		KeyPath:         keyFile,
+		WALPath:         filepath.Join(cfg.DataDir, "pending_events.jsonl"),
 		PinnedHubFP:     cfg.Hub.PinnedHubFP,
 		TLSCertFP:       cfg.Hub.HubTLSCertFP,
 		TLSCAFile:       cfg.Hub.TLSCAFile,
+		AllowTOFU:       false,
 		AllowInsecureWS: cfg.Hub.AllowInsecureWS,
 		Tools:           nodeCmdReg,
 		CloudProvider:   cfg.Cloud.Provider,
@@ -580,6 +815,25 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}
 
+	if sub.DDOSLogs != nil {
+		sub.DDOSLogs.SetOwnerNewIPCallback(func(ev collector.OwnerLoginEvent) {
+			user, fp := parseOwnerSSHLine(ev.Line)
+			payload := map[string]any{
+				"node_id":     cfg.NodeName,
+				"ip":          ev.IP,
+				"user":        user,
+				"fingerprint": fp,
+				"line":        ev.Line,
+				"ts":          ev.TS,
+			}
+			eCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if _, err := client.EnqueueEvent(eCtx, "owner_ssh_login", payload); err != nil {
+				slog.Debug("node owner SSH login event buffered/failed", "err", err)
+			}
+		})
+	}
+
 	sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
 		payload := map[string]any{
 			"signal": sig,
@@ -593,13 +847,15 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	})
 
-	sub.Manager.SetSignalHandler(func(sCtx context.Context, sig core.Signal) {
+	sub.Manager.SetSignalHandlerWithResult(func(sCtx context.Context, sig core.Signal) bool {
 		if ShouldSuppressInDeployPhase(sub.Services.Phase(), sig) {
-			return
+			return false
 		}
 		if _, err := client.EnqueueEvent(sCtx, "signal:"+sig.Source, sig); err != nil {
 			slog.Debug("node event buffered/failed", "err", err)
+			return false
 		}
+		return true
 	})
 
 	slog.Info("dialing hub (outbound-only)", "hub_url", cfg.Hub.URL, "config", cfgPath)
@@ -694,6 +950,8 @@ func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server,
 		Addr:              webAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	webTLSCert := strings.TrimSpace(cfg.Web.TLSCertPath)
@@ -716,6 +974,9 @@ func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server,
 func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, sub *Subsystems) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
+
+	// Recover any crash-wedged 'resolving' incidents back to 'open' on startup.
+	resetOrphanedResolvingIncidents(runCtx, sub.Store)
 
 	// Startup recovery sweep for any Dead-Man's Switch timers that expired while stopped.
 	if sub.Journal != nil {
@@ -772,13 +1033,18 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		actionStore: a.actionStore(),
 		bus:         sub.Bus,
 		hasLLMKey:   a.hasLLMKey,
+		onIncidentResolved: func(inc *core.Incident) {
+			if sub.Manager != nil && inc != nil && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
+				sub.Manager.ClearFingerprint(inc.Fingerprint)
+			}
+		},
 	}
 
 	a.tgBot = a.initTelegram(runCtx)
 	a.triage.start(runCtx, a.triageIncident)
 
-	sub.Manager.SetSignalHandler(func(sCtx context.Context, sig core.Signal) {
-		a.ingestSignal(sCtx, sig, true)
+	sub.Manager.SetSignalHandlerWithResult(func(sCtx context.Context, sig core.Signal) bool {
+		return a.ingestSignal(sCtx, sig, true)
 	})
 
 	sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
@@ -802,10 +1068,14 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	if strings.TrimSpace(cfg.Web.AuthToken) == "" {
 		ephPath := filepath.Join(cfg.DataDir, "ephemeral_web_token")
 		if cfg.DataDir != "" {
-			if err := os.MkdirAll(cfg.DataDir, 0o700); err == nil {
-				if wErr := os.WriteFile(ephPath, []byte(webSrv.AuthToken()+"\n"), 0o600); wErr == nil {
-					defer func() { _ = os.Remove(ephPath) }()
-				}
+			a.suppressSelfWrite(ephPath, 3*time.Second)
+			if wErr := writeFileAtomic0600(ephPath, []byte(webSrv.AuthToken()+"\n")); wErr == nil {
+				defer func() {
+					a.suppressSelfWrite(ephPath, 3*time.Second)
+					_ = os.Remove(ephPath)
+				}()
+			} else {
+				slog.Warn("failed to write ephemeral dashboard token", "path", ephPath, "err", wErr)
 			}
 		}
 		slog.Warn("web.auth_token unset; ephemeral dashboard token generated for this session",
@@ -831,6 +1101,34 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
+
+	if sub.Bus != nil && sub.Manager != nil {
+		busCh, unsubBus := sub.Bus.Subscribe(64)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer unsubBus()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case ev, ok := <-busCh:
+					if !ok {
+						return
+					}
+					if ev.Type != "incident_updated" {
+						continue
+					}
+					if inc, ok := extractBusIncident(ev.Payload); ok && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
+						switch inc.Status {
+						case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored, core.IncidentStatusMuted:
+							sub.Manager.ClearFingerprint(inc.Fingerprint)
+						}
+					}
+				}
+			}
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
@@ -865,7 +1163,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			signedEventQueueLoop(runCtx, a.signedEventCh, a.ingestSignal)
+			signedEventQueueLoopWithHandler(runCtx, a.signedEventCh, a.handleSignedEvent)
 		}()
 		wg.Add(1)
 		go func() {

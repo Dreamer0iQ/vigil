@@ -2,15 +2,24 @@ package collector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"vigil/internal/core"
+)
+
+const (
+	svcCommandTimeout    = 5 * time.Second
+	svcScannerMaxBytes   = 1024 * 1024 // 1 MiB
+	svcDefaultMaxInspect = 50
+	svcMaxRunningInspect = 200
 )
 
 // ServicesCollector monitors systemd units, Docker containers, Deploy Quiet Mode,
@@ -157,8 +166,108 @@ func isNonZeroDockerExit(subState string) bool {
 	return code != "" && code != "0"
 }
 
+func svcExtractSubStateTags(subState, key string) []string {
+	prefix := "[" + key + "="
+	var out []string
+	rem := subState
+	for {
+		idx := strings.Index(rem, prefix)
+		if idx < 0 {
+			break
+		}
+		rem = rem[idx+len(prefix):]
+		end := strings.IndexByte(rem, ']')
+		if end < 0 {
+			break
+		}
+		if val := strings.TrimSpace(rem[:end]); val != "" {
+			out = append(out, val)
+		}
+		rem = rem[end+1:]
+	}
+	return out
+}
+
+func svcAppendSubStateTag(subState, tag string) string {
+	bracketed := "[" + tag + "]"
+	if strings.Contains(subState, bracketed) {
+		return subState
+	}
+	return strings.TrimSpace(subState + " " + bracketed)
+}
+
+func svcIsHostRootMount(src string) bool {
+	return src == "/" || src == "/root" || strings.HasPrefix(src, "/root/")
+}
+
+func svcIsSensitiveHostMount(src string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(src))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	lower := strings.ToLower(cleaned)
+	if strings.Contains(lower, "containerd.sock") || strings.Contains(lower, "podman.sock") {
+		return true
+	}
+	if svcIsHostRootMount(cleaned) {
+		return true
+	}
+	switch cleaned {
+	case "/var/run", "/run", "/etc", "/dev", "/proc",
+		"/etc/shadow", "/etc/passwd", "/etc/sudoers", "/etc/sudoers.d",
+		"/etc/ssh", "/etc/systemd", "/etc/crontab", "/etc/cron.d", "/proc/sys":
+		return true
+	}
+	if strings.HasPrefix(cleaned, "/etc/systemd/") || strings.HasPrefix(cleaned, "/etc/ssh/") || strings.HasPrefix(cleaned, "/etc/sudoers.d/") {
+		return true
+	}
+	return false
+}
+
+func svcIsDangerousCap(capName string) (string, bool) {
+	norm := strings.ToUpper(strings.TrimSpace(capName))
+	norm = strings.TrimPrefix(norm, "CAP_")
+	switch norm {
+	case "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "ALL", "SYS_RAWIO":
+		return norm, true
+	default:
+		return "", false
+	}
+}
+
+func svcExtractDockerRisks(s core.ServiceStatus) (risks []string, hostRootMounted bool) {
+	if s.DockerSockMounted {
+		risks = append(risks, "docker.sock mounted inside container")
+	}
+	if s.Privileged {
+		risks = append(risks, "privileged container")
+	}
+	for _, mnt := range svcExtractSubStateTags(s.SubState, "host_mount") {
+		if svcIsHostRootMount(mnt) {
+			hostRootMounted = true
+			risks = append(risks, fmt.Sprintf("host root filesystem mounted inside container (%s)", mnt))
+		} else {
+			risks = append(risks, fmt.Sprintf("sensitive host path mounted (%s)", mnt))
+		}
+	}
+	for _, caps := range svcExtractSubStateTags(s.SubState, "cap_add") {
+		risks = append(risks, fmt.Sprintf("dangerous capabilities added (%s)", caps))
+	}
+	for _, ns := range svcExtractSubStateTags(s.SubState, "host_ns") {
+		risks = append(risks, fmt.Sprintf("host namespace shared (%s)", ns))
+	}
+	for _, opt := range svcExtractSubStateTags(s.SubState, "sec_opt") {
+		risks = append(risks, fmt.Sprintf("security confinement disabled (%s)", opt))
+	}
+	for _, devs := range svcExtractSubStateTags(s.SubState, "devices") {
+		risks = append(risks, fmt.Sprintf("host devices exposed (%s)", devs))
+	}
+	return risks, hostRootMounted
+}
+
 // Collect gathers systemd units and Docker containers and emits signals for failed/unhealthy
-// units unless suppressed by Deploy Quiet Mode.
+// units (suppressed during Deploy Quiet Mode) and Docker container security risks
+// (NEVER suppressed during Deploy Quiet Mode).
 func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	c.mu.RLock()
 	sysdFn := c.listSystemdFn
@@ -194,72 +303,71 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	c.latest = services
 	c.mu.Unlock()
 
-	phase := c.Phase()
-	if phase != core.DeployNormal {
-		return nil, nil
-	}
+	inDeployQuiet := c.Phase() != core.DeployNormal
 
 	var signals []core.Signal
 	for _, s := range services {
-		stLower := strings.ToLower(s.State)
-		isDown := s.State == "failed"
-		if isDown && s.Kind == core.ServiceKindSystemd {
-			if isBenignOneshotSystemdUnit(s.Name) {
-				isDown = false
-			} else if unitStateFn != nil && isDisabledUnitFileState(unitStateFn(ctx, s.Name)) {
-				isDown = false
-			}
-		}
-		if s.Kind == core.ServiceKindDocker {
-			if stLower == "restarting" || stLower == "dead" || (!s.Healthy && s.Active) {
-				isDown = true
-			} else if stLower == "exited" && isNonZeroDockerExit(s.SubState) {
-				prev := prevStates[s.Name]
-				if prev == "running" || prev == "restarting" {
-					isDown = true
+		if !inDeployQuiet {
+			stLower := strings.ToLower(s.State)
+			isDown := s.State == "failed"
+			if isDown && s.Kind == core.ServiceKindSystemd {
+				if isBenignOneshotSystemdUnit(s.Name) {
+					isDown = false
+				} else if unitStateFn != nil && isDisabledUnitFileState(unitStateFn(ctx, s.Name)) {
+					isDown = false
 				}
 			}
-		}
-		if isDown {
-			signals = append(signals, core.Signal{
-				Source:      "services",
-				NodeID:      c.nodeID,
-				Fingerprint: fmt.Sprintf("service_down:%s:%s:%s", c.nodeID, s.Kind, s.Name),
-				Title:       fmt.Sprintf("%s %s is %s (%s)", s.Kind, s.Name, s.State, s.SubState),
-				Severity:    core.SeverityHigh,
-				RawData: map[string]any{
-					"name":                s.Name,
-					"kind":                s.Kind,
-					"state":               s.State,
-					"sub_state":           s.SubState,
-					"privileged":          s.Privileged,
-					"docker_sock_mounted": s.DockerSockMounted,
-				},
-				TS: now,
-			})
-		}
-		hostRootMounted := strings.Contains(s.SubState, "[host_mount=")
-		if s.Kind == core.ServiceKindDocker && s.Active && (s.Privileged || s.DockerSockMounted || hostRootMounted) {
-			detail := "privileged container"
-			if s.DockerSockMounted {
-				detail = "docker.sock mounted inside container"
-			} else if hostRootMounted {
-				detail = "host root filesystem mounted inside container"
+			if s.Kind == core.ServiceKindDocker {
+				if stLower == "restarting" || stLower == "dead" || (!s.Healthy && s.Active) {
+					isDown = true
+				} else if stLower == "exited" && isNonZeroDockerExit(s.SubState) {
+					prev := prevStates[s.Name]
+					if prev == "running" || prev == "restarting" {
+						isDown = true
+					}
+				}
 			}
-			signals = append(signals, core.Signal{
-				Source:      "services",
-				NodeID:      c.nodeID,
-				Fingerprint: fmt.Sprintf("docker_risk:%s:%s", c.nodeID, s.Name),
-				Title:       fmt.Sprintf("Docker container %s: %s", s.Name, detail),
-				Severity:    core.SeverityHigh,
-				RawData: map[string]any{
-					"name":                s.Name,
-					"privileged":          s.Privileged,
-					"docker_sock_mounted": s.DockerSockMounted,
-					"host_root_mounted":   hostRootMounted,
-				},
-				TS: now,
-			})
+			if isDown {
+				signals = append(signals, core.Signal{
+					Source:      "services",
+					NodeID:      c.nodeID,
+					Fingerprint: fmt.Sprintf("service_down:%s:%s:%s", c.nodeID, s.Kind, s.Name),
+					Title:       fmt.Sprintf("%s %s is %s (%s)", s.Kind, s.Name, s.State, s.SubState),
+					Severity:    core.SeverityHigh,
+					RawData: map[string]any{
+						"name":                s.Name,
+						"kind":                s.Kind,
+						"state":               s.State,
+						"sub_state":           s.SubState,
+						"privileged":          s.Privileged,
+						"docker_sock_mounted": s.DockerSockMounted,
+					},
+					TS: now,
+				})
+			}
+		}
+
+		// Security signals for risky active containers are NEVER suppressed during Deploy Quiet Mode.
+		if s.Kind == core.ServiceKindDocker && s.Active {
+			risks, hostRootMounted := svcExtractDockerRisks(s)
+			if len(risks) > 0 {
+				signals = append(signals, core.Signal{
+					Source:      "services",
+					NodeID:      c.nodeID,
+					Fingerprint: fmt.Sprintf("docker_risk:%s:%s", c.nodeID, s.Name),
+					Title:       fmt.Sprintf("Docker container %s: %s", s.Name, strings.Join(risks, "; ")),
+					Severity:    core.SeverityHigh,
+					RawData: map[string]any{
+						"name":                s.Name,
+						"privileged":          s.Privileged,
+						"docker_sock_mounted": s.DockerSockMounted,
+						"host_root_mounted":   hostRootMounted,
+						"risks":               risks,
+						"sub_state":           s.SubState,
+					},
+					TS: now,
+				})
+			}
 		}
 	}
 	return signals, nil
@@ -302,7 +410,9 @@ func defaultListSystemd(ctx context.Context) ([]core.ServiceStatus, error) {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain")
+	cmdCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -310,6 +420,7 @@ func defaultListSystemd(ctx context.Context) ([]core.ServiceStatus, error) {
 	now := time.Now().UTC()
 	var res []core.ServiceStatus
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
+	scanner.Buffer(make([]byte, 0, 64*1024), svcScannerMaxBytes)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) < 4 {
@@ -329,20 +440,17 @@ func defaultListSystemd(ctx context.Context) ([]core.ServiceStatus, error) {
 	return res, nil
 }
 
-func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return nil, err
+func svcParseDockerPSAndSelectInspectIDs(psOut []byte, now time.Time, maxInspect int) ([]core.ServiceStatus, []string, map[string]int) {
+	if maxInspect <= 0 {
+		maxInspect = svcDefaultMaxInspect
 	}
-	cmd := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{json .}}")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
 	var res []core.ServiceStatus
-	var ids []string
+	var runningIDs []string
+	var stoppedIDs []string
 	idxByID := make(map[string]int)
-	scanner := bufio.NewScanner(strings.NewReader(string(out)))
+
+	scanner := bufio.NewScanner(bytes.NewReader(psOut))
+	scanner.Buffer(make([]byte, 0, 64*1024), svcScannerMaxBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -361,7 +469,8 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 		}
 		name := row.Names
 		sockMounted := strings.Contains(row.Mounts, "docker.sock")
-		active := row.State == "running"
+		stLower := strings.ToLower(strings.TrimSpace(row.State))
+		active := stLower == "running"
 		healthy := active && !strings.Contains(strings.ToLower(row.Status), "unhealthy")
 		idx := len(res)
 		res = append(res, core.ServiceStatus{
@@ -375,74 +484,192 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 			DockerSockMounted: sockMounted,
 			UpdatedAt:         now,
 		})
-		if row.ID != "" && !strings.HasPrefix(row.ID, "-") && len(ids) < 50 {
-			ids = append(ids, row.ID)
+		if row.ID != "" && !strings.HasPrefix(row.ID, "-") {
 			idxByID[row.ID] = idx
+			if active || stLower == "restarting" {
+				runningIDs = append(runningIDs, row.ID)
+			} else {
+				stoppedIDs = append(stoppedIDs, row.ID)
+			}
 		}
 	}
 
-	// Follow up with bounded docker inspect for accurate Privileged, Mounts (/, /root, docker.sock), and Created age.
-	if len(ids) > 0 {
-		inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		args := append([]string{"inspect"}, ids...)
-		if inspOut, err := exec.CommandContext(inspectCtx, "docker", args...).Output(); err == nil {
-			var inspected []struct {
-				ID         string `json:"Id"`
-				Name       string `json:"Name"`
-				Created    string `json:"Created"`
-				HostConfig struct {
-					Privileged bool `json:"Privileged"`
-				} `json:"HostConfig"`
-				Mounts []struct {
-					Source string `json:"Source"`
-				} `json:"Mounts"`
+	// Prioritize ALL running/restarting containers ahead of stopped containers so stopped
+	// container churn can never evict live containers from docker inspect security checks.
+	var ids []string
+	if len(runningIDs) > svcMaxRunningInspect {
+		runningIDs = runningIDs[:svcMaxRunningInspect]
+	}
+	ids = append(ids, runningIDs...)
+	for _, id := range stoppedIDs {
+		if len(ids) >= maxInspect {
+			break
+		}
+		ids = append(ids, id)
+	}
+	return res, ids, idxByID
+}
+
+func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, inspOut []byte, now time.Time) {
+	trimmed := bytes.TrimSpace(inspOut)
+	if len(trimmed) == 0 {
+		return
+	}
+	var inspected []struct {
+		ID         string `json:"Id"`
+		Name       string `json:"Name"`
+		Created    string `json:"Created"`
+		HostConfig struct {
+			Privileged  bool     `json:"Privileged"`
+			CapAdd      []string `json:"CapAdd"`
+			PidMode     string   `json:"PidMode"`
+			NetworkMode string   `json:"NetworkMode"`
+			IpcMode     string   `json:"IpcMode"`
+			SecurityOpt []string `json:"SecurityOpt"`
+			Devices     []struct {
+				PathOnHost        string `json:"PathOnHost"`
+				PathInContainer   string `json:"PathInContainer"`
+				CgroupPermissions string `json:"CgroupPermissions"`
+			} `json:"Devices"`
+		} `json:"HostConfig"`
+		Mounts []struct {
+			Type   string `json:"Type"`
+			Source string `json:"Source"`
+		} `json:"Mounts"`
+	}
+	if err := json.Unmarshal(trimmed, &inspected); err != nil {
+		return
+	}
+
+	for _, item := range inspected {
+		idx := -1
+		for shortID, i := range idxByID {
+			if strings.HasPrefix(item.ID, shortID) {
+				idx = i
+				break
 			}
-			if json.Unmarshal(inspOut, &inspected) == nil {
-				for _, item := range inspected {
-					idx := -1
-					for shortID, i := range idxByID {
-						if strings.HasPrefix(item.ID, shortID) {
-							idx = i
-							break
-						}
-					}
-					if idx < 0 {
-						continue
-					}
-					if item.HostConfig.Privileged {
-						res[idx].Privileged = true
-					}
-					for _, m := range item.Mounts {
-						src := strings.TrimSpace(m.Source)
-						if strings.Contains(src, "docker.sock") {
-							res[idx].DockerSockMounted = true
-						}
-						if src == "/" || src == "/root" || strings.HasPrefix(src, "/root/") {
-							// Mark risky host root mount in SubState so signal/UI surfaces it distinctly from docker.sock.
-							tag := fmt.Sprintf("host_mount=%s", src)
-							if !strings.Contains(res[idx].SubState, tag) {
-								res[idx].SubState = strings.TrimSpace(res[idx].SubState + " [" + tag + "]")
-							}
-						}
-					}
-					if item.Created != "" {
-						if t, terr := time.Parse(time.RFC3339Nano, item.Created); terr == nil {
-							ageDays := int(now.Sub(t).Hours() / 24)
-							if ageDays >= 180 {
-								tag := fmt.Sprintf("stale_age=%dd", ageDays)
-								if !strings.Contains(res[idx].SubState, tag) {
-									res[idx].SubState = strings.TrimSpace(res[idx].SubState + " [" + tag + "]")
-								}
-							}
-						}
-					}
+		}
+		if idx < 0 {
+			continue
+		}
+		if item.HostConfig.Privileged {
+			res[idx].Privileged = true
+		}
+
+		var badCaps []string
+		seenCap := make(map[string]struct{})
+		for _, rawCap := range item.HostConfig.CapAdd {
+			if norm, risky := svcIsDangerousCap(rawCap); risky {
+				if _, dup := seenCap[norm]; !dup {
+					seenCap[norm] = struct{}{}
+					badCaps = append(badCaps, norm)
+				}
+			}
+		}
+		if len(badCaps) > 0 {
+			res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, "cap_add="+strings.Join(badCaps, ","))
+		}
+
+		var hostNS []string
+		if strings.EqualFold(strings.TrimSpace(item.HostConfig.PidMode), "host") {
+			hostNS = append(hostNS, "pid")
+		}
+		if strings.EqualFold(strings.TrimSpace(item.HostConfig.NetworkMode), "host") {
+			hostNS = append(hostNS, "network")
+		}
+		if strings.EqualFold(strings.TrimSpace(item.HostConfig.IpcMode), "host") {
+			hostNS = append(hostNS, "ipc")
+		}
+		if len(hostNS) > 0 {
+			res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, "host_ns="+strings.Join(hostNS, ","))
+		}
+
+		var badSecOpts []string
+		for _, opt := range item.HostConfig.SecurityOpt {
+			lowerOpt := strings.ToLower(strings.TrimSpace(opt))
+			if strings.Contains(lowerOpt, "seccomp=unconfined") || strings.Contains(lowerOpt, "seccomp:unconfined") {
+				badSecOpts = append(badSecOpts, "seccomp=unconfined")
+			}
+			if strings.Contains(lowerOpt, "apparmor=unconfined") || strings.Contains(lowerOpt, "apparmor:unconfined") {
+				badSecOpts = append(badSecOpts, "apparmor=unconfined")
+			}
+		}
+		if len(badSecOpts) > 0 {
+			res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, "sec_opt="+strings.Join(badSecOpts, ","))
+		}
+
+		var devPaths []string
+		for _, dev := range item.HostConfig.Devices {
+			p := strings.TrimSpace(dev.PathOnHost)
+			if p != "" && len(devPaths) < 5 {
+				devPaths = append(devPaths, p)
+			}
+		}
+		if len(devPaths) > 0 {
+			res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, "devices="+strings.Join(devPaths, ","))
+		}
+
+		for _, m := range item.Mounts {
+			if strings.EqualFold(strings.TrimSpace(m.Type), "tmpfs") {
+				continue
+			}
+			src := strings.TrimSpace(m.Source)
+			if src == "" {
+				continue
+			}
+			if strings.Contains(strings.ToLower(src), "docker.sock") {
+				res[idx].DockerSockMounted = true
+			}
+			if svcIsSensitiveHostMount(src) {
+				cleaned := filepath.Clean(src)
+				res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, fmt.Sprintf("host_mount=%s", cleaned))
+			}
+		}
+
+		if item.Created != "" {
+			if t, terr := time.Parse(time.RFC3339Nano, item.Created); terr == nil {
+				ageDays := int(now.Sub(t).Hours() / 24)
+				if ageDays >= 180 {
+					res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, fmt.Sprintf("stale_age=%dd", ageDays))
 				}
 			}
 		}
 	}
+}
+
+func svcListDockerWithRunner(ctx context.Context, runCmd func(ctx context.Context, args ...string) ([]byte, error)) ([]core.ServiceStatus, error) {
+	psCtx, psCancel := context.WithTimeout(ctx, svcCommandTimeout)
+	defer psCancel()
+	out, err := runCmd(psCtx, "ps", "-a", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	res, ids, idxByID := svcParseDockerPSAndSelectInspectIDs(out, now, svcDefaultMaxInspect)
+
+	// Follow up with bounded docker inspect for Privileged, CapAdd, host namespaces,
+	// SecurityOpt, Devices, sensitive mounts, and Created age.
+	// Parse stdout JSON even when docker inspect exits non-zero (e.g. a --rm container vanished mid-inspect).
+	if len(ids) > 0 {
+		inspectCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
+		defer cancel()
+		args := append([]string{"inspect"}, ids...)
+		inspOut, _ := runCmd(inspectCtx, args...)
+		if len(bytes.TrimSpace(inspOut)) > 0 {
+			svcApplyDockerInspect(res, idxByID, inspOut, now)
+		}
+	}
 
 	return res, nil
+}
+
+func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, err
+	}
+	return svcListDockerWithRunner(ctx, func(cmdCtx context.Context, args ...string) ([]byte, error) {
+		return exec.CommandContext(cmdCtx, "docker", args...).Output()
+	})
 }
 
 // CrowdSecAvailable reports whether `cscli` is installed.
@@ -456,7 +683,9 @@ func ListCrowdSecBans(ctx context.Context) (string, error) {
 	if !CrowdSecAvailable() {
 		return "", fmt.Errorf("cscli not installed")
 	}
-	out, err := exec.CommandContext(ctx, "cscli", "decisions", "list", "-o", "json").CombinedOutput()
+	csCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(csCtx, "cscli", "decisions", "list", "-o", "json").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("cscli decisions list: %w: %s", err, strings.TrimSpace(string(out)))
 	}

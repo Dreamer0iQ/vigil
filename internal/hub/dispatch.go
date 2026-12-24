@@ -15,6 +15,15 @@ import (
 // CreateJoinToken mints a cryptographically random, single-use enrollment token
 // valid for cfg.JoinTokenTTL (default 15 minutes).
 func (s *Server) CreateJoinToken(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name != "" {
+		if !isValidNodeID(name) {
+			return "", fmt.Errorf("invalid node name %q: must match ^[a-zA-Z0-9._-]{1,64}$", name)
+		}
+		if s.isReservedNodeID(name) {
+			return "", fmt.Errorf("node name %q conflicts with reserved hub local identity", name)
+		}
+	}
 	tok, err := GenerateToken(32)
 	if err != nil {
 		return "", err
@@ -30,7 +39,7 @@ func (s *Server) CreateJoinToken(name string) (string, error) {
 	}
 	s.tokens[tok] = &joinToken{
 		token:     tok,
-		name:      strings.TrimSpace(name),
+		name:      name,
 		expiresAt: now.Add(s.cfg.JoinTokenTTL),
 	}
 	s.mu.Unlock()
@@ -127,12 +136,16 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrNodeNotConnected, nodeID)
 	}
+	if _, dup := s.pending[req.ID]; dup {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrDuplicateCommandID, req.ID)
+	}
 	s.pending[req.ID] = pendingCommand{nodeID: nodeID, sessID: sess.id, ch: ch}
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		if cur, exists := s.pending[req.ID]; exists && cur.sessID == sess.id {
+		if cur, exists := s.pending[req.ID]; exists && cur.ch == ch {
 			delete(s.pending, req.ID)
 		}
 		s.mu.Unlock()
@@ -155,13 +168,12 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 	}
 
 	cmdTS := time.Now().UTC()
-	sig := SignBytes(s.privKey, canonicalCommandBytes(req, sess.nonce, cmdTS))
-	env, err := marshalEnvelope(MsgCommand, req.ID, nodeID, req, sig)
+	rawPayload, err := json.Marshal(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("marshal command payload: %w", err)
 	}
-	env.Nonce = sess.nonce
-	env.TS = cmdTS
+	sig := SignBytes(s.privKey, canonicalRawEnvelopeBytes(MsgCommand, req.ID, nodeID, sess.nonce, cmdTS, rawPayload))
+	env := marshalRawEnvelope(MsgCommand, req.ID, nodeID, sess.nonce, cmdTS, rawPayload, sig)
 	if err := sess.send(cctx, env); err != nil {
 		return nil, fmt.Errorf("send command %s to %s: %w", req.ID, nodeID, err)
 	}
@@ -211,13 +223,16 @@ func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env En
 		s.sendError(ctx, sess, "stale_command_ack", "command_ack timestamp outside allowed skew window")
 		return false
 	}
-	if err := VerifyBytes(sess.pubKey, canonicalCommandAckBytes(resp, env.Nonce, env.TS), env.Signature); err != nil {
-		s.log.Warn("invalid command_ack signature", "node_id", sess.nodeID, "cmd_id", resp.ID, "err", err)
-		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-		reason := fmt.Sprintf("command_ack_bad_signature from %s (cmd_id=%s): %v", sess.nodeID, resp.ID, err)
-		s.flagIdentityTamperedSession(dbCtx, sess.nodeID, reason, sess, "invalid command_ack signature")
-		dbCancel()
-		return true
+	rawSigErr := VerifyBytes(sess.pubKey, canonicalRawEnvelopeBytes(MsgCommandAck, resp.ID, sess.nodeID, env.Nonce, env.TS, env.Payload), env.Signature)
+	if rawSigErr != nil {
+		if legacyErr := VerifyBytes(sess.pubKey, canonicalCommandAckBytes(resp, env.Nonce, env.TS), env.Signature); legacyErr != nil {
+			s.log.Warn("invalid command_ack signature", "node_id", sess.nodeID, "cmd_id", resp.ID, "err", rawSigErr)
+			dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+			reason := fmt.Sprintf("command_ack_bad_signature from %s (cmd_id=%s): %v", sess.nodeID, resp.ID, rawSigErr)
+			s.flagIdentityTamperedSession(dbCtx, sess.nodeID, reason, sess, "invalid command_ack signature")
+			dbCancel()
+			return true
+		}
 	}
 
 	s.mu.Lock()

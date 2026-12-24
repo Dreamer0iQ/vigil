@@ -58,8 +58,9 @@ func EnsureAutoTLS(tlsDir string, extraHosts []string) (certPath, keyPath, finge
 	}
 	caFP := CertSHA256FromDER(caCert.Raw)
 
-	// Reuse an existing valid CA-signed leaf chain if it still has >30 days remaining.
-	if tryLoadValidAutoTLSLeaf(certPath, keyPath, caCert, now) {
+	// Reuse an existing valid CA-signed leaf chain if it still has >30 days remaining
+	// and covers all requested SANs.
+	if tryLoadValidAutoTLSLeaf(certPath, keyPath, caCert, extraHosts, now) {
 		_ = os.Chmod(keyPath, 0o600)
 		return certPath, keyPath, caFP, nil
 	}
@@ -205,7 +206,7 @@ func tryLoadValidCA(caCertPath, caKeyPath string, now time.Time) (*x509.Certific
 	return caCert, caPriv, caPEM, true
 }
 
-func tryLoadValidAutoTLSLeaf(certPath, keyPath string, caCert *x509.Certificate, now time.Time) bool {
+func tryLoadValidAutoTLSLeaf(certPath, keyPath string, caCert *x509.Certificate, extraHosts []string, now time.Time) bool {
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil || len(pair.Certificate) < 2 {
 		return false
@@ -222,6 +223,38 @@ func tryLoadValidAutoTLSLeaf(certPath, keyPath string, caCert *x509.Certificate,
 	}
 	if !bytes.Equal(pair.Certificate[1], caCert.Raw) {
 		return false
+	}
+	if !leafCoversSANs(leaf, extraHosts) {
+		return false
+	}
+	return true
+}
+
+func leafCoversSANs(leaf *x509.Certificate, extraHosts []string) bool {
+	if leaf == nil {
+		return false
+	}
+	wantDNS, wantIPs, _ := collectSANs(extraHosts)
+	haveDNS := make(map[string]struct{}, len(leaf.DNSNames))
+	for _, d := range leaf.DNSNames {
+		haveDNS[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+	for _, d := range wantDNS {
+		if _, ok := haveDNS[strings.ToLower(strings.TrimSpace(d))]; !ok {
+			return false
+		}
+	}
+	for _, ip := range wantIPs {
+		matched := false
+		for _, have := range leaf.IPAddresses {
+			if have.Equal(ip) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
 	}
 	return true
 }

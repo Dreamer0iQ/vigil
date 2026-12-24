@@ -129,6 +129,16 @@ func (n *lazyNotifier) notifyTamperAlert(ctx context.Context, nodeID, title, sum
 	return b.NotifyTamperAlert(ctx, nodeID, title, summary)
 }
 
+func (n *lazyNotifier) notifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerprint string) error {
+	n.mu.RLock()
+	b := n.bot
+	n.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	return b.NotifyOwnerSSHLogin(ctx, nodeID, user, ip, fingerprint)
+}
+
 // multiNotifier fans out hub alerts (such as NODE_HEARTBEAT_TIMEOUT, deadman, and text alerts)
 // across multiple core.Notifier backends (e.g. Telegram and AlertWebhookNotifier).
 type multiNotifier struct {
@@ -194,7 +204,7 @@ func (m *multiNotifier) NotifyDeadmanAction(ctx context.Context, rec *core.Actio
 
 // isHubTamperOrMaydayIncident reports whether inc is a hub-generated tamper or
 // MAYDAY incident that is already delivered via dedicated OnTamper / OnMayday
-// webhook callbacks, preventing duplicate "incident" + "tamper"/"mayday" delivery.
+// callbacks, preventing duplicate "incident" + "tamper"/"mayday" delivery.
 func isHubTamperOrMaydayIncident(inc *core.Incident) bool {
 	if inc == nil {
 		return false
@@ -216,23 +226,26 @@ func isHubTamperOrMaydayIncident(inc *core.Incident) bool {
 	return false
 }
 
-// dedupHubWebhookNotifier wraps AlertWebhookNotifier for hub.Server.Notifier so
-// non-tamper/non-MAYDAY hub incidents (e.g. NODE_HEARTBEAT_TIMEOUT) deliver
-// normally while tamper/MAYDAY events are emitted exclusively by OnTamper/OnMayday.
-type dedupHubWebhookNotifier struct {
-	inner *AlertWebhookNotifier
+// dedupHubNotifier wraps any core.Notifier (Telegram or AlertWebhookNotifier) for
+// hub.Server.Notifier so non-tamper/non-MAYDAY hub incidents (e.g. NODE_HEARTBEAT_TIMEOUT)
+// deliver normally while tamper/MAYDAY events are emitted exclusively by OnTamper/OnMayday.
+type dedupHubNotifier struct {
+	inner core.Notifier
 }
 
-var _ core.Notifier = (*dedupHubWebhookNotifier)(nil)
+// dedupHubWebhookNotifier is kept as an alias for dedupHubNotifier.
+type dedupHubWebhookNotifier = dedupHubNotifier
 
-func (d *dedupHubWebhookNotifier) NotifyIncident(ctx context.Context, inc *core.Incident) error {
+var _ core.Notifier = (*dedupHubNotifier)(nil)
+
+func (d *dedupHubNotifier) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 	if d == nil || d.inner == nil || isHubTamperOrMaydayIncident(inc) {
 		return nil
 	}
 	return d.inner.NotifyIncident(ctx, inc)
 }
 
-func (d *dedupHubWebhookNotifier) NotifyText(ctx context.Context, text string) error {
+func (d *dedupHubNotifier) NotifyText(ctx context.Context, text string) error {
 	if d == nil || d.inner == nil {
 		return nil
 	}
@@ -287,6 +300,7 @@ func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID string,
 
 // mirrorRemoteEvidenceItem parses the JSON output returned by a remote node's
 // save_evidence tool and mirrors the forensic EvidenceItem into Hub storage.
+// It fails closed if incident_id is missing from Hub storage or owned by another node.
 func mirrorRemoteEvidenceItem(ctx context.Context, st core.Store, nodeID string, args map[string]any, resp *core.CommandResponse) {
 	if st == nil || resp == nil || !resp.OK {
 		return
@@ -316,14 +330,13 @@ func mirrorRemoteEvidenceItem(ctx context.Context, st core.Store, nodeID string,
 	if evID == "" {
 		evID = "ev-" + strings.TrimPrefix(newIncidentID(), "inc-")
 	}
-	incidentID := strings.TrimSpace(out.IncidentID)
+	outIncidentID := strings.TrimSpace(out.IncidentID)
+	var argIncidentID string
 	var pid int
 	var pathArg string
 	if args != nil {
-		if incidentID == "" {
-			if s, ok := args["incident_id"].(string); ok {
-				incidentID = strings.TrimSpace(s)
-			}
+		if s, ok := args["incident_id"].(string); ok {
+			argIncidentID = strings.TrimSpace(s)
 		}
 		switch v := args["pid"].(type) {
 		case float64:
@@ -341,6 +354,26 @@ func mirrorRemoteEvidenceItem(ctx context.Context, st core.Store, nodeID string,
 			pathArg = strings.TrimSpace(s)
 		}
 	}
+	if argIncidentID != "" && outIncidentID != "" && outIncidentID != argIncidentID {
+		slog.Warn("mirror remote evidence rejected: node returned mismatched incident_id",
+			"node", nodeID, "expected_incident", argIncidentID, "reported_incident", outIncidentID)
+		return
+	}
+	incidentID := firstNonEmpty(argIncidentID, outIncidentID)
+	trimmedNode := strings.TrimSpace(nodeID)
+	if incidentID != "" {
+		inc, err := st.GetIncident(ctx, incidentID)
+		if err != nil || inc == nil {
+			slog.Warn("mirror remote evidence rejected: incident not found in hub store",
+				"node", trimmedNode, "incident_id", incidentID, "err", err)
+			return
+		}
+		if strings.TrimSpace(inc.NodeID) != trimmedNode {
+			slog.Warn("mirror remote evidence rejected: cross-node incident ownership mismatch",
+				"node", trimmedNode, "incident_id", incidentID, "owner_node", inc.NodeID)
+			return
+		}
+	}
 	kind := firstNonEmpty(out.Kind, "forensic_bundle")
 	summary := strings.TrimSpace(out.Summary)
 	if summary == "" {
@@ -349,7 +382,7 @@ func mirrorRemoteEvidenceItem(ctx context.Context, st core.Store, nodeID string,
 	item := &core.EvidenceItem{
 		ID:         evID,
 		IncidentID: incidentID,
-		NodeID:     strings.TrimSpace(nodeID),
+		NodeID:     trimmedNode,
 		Kind:       kind,
 		Path:       evPath,
 		Summary:    summary,
@@ -457,7 +490,8 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 	argsMap := map[string]any{}
 	rawArgs := strings.TrimSpace(call.Arguments)
 	if rawArgs != "" && rawArgs != "null" {
-		if err := json.Unmarshal([]byte(rawArgs), &argsMap); err != nil {
+		decoded, _, err := policy.DecodeStrictLowerArgs(json.RawMessage(rawArgs))
+		if err != nil {
 			return core.ToolResult{
 				CallID:     call.ID,
 				Name:       call.Name,
@@ -466,6 +500,7 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 				DurationMS: time.Since(start).Milliseconds(),
 			}
 		}
+		argsMap = decoded
 	}
 
 	cmdID := newIncidentID()
@@ -798,9 +833,7 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 		if dur <= 0 && req.Minutes > 0 {
 			dur = time.Duration(req.Minutes) * time.Minute
 		}
-		if dur <= 0 {
-			dur = 30 * time.Minute
-		}
+		dur = clampWorkWindowDuration(dur)
 		r.services.SetDeployWindow(dur, "hub remote work window")
 		return core.ToolResult{
 			CallID: call.ID,
@@ -969,15 +1002,16 @@ type cachedRemoteEngine struct {
 // backed by remoteNodeRegistry so all inspection and remediation tools run on the
 // target node rather than on the hub host.
 type hubRoutingEngine struct {
-	inner       core.AgentEngine
-	router      *llm.Router
-	baseTools   core.ToolRegistry
-	localNode   string
-	hub         remoteDispatcher
-	store       core.Store
-	actionStore core.Store
-	bus         core.EventBus
-	hasLLMKey   func() bool
+	inner              core.AgentEngine
+	router             *llm.Router
+	baseTools          core.ToolRegistry
+	localNode          string
+	hub                remoteDispatcher
+	store              core.Store
+	actionStore        core.Store
+	bus                core.EventBus
+	hasLLMKey          func() bool
+	onIncidentResolved func(inc *core.Incident)
 
 	mu            sync.Mutex
 	remoteEngines map[string]*cachedRemoteEngine
@@ -1214,6 +1248,41 @@ func (e *hubRoutingEngine) IsPaused() bool {
 	return e.inner.IsPaused()
 }
 
+func (e *hubRoutingEngine) notifyResolved(inc *core.Incident) {
+	if e.onIncidentResolved == nil || inc == nil {
+		return
+	}
+	switch inc.Status {
+	case core.IncidentStatusResolved, core.IncidentStatusContained:
+		e.onIncidentResolved(inc)
+	}
+}
+
+func (e *hubRoutingEngine) claimTier0Resolve(ctx context.Context, inc *core.Incident) (revert func(), err error) {
+	if e.store == nil || inc == nil || strings.TrimSpace(inc.ID) == "" {
+		return func() {}, nil
+	}
+	atomicStore, ok := e.store.(core.IncidentAtomicStore)
+	if !ok {
+		return func() {}, nil
+	}
+	claimed, err := atomicStore.ClaimIncidentForResolve(ctx, inc.ID)
+	if err != nil {
+		return nil, fmt.Errorf("claim incident %s for resolve: %w", inc.ID, err)
+	}
+	if !claimed {
+		return nil, fmt.Errorf("incident %s is already resolving or closed", inc.ID)
+	}
+	inc.Status = core.IncidentStatusResolving
+	return func() {
+		inc.Status = core.IncidentStatusOpen
+		inc.UpdatedAt = time.Now().UTC()
+		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = e.store.UpdateIncidentStatus(rCtx, inc.ID, core.IncidentStatusOpen)
+	}, nil
+}
+
 func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
 	if inc == nil {
 		if e.inner != nil {
@@ -1228,10 +1297,11 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 		if e.llmConfigured(ctx) || e.baseTools == nil {
 			if e.inner != nil {
 				res, err := e.inner.ExecuteResolve(ctx, inc, approvedAction)
-				if err == nil && !isSkippedResolveResult(res) {
+				if err == nil {
+					e.notifyResolved(res)
 					return res, nil
 				}
-				if e.baseTools != nil && (err == nil || shouldFallbackToDeterministicResolve(ctx, err)) {
+				if e.baseTools != nil && shouldFallbackToDeterministicResolve(ctx, err) {
 					slog.Warn("local llm resolve unavailable; falling back to Tier-0 deterministic resolve",
 						"incident", inc.ID, "node", inc.NodeID, "action", approvedAction, "err", err)
 					return e.executeLocalDeterministicResolve(ctx, inc, approvedAction)
@@ -1249,17 +1319,18 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	// Route through the full agent.Engine PhaseResolve + PhaseVerify loop with remoteNodeRegistry
 	// whenever an LLM provider is configured. Fall back to deterministic direct action dispatch
 	// when operating in Tier-0 (no LLM API key configured) or when the LLM provider is unavailable
-	// or daily budget is exhausted.
+	// or daily budget is exhausted (never if a mutation already ran).
 	if e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
 		eng, err := e.engineForNode(ctx, inc.NodeID)
 		if err != nil {
 			return inc, err
 		}
 		res, err := eng.ExecuteResolve(ctx, inc, approvedAction)
-		if err == nil && !isSkippedResolveResult(res) {
+		if err == nil {
+			e.notifyResolved(res)
 			return res, nil
 		}
-		if err != nil && !shouldFallbackToDeterministicResolve(ctx, err) {
+		if !shouldFallbackToDeterministicResolve(ctx, err) {
 			return res, err
 		}
 		slog.Warn("remote llm resolve unavailable; falling back to Tier-0 remote action dispatch",
@@ -1270,8 +1341,13 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	if err != nil {
 		return inc, err
 	}
+	revertOpen, claimErr := e.claimTier0Resolve(ctx, inc)
+	if claimErr != nil {
+		return inc, claimErr
+	}
 	resp, err := e.hub.DispatchCommand(ctx, inc.NodeID, req)
 	if err != nil {
+		revertOpen()
 		return inc, fmt.Errorf("dispatch %s to node %s: %w", req.Action, inc.NodeID, err)
 	}
 	now := time.Now().UTC()
@@ -1289,6 +1365,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 		})
 	}
 	if !resp.OK {
+		revertOpen()
 		return inc, fmt.Errorf("remote %s on %s failed: %s", req.Action, inc.NodeID, resp.Error)
 	}
 	mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), inc.NodeID, resp)
@@ -1306,6 +1383,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 			TS:         now,
 		})
 	}
+	e.notifyResolved(inc)
 	return inc, nil
 }
 
@@ -1316,6 +1394,10 @@ func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context,
 	req, nextStatus, err := BuildRemoteActionRequest(inc, approvedAction)
 	if err != nil {
 		return inc, err
+	}
+	revertOpen, claimErr := e.claimTier0Resolve(ctx, inc)
+	if claimErr != nil {
+		return inc, claimErr
 	}
 	argsJSON := mustMarshalJSON(req.Params)
 	res := e.baseTools.Execute(ctx, core.ToolCall{
@@ -1338,6 +1420,7 @@ func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context,
 		})
 	}
 	if res.IsError {
+		revertOpen()
 		msg := strings.TrimSpace(res.Content)
 		if msg == "" {
 			msg = "local execution failed"
@@ -1358,6 +1441,7 @@ func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context,
 			TS:         now,
 		})
 	}
+	e.notifyResolved(inc)
 	return inc, nil
 }
 
@@ -1463,17 +1547,16 @@ func (a *App) undoActionByID(ctx context.Context, actionID string) (string, erro
 	return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
 }
 
-func lookupNodeCloudBinding(bindings map[string]config.CloudBindingConfig, nodeID, nodeName string) (config.CloudBindingConfig, bool) {
+type cloudLockSnapshotter interface {
+	FirewallLockWithSnapshot(ctx context.Context, node core.NodeInfo) (string, error)
+}
+
+func lookupNodeCloudBinding(bindings map[string]config.CloudBindingConfig, nodeID string) (config.CloudBindingConfig, bool) {
 	if len(bindings) == 0 {
 		return config.CloudBindingConfig{}, false
 	}
 	if id := strings.TrimSpace(nodeID); id != "" {
 		if b, ok := bindings[id]; ok {
-			return b, true
-		}
-	}
-	if name := strings.TrimSpace(nodeName); name != "" && name != strings.TrimSpace(nodeID) {
-		if b, ok := bindings[name]; ok {
 			return b, true
 		}
 	}
@@ -1503,6 +1586,14 @@ func (b *boundCloudController) FirewallLock(ctx context.Context, node core.NodeI
 	return b.CloudController.FirewallLock(ctx, b.apply(node))
 }
 
+func (b *boundCloudController) FirewallLockWithSnapshot(ctx context.Context, node core.NodeInfo) (string, error) {
+	applied := b.apply(node)
+	if snapCtrl, ok := b.CloudController.(cloudLockSnapshotter); ok {
+		return snapCtrl.FirewallLockWithSnapshot(ctx, applied)
+	}
+	return "", b.CloudController.FirewallLock(ctx, applied)
+}
+
 func (b *boundCloudController) Snapshot(ctx context.Context, node core.NodeInfo) (string, error) {
 	return b.CloudController.Snapshot(ctx, b.apply(node))
 }
@@ -1515,7 +1606,7 @@ func (b *boundCloudController) Suspend(ctx context.Context, node core.NodeInfo) 
 	return b.CloudController.Suspend(ctx, b.apply(node))
 }
 
-func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo {
+func (a *App) resolveNodeInfoScoped(ctx context.Context, nodeID string) (core.NodeInfo, bool) {
 	a.cfgMu.RLock()
 	var c config.Config
 	if a.cfg != nil {
@@ -1523,10 +1614,17 @@ func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo 
 	}
 	a.cfgMu.RUnlock()
 
-	if nodeID != "" && a.sub != nil && a.sub.Store != nil {
-		if n, err := a.sub.Store.GetNode(ctx, nodeID); err == nil && n != nil {
+	trimmedID := strings.TrimSpace(nodeID)
+	localName := strings.TrimSpace(c.NodeName)
+	matchesLocal := trimmedID == "" || trimmedID == "local" || (localName != "" && trimmedID == localName)
+
+	if trimmedID != "" && a.sub != nil && a.sub.Store != nil {
+		if n, err := a.sub.Store.GetNode(ctx, trimmedID); err == nil && n != nil {
 			out := *n
-			if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, out.ID, out.Name); ok {
+			// An enrolled remote node carries a pinned Ed25519 PubKeyFP and must NEVER
+			// be treated as the local Hub host even if its ID matches localName.
+			isLocal := matchesLocal && strings.TrimSpace(out.PubKeyFP) == ""
+			if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, out.ID); ok {
 				if strings.TrimSpace(out.CloudProvider) == "" && strings.TrimSpace(b.Provider) != "" {
 					out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
 				}
@@ -1534,58 +1632,102 @@ func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo 
 					out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
 				}
 			}
-			return out
+			return out, isLocal
 		}
 	}
-	if nodeID != "" && nodeID != c.NodeName {
-		out := core.NodeInfo{ID: nodeID, Name: nodeID}
-		if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, nodeID, ""); ok {
+	if !matchesLocal {
+		out := core.NodeInfo{ID: trimmedID, Name: trimmedID}
+		if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, trimmedID); ok {
 			out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
 			out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
 		}
-		return out
+		return out, false
 	}
 	return core.NodeInfo{
-		ID:              nodeID,
+		ID:              trimmedID,
 		Name:            c.NodeName,
 		CloudProvider:   c.Cloud.Provider,
 		CloudInstanceID: c.Cloud.InstanceID,
-	}
+	}, true
+}
+
+func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo {
+	n, _ := a.resolveNodeInfoScoped(ctx, nodeID)
+	return n
 }
 
 func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
 	a.cfgMu.RLock()
-	var nodeCloudCfg config.CloudConfig
 	var localName string
+	if a.cfg != nil {
+		localName = strings.TrimSpace(a.cfg.NodeName)
+	}
+	a.cfgMu.RUnlock()
+
+	trimmedID := strings.TrimSpace(node.ID)
+	// Enrolled remote nodes carry PubKeyFP and must NEVER inherit local Hub identity.
+	isLocal := strings.TrimSpace(node.PubKeyFP) == "" &&
+		(trimmedID == "" || trimmedID == "local" || (localName != "" && trimmedID == localName))
+	return a.cloudForNodeScoped(node, isLocal)
+}
+
+func (a *App) cloudForNodeScoped(node core.NodeInfo, isLocal bool) core.CloudController {
+	a.cfgMu.RLock()
+	var nodeCloudCfg config.CloudConfig
+	var hubProv string
 	var binding config.CloudBindingConfig
 	var hasBinding bool
 	if a.cfg != nil {
 		nodeCloudCfg = a.cfg.Cloud
-		localName = a.cfg.NodeName
-		binding, hasBinding = lookupNodeCloudBinding(a.cfg.Hub.NodeCloudBindings, node.ID, node.Name)
+		hubProv = strings.ToLower(strings.TrimSpace(a.cfg.Cloud.Provider))
+		if !isLocal {
+			binding, hasBinding = lookupNodeCloudBinding(a.cfg.Hub.NodeCloudBindings, node.ID)
+		}
 	}
 	a.cfgMu.RUnlock()
 
-	isRemote := node.ID != "" && node.ID != localName
+	isRemote := !isLocal
 	prov := strings.ToLower(strings.TrimSpace(node.CloudProvider))
+	dbID := strings.TrimSpace(node.CloudInstanceID)
 	boundProv := strings.ToLower(strings.TrimSpace(binding.Provider))
 	boundID := strings.TrimSpace(binding.InstanceID)
 
-	if prov == "" && hasBinding {
-		prov = boundProv
-		if prov == "" && boundID != "" {
-			prov = strings.ToLower(strings.TrimSpace(nodeCloudCfg.Provider))
+	if isRemote {
+		// Security invariants for remote nodes:
+		// 1. Clear Hub host's InstanceID, FirewallID, and FirewallScopedOverride so a remote
+		//    lockout can NEVER target the Hub host itself or lock out the Hub's firewall.
+		// 2. Key hub.node_cloud_bindings strictly by immutable node.ID (no node.Name fallback).
+		// 3. Return noopController for unbound remote nodes (never fire real webhooks or show
+		//    dead Telegram buttons for unbound nodes).
+		// 4. Clear APIToken/Endpoint/Webhook credentials whenever provider differs from Hub's.
+		nodeCloudCfg.InstanceID = ""
+		nodeCloudCfg.FirewallID = ""
+		nodeCloudCfg.FirewallScopedOverride = false
+
+		if prov == "" && hasBinding {
+			prov = boundProv
+			if prov == "" && boundID != "" {
+				prov = hubProv
+			}
 		}
-	}
-	if prov != "" && prov != "none" && prov != "noop" {
+		effID := dbID
+		if effID == "" && hasBinding {
+			effID = boundID
+		}
+		if prov == "" || prov == "none" || prov == "noop" {
+			return cloud.New(config.CloudConfig{Provider: "none"})
+		}
+		if prov != "webhook" && effID == "" {
+			return cloud.New(config.CloudConfig{Provider: "none"})
+		}
+		if prov != hubProv {
+			nodeCloudCfg.APIToken = ""
+			nodeCloudCfg.Endpoint = ""
+			nodeCloudCfg.WebhookURL = ""
+			nodeCloudCfg.WebhookSecret = ""
+			nodeCloudCfg.WebhookHeaders = nil
+		}
 		nodeCloudCfg.Provider = prov
-		// Security invariant: NEVER copy node-reported CloudInstanceID into nodeCloudCfg.InstanceID
-		// (which would bypass Hetzner shared-firewall scoping), and keep FirewallScopedOverride
-		// strictly sourced from hub config. For remote nodes, clear hub InstanceID so a remote
-		// node without a Hub-operator-assigned ID cannot fall back to targeting the hub host itself.
-		if isRemote {
-			nodeCloudCfg.InstanceID = ""
-		}
 		ctrl := cloud.New(nodeCloudCfg)
 		if hasBinding && (boundProv != "" || boundID != "") {
 			return &boundCloudController{
@@ -1596,28 +1738,27 @@ func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
 		}
 		return ctrl
 	}
-	if isRemote {
-		hubProv := strings.ToLower(strings.TrimSpace(nodeCloudCfg.Provider))
-		if hubProv != "" && hubProv != "none" && hubProv != "noop" {
-			// Remote node has neither a DB binding nor a hub.node_cloud_bindings entry;
-			// clear hub InstanceID so it cannot target the hub host itself.
-			nodeCloudCfg.InstanceID = ""
-			return cloud.New(nodeCloudCfg)
+
+	if prov != "" && prov != "none" && prov != "noop" {
+		if prov != hubProv {
+			nodeCloudCfg.APIToken = ""
+			nodeCloudCfg.Endpoint = ""
+			nodeCloudCfg.WebhookURL = ""
+			nodeCloudCfg.WebhookSecret = ""
+			nodeCloudCfg.WebhookHeaders = nil
 		}
+		nodeCloudCfg.Provider = prov
+		return cloud.New(nodeCloudCfg)
 	}
 	return a.cloudCtrl
 }
 
-func isSkippedResolveResult(inc *core.Incident) bool {
-	if inc == nil {
-		return false
-	}
-	lower := strings.ToLower(inc.Summary)
-	return strings.Contains(lower, "resolve skipped")
-}
-
 func shouldFallbackToDeterministicResolve(ctx context.Context, err error) bool {
 	if err == nil {
+		return false
+	}
+	// NEVER run Tier-0 fallback if ANY host mutation already occurred!
+	if errors.Is(err, agent.ErrMutatedThenFailed) {
 		return false
 	}
 	if errors.Is(err, agent.ErrPaused) || errors.Is(err, context.Canceled) {
@@ -1626,24 +1767,42 @@ func shouldFallbackToDeterministicResolve(ctx context.Context, err error) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, llm.ErrBudgetExceeded) {
+	lower := strings.ToLower(err.Error())
+	// Agent loop hitting max turns indicates model reasoning exhaustion after executing turns,
+	// not provider outage; never blindly fire Tier-0 fallback.
+	if strings.Contains(lower, "max turns") {
+		return false
+	}
+	if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 		return true
 	}
 	var statusErr *llm.HTTPStatusError
 	if errors.As(err, &statusErr) {
-		return true
+		switch {
+		case statusErr.StatusCode == 401 || statusErr.StatusCode == 403 || statusErr.StatusCode == 408 || statusErr.StatusCode == 429:
+			return true
+		case statusErr.StatusCode >= 500 && statusErr.StatusCode <= 599:
+			return true
+		default:
+			// Do NOT fall back on HTTP 400 / 422 / client validation errors.
+			return false
+		}
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// Explicitly reject non-typed 400/422 request errors.
+	if strings.Contains(lower, "http 400") || strings.Contains(lower, "http 422") ||
+		strings.Contains(lower, "status 400") || strings.Contains(lower, "status 422") {
+		return false
+	}
 	for _, needle := range []string{
 		"budget",
-		"llm",
-		"provider",
-		"http ",
-		"status ",
+		"circuit open",
 		"timeout",
 		"timed out",
 		"connection refused",
@@ -1651,8 +1810,6 @@ func shouldFallbackToDeterministicResolve(ctx context.Context, err error) bool {
 		"eof",
 		"unavailable",
 		"unreachable",
-		"network",
-		"tls",
 		"rate limit",
 		"429",
 		"500",
@@ -1675,6 +1832,245 @@ func closePortParams(port int, proto, incidentID string) map[string]any {
 	return params
 }
 
+var (
+	reValidLinuxUsername = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	reValidPackageName   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
+
+	allowedCleanCacheSubdirs = map[string]struct{}{
+		"pip":         {},
+		"uv":          {},
+		"npm":         {},
+		"yarn":        {},
+		"pnpm":        {},
+		"go-build":    {},
+		"huggingface": {},
+		"torch":       {},
+		"node-gyp":    {},
+	}
+)
+
+func isValidSafePkgCacheTarget(target string) bool {
+	if target == "" || strings.Contains(target, "..") || strings.ContainsAny(target, "\x00\r\n") {
+		return false
+	}
+	if strings.HasPrefix(target, "/root/.cache/") {
+		rest := strings.TrimPrefix(target, "/root/.cache/")
+		if strings.Contains(rest, "/") {
+			return false
+		}
+		_, ok := allowedCleanCacheSubdirs[rest]
+		return ok
+	}
+	if strings.HasPrefix(target, "/home/") {
+		rest := strings.TrimPrefix(target, "/home/")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 3 || parts[1] != ".cache" {
+			return false
+		}
+		if !reValidLinuxUsername.MatchString(parts[0]) {
+			return false
+		}
+		_, ok := allowedCleanCacheSubdirs[parts[2]]
+		return ok
+	}
+	return false
+}
+
+func validateCleanCacheOpTarget(op, target string) (string, string, bool) {
+	op = strings.ToLower(strings.TrimSpace(op))
+	target = strings.TrimSpace(target)
+	switch op {
+	case "journal_vacuum":
+		if target != "" && target != "/var/log/journal" {
+			return "", "", false
+		}
+		return op, target, true
+	case "apt_clean":
+		if target != "" && target != "/var/cache/apt/archives" {
+			return "", "", false
+		}
+		return op, target, true
+	case "docker_builder_prune":
+		if target != "" && target != "docker:build_cache" {
+			return "", "", false
+		}
+		return op, target, true
+	case "docker_image_prune":
+		if target != "" && target != "docker:unused_images" {
+			return "", "", false
+		}
+		return op, target, true
+	case "tmp_stale_clean":
+		if target != "" && target != "/tmp" && target != "/var/tmp" {
+			return "", "", false
+		}
+		return op, target, true
+	case "pkg_cache_clean":
+		if !isValidSafePkgCacheTarget(target) {
+			return "", "", false
+		}
+		return op, target, true
+	default:
+		return "", "", false
+	}
+}
+
+func buildDiskHygieneActionRequest(inc *core.Incident, req core.CommandRequest, action core.RecommendedAction) (core.CommandRequest, string, error) {
+	if action != core.ActionResolve {
+		return req, "", fmt.Errorf("cannot apply %q to disk_hygiene incident %s in Tier-0 (fail-closed)", action, inc.ID)
+	}
+	type cacheTarget struct {
+		op     string
+		target string
+	}
+	var targets []cacheTarget
+	seen := make(map[string]struct{})
+	addTarget := func(op, target string) bool {
+		vOp, vTarget, ok := validateCleanCacheOpTarget(op, target)
+		if !ok {
+			return false
+		}
+		key := vOp + "|" + vTarget
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			targets = append(targets, cacheTarget{op: vOp, target: vTarget})
+		}
+		return true
+	}
+
+	if len(inc.PlannedActions) > 0 {
+		for _, pa := range inc.PlannedActions {
+			if strings.ToLower(strings.TrimSpace(pa.Tool)) != "clean_cache" {
+				return req, "", fmt.Errorf("cannot resolve disk_hygiene incident %s in Tier-0: unexpected planned tool %q", inc.ID, pa.Tool)
+			}
+			op := pa.Op
+			target := pa.Target
+			if op == "" && pa.Params != nil {
+				if s, ok := pa.Params["op"].(string); ok {
+					op = s
+				}
+			}
+			if target == "" && pa.Params != nil {
+				if s, ok := pa.Params["target"].(string); ok {
+					target = s
+				}
+			}
+			if !addTarget(op, target) {
+				return req, "", fmt.Errorf("cannot resolve disk_hygiene incident %s in Tier-0: unsafe clean_cache target (%q, %q)", inc.ID, op, target)
+			}
+		}
+	} else {
+		var raw map[string]any
+		if json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil {
+			if cands, ok := raw["candidates"].([]any); ok {
+				for _, item := range cands {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if safety, ok := m["safety"].(string); ok && strings.TrimSpace(safety) != "" &&
+						!strings.HasPrefix(strings.ToLower(strings.TrimSpace(safety)), "safe_") {
+						continue
+					}
+					op, _ := m["op"].(string)
+					target, _ := m["target"].(string)
+					addTarget(op, target)
+				}
+			}
+		}
+	}
+
+	if len(targets) != 1 {
+		return req, "", fmt.Errorf("cannot resolve disk_hygiene incident %s in Tier-0: expected exactly 1 validated safe clean_cache target, found %d", inc.ID, len(targets))
+	}
+	params := map[string]any{
+		"op":          targets[0].op,
+		"incident_id": inc.ID,
+	}
+	if targets[0].target != "" {
+		params["target"] = targets[0].target
+	}
+	req.Action = "clean_cache"
+	req.Params = params
+	req.TimeoutSec = 180
+	return req, core.IncidentStatusResolved, nil
+}
+
+func buildVulnActionRequest(inc *core.Incident, req core.CommandRequest, action core.RecommendedAction) (core.CommandRequest, string, error) {
+	if action == core.ActionDisableService {
+		if container := extractTargetContainer(inc); container != "" {
+			req.Action = "docker_action"
+			req.Params = map[string]any{"op": "stop", "container": container, "incident_id": inc.ID}
+			return req, core.IncidentStatusContained, nil
+		}
+		unit, err := ExtractServiceUnit(inc)
+		if err != nil {
+			return req, "", err
+		}
+		req.Action = "systemd_action"
+		req.Params = map[string]any{"op": "disable", "unit": unit, "incident_id": inc.ID}
+		return req, core.IncidentStatusContained, nil
+	}
+	if action != core.ActionResolve {
+		return req, "", fmt.Errorf("cannot apply %q to %s incident %s in Tier-0 (fail-closed)", action, inc.Source, inc.ID)
+	}
+
+	var pkgs []string
+	seen := make(map[string]struct{})
+	addPkg := func(rawPkg string) bool {
+		pkg := strings.ToLower(strings.TrimSpace(rawPkg))
+		if !reValidPackageName.MatchString(pkg) {
+			return false
+		}
+		if _, dup := seen[pkg]; !dup {
+			seen[pkg] = struct{}{}
+			pkgs = append(pkgs, pkg)
+		}
+		return true
+	}
+
+	if len(inc.PlannedActions) > 0 {
+		for _, pa := range inc.PlannedActions {
+			if strings.ToLower(strings.TrimSpace(pa.Tool)) != "patch_package" {
+				return req, "", fmt.Errorf("cannot resolve %s incident %s in Tier-0: non-patch planned tool %q", inc.Source, inc.ID, pa.Tool)
+			}
+			pkg := pa.Target
+			if pkg == "" && pa.Params != nil {
+				if s, ok := pa.Params["package"].(string); ok {
+					pkg = s
+				}
+			}
+			if !addPkg(pkg) {
+				return req, "", fmt.Errorf("cannot resolve %s incident %s in Tier-0: invalid package %q", inc.Source, inc.ID, pkg)
+			}
+		}
+	} else {
+		var raw map[string]any
+		if json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil {
+			if list, ok := raw["packages"].([]any); ok {
+				for _, item := range list {
+					if s, ok := item.(string); ok {
+						addPkg(s)
+					}
+				}
+			}
+			for _, k := range []string{"package", "pkg"} {
+				if s, ok := raw[k].(string); ok {
+					addPkg(s)
+				}
+			}
+		}
+	}
+
+	if len(pkgs) != 1 {
+		return req, "", fmt.Errorf("cannot resolve %s incident %s in Tier-0: expected exactly 1 validated patch_package target, found %d", inc.Source, inc.ID, len(pkgs))
+	}
+	req.Action = "patch_package"
+	req.Params = map[string]any{"package": pkgs[0], "incident_id": inc.ID}
+	req.TimeoutSec = 180
+	return req, core.IncidentStatusResolved, nil
+}
+
 // BuildRemoteActionRequest maps a recommended incident action into a typed
 // Hub->Node CommandRequest (using the "op" parameter key) and resulting status.
 func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction) (core.CommandRequest, string, error) {
@@ -1683,6 +2079,15 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 		NodeID:     inc.NodeID,
 		IncidentID: inc.ID,
 	}
+	// Guard specialized sources so vuln_scan/vulns and disk_hygiene NEVER fall through
+	// to unrelated systemd_action restart or firewall_action close_port fallbacks.
+	switch strings.ToLower(strings.TrimSpace(inc.Source)) {
+	case "disk_hygiene":
+		return buildDiskHygieneActionRequest(inc, req, action)
+	case "vuln_scan", "vulns":
+		return buildVulnActionRequest(inc, req, action)
+	}
+
 	switch action {
 	case core.ActionDisableService:
 		if container := extractTargetContainer(inc); container != "" {
@@ -2020,6 +2425,28 @@ func extractTargetPort(inc *core.Incident) (int, string) {
 	return 0, ""
 }
 
+func isSystemdOrServiceEvidence(inc *core.Incident, raw map[string]any) bool {
+	if raw != nil {
+		if kStr, ok := raw["kind"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(kStr)) {
+			case "systemd", "service":
+				return true
+			case "docker":
+				return false
+			}
+		}
+	}
+	if inc == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(inc.Source)) {
+	case "services", "systemd":
+		return true
+	}
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	return strings.HasPrefix(fpLower, "service_down:") && !strings.Contains(fpLower, ":docker:")
+}
+
 // ExtractServiceUnit extracts and validates a systemd unit name strictly from
 // collector-authored incident Evidence JSON, immutable Fingerprint, or non-JSON
 // collector evidence/title. Untrusted LLM-authored ProposedPlan is never scanned.
@@ -2030,7 +2457,11 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 	var raw map[string]any
 	isStructuredJSON := json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil
 	if isStructuredJSON {
-		for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
+		keys := []string{"unit", "service", "systemd_unit"}
+		if isSystemdOrServiceEvidence(inc, raw) {
+			keys = append(keys, "name")
+		}
+		for _, k := range keys {
 			if v, ok := raw[k].(string); ok && isSafeUnitName(v) {
 				return strings.TrimSpace(v), nil
 			}
@@ -2043,6 +2474,9 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 						return strings.TrimSpace(v), nil
 					}
 				case map[string]any:
+					if kStr, ok := v["kind"].(string); ok && strings.EqualFold(strings.TrimSpace(kStr), "docker") {
+						continue
+					}
 					for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
 						if s, ok := v[k].(string); ok && isSafeUnitName(s) {
 							return strings.TrimSpace(s), nil

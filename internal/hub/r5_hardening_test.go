@@ -273,6 +273,13 @@ func (s *r5FailingIncidentStore) ListIncidents(ctx context.Context, filter core.
 	return s.MemoryStore.ListIncidents(ctx, filter)
 }
 
+func (s *r5FailingIncidentStore) ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]core.Incident, error) {
+	if s.failListIncidents != nil {
+		return nil, s.failListIncidents
+	}
+	return s.MemoryStore.ListActiveTamperIncidents(ctx, nodeID, fingerprints)
+}
+
 func TestStickyTamperLatchOfflineSpoofAndTLSFingerprint(t *testing.T) {
 	ctx := context.Background()
 	st := &r5FailingIncidentStore{MemoryStore: store.NewMemoryStore()}

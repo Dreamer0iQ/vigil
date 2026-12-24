@@ -122,10 +122,13 @@ type langStrings struct {
 	ServicesErrorPrefix   string
 	WindowNotWired        string
 	WindowBadDuration     string
+	WindowMaxDuration     string
 	WindowErrorPrefix     string
 	WindowDeployLabel     string
 	WindowWorkLabel       string
 	WindowActivatedFmt    string // "🛠 <b>%s</b> activated for %s."
+	WindowClearedFmt      string // "🛠 <b>%s</b> cleared."
+	WindowNodeClearedFmt  string // "🛠 <b>%s</b> cleared for %s."
 	HubNotActive          string
 	HubURLUnset           string
 	AddNodeTokenErrPrefix string
@@ -141,58 +144,67 @@ type langStrings struct {
 	CostErrorPrefix       string
 	CostCardFmt           string
 	StopConfirmed         string
+	ResumeConfirmed       string
+	CleanErrorPrefix      string
+	CleanEmpty            string
 	AskErrorPrefix        string
 	AskEmptyAnswer        string
 
 	// Callbacks & toasts
-	QueueOverloaded       string
-	CbUnknownAction       string
-	CbButtonExpired       string
-	CbActionInProgress    string
-	CbUnsupportedAction   string
-	CbIncidentBusy        string
-	CbIncidentNotFound    string
-	CbIncidentStatusFmt   string // "Incident is already %s"
-	CbRunningFmt          string // "%s: running…"
-	CbDisableRunning      string
-	CbDisableErrorPrefix  string
-	CbConfirmErrorToast   string
-	CbConfirmErrorPrefix  string
-	CbConfirmedToast      string
-	CbConfirmedMsgFmt     string // "✅ Change %s confirmed (Dead-Man's Switch disarmed)."
-	CbUndoNotWired        string
-	CbUndoErrorToast      string
-	CbUndoErrorPrefix     string
-	CbUndoDoneToast       string
-	CbTrustErrorToast     string
-	CbTrustErrorPrefix    string
-	CbTrustSaveErrorToast string
-	CbTrusted30dToast     string
-	CbInspectSentToast    string
-	CbInspectHeaderFmt    string
-	CbInspectStepsHeader  string
-	CbInspectForensicHdr  string
-	CbMuteErrorToast      string
-	CbMuted24hToast       string
-	CbCloudLockNotWired   string
-	CbCloudLockRunning    string
-	CbCloudLockErrPrefix  string
-	CbCloudLockDefaultOK  string
-	CbCloudLockLabel      string
-	CbCloudOffNotWired    string
-	CbCloudOffRunning     string
-	CbCloudOffErrPrefix   string
-	CbCloudOffDefaultOK   string
-	CbCloudOffLabel       string
-	CbNotMeNotWired       string
-	CbNotMeErrorToast     string
-	CbNotMeErrorPrefix    string
-	CbNotMeDoneToast      string
-	CbNotMeBannedMsgFmt   string
-	CbActionLabelResolve  string
-	CbActionLabelContain  string
-	CbActionLabelFreeze   string
-	CbActionLabelDisable  string
+	QueueOverloaded           string
+	CbUnknownAction           string
+	CbButtonExpired           string
+	CbActionInProgress        string
+	CbUnsupportedAction       string
+	CbIncidentBusy            string
+	CbIncidentNotFound        string
+	CbIncidentStatusFmt       string // "Incident is already %s"
+	CbRunningFmt              string // "%s: running…"
+	CbDisableRunning          string
+	CbDisableErrorPrefix      string
+	CbConfirmErrorToast       string
+	CbConfirmErrorPrefix      string
+	CbConfirmedToast          string
+	CbConfirmedMsgFmt         string // "✅ Change %s confirmed (Dead-Man's Switch disarmed)."
+	CbUndoNotWired            string
+	CbUndoErrorToast          string
+	CbUndoErrorPrefix         string
+	CbUndoDoneToast           string
+	CbTrustErrorToast         string
+	CbTrustErrorPrefix        string
+	CbTrustSaveErrorToast     string
+	CbTrusted30dToast         string
+	CbInspectSentToast        string
+	CbInspectHeaderFmt        string
+	CbInspectStepsHeader      string
+	CbInspectForensicHdr      string
+	CbMuteErrorToast          string
+	CbMuted24hToast           string
+	CbCloudConfirmPromptFmt   string
+	CbCloudConfirmBtn         string
+	CbCloudCancelBtn          string
+	CbCloudCancelled          string
+	CbCloudConfirmExpiredLock string
+	CbCloudConfirmExpiredOff  string
+	CbCloudLockNotWired       string
+	CbCloudLockRunning        string
+	CbCloudLockErrPrefix      string
+	CbCloudLockDefaultOK      string
+	CbCloudLockLabel          string
+	CbCloudOffNotWired        string
+	CbCloudOffRunning         string
+	CbCloudOffErrPrefix       string
+	CbCloudOffDefaultOK       string
+	CbCloudOffLabel           string
+	CbNotMeNotWired           string
+	CbNotMeErrorToast         string
+	CbNotMeErrorPrefix        string
+	CbNotMeDoneToast          string
+	CbNotMeBannedMsgFmt       string
+	CbActionLabelResolve      string
+	CbActionLabelContain      string
+	CbActionLabelFreeze       string
+	CbActionLabelDisable      string
 }
 
 var enStrings = langStrings{
@@ -204,14 +216,14 @@ var enStrings = langStrings{
 		"/vulns — CVE &amp; KEV summary (exposed vs local)",
 		"/ports — public ports and proxy/SSRF warnings",
 		"/services — systemd/docker service status",
-		"/deploy [dur] — Deploy Quiet Mode (default 30m)",
-		"/work [dur] — Work Window (default 2h)",
+		"/deploy [dur|clear] — Deploy Quiet Mode (default 30m, max 24h)",
+		"/work [dur|clear] — Work Window (default 2h, max 24h)",
 		"/addnode &lt;name&gt; — generate node join command",
 		"/undo &lt;actionID&gt; — revert an applied action",
 		"/unban &lt;ip&gt; — unblock an IP address",
 		"/cost — today's LLM spend and cache hit %",
 		"/ask [@node] &lt;question&gt; — ask the AI agent (or send plain text)",
-		"/clean [@node] — analyze disk usage & safe reclaimable caches",
+		"/clean [@node] — analyze disk usage &amp; safe reclaimable caches",
 		"/stop — cancel active tasks and pause the agent",
 		"/resume — resume the paused agent",
 	},
@@ -314,10 +326,13 @@ var enStrings = langStrings{
 	ServicesErrorPrefix:   "Failed to inspect services: ",
 	WindowNotWired:        "Maintenance window handler is not connected.",
 	WindowBadDuration:     "Invalid duration. Example: ",
+	WindowMaxDuration:     "Duration exceeds maximum of 24h. Example: ",
 	WindowErrorPrefix:     "Failed to activate window: ",
 	WindowDeployLabel:     "Deploy Quiet Mode",
 	WindowWorkLabel:       "Work Window",
 	WindowActivatedFmt:    "🛠 <b>%s</b> activated for %s.",
+	WindowClearedFmt:      "🛠 <b>%s</b> cleared.",
+	WindowNodeClearedFmt:  "🛠 <b>%s</b> cleared for %s.",
 	HubNotActive:          "Hub mode is not active.",
 	HubURLUnset:           "Hub URL is not configured (set <code>hub.url</code> in config) to generate a valid node join command.",
 	AddNodeTokenErrPrefix: "Failed to create join token: ",
@@ -333,57 +348,66 @@ var enStrings = langStrings{
 	CostErrorPrefix:       "Failed to read LLM spend: ",
 	CostCardFmt:           "💰 <b>LLM Spend (%s UTC)</b>\nSpend: <b>$%.4f</b> / $%.2f\nCalls: %d\nTokens: in=%d, cached=%d (<b>%.1f%%</b>), out=%d",
 	StopConfirmed:         "🛑 All agent tasks stopped; agent is now paused.",
+	ResumeConfirmed:       "▶️ <b>Agent resumed</b> — triage and approved actions are active again.",
+	CleanErrorPrefix:      "Disk analysis failed: ",
+	CleanEmpty:            "Disk check completed: no reclaimable caches found.",
 	AskErrorPrefix:        "AI response error: ",
 	AskEmptyAnswer:        "(empty response)",
 
-	QueueOverloaded:       "Queue is busy, please try again shortly",
-	CbUnknownAction:       "Unknown action",
-	CbButtonExpired:       "Button expired — reopen the alert card",
-	CbActionInProgress:    "Action is already running",
-	CbUnsupportedAction:   "Unsupported action",
-	CbIncidentBusy:        "An action is already running for this incident",
-	CbIncidentNotFound:    "Incident not found",
-	CbIncidentStatusFmt:   "Incident is already %s",
-	CbRunningFmt:          "%s: running…",
-	CbDisableRunning:      "Disable service: running…",
-	CbDisableErrorPrefix:  "⚠️ Disable error: ",
-	CbConfirmErrorToast:   "Confirmation failed",
-	CbConfirmErrorPrefix:  "⚠️ Confirm error: ",
-	CbConfirmedToast:      "Change confirmed",
-	CbConfirmedMsgFmt:     "✅ Change %s confirmed (Dead-Man's Switch disarmed).",
-	CbUndoNotWired:        "Undo is not connected",
-	CbUndoErrorToast:      "Undo failed",
-	CbUndoErrorPrefix:     "⚠️ Undo error: ",
-	CbUndoDoneToast:       "Undo complete",
-	CbTrustErrorToast:     "Trust failed",
-	CbTrustErrorPrefix:    "⚠️ Trust error: ",
-	CbTrustSaveErrorToast: "Failed to save trust rule",
-	CbTrusted30dToast:     "Trusted for 30 days",
-	CbInspectSentToast:    "Details sent",
-	CbInspectHeaderFmt:    "🔍 <b>Inspect %s</b>\n",
-	CbInspectStepsHeader:  "Agent Steps",
-	CbInspectForensicHdr:  "Forensic Evidence",
-	CbMuteErrorToast:      "Mute failed",
-	CbMuted24hToast:       "Muted for 24h",
-	CbCloudLockNotWired:   "Cloud Lock is not connected",
-	CbCloudLockRunning:    "Cloud Lock: running…",
-	CbCloudLockErrPrefix:  "⚠️ Cloud Lock error: ",
-	CbCloudLockDefaultOK:  "Network isolation enabled.",
-	CbCloudLockLabel:      "Cloud Lock",
-	CbCloudOffNotWired:    "Cloud Snap+Off is not connected",
-	CbCloudOffRunning:     "Snap+Off: running…",
-	CbCloudOffErrPrefix:   "⚠️ Snap+Off error: ",
-	CbCloudOffDefaultOK:   "Snapshot created and server powered off.",
-	CbCloudOffLabel:       "Snap+Off",
-	CbNotMeNotWired:       "IP blocking is not connected",
-	CbNotMeErrorToast:     "IP ban failed",
-	CbNotMeErrorPrefix:    "⚠️ Ban IP error: ",
-	CbNotMeDoneToast:      "IP blocked",
-	CbNotMeBannedMsgFmt:   "🚨 IP %s blocked after \"Not me!\" alert.",
-	CbActionLabelResolve:  "Resolve",
-	CbActionLabelContain:  "Contain",
-	CbActionLabelFreeze:   "Freeze",
-	CbActionLabelDisable:  "Disable",
+	QueueOverloaded:           "Queue is busy, please try again shortly",
+	CbUnknownAction:           "Unknown action",
+	CbButtonExpired:           "Button expired — reopen the alert card",
+	CbActionInProgress:        "Action is already running",
+	CbUnsupportedAction:       "Unsupported action",
+	CbIncidentBusy:            "An action is already running for this incident",
+	CbIncidentNotFound:        "Incident not found",
+	CbIncidentStatusFmt:       "Incident is already %s",
+	CbRunningFmt:              "%s: running…",
+	CbDisableRunning:          "Disable service: running…",
+	CbDisableErrorPrefix:      "⚠️ Disable error: ",
+	CbConfirmErrorToast:       "Confirmation failed",
+	CbConfirmErrorPrefix:      "⚠️ Confirm error: ",
+	CbConfirmedToast:          "Change confirmed",
+	CbConfirmedMsgFmt:         "✅ Change %s confirmed (Dead-Man's Switch disarmed).",
+	CbUndoNotWired:            "Undo is not connected",
+	CbUndoErrorToast:          "Undo failed",
+	CbUndoErrorPrefix:         "⚠️ Undo error: ",
+	CbUndoDoneToast:           "Undo complete",
+	CbTrustErrorToast:         "Trust failed",
+	CbTrustErrorPrefix:        "⚠️ Trust error: ",
+	CbTrustSaveErrorToast:     "Failed to save trust rule",
+	CbTrusted30dToast:         "Trusted for 30 days",
+	CbInspectSentToast:        "Details sent",
+	CbInspectHeaderFmt:        "🔍 <b>Inspect %s</b>\n",
+	CbInspectStepsHeader:      "Agent Steps",
+	CbInspectForensicHdr:      "Forensic Evidence",
+	CbMuteErrorToast:          "Mute failed",
+	CbMuted24hToast:           "Muted for 24h",
+	CbCloudConfirmPromptFmt:   "⚠️ Confirm %s on %s? (expires in 5m)",
+	CbCloudConfirmBtn:         "⚠️ Confirm",
+	CbCloudCancelBtn:          "Cancel",
+	CbCloudCancelled:          "Cancelled",
+	CbCloudConfirmExpiredLock: "Confirmation expired — tap Cloud Lock again.",
+	CbCloudConfirmExpiredOff:  "Confirmation expired — tap Snap+Off again.",
+	CbCloudLockNotWired:       "Cloud Lock is not connected",
+	CbCloudLockRunning:        "Cloud Lock: running…",
+	CbCloudLockErrPrefix:      "⚠️ Cloud Lock error: ",
+	CbCloudLockDefaultOK:      "Network isolation enabled.",
+	CbCloudLockLabel:          "Cloud Lock",
+	CbCloudOffNotWired:        "Cloud Snap+Off is not connected",
+	CbCloudOffRunning:         "Snap+Off: running…",
+	CbCloudOffErrPrefix:       "⚠️ Snap+Off error: ",
+	CbCloudOffDefaultOK:       "Snapshot created and server powered off.",
+	CbCloudOffLabel:           "Snap+Off",
+	CbNotMeNotWired:           "IP blocking is not connected",
+	CbNotMeErrorToast:         "IP ban failed",
+	CbNotMeErrorPrefix:        "⚠️ Ban IP error: ",
+	CbNotMeDoneToast:          "IP blocked",
+	CbNotMeBannedMsgFmt:       "🚨 IP %s blocked after \"Not me!\" alert.",
+	CbActionLabelResolve:      "Resolve",
+	CbActionLabelContain:      "Contain",
+	CbActionLabelFreeze:       "Freeze",
+	CbActionLabelDisable:      "Disable",
 }
 
 var ruStrings = langStrings{
@@ -395,8 +419,8 @@ var ruStrings = langStrings{
 		"/vulns — сводка CVE и KEV (публичные и локальные)",
 		"/ports — публичные порты и предупреждения прокси/SSRF",
 		"/services — статус сервисов systemd и Docker",
-		"/deploy [длительность] — тихий режим деплоя (по умолчанию 30m)",
-		"/work [длительность] — рабочее окно (по умолчанию 2h)",
+		"/deploy [длительность|clear] — тихий режим деплоя (по умолчанию 30m, макс. 24h)",
+		"/work [длительность|clear] — рабочее окно (по умолчанию 2h, макс. 24h)",
 		"/addnode &lt;имя&gt; — получить команду подключения узла",
 		"/undo &lt;actionID&gt; — откатить применённое действие",
 		"/unban &lt;ip&gt; — разблокировать IP-адрес",
@@ -505,10 +529,13 @@ var ruStrings = langStrings{
 	ServicesErrorPrefix:   "Ошибка получения сервисов: ",
 	WindowNotWired:        "Режим окна обслуживания не подключен.",
 	WindowBadDuration:     "Некорректная длительность. Пример: ",
+	WindowMaxDuration:     "Длительность превышает максимум 24ч. Пример: ",
 	WindowErrorPrefix:     "Не удалось включить окно: ",
 	WindowDeployLabel:     "Тихий режим деплоя",
 	WindowWorkLabel:       "Рабочее окно",
 	WindowActivatedFmt:    "🛠 <b>%s</b> активирован на %s.",
+	WindowClearedFmt:      "🛠 <b>%s</b> отключён.",
+	WindowNodeClearedFmt:  "🛠 <b>%s</b> отключён для %s.",
 	HubNotActive:          "Режим хаба не активен.",
 	HubURLUnset:           "URL хаба не настроен (укажите <code>hub.url</code> в конфиге), чтобы сформировать рабочую команду подключения узла.",
 	AddNodeTokenErrPrefix: "Ошибка создания токена: ",
@@ -524,57 +551,66 @@ var ruStrings = langStrings{
 	CostErrorPrefix:       "Ошибка чтения расходов: ",
 	CostCardFmt:           "💰 <b>Расходы LLM (%s UTC)</b>\nРасход: <b>$%.4f</b> / $%.2f\nВызовов: %d\nТокены: вход=%d, кэш=%d (<b>%.1f%%</b>), выход=%d",
 	StopConfirmed:         "🛑 Все задачи агента остановлены, агент поставлен на паузу.",
+	ResumeConfirmed:       "▶️ <b>Агент возобновлён</b> — триаж и автодействия снова активны.",
+	CleanErrorPrefix:      "Ошибка анализа диска: ",
+	CleanEmpty:            "Проверка диска завершена: безопасных кешей для очистки не найдено.",
 	AskErrorPrefix:        "Ошибка AI-ответа: ",
 	AskEmptyAnswer:        "(пустой ответ)",
 
-	QueueOverloaded:       "Очередь перегружена, повторите позже",
-	CbUnknownAction:       "Неизвестное действие",
-	CbButtonExpired:       "Кнопка устарела — откройте карточку заново",
-	CbActionInProgress:    "Действие уже выполняется",
-	CbUnsupportedAction:   "Неподдерживаемое действие",
-	CbIncidentBusy:        "По этому инциденту уже выполняется действие",
-	CbIncidentNotFound:    "Инцидент не найден",
-	CbIncidentStatusFmt:   "Инцидент уже в статусе %s",
-	CbRunningFmt:          "%s: выполняется…",
-	CbDisableRunning:      "Отключение сервиса: выполняется…",
-	CbDisableErrorPrefix:  "⚠️ Ошибка отключения: ",
-	CbConfirmErrorToast:   "Ошибка подтверждения",
-	CbConfirmErrorPrefix:  "⚠️ Ошибка подтверждения: ",
-	CbConfirmedToast:      "Изменение подтверждено",
-	CbConfirmedMsgFmt:     "✅ Изменение %s подтверждено (авто-откат снят).",
-	CbUndoNotWired:        "Откат не подключен",
-	CbUndoErrorToast:      "Ошибка отката",
-	CbUndoErrorPrefix:     "⚠️ Ошибка отката: ",
-	CbUndoDoneToast:       "Откат выполнен",
-	CbTrustErrorToast:     "Ошибка добавления в доверенные",
-	CbTrustErrorPrefix:    "⚠️ Ошибка добавления в доверенные: ",
-	CbTrustSaveErrorToast: "Ошибка сохранения правила доверия",
-	CbTrusted30dToast:     "Добавлено в доверенные на 30 дней",
-	CbInspectSentToast:    "Подробности отправлены",
-	CbInspectHeaderFmt:    "🔍 <b>Детали %s</b>\n",
-	CbInspectStepsHeader:  "Шаги агента",
-	CbInspectForensicHdr:  "Криминалистические артефакты",
-	CbMuteErrorToast:      "Ошибка отключения уведомлений",
-	CbMuted24hToast:       "Приглушено на 24ч",
-	CbCloudLockNotWired:   "Облачная блокировка не подключена",
-	CbCloudLockRunning:    "Блокировка сети: выполняется…",
-	CbCloudLockErrPrefix:  "⚠️ Ошибка блокировки сети: ",
-	CbCloudLockDefaultOK:  "Сетевая изоляция включена.",
-	CbCloudLockLabel:      "Блокировка сети",
-	CbCloudOffNotWired:    "Снимок и выключение не подключены",
-	CbCloudOffRunning:     "Снимок+Выкл: выполняется…",
-	CbCloudOffErrPrefix:   "⚠️ Ошибка Снимок+Выкл: ",
-	CbCloudOffDefaultOK:   "Снимок создан, сервер выключен.",
-	CbCloudOffLabel:       "Снимок+Выкл",
-	CbNotMeNotWired:       "Блокировка IP не подключена",
-	CbNotMeErrorToast:     "Ошибка блокировки IP",
-	CbNotMeErrorPrefix:    "⚠️ Ошибка блокировки IP: ",
-	CbNotMeDoneToast:      "IP заблокирован",
-	CbNotMeBannedMsgFmt:   "🚨 IP %s заблокирован по сигналу «Это не я!».",
-	CbActionLabelResolve:  "Исправление",
-	CbActionLabelContain:  "Изоляция",
-	CbActionLabelFreeze:   "Заморозка",
-	CbActionLabelDisable:  "Отключение",
+	QueueOverloaded:           "Очередь перегружена, повторите позже",
+	CbUnknownAction:           "Неизвестное действие",
+	CbButtonExpired:           "Кнопка устарела — откройте карточку заново",
+	CbActionInProgress:        "Действие уже выполняется",
+	CbUnsupportedAction:       "Неподдерживаемое действие",
+	CbIncidentBusy:            "По этому инциденту уже выполняется действие",
+	CbIncidentNotFound:        "Инцидент не найден",
+	CbIncidentStatusFmt:       "Инцидент уже в статусе %s",
+	CbRunningFmt:              "%s: выполняется…",
+	CbDisableRunning:          "Отключение сервиса: выполняется…",
+	CbDisableErrorPrefix:      "⚠️ Ошибка отключения: ",
+	CbConfirmErrorToast:       "Ошибка подтверждения",
+	CbConfirmErrorPrefix:      "⚠️ Ошибка подтверждения: ",
+	CbConfirmedToast:          "Изменение подтверждено",
+	CbConfirmedMsgFmt:         "✅ Изменение %s подтверждено (авто-откат снят).",
+	CbUndoNotWired:            "Откат не подключен",
+	CbUndoErrorToast:          "Ошибка отката",
+	CbUndoErrorPrefix:         "⚠️ Ошибка отката: ",
+	CbUndoDoneToast:           "Откат выполнен",
+	CbTrustErrorToast:         "Ошибка добавления в доверенные",
+	CbTrustErrorPrefix:        "⚠️ Ошибка добавления в доверенные: ",
+	CbTrustSaveErrorToast:     "Ошибка сохранения правила доверия",
+	CbTrusted30dToast:         "Добавлено в доверенные на 30 дней",
+	CbInspectSentToast:        "Подробности отправлены",
+	CbInspectHeaderFmt:        "🔍 <b>Детали %s</b>\n",
+	CbInspectStepsHeader:      "Шаги агента",
+	CbInspectForensicHdr:      "Криминалистические артефакты",
+	CbMuteErrorToast:          "Ошибка отключения уведомлений",
+	CbMuted24hToast:           "Приглушено на 24ч",
+	CbCloudConfirmPromptFmt:   "⚠️ Подтвердить «%s» для узла %s? (5 мин)",
+	CbCloudConfirmBtn:         "⚠️ Подтвердить",
+	CbCloudCancelBtn:          "Отмена",
+	CbCloudCancelled:          "Отменено",
+	CbCloudConfirmExpiredLock: "Срок подтверждения истёк — нажмите кнопку снова.",
+	CbCloudConfirmExpiredOff:  "Срок подтверждения истёк — нажмите кнопку снова.",
+	CbCloudLockNotWired:       "Облачная блокировка не подключена",
+	CbCloudLockRunning:        "Блокировка сети: выполняется…",
+	CbCloudLockErrPrefix:      "⚠️ Ошибка блокировки сети: ",
+	CbCloudLockDefaultOK:      "Сетевая изоляция включена.",
+	CbCloudLockLabel:          "Блокировка сети",
+	CbCloudOffNotWired:        "Снимок и выключение не подключены",
+	CbCloudOffRunning:         "Снимок+Выкл: выполняется…",
+	CbCloudOffErrPrefix:       "⚠️ Ошибка Снимок+Выкл: ",
+	CbCloudOffDefaultOK:       "Снимок создан, сервер выключен.",
+	CbCloudOffLabel:           "Снимок+Выкл",
+	CbNotMeNotWired:           "Блокировка IP не подключена",
+	CbNotMeErrorToast:         "Ошибка блокировки IP",
+	CbNotMeErrorPrefix:        "⚠️ Ошибка блокировки IP: ",
+	CbNotMeDoneToast:          "IP заблокирован",
+	CbNotMeBannedMsgFmt:       "🚨 IP %s заблокирован по сигналу «Это не я!».",
+	CbActionLabelResolve:      "Исправление",
+	CbActionLabelContain:      "Изоляция",
+	CbActionLabelFreeze:       "Заморозка",
+	CbActionLabelDisable:      "Отключение",
 }
 
 func uiForLang(lang string) langStrings {

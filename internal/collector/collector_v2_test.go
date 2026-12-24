@@ -225,7 +225,7 @@ func TestVulnsProcMapsLibraryExposure(t *testing.T) {
 
 	exposedLibs := collectExposedLibraries(procRoot, ports)
 	expectedExposed := []string{
-		"openssl", "openssl-libs", "glibc", "curl", "openssh", "libssh",
+		"openssl", "openssl-libs", "glibc", "curl", "libssh",
 		"postgresql", "postgresql-16", "libxml2", "expat", "zlib", "zlib1g",
 		"nghttp2", "pcre2", "gnutls28", "gnutls", "systemd", "systemd-libs",
 	}
@@ -235,7 +235,7 @@ func TestVulnsProcMapsLibraryExposure(t *testing.T) {
 			t.Errorf("expected package %q exposed via nginx /proc/<pid>/maps, got exposed=%v svc=%q", pkg, ok, svc)
 		}
 	}
-	for _, unexposed := range []string{"musl", "vim", "tar", "bash"} {
+	for _, unexposed := range []string{"openssh", "musl", "vim", "tar", "bash"} {
 		if _, ok := matchExposedLibrary(unexposed, exposedLibs); ok {
 			t.Errorf("expected package %q NOT exposed, but matched exposedLibs", unexposed)
 		}

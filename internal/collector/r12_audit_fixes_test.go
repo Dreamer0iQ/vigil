@@ -325,32 +325,55 @@ func TestIntrusionSetConfigDirCanaryReadWriteCertAndDedup(t *testing.T) {
 		t.Fatalf("expected mayday callback on cert modify, calls=%d", maydayCalls)
 	}
 
-	// 3. Self-write suppression works in fanotify too.
+	// 3. Fanotify uses kernel PID attribution ONLY: SuppressSelfWrite MUST NOT suppress an external PID,
+	// while evPID == selfPID IS suppressed.
 	cfgFile := filepath.Join(cfgDir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("role: hub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ic.SuppressSelfWrite(cfgFile, 5*time.Second)
-	if ig, _ := ic.shouldIgnoreFanotify("/proc", "/proc/self/exe", cfgFile, fanModify, 5555, 1, time.Now()); !ig {
-		t.Fatalf("expected fanotify event suppressed during SuppressSelfWrite window")
+	if ig, _ := ic.shouldIgnoreFanotify("/proc", "/proc/self/exe", cfgFile, fanModify, 5555, 1, time.Now()); ig {
+		t.Fatalf("expected fanotify NOT to suppress external PID 5555 during SuppressSelfWrite window")
+	}
+	if ig, _ := ic.shouldIgnoreFanotify("/proc", "/proc/self/exe", cfgFile, fanModify, 1, 1, time.Now()); !ig {
+		t.Fatalf("expected fanotify to suppress selfPID")
 	}
 
-	// 4. Read-only config.yaml open downgrades to SeverityInfo, ForceImmediate=false,
+	// 4a. Read-only open of secret-FREE config.yaml downgrades to SeverityInfo, ForceImmediate=false,
 	// coalesced fingerprint without :pid, does NOT auto-freeze, and does NOT fire onMayday.
 	frozenPID = 0
 	maydayBefore := maydayCalls
 	readSig1 := ic.CheckCanaryEventWithAccess(cfgFile, 2251196, "python3", false)
 	readSig2 := ic.CheckCanaryEventWithAccess(cfgFile, 2251764, "python3", false)
 	if readSig1.Severity != core.SeverityInfo || readSig1.ForceImmediate {
-		t.Fatalf("expected SeverityInfo ForceImmediate=false on config.yaml read, got sev=%s force=%v", readSig1.Severity, readSig1.ForceImmediate)
+		t.Fatalf("expected SeverityInfo ForceImmediate=false on secret-free config.yaml read, got sev=%s force=%v", readSig1.Severity, readSig1.ForceImmediate)
 	}
 	if readSig1.Fingerprint != readSig2.Fingerprint || strings.Contains(readSig1.Fingerprint, "2251196") {
 		t.Fatalf("expected coalesced config read fingerprint without PID, got %q vs %q", readSig1.Fingerprint, readSig2.Fingerprint)
 	}
 	if frozenPID != 0 || maydayCalls != maydayBefore {
-		t.Fatalf("expected no auto-freeze and no critical onMayday for config.yaml read, frozen=%d calls=%d", frozenPID, maydayCalls-maydayBefore)
+		t.Fatalf("expected no auto-freeze and no critical onMayday for secret-free config.yaml read, frozen=%d calls=%d", frozenPID, maydayCalls-maydayBefore)
 	}
 
-	// 5. Read-only open of vigil.env and private keys MUST stay CRITICAL + ForceImmediate + onMayday!
+	// 4b. Read-only open of config.yaml containing plaintext secrets MUST fire CRITICAL MAYDAY,
+	// ForceImmediate=true, Auto-Freeze, and onMayday!
+	if err := os.WriteFile(cfgFile, []byte("role: hub\nprovider:\n  api_key: sk-secret-live-key-12345678901234567890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frozenPID = 0
+	maydayBefore = maydayCalls
+	secretCfgSig := ic.CheckCanaryEventWithAccess(cfgFile, 2251999, "cat", false)
+	if secretCfgSig.Severity != core.SeverityCritical || !secretCfgSig.ForceImmediate {
+		t.Fatalf("expected CRITICAL ForceImmediate MAYDAY on secret-bearing config.yaml read, got sev=%s force=%v", secretCfgSig.Severity, secretCfgSig.ForceImmediate)
+	}
+	if frozenPID != 2251999 || maydayCalls != maydayBefore+1 {
+		t.Fatalf("expected auto-freeze + onMayday on secret-bearing config.yaml read, frozen=%d calls=%d", frozenPID, maydayCalls-maydayBefore)
+	}
+
+	// 5. Read-only open of vigil.env, ephemeral_web_token, and private keys MUST stay CRITICAL + ForceImmediate + onMayday!
 	for _, secret := range []string{
 		filepath.Join(cfgDir, "vigil.env"),
+		filepath.Join(dataDir, "ephemeral_web_token"),
 		filepath.Join(keyDir, "node.key"),
 		filepath.Join(tlsDir, "hub.key"),
 	} {
@@ -361,12 +384,22 @@ func TestIntrusionSetConfigDirCanaryReadWriteCertAndDedup(t *testing.T) {
 		}
 	}
 
-	// 6. sedXXXXXX temp sibling is ignored in config dir, NEVER in keys dir.
-	if !ic.isBenignAtomicTempPath(filepath.Join(cfgDir, "sedL0vNb1")) {
-		t.Fatalf("expected sedL0vNb1 in config dir ignored as benign atomic temp")
+	// 6. sedXXXXXX temp sibling is recognized as benign atomic temp in config dir (NEVER in keys dir),
+	// and inotify suppresses it ONLY while an active SuppressSelfWrite covers that directory.
+	sedCfg := filepath.Join(cfgDir, "sedL0vNb1")
+	if !ic.isBenignAtomicTempPath(sedCfg) {
+		t.Fatalf("expected sedL0vNb1 in config dir classified as atomic temp")
 	}
 	if ic.isBenignAtomicTempPath(filepath.Join(keyDir, "sedL0vNb1")) {
-		t.Fatalf("expected sedL0vNb1 in keys dir NEVER ignored")
+		t.Fatalf("expected sedL0vNb1 in keys dir NEVER classified as benign atomic temp")
+	}
+	// Active SuppressSelfWrite on cfgFile suppresses sedXXXXXX in cfgDir:
+	if !ic.shouldIgnoreInotifyEvent(sedCfg, syscall.IN_CREATE|syscall.IN_MODIFY, false, time.Now()) {
+		t.Fatalf("expected sedL0vNb1 suppressed during active SuppressSelfWrite")
+	}
+	// Expired/absent SuppressSelfWrite MUST NOT suppress sedXXXXXX:
+	if ic.shouldIgnoreInotifyEvent(sedCfg, syscall.IN_CREATE|syscall.IN_MODIFY, false, time.Now().Add(10*time.Second)) {
+		t.Fatalf("expected sedL0vNb1 NOT suppressed after SuppressSelfWrite expires")
 	}
 
 	// 7. Aux-inotify PID 0 event suppressed within 2s of fanotify alert on same path/dir,
@@ -462,15 +495,15 @@ func TestDDOSPathTraversalSlidingWindowPatternsAndCDNHandling(t *testing.T) {
 	}
 
 	// 4. Cloudflare edge IP without real-IP header must NOT emit attack signal blaming Cloudflare;
-	// instead emits a single SeverityInfo cdn_realip_misconfig hint.
+	// instead emits a single SeverityWarn cdn_realip_misconfig alert.
 	var cfLines []string
 	for i := 0; i < 35; i++ {
 		cfLines = append(cfLines, mkLine("104.23.229.56", "/admin", 403, 128))
 	}
 	cfLines = append(cfLines, mkLine("104.23.229.56", "/../etc/passwd", 404, 128))
 	cfSigs := dc.AnalyzeAccessLogLines(cfLines, t0)
-	if len(cfSigs) != 1 || cfSigs[0].Fingerprint != "cdn_realip_misconfig:msk-node-1" || cfSigs[0].Severity != core.SeverityInfo {
-		t.Fatalf("expected only SeverityInfo cdn_realip_misconfig for Cloudflare IP, got %+v", cfSigs)
+	if len(cfSigs) != 1 || cfSigs[0].Fingerprint != "cdn_realip_misconfig:msk-node-1" || cfSigs[0].Severity != core.SeverityWarn {
+		t.Fatalf("expected only SeverityWarn cdn_realip_misconfig for Cloudflare IP, got %+v", cfSigs)
 	}
 
 	// 5. Caddy JSON with Cloudflare client_ip + CF-Connecting-IP attributes to the real attacker IP.
@@ -536,7 +569,7 @@ func TestServicesIgnoresDisabledAndBenignOneshotFailedUnits(t *testing.T) {
 	}
 }
 
-func TestSurvivalGNUDfDiskPctPSIAvg60AndUnifiedFingerprint(t *testing.T) {
+func TestSurvivalGNUDfDiskPctPSIAvg60AndSplitFingerprints(t *testing.T) {
 	// 1. GNU df contract: used = Total - Free, pct = used / (used + Avail) * 100.
 	best, ok := collectWorstDiskMount(
 		[]string{"/"},
@@ -577,14 +610,44 @@ func TestSurvivalGNUDfDiskPctPSIAvg60AndUnifiedFingerprint(t *testing.T) {
 		t.Fatalf("expected sustained FullAvg60=32 -> critical, got %s", got)
 	}
 
-	// 3. Unified fingerprint survival:<node> for both pressure and critical.
-	pSigs := buildSurvivalSignals(core.SurvivalMetrics{NodeID: "hub-de-1", Status: core.SurvivalPressure}, "/")
-	cSigs := buildSurvivalSignals(core.SurvivalMetrics{NodeID: "hub-de-1", Status: core.SurvivalCritical}, "/")
-	if len(pSigs) != 1 || pSigs[0].Fingerprint != "survival:hub-de-1" {
-		t.Fatalf("expected unified pressure fingerprint survival:hub-de-1, got %+v", pSigs)
+	// 3. Split fingerprints per resource: concurrent critical Disk + critical OOM get distinct
+	// fingerprints (survival:<node>:disk:<mount> vs survival:<node>:oom) so Disk critical NEVER suppresses OOM!
+	mgr := NewManager(nil, nil, 10*time.Minute)
+	diskCrit := buildSurvivalSignals(core.SurvivalMetrics{
+		NodeID:  "hub-de-1",
+		Status:  core.SurvivalCritical,
+		DiskPct: 96,
+	}, "/var")
+	if len(diskCrit) != 1 || diskCrit[0].Fingerprint != "survival:hub-de-1:disk:/var" {
+		t.Fatalf("expected disk fingerprint survival:hub-de-1:disk:/var, got %+v", diskCrit)
 	}
-	if len(cSigs) != 1 || cSigs[0].Fingerprint != "survival:hub-de-1" {
-		t.Fatalf("expected unified critical fingerprint survival:hub-de-1, got %+v", cSigs)
+	if !mgr.Accept(context.Background(), diskCrit[0]) {
+		t.Fatalf("expected initial disk critical accepted")
+	}
+
+	bothCrit := buildSurvivalSignals(core.SurvivalMetrics{
+		NodeID:         "hub-de-1",
+		Status:         core.SurvivalCritical,
+		DiskPct:        96,
+		OOMKillsRecent: 2,
+	}, "/var")
+	var gotOOM, gotDisk bool
+	for _, s := range bothCrit {
+		switch s.Fingerprint {
+		case "survival:hub-de-1:oom":
+			gotOOM = true
+			if !mgr.Accept(context.Background(), s) {
+				t.Fatalf("CRITICAL BUG: OOM critical suppressed while Disk critical is already open!")
+			}
+		case "survival:hub-de-1:disk:/var":
+			gotDisk = true
+			if mgr.Accept(context.Background(), s) {
+				t.Fatalf("expected duplicate unchanged Disk critical to remain deduplicated")
+			}
+		}
+	}
+	if !gotOOM || !gotDisk {
+		t.Fatalf("expected both :oom and :disk:/var signals, got %+v", bothCrit)
 	}
 }
 
@@ -682,7 +745,7 @@ func TestVulnsGenerationCacheReleaseGoGOOSUmbrellaAndDedup(t *testing.T) {
 		}
 	})
 
-	// Seed vulnCache to verify Collect releases it after finishing.
+	// Seed vulnCache to verify Collect preserves compact cached entries instead of wiping cold.
 	vc.mu.Lock()
 	vc.vulnCache["SEED-1"] = osvVuln{ID: "SEED-1"}
 	vc.mu.Unlock()
@@ -698,10 +761,10 @@ func TestVulnsGenerationCacheReleaseGoGOOSUmbrellaAndDedup(t *testing.T) {
 	}
 
 	vc.mu.RLock()
-	cacheLen := len(vc.vulnCache)
+	_, keptSeed := vc.vulnCache["SEED-1"]
 	vc.mu.RUnlock()
-	if cacheLen != 0 {
-		t.Fatalf("expected vulnCache released after Collect, got %d entries", cacheLen)
+	if !keptSeed {
+		t.Fatalf("expected compact vulnCache entry preserved across Collect instead of wiping cold")
 	}
 
 	findings := vc.LatestVulns()

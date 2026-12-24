@@ -113,6 +113,7 @@ type TelemetryPayload struct {
 	Vulns          []core.VulnFinding    `json:"vulns,omitempty"`
 	VulnChunkIndex int                   `json:"vuln_chunk_index,omitempty"`
 	VulnChunkCount int                   `json:"vuln_chunk_count,omitempty"`
+	VulnsComplete  bool                  `json:"vulns_complete,omitempty"`
 }
 
 // EventAckPayload is sent by the hub in MsgEventAck frames after durably persisting a node's signed event.
@@ -131,6 +132,14 @@ type ErrorPayload struct {
 }
 
 func canonicalHelloBytes(p HelloPayload) []byte {
+	return canonicalHelloBytesWithTLS(p, "")
+}
+
+// canonicalHelloBytesWithTLS computes the canonical SHA-256 signing digest for MsgHello.
+// When tlsLeafFP is non-empty (TLS active), it binds the peer TLS leaf certificate SHA-256
+// fingerprint into the digest so a TLS MITM cannot relay MsgHello across a rogue certificate.
+// When tlsLeafFP is empty (plain loopback test sockets), the digest is identical to canonicalHelloBytes.
+func canonicalHelloBytesWithTLS(p HelloPayload, tlsLeafFP string) []byte {
 	h := sha256.New()
 	writeLP := func(s string) {
 		fmt.Fprintf(h, "%d:%s;", len(s), s)
@@ -148,10 +157,20 @@ func canonicalHelloBytes(p HelloPayload) []byte {
 	writeLP(p.CloudProvider)
 	writeLP(p.CloudInstanceID)
 	writeLP(fmt.Sprintf("%d", p.LastSeq))
+	if tlsLeafFP != "" {
+		writeLP("tls_leaf_fp")
+		writeLP(tlsLeafFP)
+	}
 	return h.Sum(nil)
 }
 
 func canonicalHelloAckBytes(p HelloAckPayload) []byte {
+	return canonicalHelloAckBytesWithTLS(p, "")
+}
+
+// canonicalHelloAckBytesWithTLS computes the canonical SHA-256 signing digest for MsgHelloAck,
+// binding tlsLeafFP when TLS is active so the Hub's Ed25519 signature rejects any TLS MITM.
+func canonicalHelloAckBytesWithTLS(p HelloAckPayload, tlsLeafFP string) []byte {
 	h := sha256.New()
 	writeLP := func(s string) {
 		fmt.Fprintf(h, "%d:%s;", len(s), s)
@@ -164,6 +183,10 @@ func canonicalHelloAckBytes(p HelloAckPayload) []byte {
 	writeLP(p.HubPubKeyFP)
 	writeLP(fmt.Sprintf("%d", p.LastSeq))
 	writeLP(p.LastHash)
+	if tlsLeafFP != "" {
+		writeLP("tls_leaf_fp")
+		writeLP(tlsLeafFP)
+	}
 	return h.Sum(nil)
 }
 
@@ -180,6 +203,26 @@ func canonicalHeartbeatBytes(p HeartbeatPayload) []byte {
 	writeLP(p.BinarySHA256)
 	writeLP(fmt.Sprintf("%d", p.LastSeq))
 	writeLP(p.TS.UTC().Format(time.RFC3339Nano))
+	return h.Sum(nil)
+}
+
+// canonicalRawEnvelopeBytes hashes the exact wire env.Payload bytes bound to
+// msgType, id, nodeID, sessionNonce, and ts so unknown future fields and
+// int64/struct Params survive rolling upgrades without re-marshal drift.
+func canonicalRawEnvelopeBytes(msgType, id, nodeID, sessionNonce string, ts time.Time, rawPayload []byte) []byte {
+	h := sha256.New()
+	writeLP := func(s string) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+	writeLP("raw_v2")
+	writeLP(msgType)
+	writeLP(id)
+	writeLP(nodeID)
+	writeLP(sessionNonce)
+	writeLP(ts.UTC().Format(time.RFC3339Nano))
+	fmt.Fprintf(h, "%d:", len(rawPayload))
+	_, _ = h.Write(rawPayload)
+	_, _ = h.Write([]byte{';'})
 	return h.Sum(nil)
 }
 
@@ -262,4 +305,16 @@ func marshalEnvelope(msgType, id, nodeID string, payload any, sig string) (Envel
 		Payload:   raw,
 		Signature: sig,
 	}, nil
+}
+
+func marshalRawEnvelope(msgType, id, nodeID, sessionNonce string, ts time.Time, rawPayload json.RawMessage, sig string) Envelope {
+	return Envelope{
+		Type:      msgType,
+		ID:        id,
+		NodeID:    nodeID,
+		Nonce:     sessionNonce,
+		TS:        ts,
+		Payload:   rawPayload,
+		Signature: sig,
+	}
 }

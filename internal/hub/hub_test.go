@@ -285,8 +285,9 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(250 * time.Millisecond)
+	binV1 := strings.Repeat("a", 64)
 	_, privExp, _ := GenerateKeyPair()
-	if err := doSingleHello(ctx, wsURL, "expired-node", expTok, privExp, "bin1"); err == nil {
+	if err := doSingleHello(ctx, wsURL, "expired-node", expTok, privExp, binV1); err == nil {
 		t.Fatal("expected expired join token to be rejected")
 	}
 
@@ -296,7 +297,7 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 		t.Fatal(err)
 	}
 	pubA, privA, _ := GenerateKeyPair()
-	if err := doSingleHello(ctx, wsURL, "node-a", tok, privA, "bin-v1"); err != nil {
+	if err := doSingleHello(ctx, wsURL, "node-a", tok, privA, binV1); err != nil {
 		t.Fatalf("first enroll failed: %v", err)
 	}
 
@@ -310,14 +311,14 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 
 	// 3. Reusing the same token for another node fails.
 	_, privB, _ := GenerateKeyPair()
-	if err := doSingleHello(ctx, wsURL, "node-b", tok, privB, "bin-v1"); err == nil {
+	if err := doSingleHello(ctx, wsURL, "node-b", tok, privB, binV1); err == nil {
 		t.Fatal("expected reused join token to be rejected")
 	}
 
 	// 4. Unauthenticated reconnect with DIFFERENT key for node-a is rejected and raises
-	// NODE_IDENTITY_SPOOF_ATTEMPT audit alert WITHOUT DoS-tainting node status to tampered.
+	// NODE_IDENTITY_SPOOF_ATTEMPT audit alert WITHOUT DoS-tainting node status or invoking OnTamper.
 	_, attackerPriv, _ := GenerateKeyPair()
-	err = doSingleHello(ctx, wsURL, "node-a", "", attackerPriv, "bin-v1")
+	err = doSingleHello(ctx, wsURL, "node-a", "", attackerPriv, binV1)
 	if err == nil || !strings.Contains(err.Error(), "node_identity_tampered") {
 		t.Fatalf("expected node_identity_tampered error, got: %v", err)
 	}
@@ -330,23 +331,20 @@ func TestHubJoinTokenPinningAndIdentityTampered(t *testing.T) {
 		t.Fatalf("unauthenticated spoof attempt must not taint node status to tampered: got %s", nodeAfter.Status)
 	}
 
-	incs := notif.getIncidents()
-	found := false
-	for _, inc := range incs {
-		if inc.Title == "NODE_IDENTITY_SPOOF_ATTEMPT" && inc.Severity == core.SeverityWarn && inc.RecommendedAction == core.ActionNone {
-			found = true
-			break
+	waitForCondition(t, 3*time.Second, func() bool {
+		for _, inc := range notif.getIncidents() {
+			if inc.Title == "NODE_IDENTITY_SPOOF_ATTEMPT" && inc.Severity == core.SeverityWarn && inc.RecommendedAction == core.ActionNone {
+				return true
+			}
 		}
-	}
-	if !found {
-		t.Fatalf("expected warn/none NODE_IDENTITY_SPOOF_ATTEMPT incident, got %+v", incs)
-	}
+		return false
+	}, "async warn/none NODE_IDENTITY_SPOOF_ATTEMPT incident delivered")
 
 	tamperMu.Lock()
 	gotTamper := tamperCalls
 	tamperMu.Unlock()
-	if gotTamper != 1 {
-		t.Fatalf("OnTamper calls = %d, want 1", gotTamper)
+	if gotTamper != 0 {
+		t.Fatalf("OnTamper calls on unauthenticated spoof = %d, want 0", gotTamper)
 	}
 }
 
@@ -549,6 +547,9 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 	}, "14 signed events persisted")
 
 	// Verify Dead-Man's heartbeat timeout emits critical alert with last 10 events.
+	srv.mu.Lock()
+	srv.watchdogCoalesceWindow = 20 * time.Millisecond
+	srv.mu.Unlock()
 	clientCancel()
 	<-done
 	time.Sleep(250 * time.Millisecond)
@@ -563,14 +564,15 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 	}
 
 	var deadmanInc *core.Incident
-	for _, inc := range notif.getIncidents() {
-		if inc.Title == "NODE_HEARTBEAT_TIMEOUT" {
-			deadmanInc = inc
+	waitForCondition(t, 3*time.Second, func() bool {
+		for _, inc := range notif.getIncidents() {
+			if inc.Title == "NODE_HEARTBEAT_TIMEOUT" {
+				deadmanInc = inc
+				return true
+			}
 		}
-	}
-	if deadmanInc == nil {
-		t.Fatal("expected NODE_HEARTBEAT_TIMEOUT incident")
-	}
+		return false
+	}, "async NODE_HEARTBEAT_TIMEOUT incident delivered")
 	var evData struct {
 		LastEvents []core.SignedEvent `json:"last_events"`
 	}
@@ -581,8 +583,14 @@ func TestHubNodeRoundTripMaydayLogTamperAndDeadman(t *testing.T) {
 		t.Fatalf("expected 10 preserved events in deadman alert, got %d", len(evData.LastEvents))
 	}
 
-	// Out-of-Band probe against httptest server (HTTP) and closed port (TCP).
+	// Out-of-Band probe against loopback is blocked by default; opt-in test flag verifies HTTP 200 handling.
+	srv.mu.Lock()
+	srv.allowLoopbackProbe = true
+	srv.mu.Unlock()
 	pr, err := srv.ProbeNodeExternal(ctx, ts.URL+"/health")
+	srv.mu.Lock()
+	srv.allowLoopbackProbe = false
+	srv.mu.Unlock()
 	if err != nil || !pr.Reachable || pr.StatusCode != http.StatusOK {
 		t.Fatalf("ProbeNodeExternal(http) = (%+v, %v)", pr, err)
 	}
@@ -1356,7 +1364,7 @@ func TestHubSecurityHardening(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Store:            st,
 		Bus:              bus.New(),
-		HeartbeatTimeout: 100 * time.Millisecond,
+		HeartbeatTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1469,8 +1477,7 @@ func TestHubSecurityHardening(t *testing.T) {
 	srv.mu.Lock()
 	srv.conns["alpha"] = &nodeSession{id: "stale-tampered", nodeID: "alpha"}
 	srv.mu.Unlock()
-	time.Sleep(150 * time.Millisecond)
-	srv.CheckHeartbeats(ctx, time.Now().UTC())
+	srv.CheckHeartbeats(ctx, time.Now().UTC().Add(10*time.Second))
 	alphaAfterTimeout, _ := st.GetNode(ctx, "alpha")
 	if alphaAfterTimeout.Status != core.NodeStatusTampered {
 		t.Fatalf("CheckHeartbeats overwrote sticky tampered status: status=%q, want %q", alphaAfterTimeout.Status, core.NodeStatusTampered)
@@ -1497,7 +1504,13 @@ func TestHubSecurityHardening(t *testing.T) {
 		http.Redirect(w, r, "/secret", http.StatusFound)
 	}))
 	defer redirSrv.Close()
+	srv.mu.Lock()
+	srv.allowLoopbackProbe = true
+	srv.mu.Unlock()
 	pr, err := srv.ProbeNodeExternal(ctx, redirSrv.URL+"/start")
+	srv.mu.Lock()
+	srv.allowLoopbackProbe = false
+	srv.mu.Unlock()
 	if err != nil || pr.StatusCode != http.StatusFound || secretHit {
 		t.Fatalf("ProbeNodeExternal followed redirect: pr=%+v err=%v secretHit=%v", pr, err, secretHit)
 	}
@@ -2650,6 +2663,7 @@ func TestAutoTLSNodeClientPinningAndMITMRejection(t *testing.T) {
 		JoinToken:         tok2,
 		PrivateKey:        priv2,
 		KeyPath:           nodeKeyPath,
+		AllowTOFU:         true,
 		HeartbeatInterval: time.Hour,
 		InitialBackoff:    20 * time.Millisecond,
 		MaxBackoff:        100 * time.Millisecond,
@@ -2766,6 +2780,7 @@ func TestAutoTLSNodeClientPinningAndMITMRejection(t *testing.T) {
 		NodeID:        "bad-ack-node",
 		JoinToken:     "join-tok",
 		TLSCertFPPath: badFPPath,
+		AllowTOFU:     true,
 	})
 	if err != nil {
 		t.Fatal(err)

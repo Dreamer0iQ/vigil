@@ -135,6 +135,7 @@ func TestAutoTLSLeafRotationHotReloadAndRogueCARejection(t *testing.T) {
 		JoinToken:         tok,
 		PrivateKey:        nodePriv,
 		KeyPath:           nodeKeyPath,
+		AllowTOFU:         true,
 		HeartbeatInterval: time.Hour,
 		InitialBackoff:    20 * time.Millisecond,
 		MaxBackoff:        100 * time.Millisecond,
@@ -528,6 +529,18 @@ func (b *batchVulnTrackingStore) UpsertVulnsBatch(ctx context.Context, vulns []c
 	return nil
 }
 
+func (b *batchVulnTrackingStore) SyncNodeVulns(ctx context.Context, nodeID string, findings []core.VulnFinding, complete bool) (int64, error) {
+	b.mu.Lock()
+	b.batchCalls++
+	b.batchVulnCount += len(findings)
+	_, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		b.sawDeadline = true
+	}
+	b.mu.Unlock()
+	return b.MemoryStore.SyncNodeVulns(ctx, nodeID, findings, complete)
+}
+
 func (b *batchVulnTrackingStore) UpsertVuln(ctx context.Context, v *core.VulnFinding) error {
 	b.mu.Lock()
 	b.singleCalls++
@@ -586,9 +599,9 @@ func TestNodeTelemetryUsesUpsertVulnsBatchAndBoundedContext(t *testing.T) {
 	waitForCondition(t, 5*time.Second, client.Connected, "batch-node connected")
 
 	vulns := []core.VulnFinding{
-		{ID: "v1", Pkg: "openssl", CVE: "CVE-2026-0001", CVSS: 8.8},
-		{ID: "v2", Pkg: "curl", CVE: "CVE-2026-0002", CVSS: 6.5},
-		{ID: "v3", Pkg: "glibc", CVE: "CVE-2026-0003", CVSS: 9.8},
+		{ID: "v1", Pkg: "openssl", Version: "3.0", CVE: "CVE-2026-0001", CVSS: 8.8},
+		{ID: "v2", Pkg: "curl", Version: "8.0", CVE: "CVE-2026-0002", CVSS: 6.5},
+		{ID: "v3", Pkg: "glibc", Version: "2.39", CVE: "CVE-2026-0003", CVSS: 9.8},
 	}
 	if err := client.SendTelemetry(ctx, nil, nil, vulns); err != nil {
 		t.Fatalf("SendTelemetry: %v", err)
@@ -598,17 +611,17 @@ func TestNodeTelemetryUsesUpsertVulnsBatchAndBoundedContext(t *testing.T) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return st.batchCalls == 1 && st.batchVulnCount == 3
-	}, "UpsertVulnsBatch called once with 3 vulns")
+	}, "SyncNodeVulns/UpsertVulnsBatch called once with 3 vulns")
 
 	st.mu.Lock()
 	single := st.singleCalls
 	deadline := st.sawDeadline
 	st.mu.Unlock()
 	if single != 0 {
-		t.Fatalf("expected 0 individual UpsertVuln calls when UpsertVulnsBatch is implemented, got %d", single)
+		t.Fatalf("expected 0 individual UpsertVuln calls when batch/sync store is implemented, got %d", single)
 	}
 	if !deadline {
-		t.Fatal("expected bounded dbCtx deadline on UpsertVulnsBatch")
+		t.Fatal("expected bounded dbCtx deadline on SyncNodeVulns/UpsertVulnsBatch")
 	}
 }
 
@@ -631,24 +644,27 @@ func TestProbeNodeExternalBlocksCloudMetadataSSRF(t *testing.T) {
 		"http://[fd00:ec2::254]/latest/meta-data/",
 		"http://100.100.100.200/latest/meta-data/",
 		"http://0.0.0.0:80/",
+		"http://127.0.0.1:80/",
+		"http://[::1]:80/",
+		"tcp://127.0.0.2:8080",
 	}
 	for _, target := range blockedTargets {
 		res, err := srv.ProbeNodeExternal(ctx, target)
 		if err == nil || res.Reachable {
-			t.Fatalf("expected ProbeNodeExternal(%q) to be blocked by SSRF guard, got res=%+v err=%v", target, res, err)
+			t.Fatalf("expected ProbeNodeExternal(%q) to be blocked by netguard SSRF guard, got res=%+v err=%v", target, res, err)
 		}
-		if !strings.Contains(err.Error(), "egress SSRF blocked") {
-			t.Fatalf("expected egress SSRF blocked error for %q, got: %v", target, err)
+		if !strings.Contains(err.Error(), "egress IP blocked by netguard") {
+			t.Fatalf("expected netguard blocked error for %q, got: %v", target, err)
 		}
 	}
 
-	// Loopback 127.0.0.1 remains allowed for local unit tests.
+	// Loopback 127.0.0.1 is blocked by default to prevent probing local hub services (e.g. Postgres/dashboard).
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer okSrv.Close()
 	res, err := srv.ProbeNodeExternal(ctx, okSrv.URL)
-	if err != nil || !res.Reachable {
-		t.Fatalf("expected localhost probe %s to succeed, got res=%+v err=%v", okSrv.URL, res, err)
+	if err == nil || res.Reachable || !strings.Contains(err.Error(), "egress IP blocked by netguard") {
+		t.Fatalf("expected loopback probe %s to be blocked by netguard, got res=%+v err=%v", okSrv.URL, res, err)
 	}
 }

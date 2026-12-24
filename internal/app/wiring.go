@@ -62,10 +62,23 @@ func (a *App) remoteWorkPhase(nodeID string) core.DeployPhase {
 	return core.DeployNormal
 }
 
-func (a *App) setWorkWindow(dur time.Duration) (core.DeployPhase, time.Time) {
+const (
+	maxWorkWindowDuration       = 24 * time.Hour
+	maxConcurrentExternalProbes = 8
+)
+
+func clampWorkWindowDuration(dur time.Duration) time.Duration {
 	if dur <= 0 {
-		dur = 30 * time.Minute
+		return 30 * time.Minute
 	}
+	if dur > maxWorkWindowDuration {
+		return maxWorkWindowDuration
+	}
+	return dur
+}
+
+func (a *App) setWorkWindow(dur time.Duration) (core.DeployPhase, time.Time) {
+	dur = clampWorkWindowDuration(dur)
 	until := time.Now().UTC().Add(dur)
 	if a.sub != nil && a.sub.Services != nil {
 		a.sub.Services.SetDeployWindow(dur, "operator work window")
@@ -86,9 +99,7 @@ func (a *App) setNodeWorkWindow(nodeID string, dur time.Duration) time.Time {
 		_, until := a.setWorkWindow(dur)
 		return until
 	}
-	if dur <= 0 {
-		dur = 30 * time.Minute
-	}
+	dur = clampWorkWindowDuration(dur)
 	until := time.Now().UTC().Add(dur)
 	if nodeID == a.localNodeName() && a.sub != nil && a.sub.Services != nil {
 		a.sub.Services.SetDeployWindow(dur, "operator work window")
@@ -210,16 +221,25 @@ func hubAutoTLSHosts(cfg *config.Config) []string {
 	return hosts
 }
 
-func wrapAutoTLSGetCertificate(tlsCfg *tls.Config, suppress func()) {
-	if tlsCfg == nil || tlsCfg.GetCertificate == nil || suppress == nil {
+func wrapAutoTLSGetCertificate(tlsCfg *tls.Config, suppress func(), onLeaf ...func(fp string)) {
+	if tlsCfg == nil || tlsCfg.GetCertificate == nil {
+		return
+	}
+	var leafHook func(string)
+	if len(onLeaf) > 0 {
+		leafHook = onLeaf[0]
+	}
+	if suppress == nil && leafHook == nil {
 		return
 	}
 	baseGetCert := tlsCfg.GetCertificate
 	var mu sync.RWMutex
 	var notBefore, notAfter time.Time
+	var lastLeafFP string
 	if initial, err := baseGetCert(nil); err == nil && initial != nil && initial.Leaf != nil {
 		notBefore = initial.Leaf.NotBefore
 		notAfter = initial.Leaf.NotAfter
+		lastLeafFP = hub.CertSHA256FromDER(initial.Leaf.Raw)
 	}
 	const reuseThreshold = 30 * 24 * time.Hour
 	tlsCfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -227,15 +247,23 @@ func wrapAutoTLSGetCertificate(tlsCfg *tls.Config, suppress func()) {
 		mu.RLock()
 		nb, na := notBefore, notAfter
 		mu.RUnlock()
-		if na.IsZero() || now.Before(nb) || na.Sub(now) <= reuseThreshold {
+		if suppress != nil && (na.IsZero() || now.Before(nb) || na.Sub(now) <= reuseThreshold) {
 			suppress()
 		}
 		cert, err := baseGetCert(hello)
 		if err == nil && cert != nil && cert.Leaf != nil {
+			fp := hub.CertSHA256FromDER(cert.Leaf.Raw)
 			mu.Lock()
 			notBefore = cert.Leaf.NotBefore
 			notAfter = cert.Leaf.NotAfter
+			changed := fp != "" && fp != lastLeafFP
+			if changed {
+				lastLeafFP = fp
+			}
 			mu.Unlock()
+			if changed && leafHook != nil {
+				leafHook(fp)
+			}
 		}
 		return cert, err
 	}
@@ -253,6 +281,7 @@ func (a *App) initHub(ctx context.Context) error {
 	keyPath := strings.TrimSpace(a.cfg.Hub.TLSKeyPath)
 	var tlsCfg *tls.Config
 	var caFP string
+	var leafFP string
 	switch {
 	case certPath == "" && keyPath == "":
 		if a.cfg.Hub.AutoTLS {
@@ -264,11 +293,18 @@ func (a *App) initHub(ctx context.Context) error {
 			}
 			wrapAutoTLSGetCertificate(cfgTLS, func() {
 				a.suppressAutoTLSWrites(tlsDir, 3*time.Second)
+			}, func(newLeafFP string) {
+				if a.hubSrv != nil {
+					a.hubSrv.SetTLSLeafFingerprint(newLeafFP)
+				}
 			})
 			tlsCfg = cfgTLS
 			caFP = fp
 			certPath = genCert
 			keyPath = filepath.Join(tlsDir, "tls.key")
+			if lfp, lErr := hub.CertSHA256Fingerprint(certPath); lErr == nil {
+				leafFP = lfp
+			}
 			slog.Info("hub auto-TLS certificate ready (hot-reload enabled)", "cert", certPath, "ca_fp", caFP, "addr", listenAddr)
 		} else if !a.cfg.Hub.AllowInsecureWS {
 			return errors.New("hub TLS required: configure hub.tls_cert_path/tls_key_path, enable hub.auto_tls, or explicitly set hub.allow_insecure_ws: true")
@@ -280,7 +316,15 @@ func (a *App) initHub(ctx context.Context) error {
 		if tlsErr != nil {
 			return fmt.Errorf("hub static TLS setup: %w", tlsErr)
 		}
+		wrapAutoTLSGetCertificate(cfgTLS, nil, func(newLeafFP string) {
+			if a.hubSrv != nil {
+				a.hubSrv.SetTLSLeafFingerprint(newLeafFP)
+			}
+		})
 		tlsCfg = cfgTLS
+		if lfp, lErr := hub.CertSHA256Fingerprint(certPath); lErr == nil {
+			leafFP = lfp
+		}
 		slog.Info("hub static TLS certificate ready (hot-reload enabled)", "cert", certPath, "addr", listenAddr)
 	}
 
@@ -294,7 +338,9 @@ func (a *App) initHub(ctx context.Context) error {
 
 	var hubNotifiers []core.Notifier
 	if a.lazyNotif != nil {
-		hubNotifiers = append(hubNotifiers, a.lazyNotif)
+		// OnTamper and OnMayday already deliver dedicated Telegram tamper/MAYDAY cards;
+		// dedupHubNotifier suppresses duplicate NotifyIncident cards for those same events.
+		hubNotifiers = append(hubNotifiers, &dedupHubNotifier{inner: a.lazyNotif})
 	}
 	if a.alertWebhook != nil {
 		// OnTamper and OnMayday already deliver dedicated "tamper"/"mayday" webhooks;
@@ -308,6 +354,7 @@ func (a *App) initHub(ctx context.Context) error {
 		Bus:              newSignedEventBus(a.sub.Bus, a.signedEventCh),
 		Notifier:         hubNotifier,
 		HubPrivKey:       priv,
+		LocalNodeName:    a.cfg.NodeName,
 		HeartbeatTimeout: hbTimeout,
 		Logger:           slog.Default(),
 		OnTamper: func(tCtx context.Context, node core.NodeInfo, reason string) {
@@ -351,6 +398,9 @@ func (a *App) initHub(ctx context.Context) error {
 	if caFP != "" {
 		hubSrv.SetTLSFingerprint(caFP)
 	}
+	if leafFP != "" {
+		hubSrv.SetTLSLeafFingerprint(leafFP)
+	}
 	hubSrv.Start(ctx)
 	a.hubSrv = hubSrv
 	a.hubFP = hubSrv.Fingerprint()
@@ -360,6 +410,8 @@ func (a *App) initHub(ctx context.Context) error {
 		Handler:           hubSrv.Handler(),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	a.hubTLSConfig = tlsCfg
@@ -433,6 +485,46 @@ func (a *App) isTelegramRussian() bool {
 	return config.NormalizeLang(a.cfg.Telegram.Lang) == "ru"
 }
 
+func (a *App) recordCloudActionAudit(ctx context.Context, node core.NodeInfo, provider, action, snapshotID, lockSnapshotJSON string, actionErr error) {
+	now := time.Now().UTC()
+	status := core.ActionStatusApplied
+	if actionErr != nil {
+		status = core.ActionStatusFailed
+	}
+	if a.sub != nil && a.sub.Store != nil {
+		snapJSON := strings.TrimSpace(lockSnapshotJSON)
+		if snapJSON == "" {
+			snapJSON = mustMarshalJSON(map[string]any{"snapshot_id": snapshotID})
+		}
+		sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = a.sub.Store.SaveAction(sCtx, &core.ActionRecord{
+			ID:           newActionID(),
+			NodeID:       firstNonEmpty(node.ID, a.localNodeName()),
+			ActionType:   "cloud_" + action,
+			Target:       firstNonEmpty(node.Name, firstNonEmpty(node.ID, a.localNodeName())),
+			ParamsJSON:   mustMarshalJSON(map[string]any{"provider": provider, "action": action, "via": "telegram"}),
+			SnapshotJSON: snapJSON,
+			Status:       status,
+			CreatedAt:    now,
+		})
+		cancel()
+	}
+	if actionErr == nil && a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:   "cloud_action",
+			NodeID: node.ID,
+			Payload: map[string]any{
+				"ok":          true,
+				"node_id":     node.ID,
+				"action":      action,
+				"provider":    provider,
+				"snapshot_id": snapshotID,
+			},
+			TS: now,
+		})
+	}
+}
+
 func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 	return telegram.Callbacks{
 		OnScan: func(sCtx context.Context) (string, error) {
@@ -443,20 +535,21 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return fmt.Sprintf("Scan complete: %d signal(s) collected.", len(sigs)), nil
 		},
 		OnDeployWindow: func(_ context.Context, mode string, dur time.Duration) error {
-			mode = strings.TrimSpace(mode)
-			if mode == "clear" || mode == "normal" {
+			trimmed := strings.TrimSpace(mode)
+			lower := strings.ToLower(trimmed)
+			if lower == "clear" || lower == "normal" {
 				a.clearWorkWindow()
 				return nil
 			}
-			if strings.HasPrefix(mode, "clear:") {
-				a.clearNodeWorkWindow(strings.TrimPrefix(mode, "clear:"))
+			if strings.HasPrefix(lower, "clear:") {
+				a.clearNodeWorkWindow(trimmed[len("clear:"):])
 				return nil
 			}
-			if strings.HasPrefix(mode, "node:") {
-				a.setNodeWorkWindow(strings.TrimPrefix(mode, "node:"), dur)
+			if strings.HasPrefix(lower, "node:") {
+				a.setNodeWorkWindow(trimmed[len("node:"):], clampWorkWindowDuration(dur))
 				return nil
 			}
-			a.setWorkWindow(dur)
+			a.setWorkWindow(clampWorkWindowDuration(dur))
 			return nil
 		},
 		OnUndo:    a.undoActionByID,
@@ -465,6 +558,11 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return a.execActionTool(uCtx, a.localNodeName(), "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
 		},
 		OnBanIP: func(bCtx context.Context, ip, reason string) error {
+			// Explicitly revoke owner whitelist BEFORE banning so the operator's
+			// "Not me! Ban IP" panic button is never blocked by ErrAntiLockout.
+			if a.sub != nil && a.sub.Guard != nil {
+				a.sub.Guard.RevokeOwnerIP(ip)
+			}
 			nodeName := a.localNodeName()
 			_, err := a.execActionTool(bCtx, nodeName, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
 			if err != nil {
@@ -476,11 +574,18 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			if inc == nil {
 				return errors.New("incident required")
 			}
+			matchExpr := strings.TrimSpace(inc.Fingerprint)
+			if matchExpr == "" {
+				matchExpr = strings.TrimSpace(inc.ID)
+			}
+			if matchExpr == "" {
+				return errors.New("incident fingerprint or id required")
+			}
 			exp := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
 			if err := a.sub.Store.SaveTrustRule(tCtx, &core.TrustRule{
 				ID:        newIncidentID(),
 				Scope:     "fingerprint",
-				MatchExpr: inc.Fingerprint,
+				MatchExpr: matchExpr,
 				Note:      fmt.Sprintf("Trusted via Telegram for %dd", days),
 				ExpiresAt: &exp,
 				CreatedAt: time.Now().UTC(),
@@ -491,6 +596,9 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			inc.UpdatedAt = time.Now().UTC()
 			if err := a.sub.Store.UpdateIncidentStatus(tCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
 				return err
+			}
+			if a.sub.Manager != nil && inc.Fingerprint != "" {
+				a.sub.Manager.ClearFingerprint(inc.Fingerprint)
 			}
 			a.sub.Bus.Publish(core.BusEvent{
 				Type:       "incident_updated",
@@ -515,9 +623,17 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 		// routes through cbResolve -> routedEngine.ExecuteResolve(..., ActionDisableService),
 		// preserving Pass-1 sanitize, target binding, mandatory PhaseVerify, status update, and card edit.
 		OnCloudLock: func(cCtx context.Context, nodeID string) (string, error) {
-			n := a.resolveNodeInfo(cCtx, nodeID)
-			ctrl := a.cloudForNode(n)
-			if err := ctrl.FirewallLock(cCtx, n); err != nil {
+			n, isLocal := a.resolveNodeInfoScoped(cCtx, nodeID)
+			ctrl := a.cloudForNodeScoped(n, isLocal)
+			var lockSnapJSON string
+			var err error
+			if snapCtrl, ok := ctrl.(cloudLockSnapshotter); ok {
+				lockSnapJSON, err = snapCtrl.FirewallLockWithSnapshot(cCtx, n)
+			} else {
+				err = ctrl.FirewallLock(cCtx, n)
+			}
+			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "firewall_lock", "", lockSnapJSON, err)
+			if err != nil {
 				return "", err
 			}
 			if a.isTelegramRussian() {
@@ -526,23 +642,28 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return fmt.Sprintf("Cloud firewall locked for %s (%s)", n.Name, ctrl.ProviderName()), nil
 		},
 		OnCloudSnapOff: func(cCtx context.Context, nodeID string) (string, error) {
-			n := a.resolveNodeInfo(cCtx, nodeID)
-			ctrl := a.cloudForNode(n)
+			n, isLocal := a.resolveNodeInfoScoped(cCtx, nodeID)
+			ctrl := a.cloudForNodeScoped(n, isLocal)
 			snap, err := ctrl.Snapshot(cCtx, n)
 			if err != nil {
+				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", "", "", err)
 				return "", err
 			}
 			if err := ctrl.PowerOff(cCtx, n); err != nil {
+				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", err)
 				return "", fmt.Errorf("snapshot %s taken, poweroff failed: %w", snap, err)
 			}
+			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", nil)
 			if a.isTelegramRussian() {
 				return fmt.Sprintf("Снимок %s создан, узел %s выключен", snap, n.Name), nil
 			}
 			return fmt.Sprintf("Snapshot %s created and %s powered off", snap, n.Name), nil
 		},
 		HasCloudControl: func(nodeID string) bool {
-			n := a.resolveNodeInfo(context.Background(), nodeID)
-			ctrl := a.cloudForNode(n)
+			hCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			n, isLocal := a.resolveNodeInfoScoped(hCtx, nodeID)
+			ctrl := a.cloudForNodeScoped(n, isLocal)
 			if ctrl == nil {
 				return false
 			}
@@ -693,17 +814,14 @@ func (a *App) buildWebDeps() web.Deps {
 				return nil, err
 			}
 			findings := a.sub.Vulns.LatestVulns()
-			upsertErr := upsertVulns(vCtx, a.sub.Store, findings)
-			if upsertErr != nil {
-				slog.Warn("upsert vulns failed", "count", len(findings), "err", upsertErr)
-			} else if len(findings) > 0 {
-				if rErr := reconcileNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings); rErr != nil {
-					slog.Warn("reconcile local vulns failed", "node", a.localNodeName(), "err", rErr)
-				}
+			complete := a.sub.Vulns.LastScanComplete()
+			syncErr := syncLocalNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings, complete)
+			if syncErr != nil {
+				slog.Warn("sync local vulns failed", "node", a.localNodeName(), "count", len(findings), "complete", complete, "err", syncErr)
 			}
 			a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
-			if upsertErr != nil {
-				return findings, upsertErr
+			if syncErr != nil {
+				return findings, syncErr
 			}
 			return findings, nil
 		},
@@ -777,34 +895,55 @@ func dailyDigestLoop(ctx context.Context, bot *telegram.Bot, hourUTC int) {
 	}
 }
 
-func externalProbeLoop(ctx context.Context, hubSrv *hub.Server, st core.Store, eventBus core.EventBus) {
-	if hubSrv == nil || st == nil {
+func runExternalProbesOnce(ctx context.Context, hubSrv *hub.Server, st core.Store, eventBus core.EventBus) {
+	if hubSrv == nil || st == nil || ctx.Err() != nil {
 		return
 	}
-	runOnce := func() {
-		baselines, err := st.ListBaselines(ctx, "hub:probe_url:")
-		if err != nil {
-			return
+	baselines, err := st.ListBaselines(ctx, "hub:probe_url:")
+	if err != nil || len(baselines) == 0 {
+		return
+	}
+	sem := make(chan struct{}, maxConcurrentExternalProbes)
+	var wg sync.WaitGroup
+	for _, b := range baselines {
+		nodeID := strings.TrimPrefix(b.Key, "hub:probe_url:")
+		target := strings.TrimSpace(strings.Trim(b.ValueJSON, `"`))
+		if nodeID == "" || target == "" {
+			continue
 		}
-		for _, b := range baselines {
-			nodeID := strings.TrimPrefix(b.Key, "hub:probe_url:")
-			target := strings.TrimSpace(strings.Trim(b.ValueJSON, `"`))
-			if nodeID == "" || target == "" {
-				continue
-			}
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(id, urlTarget string) {
+			defer wg.Done()
+			defer func() { <-sem }()
 			pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			res, _ := hubSrv.ProbeNodeExternal(pCtx, target)
+			res, _ := hubSrv.ProbeNodeExternal(pCtx, urlTarget)
 			cancel()
-			_ = st.SetBaseline(ctx, "hub:probe_result:"+nodeID, mustMarshalJSON(res))
+			if ctx.Err() != nil {
+				return
+			}
+			_ = st.SetBaseline(ctx, "hub:probe_result:"+id, mustMarshalJSON(res))
 			if eventBus != nil {
 				eventBus.Publish(core.BusEvent{
 					Type:    "node_probe",
-					NodeID:  nodeID,
+					NodeID:  id,
 					Payload: res,
 					TS:      res.CheckedAt,
 				})
 			}
-		}
+		}(nodeID, target)
+	}
+	wg.Wait()
+}
+
+func externalProbeLoop(ctx context.Context, hubSrv *hub.Server, st core.Store, eventBus core.EventBus) {
+	if hubSrv == nil || st == nil {
+		return
 	}
 
 	timer := time.NewTimer(15 * time.Second)
@@ -816,9 +955,9 @@ func externalProbeLoop(ctx context.Context, hubSrv *hub.Server, st core.Store, e
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			runOnce()
+			runExternalProbesOnce(ctx, hubSrv, st, eventBus)
 		case <-ticker.C:
-			runOnce()
+			runExternalProbesOnce(ctx, hubSrv, st, eventBus)
 		}
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/buildinfo"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,27 +18,41 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"vigil/internal/core"
 )
 
 const (
-	defaultOSVBatchURL   = "https://api.osv.dev/v1/querybatch"
-	defaultCISAKEVURL    = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
-	maxInventoryPackages = 3000
-	osvBatchChunkSize    = 500
-	maxVulnDetailFetch   = 250
-	maxVulnCacheEntries  = 1000
-	vulnDetailConc       = 6
-	maxProcMapsBytes     = 2 << 20
-	maxOSVBatchPages     = 5
+	defaultOSVBatchURL             = "https://api.osv.dev/v1/querybatch"
+	defaultCISAKEVURL              = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	maxInventoryPackages           = 3000
+	osvBatchChunkSize              = 500
+	maxVulnDetailFetch             = 250
+	maxVulnCacheEntries            = 5000
+	vulnDetailConc                 = 6
+	maxProcMapsBytes               = 2 << 20
+	maxOSVBatchPages               = 5
+	osvMaxDetailBodyBytes          = 16 << 20
+	osvMaxBatchBodyBytes           = 16 << 20
+	vulnMaxSummaryBytes            = 240
+	vulnDetailCacheFilename        = "osv-detail-cache.json"
+	vulnKEVCacheFilename           = "cisa-kev.json"
+	apkDefaultInstalledDBPath      = "/lib/apk/db/installed"
+	vulnDefaultUbuntuProStatusPath = "/var/lib/ubuntu-advantage/status.json"
 )
 
-var reAPKPackage = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
+var (
+	reAPKPackage    = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
+	vulnReGoPre     = regexp.MustCompile(`^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(alpha|beta|rc)([0-9]+)$`)
+	vulnReGoTwoPart = regexp.MustCompile(`^([0-9]+)\.([0-9]+)$`)
+)
 
 // PackageRef identifies a discovered software package or Go module dependency.
 type PackageRef struct {
@@ -51,21 +67,31 @@ type PackageRef struct {
 // VulnsCollector builds a live software inventory (including Go debug/buildinfo
 // parsed from ELF binaries of listening services) and matches against OSV.dev and CISA KEV.
 type VulnsCollector struct {
-	mu            sync.RWMutex
-	nodeID        string
-	interval      time.Duration
-	cachePath     string
-	procRoot      string
-	osvURL        string
-	kevURL        string
-	osReleasePath string
-	httpClient    *http.Client
-	portsFn       func() []core.PortExposure
-	inventoryFn   func(ctx context.Context) []PackageRef
-	latest        []core.VulnFinding
-	generation    uint64
-	kevSet        map[string]struct{}
-	vulnCache     map[string]osvVuln
+	mu                  sync.RWMutex
+	nodeID              string
+	interval            time.Duration
+	cachePath           string
+	procRoot            string
+	osvURL              string
+	kevURL              string
+	osReleasePath       string
+	apkInstalledPath    string
+	ubuntuProStatusPath string
+	httpClient          *http.Client
+	portsFn             func() []core.PortExposure
+	inventoryFn         func(ctx context.Context) []PackageRef
+	exeOwnerFn          func(ctx context.Context, exePath string) []string
+	goInspectFn         func(binPath string) ([]PackageRef, error)
+	latest              []core.VulnFinding
+	generation          uint64
+	kevSet              map[string]struct{}
+	kevLoaded           bool
+	vulnCache           map[string]osvVuln
+	vulnCacheTouch      map[string]int64
+	vulnCacheSeq        int64
+	vulnCacheLoaded     bool
+	lastScanComplete    bool
+	lastQueryPartial    bool
 }
 
 var _ core.Collector = (*VulnsCollector)(nil)
@@ -76,16 +102,19 @@ func NewVulnsCollector(nodeID string, interval time.Duration, cachePath string) 
 		interval = 6 * time.Hour
 	}
 	return &VulnsCollector{
-		nodeID:        nodeID,
-		interval:      interval,
-		cachePath:     cachePath,
-		procRoot:      "/proc",
-		osvURL:        defaultOSVBatchURL,
-		kevURL:        defaultCISAKEVURL,
-		osReleasePath: "/etc/os-release",
-		httpClient:    &http.Client{Timeout: 20 * time.Second},
-		kevSet:        make(map[string]struct{}),
-		vulnCache:     make(map[string]osvVuln),
+		nodeID:              nodeID,
+		interval:            interval,
+		cachePath:           cachePath,
+		procRoot:            "/proc",
+		osvURL:              defaultOSVBatchURL,
+		kevURL:              defaultCISAKEVURL,
+		osReleasePath:       "/etc/os-release",
+		apkInstalledPath:    apkDefaultInstalledDBPath,
+		ubuntuProStatusPath: vulnDefaultUbuntuProStatusPath,
+		httpClient:          &http.Client{Timeout: 20 * time.Second},
+		kevSet:              make(map[string]struct{}),
+		vulnCache:           make(map[string]osvVuln),
+		vulnCacheTouch:      make(map[string]int64),
 	}
 }
 
@@ -131,6 +160,34 @@ func (c *VulnsCollector) SetInventoryFunc(fn func(ctx context.Context) []Package
 	c.mu.Unlock()
 }
 
+// SetExeOwnerResolver overrides the /proc/<pid>/exe owning-package resolver (for tests).
+func (c *VulnsCollector) SetExeOwnerResolver(fn func(ctx context.Context, exePath string) []string) {
+	c.mu.Lock()
+	c.exeOwnerFn = fn
+	c.mu.Unlock()
+}
+
+// SetGoInspectFunc overrides Go ELF binary inspection (for tests).
+func (c *VulnsCollector) SetGoInspectFunc(fn func(binPath string) ([]PackageRef, error)) {
+	c.mu.Lock()
+	c.goInspectFn = fn
+	c.mu.Unlock()
+}
+
+// SetAPKInstalledPath overrides /lib/apk/db/installed (for tests).
+func (c *VulnsCollector) SetAPKInstalledPath(path string) {
+	c.mu.Lock()
+	c.apkInstalledPath = path
+	c.mu.Unlock()
+}
+
+// SetUbuntuProStatusPath overrides /var/lib/ubuntu-advantage/status.json (for tests).
+func (c *VulnsCollector) SetUbuntuProStatusPath(path string) {
+	c.mu.Lock()
+	c.ubuntuProStatusPath = path
+	c.mu.Unlock()
+}
+
 // Name returns the collector identifier.
 func (c *VulnsCollector) Name() string { return "vulns" }
 
@@ -143,6 +200,14 @@ func (c *VulnsCollector) Generation() uint64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.generation
+}
+
+// LastScanComplete reports true ONLY when the most recent Collect ran a fresh
+// OSV scan (not a stale cache fallback) with err == nil and partial == false.
+func (c *VulnsCollector) LastScanComplete() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastScanComplete
 }
 
 // LatestVulns returns the latest matched vulnerability findings.
@@ -168,30 +233,38 @@ func (c *VulnsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 		pkgs = c.CollectInventory(ctx)
 	}
 	if len(pkgs) == 0 {
+		c.mu.Lock()
+		c.lastScanComplete = false
+		c.mu.Unlock()
 		return nil, nil
 	}
 
 	kevSet, kevErr := c.FetchCISAKEV(ctx)
-	if kevErr != nil || len(kevSet) == 0 {
-		c.mu.RLock()
-		if len(c.kevSet) > 0 {
-			kevSet = c.kevSet
-		}
-		c.mu.RUnlock()
+	if kevErr == nil && len(kevSet) > 0 {
+		c.mu.Lock()
+		c.kevSet = kevSet
+		c.kevLoaded = true
+		c.mu.Unlock()
+		c.saveKEVCache(kevSet)
+	} else {
+		kevSet = c.getOrLoadKEVCache()
 	}
-	findings, err := c.QueryOSVBatch(ctx, pkgs, kevSet)
+
+	findings, partial, err := c.queryOSVBatchInternal(ctx, pkgs, kevSet)
 	if err != nil {
-		// Fall back to cached findings if offline.
+		// Fall back to cached findings if offline, without marking scan complete or wiping caches.
 		if cached := c.loadCache(); len(cached) > 0 {
 			c.mu.Lock()
 			c.latest = cached
 			c.generation++
-			c.vulnCache = make(map[string]osvVuln)
+			c.lastScanComplete = false
+			c.lastQueryPartial = true
 			c.mu.Unlock()
 			return nil, nil
 		}
 		c.mu.Lock()
-		c.vulnCache = make(map[string]osvVuln)
+		c.lastScanComplete = false
+		c.lastQueryPartial = true
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -199,14 +272,17 @@ func (c *VulnsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	c.mu.Lock()
 	c.latest = findings
 	c.generation++
+	c.lastScanComplete = !partial
+	c.lastQueryPartial = partial
 	if len(kevSet) > 0 {
 		c.kevSet = kevSet
 	}
-	// Release detailed OSV advisory cache after each 6h scan to keep steady-state RSS low.
-	c.vulnCache = make(map[string]osvVuln)
 	c.mu.Unlock()
 
-	c.saveCache(findings)
+	// Never overwrite vulns-cache.json on partial OSV scans.
+	if !partial {
+		c.saveCache(findings)
+	}
 
 	return c.aggregateSignals(findings, time.Now().UTC()), nil
 }
@@ -331,7 +407,7 @@ func detectDPKGEcosystemVersioned(osReleasePath string) string {
 }
 
 // detectAlpineEcosystem returns the versioned OSV.dev Alpine ecosystem string
-// (e.g. "Alpine:v3.20"), falling back to "Alpine" when VERSION_ID is absent.
+// (e.g. "Alpine:v3.20", "Alpine:Edge"), falling back to "Alpine" when VERSION_ID is absent.
 func detectAlpineEcosystem(osReleasePath string) string {
 	if osReleasePath == "" {
 		return "Alpine"
@@ -340,7 +416,7 @@ func detectAlpineEcosystem(osReleasePath string) string {
 	if err != nil {
 		return "Alpine"
 	}
-	var id, verID string
+	var id, verID, prettyName string
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -357,15 +433,79 @@ func detectAlpineEcosystem(osReleasePath string) string {
 			id = strings.ToLower(v)
 		case "VERSION_ID":
 			verID = v
+		case "PRETTY_NAME":
+			prettyName = v
 		}
 	}
-	if id == "alpine" && verID != "" {
-		parts := strings.Split(verID, ".")
-		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			return "Alpine:v" + parts[0] + "." + parts[1]
+	if id == "alpine" {
+		lowerVer := strings.ToLower(verID)
+		lowerPretty := strings.ToLower(prettyName)
+		if strings.Contains(lowerVer, "_alpha") || strings.Contains(lowerVer, "_beta") ||
+			strings.Contains(lowerVer, "edge") || strings.Contains(lowerPretty, "edge") {
+			return "Alpine:Edge"
+		}
+		if verID != "" {
+			parts := strings.Split(verID, ".")
+			if len(parts) >= 2 && osvIsNumericIdent(parts[0]) && osvIsNumericIdent(parts[1]) {
+				return "Alpine:v" + parts[0] + "." + parts[1]
+			}
 		}
 	}
 	return "Alpine"
+}
+
+// vulnDetectUbuntuPro reports whether Ubuntu Pro / ESM is attached according to
+// /var/lib/ubuntu-advantage/status.json.
+func vulnDetectUbuntuPro(statusPath string) bool {
+	if statusPath == "" {
+		return false
+	}
+	f, err := os.Open(statusPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var st struct {
+		Attached bool `json:"attached"`
+		Services []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"services"`
+	}
+	if err := json.NewDecoder(io.LimitReader(f, 256<<10)).Decode(&st); err != nil {
+		return false
+	}
+	if st.Attached {
+		return true
+	}
+	for _, svc := range st.Services {
+		name := strings.ToLower(strings.TrimSpace(svc.Name))
+		status := strings.ToLower(strings.TrimSpace(svc.Status))
+		if strings.HasPrefix(name, "esm") && status == "enabled" {
+			return true
+		}
+	}
+	return false
+}
+
+// vulnPromoteUbuntuProEcosystem converts "Ubuntu:20.04:LTS" to "Ubuntu:Pro:20.04:LTS".
+func vulnPromoteUbuntuProEcosystem(eco string) string {
+	trimmed := strings.TrimSpace(eco)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "ubuntu:") || strings.Contains(lower, ":pro:") {
+		return trimmed
+	}
+	return "Ubuntu:Pro:" + trimmed[len("Ubuntu:"):]
+}
+
+// vulnPkgEffectiveEcosystem returns the effective OSV ecosystem for a package,
+// promoting Ubuntu:<rel> to Ubuntu:Pro:<rel> when the package carries an +esm version.
+func vulnPkgEffectiveEcosystem(pkg PackageRef) string {
+	eco := strings.TrimSpace(pkg.Ecosystem)
+	if strings.Contains(strings.ToLower(pkg.Version), "+esm") {
+		return vulnPromoteUbuntuProEcosystem(eco)
+	}
+	return eco
 }
 
 func vulnSeverity(vf core.VulnFinding) core.Severity {
@@ -379,6 +519,18 @@ func vulnSeverity(vf core.VulnFinding) core.Severity {
 		return core.SeverityInfo
 	}
 	return core.SeverityWarn
+}
+
+// vulnBucketDigest computes a deterministic 16-char sha256 hex digest over the
+// sorted findings in a severity bucket so signalStateKey detects newly added CVEs.
+func vulnBucketDigest(group []core.VulnFinding) string {
+	items := make([]string, len(group))
+	for i, vf := range group {
+		items[i] = fmt.Sprintf("%s|%s|%s|%t|%t", vf.CVE, vf.Pkg, vf.Version, vf.KEV, vf.Exposed)
+	}
+	sort.Strings(items)
+	sum := sha256.Sum256([]byte(strings.Join(items, "\n")))
+	return hex.EncodeToString(sum[:8])
 }
 
 // aggregateSignals collapses individual findings into at most 1 signal per severity tier
@@ -404,6 +556,7 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 		if len(group) == 0 {
 			continue
 		}
+		digest := vulnBucketDigest(group)
 		if len(group) == 1 {
 			vf := group[0]
 			signals = append(signals, core.Signal{
@@ -425,6 +578,7 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 					"patch_available": vf.PatchAvailable,
 					"patch_version":   vf.PatchVersion,
 					"count":           1,
+					"digest":          digest,
 				},
 				TS: now,
 			})
@@ -498,6 +652,7 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 				"exposed_count":   exposedCount,
 				"patchable_count": patchableCount,
 				"samples":         samples,
+				"digest":          digest,
 			},
 			TS: now,
 		})
@@ -507,18 +662,23 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 
 // parseDPKGQueryOutput parses tab-separated output from:
 // dpkg-query -W -f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n
-// filtering to installed ("ii") packages, querying by source package/version for OSV.dev accuracy,
-// and merging Exposure across binary packages that share a source package.
+// filtering to installed ("ii" and held "hi") packages, querying by source package/version for OSV.dev accuracy,
+// counting unique source packages toward maxInventoryPackages, and merging Exposure across binary packages.
 func parseDPKGQueryOutput(out []byte, detectedEco string, ports []core.PortExposure, add func(PackageRef)) {
+	dpkgParseQueryWithOwners(out, detectedEco, ports, nil, add)
+}
+
+func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
 	scanner := bufio.NewScanner(bytes.NewReader(out))
-	count := 0
-	for scanner.Scan() && count < maxInventoryPackages {
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	seenSources := make(map[string]struct{})
+	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), "\t")
 		if len(parts) < 3 {
 			continue
 		}
 		status := strings.TrimSpace(parts[0])
-		if !strings.HasPrefix(status, "ii") {
+		if len(status) < 2 || status[1] != 'i' {
 			continue
 		}
 		binName := strings.TrimSpace(parts[1])
@@ -553,23 +713,42 @@ func parseDPKGQueryOutput(out []byte, detectedEco string, ports []core.PortExpos
 				eco = "Debian"
 			}
 		}
-		svc, exposed := correlatePackageExposure(binName, ports)
-		if !exposed && qName != binName {
+		if strings.Contains(strings.ToLower(qVer), "+esm") || strings.Contains(strings.ToLower(binVer), "+esm") {
+			eco = vulnPromoteUbuntuProEcosystem(eco)
+		}
+		srcKey := eco + ":" + qName + "@" + qVer
+		if _, exists := seenSources[srcKey]; !exists {
+			if len(seenSources) >= maxInventoryPackages {
+				continue
+			}
+			seenSources[srcKey] = struct{}{}
+		}
+		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, binName, qName)
+		if s2, e2 := correlatePackageExposure(binName, ports); e2 {
+			exposed = true
+			svc = mergeServiceNames(svc, s2)
+		}
+		if qName != binName {
 			if s2, e2 := correlatePackageExposure(qName, ports); e2 {
-				svc, exposed = s2, true
+				exposed = true
+				svc = mergeServiceNames(svc, s2)
 			}
 		}
 		add(PackageRef{Name: qName, Version: qVer, Ecosystem: eco, Service: svc, Exposed: exposed})
-		count++
 	}
 }
 
 // parseAPKInfoOutput parses `apk info -v` lines of the form `<name>-<ver>-r<rev>`.
 func parseAPKInfoOutput(out []byte, alpineEco string, ports []core.PortExposure, add func(PackageRef)) {
+	apkParseInfoWithOwners(out, alpineEco, ports, nil, add)
+}
+
+func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
 	if alpineEco == "" {
 		alpineEco = "Alpine"
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	count := 0
 	for scanner.Scan() && count < maxInventoryPackages {
 		line := strings.TrimSpace(scanner.Text())
@@ -578,10 +757,79 @@ func parseAPKInfoOutput(out []byte, alpineEco string, ports []core.PortExposure,
 			continue
 		}
 		pkgName, pkgVer := m[1], m[2]
-		svc, exposed := correlatePackageExposure(pkgName, ports)
+		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, pkgName)
+		if s2, e2 := correlatePackageExposure(pkgName, ports); e2 {
+			exposed = true
+			svc = mergeServiceNames(svc, s2)
+		}
 		add(PackageRef{Name: pkgName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
 		count++
 	}
+}
+
+// apkParseInstalledDB parses /lib/apk/db/installed stanzas, querying by APK origin (`o:`)
+// falling back to binary package (`P:`) for OSV.dev Alpine SecDB accuracy.
+func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
+	if alpineEco == "" {
+		alpineEco = "Alpine"
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	seenOrigins := make(map[string]struct{})
+	var pkgName, pkgVer, origin string
+
+	flush := func() {
+		defer func() {
+			pkgName, pkgVer, origin = "", "", ""
+		}()
+		if pkgName == "" || pkgVer == "" {
+			return
+		}
+		qName := origin
+		if qName == "" {
+			qName = pkgName
+		}
+		key := alpineEco + ":" + qName + "@" + pkgVer
+		if _, exists := seenOrigins[key]; !exists {
+			if len(seenOrigins) >= maxInventoryPackages {
+				return
+			}
+			seenOrigins[key] = struct{}{}
+		}
+		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, pkgName, qName)
+		if s2, e2 := correlatePackageExposure(pkgName, ports); e2 {
+			exposed = true
+			svc = mergeServiceNames(svc, s2)
+		}
+		if qName != pkgName {
+			if s2, e2 := correlatePackageExposure(qName, ports); e2 {
+				exposed = true
+				svc = mergeServiceNames(svc, s2)
+			}
+		}
+		add(PackageRef{Name: qName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		if len(line) < 2 || line[1] != ':' {
+			continue
+		}
+		val := strings.TrimSpace(line[2:])
+		switch line[0] {
+		case 'P':
+			pkgName = val
+		case 'V':
+			pkgVer = val
+		case 'o':
+			origin = val
+		}
+	}
+	flush()
 }
 
 // detectRPMEcosystem inspects an os-release file and returns the OSV.dev ecosystem string
@@ -680,34 +928,59 @@ func extractRPMSourceName(srcRPM, verRel string) string {
 }
 
 // parseRPMQueryOutput parses tab-separated output from:
-// rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n'
+// rpm -qa --qf '%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n'
+// (and remains backward-compatible with 2/3-column '%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n').
 func parseRPMQueryOutput(out []byte, rpmEco string, ports []core.PortExposure, add func(PackageRef)) {
+	rpmParseQueryWithOwners(out, rpmEco, ports, nil, add)
+}
+
+func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
 	if rpmEco == "" {
 		rpmEco = "Red Hat"
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	count := 0
 	for scanner.Scan() && count < maxInventoryPackages {
 		parts := strings.Split(scanner.Text(), "\t")
 		if len(parts) < 2 {
 			continue
 		}
-		binName := strings.TrimSpace(parts[0])
-		verRel := strings.TrimSpace(parts[1])
+		var epoch, binName, verRel, srcRPM string
+		if len(parts) >= 4 {
+			epoch = strings.TrimSpace(parts[0])
+			binName = strings.TrimSpace(parts[1])
+			verRel = strings.TrimSpace(parts[2])
+			srcRPM = parts[3]
+		} else {
+			binName = strings.TrimSpace(parts[0])
+			verRel = strings.TrimSpace(parts[1])
+			if len(parts) >= 3 {
+				srcRPM = parts[2]
+			}
+		}
 		if binName == "" || verRel == "" || binName == "gpg-pubkey" {
 			continue
 		}
-		var srcName string
-		if len(parts) >= 3 {
-			srcName = extractRPMSourceName(parts[2], verRel)
-		}
-		svc, exposed := correlatePackageExposure(binName, ports)
-		if !exposed && srcName != "" && srcName != binName {
-			if s2, e2 := correlatePackageExposure(srcName, ports); e2 {
-				svc, exposed = s2, true
+		srcName := extractRPMSourceName(srcRPM, verRel)
+		version := verRel
+		if epoch != "" && !strings.EqualFold(epoch, "(none)") && !strings.Contains(verRel, ":") {
+			if ep, err := strconv.Atoi(epoch); err == nil && ep > 0 {
+				version = strconv.Itoa(ep) + ":" + verRel
 			}
 		}
-		add(PackageRef{Name: binName, Version: verRel, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
+		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, binName, srcName)
+		if s2, e2 := correlatePackageExposure(binName, ports); e2 {
+			exposed = true
+			svc = mergeServiceNames(svc, s2)
+		}
+		if srcName != "" && srcName != binName {
+			if s2, e2 := correlatePackageExposure(srcName, ports); e2 {
+				exposed = true
+				svc = mergeServiceNames(svc, s2)
+			}
+		}
+		add(PackageRef{Name: binName, Version: version, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
 		count++
 	}
 }
@@ -725,15 +998,15 @@ func mapSharedLibToPackages(soBase string) []string {
 	case strings.HasPrefix(lower, "libcrypto.so"):
 		return []string{"openssl", "libcrypto"}
 	case strings.HasPrefix(lower, "libc.so"):
-		return []string{"glibc", "libc"}
+		return []string{"glibc", "libc6"}
 	case strings.HasPrefix(lower, "ld-musl"):
 		return []string{"musl"}
 	case strings.HasPrefix(lower, "libcurl.so") || strings.HasPrefix(lower, "libcurl-"):
 		return []string{"curl", "libcurl"}
-	case strings.HasPrefix(lower, "libssh2.so"):
-		return []string{"libssh2", "openssh", "libssh"}
-	case strings.HasPrefix(lower, "libssh"):
-		return []string{"openssh", "libssh"}
+	case strings.HasPrefix(lower, "libssh2.so") || strings.HasPrefix(lower, "libssh2-"):
+		return []string{"libssh2"}
+	case strings.HasPrefix(lower, "libssh.so") || strings.HasPrefix(lower, "libssh-"):
+		return []string{"libssh"}
 	case strings.HasPrefix(lower, "libpq.so"):
 		return []string{"postgresql", "libpq"}
 	case strings.HasPrefix(lower, "libxml2.so"):
@@ -812,8 +1085,10 @@ func collectExposedLibraries(procRoot string, ports []core.PortExposure) map[str
 		_ = f.Close()
 		svc := pe.ProcessName
 		for _, pkg := range libs {
-			if prev, exists := exposed[pkg]; !exists || (prev == "" && svc != "") {
+			if prev, exists := exposed[pkg]; !exists {
 				exposed[pkg] = svc
+			} else if svc != "" {
+				exposed[pkg] = mergeServiceNames(prev, svc)
 			}
 		}
 	}
@@ -836,9 +1111,16 @@ func matchExposedLibrary(pkgName string, exposedLibs map[string]string) (service
 		if len(libPkg) < 3 {
 			continue
 		}
+		// Never let bare "libc" over-match unrelated packages like "libc-ares*".
+		if libPkg == "libc" {
+			if strings.HasPrefix(lowerPkg, "libc") && len(lowerPkg) > 4 && lowerPkg[4] >= '0' && lowerPkg[4] <= '9' {
+				return svc, true
+			}
+			continue
+		}
 		if strings.HasPrefix(lowerPkg, libPkg) && len(lowerPkg) > len(libPkg) {
 			next := lowerPkg[len(libPkg)]
-			if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
+			if next == '-' || next == '_' || next == '.' || next == ':' || (next >= '0' && next <= '9') {
 				return svc, true
 			}
 		}
@@ -846,16 +1128,241 @@ func matchExposedLibrary(pkgName string, exposedLibs map[string]string) (service
 	return "", false
 }
 
+func pkgLookupOwnerExposure(ownerPkgs map[string]string, names ...string) (string, bool) {
+	if len(ownerPkgs) == 0 {
+		return "", false
+	}
+	var svc string
+	exposed := false
+	for _, n := range names {
+		key := strings.ToLower(strings.TrimSpace(n))
+		if key == "" {
+			continue
+		}
+		if s, ok := ownerPkgs[key]; ok {
+			exposed = true
+			svc = mergeServiceNames(svc, s)
+		}
+	}
+	return svc, exposed
+}
+
+func pkgParseDPKGOwnerOutput(out []byte) []string {
+	var pkgs []string
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "diversion ") || strings.HasPrefix(line, "local diversion ") {
+			continue
+		}
+		left, _, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		for _, tok := range strings.Split(left, ",") {
+			p := strings.TrimSpace(tok)
+			if archIdx := strings.IndexByte(p, ':'); archIdx > 0 {
+				p = strings.TrimSpace(p[:archIdx])
+			}
+			if p == "" {
+				continue
+			}
+			lp := strings.ToLower(p)
+			if _, dup := seen[lp]; !dup {
+				seen[lp] = struct{}{}
+				pkgs = append(pkgs, p)
+			}
+		}
+	}
+	return pkgs
+}
+
+func pkgParseRPMOwnerOutput(out []byte) []string {
+	var pkgs []string
+	seen := make(map[string]struct{})
+	addName := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" || n == "(none)" || n == "gpg-pubkey" {
+			return
+		}
+		ln := strings.ToLower(n)
+		if _, dup := seen[ln]; !dup {
+			seen[ln] = struct{}{}
+			pkgs = append(pkgs, n)
+		}
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		addName(parts[0])
+		if len(parts) >= 2 {
+			addName(extractRPMSourceName(parts[1], ""))
+		}
+	}
+	return pkgs
+}
+
+func pkgParseAPKOwnerOutput(out []byte) []string {
+	var pkgs []string
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		_, right, ok := strings.Cut(line, " is owned by ")
+		if !ok {
+			continue
+		}
+		owner := strings.TrimSpace(right)
+		if m := reAPKPackage.FindStringSubmatch(owner); len(m) == 3 {
+			owner = m[1]
+		}
+		if owner == "" {
+			continue
+		}
+		lo := strings.ToLower(owner)
+		if _, dup := seen[lo]; !dup {
+			seen[lo] = struct{}{}
+			pkgs = append(pkgs, owner)
+		}
+	}
+	return pkgs
+}
+
+// pkgDefaultResolveExeOwners resolves the distro package(s) owning a listener executable path
+// using dpkg -S / rpm -qf / apk info --who-owns with a short 2s timeout.
+func pkgDefaultResolveExeOwners(ctx context.Context, exePath string) []string {
+	p := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(exePath), " (deleted)"))
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-") {
+		return nil
+	}
+	candidates := []string{p}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" && resolved != p && strings.HasPrefix(resolved, "/") {
+		candidates = append(candidates, resolved)
+	}
+	// Handle Debian/Ubuntu /usr-merge path aliases (/usr/sbin/X <-> /sbin/X).
+	if strings.HasPrefix(p, "/usr/bin/") || strings.HasPrefix(p, "/usr/sbin/") || strings.HasPrefix(p, "/usr/lib/") {
+		candidates = append(candidates, strings.TrimPrefix(p, "/usr"))
+	} else if strings.HasPrefix(p, "/bin/") || strings.HasPrefix(p, "/sbin/") || strings.HasPrefix(p, "/lib/") {
+		candidates = append(candidates, "/usr"+p)
+	}
+
+	if _, err := exec.LookPath("dpkg"); err == nil {
+		for _, cand := range candidates {
+			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			out, err := exec.CommandContext(cmdCtx, "dpkg", "-S", "--", cand).Output()
+			cancel()
+			if err == nil {
+				if pkgs := pkgParseDPKGOwnerOutput(out); len(pkgs) > 0 {
+					return pkgs
+				}
+			}
+		}
+		return nil
+	}
+	if _, err := exec.LookPath("rpm"); err == nil {
+		for _, cand := range candidates {
+			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			out, err := exec.CommandContext(cmdCtx, "rpm", "-qf", "--qf", "%{NAME}\t%{SOURCERPM}\n", "--", cand).Output()
+			cancel()
+			if err == nil {
+				if pkgs := pkgParseRPMOwnerOutput(out); len(pkgs) > 0 {
+					return pkgs
+				}
+			}
+		}
+		return nil
+	}
+	if _, err := exec.LookPath("apk"); err == nil {
+		for _, cand := range candidates {
+			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			out, err := exec.CommandContext(cmdCtx, "apk", "info", "--who-owns", "--", cand).Output()
+			cancel()
+			if err == nil {
+				if pkgs := pkgParseAPKOwnerOutput(out); len(pkgs) > 0 {
+					return pkgs
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// pkgCollectExposedOwners resolves /proc/<pid>/exe owning packages at most once per
+// unique public listener executable path.
+func pkgCollectExposedOwners(ctx context.Context, procRoot string, ports []core.PortExposure, resolver func(context.Context, string) []string) map[string]string {
+	if len(ports) == 0 || resolver == nil {
+		return nil
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	resolvedByExe := make(map[string][]string)
+	owners := make(map[string]string)
+	for _, pe := range ports {
+		if !pe.Public || pe.PID <= 0 {
+			continue
+		}
+		linkPath := filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe")
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			continue
+		}
+		exe := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(target), " (deleted)"))
+		if exe == "" || !strings.HasPrefix(exe, "/") {
+			continue
+		}
+		pkgs, done := resolvedByExe[exe]
+		if !done {
+			pkgs = resolver(ctx, exe)
+			resolvedByExe[exe] = pkgs
+		}
+		svc := pe.ProcessName
+		for _, pkg := range pkgs {
+			key := strings.ToLower(strings.TrimSpace(pkg))
+			if key == "" {
+				continue
+			}
+			if prev, ok := owners[key]; !ok {
+				owners[key] = svc
+			} else if svc != "" {
+				owners[key] = mergeServiceNames(prev, svc)
+			}
+		}
+	}
+	return owners
+}
+
 // CollectInventory gathers dpkg/apk/rpm packages, loaded shared libraries from public listeners,
-// and Go buildinfo from listening service binaries.
+// /proc/<pid>/exe owning packages, and Go buildinfo from listening service binaries.
 func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	c.mu.RLock()
 	portsFn := c.portsFn
 	osReleasePath := c.osReleasePath
 	procRoot := c.procRoot
+	apkDBPath := c.apkInstalledPath
+	uaStatusPath := c.ubuntuProStatusPath
+	exeOwnerFn := c.exeOwnerFn
+	goInspectFn := c.goInspectFn
 	c.mu.RUnlock()
 	if procRoot == "" {
 		procRoot = "/proc"
+	}
+	if apkDBPath == "" {
+		apkDBPath = apkDefaultInstalledDBPath
+	}
+	if uaStatusPath == "" {
+		uaStatusPath = vulnDefaultUbuntuProStatusPath
+	}
+	if exeOwnerFn == nil {
+		exeOwnerFn = pkgDefaultResolveExeOwners
+	}
+	if goInspectFn == nil {
+		goInspectFn = InspectGoBinary
 	}
 
 	var ports []core.PortExposure
@@ -863,6 +1370,7 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		ports = portsFn()
 	}
 	exposedLibs := collectExposedLibraries(procRoot, ports)
+	exposedOwners := pkgCollectExposedOwners(ctx, procRoot, ports, exeOwnerFn)
 
 	var pkgs []PackageRef
 	seenIdx := make(map[string]int)
@@ -870,23 +1378,25 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		if p.Name == "" || p.Version == "" {
 			return
 		}
+		if len(exposedOwners) > 0 {
+			if svc, ok := pkgLookupOwnerExposure(exposedOwners, p.Name); ok {
+				p.Exposed = true
+				p.Service = mergeServiceNames(p.Service, svc)
+			}
+		}
 		if !p.Exposed && len(exposedLibs) > 0 {
 			if svc, ok := matchExposedLibrary(p.Name, exposedLibs); ok {
 				p.Exposed = true
-				if p.Service == "" {
-					p.Service = svc
-				}
+				p.Service = mergeServiceNames(p.Service, svc)
 			}
 		}
 		key := p.Ecosystem + ":" + p.Name + "@" + p.Version
 		if idx, ok := seenIdx[key]; ok {
-			if p.Exposed && !pkgs[idx].Exposed {
+			if p.Exposed {
 				pkgs[idx].Exposed = true
-				if p.Service != "" {
-					pkgs[idx].Service = p.Service
-				}
-			} else if pkgs[idx].Service == "" && p.Service != "" {
-				pkgs[idx].Service = p.Service
+			}
+			if p.Service != "" {
+				pkgs[idx].Service = mergeServiceNames(pkgs[idx].Service, p.Service)
 			}
 			return
 		}
@@ -894,18 +1404,37 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		pkgs = append(pkgs, p)
 	}
 
-	// 1. Go debug/buildinfo from listening PIDs.
+	// 1. Go debug/buildinfo from listening PIDs, deduplicated by (PID, exe).
+	type vulnGoInspectKey struct {
+		pid int
+		exe string
+	}
+	type vulnGoInspectRes struct {
+		refs []PackageRef
+		err  error
+	}
+	inspectedGo := make(map[vulnGoInspectKey]vulnGoInspectRes)
 	for _, pe := range ports {
 		if pe.PID <= 0 {
 			continue
 		}
 		// Open /proc/<pid>/exe directly so replaced/deleted running binaries still reflect the live ELF.
 		exePath := filepath.Join(procRoot, strconv.Itoa(pe.PID), "exe")
-		refs, err := InspectGoBinary(exePath)
-		if err != nil {
+		resolvedExe, err := os.Readlink(exePath)
+		if err != nil || resolvedExe == "" {
+			resolvedExe = exePath
+		}
+		gk := vulnGoInspectKey{pid: pe.PID, exe: resolvedExe}
+		res, done := inspectedGo[gk]
+		if !done {
+			refs, ierr := goInspectFn(exePath)
+			res = vulnGoInspectRes{refs: refs, err: ierr}
+			inspectedGo[gk] = res
+		}
+		if res.err != nil {
 			continue
 		}
-		for _, r := range refs {
+		for _, r := range res.refs {
 			r.Service = pe.ProcessName
 			r.Exposed = pe.Public
 			r.BinaryAge = pe.BinaryAgeDays
@@ -913,30 +1442,36 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		}
 	}
 
-	// 2. Debian/Ubuntu packages (dpkg-query) - installed only ("ii"), keyed by source package for OSV.dev.
+	// 2. Debian/Ubuntu packages (dpkg-query) - installed ("ii") and held ("hi"), keyed by source package for OSV.dev.
 	if _, err := exec.LookPath("dpkg-query"); err == nil {
 		detectedEco := detectDPKGEcosystemVersioned(osReleasePath)
+		if vulnDetectUbuntuPro(uaStatusPath) {
+			detectedEco = vulnPromoteUbuntuProEcosystem(detectedEco)
+		}
 		out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
 		if err == nil {
-			parseDPKGQueryOutput(out, detectedEco, ports, add)
+			dpkgParseQueryWithOwners(out, detectedEco, ports, exposedOwners, add)
 		}
 	}
 
-	// 3. Alpine packages (apk) if present.
-	if _, err := exec.LookPath("apk"); err == nil {
-		alpineEco := detectAlpineEcosystem(osReleasePath)
+	// 3. Alpine packages: parse /lib/apk/db/installed (preserves o: origin) when readable,
+	// falling back to `apk info -v`.
+	alpineEco := detectAlpineEcosystem(osReleasePath)
+	if apkData, err := os.ReadFile(apkDBPath); err == nil && len(apkData) > 0 {
+		apkParseInstalledDB(apkData, alpineEco, ports, exposedOwners, add)
+	} else if _, err := exec.LookPath("apk"); err == nil {
 		out, err := exec.CommandContext(ctx, "apk", "info", "-v").Output()
 		if err == nil {
-			parseAPKInfoOutput(out, alpineEco, ports, add)
+			apkParseInfoWithOwners(out, alpineEco, ports, exposedOwners, add)
 		}
 	}
 
 	// 4. RPM-based distros (RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux, SUSE) if rpm is present.
 	if _, err := exec.LookPath("rpm"); err == nil {
 		rpmEco := detectRPMEcosystem(osReleasePath)
-		out, err := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
+		out, err := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
 		if err == nil {
-			parseRPMQueryOutput(out, rpmEco, ports, add)
+			rpmParseQueryWithOwners(out, rpmEco, ports, exposedOwners, add)
 		}
 	}
 
@@ -944,17 +1479,126 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 }
 
 var servicePackageAliases = map[string][]string{
-	"nginx":    {"nginx"},
-	"php":      {"php", "php-fpm"},
-	"openssh":  {"sshd"},
-	"sshd":     {"sshd"},
-	"caddy":    {"caddy"},
-	"postgres": {"postgres"},
-	"redis":    {"redis-server", "redis"},
-	"node":     {"node"},
-	"python":   {"python", "uvicorn", "gunicorn"},
-	"docker":   {"dockerd"},
-	"apache":   {"apache2", "httpd"},
+	"nginx":           {"nginx"},
+	"php":             {"php", "php-fpm"},
+	"openssh":         {"sshd"},
+	"sshd":            {"sshd"},
+	"caddy":           {"caddy"},
+	"postgres":        {"postgres", "postmaster"},
+	"postgresql":      {"postgres", "postmaster"},
+	"redis":           {"redis-server", "redis"},
+	"docker":          {"dockerd", "docker-proxy"},
+	"docker-ce":       {"dockerd", "docker-proxy"},
+	"docker.io":       {"dockerd", "docker-proxy"},
+	"apache":          {"apache2", "httpd"},
+	"apache2":         {"apache2", "httpd"},
+	"httpd":           {"apache2", "httpd"},
+	"bind9":           {"named"},
+	"bind":            {"named"},
+	"postfix":         {"master", "smtpd", "qmgr"},
+	"mysql":           {"mysqld", "mariadbd"},
+	"mysql-8.0":       {"mysqld", "mariadbd"},
+	"mariadb":         {"mariadbd", "mysqld"},
+	"openjdk":         {"java"},
+	"rabbitmq-server": {"beam.smp", "beam"},
+	"rabbitmq":        {"beam.smp", "beam"},
+	"erlang":          {"beam.smp", "beam"},
+	"openldap":        {"slapd"},
+	"slapd":           {"slapd"},
+	"samba":           {"smbd", "nmbd"},
+	"varnish":         {"varnishd"},
+	"uvicorn":         {"uvicorn"},
+	"gunicorn":        {"gunicorn"},
+}
+
+func pkgIsSepByte(c byte) bool {
+	return c == '-' || c == '_' || c == '.' || c == ':'
+}
+
+func pkgTokenHasBoundary(s, prefix string) bool {
+	if s == prefix {
+		return true
+	}
+	if strings.HasPrefix(s, prefix) && len(s) > len(prefix) {
+		return pkgIsSepByte(s[len(prefix)])
+	}
+	return false
+}
+
+func pkgTokenHasBoundaryOrDigit(s, prefix string) bool {
+	if pkgTokenHasBoundary(s, prefix) {
+		return true
+	}
+	if strings.HasPrefix(s, prefix) && len(s) > len(prefix) {
+		next := s[len(prefix)]
+		return next >= '0' && next <= '9'
+	}
+	return false
+}
+
+// pkgIsInterpreterOrAmbiguousProc identifies runtimes or generic daemon names whose
+// raw proc prefix should NOT match arbitrary `<proc>-*` library packages.
+func pkgIsInterpreterOrAmbiguousProc(proc string) bool {
+	switch proc {
+	case "node", "nodejs", "python", "python2", "python3", "java", "ruby", "perl", "master", "named", "beam", "beam.smp":
+		return true
+	}
+	if strings.HasPrefix(proc, "python") && len(proc) > len("python") {
+		rest := proc[len("python"):]
+		if rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// pkgMatchesRuntime strictly matches interpreter runtime packages (e.g., python3.12, nodejs)
+// without over-matching unrelated library packages (python3-apt, node-lodash).
+func pkgMatchesRuntime(lowerPkg, runtime string) bool {
+	switch runtime {
+	case "python":
+		if lowerPkg == "python" || lowerPkg == "python2" || lowerPkg == "python3" {
+			return true
+		}
+		if !strings.HasPrefix(lowerPkg, "python") {
+			return false
+		}
+		rest := lowerPkg[len("python"):]
+		// Allow version digits/dots (python3.12, python2.7) and core runtime subpackages (-minimal/-defaults/-stdlib).
+		i := 0
+		for i < len(rest) && ((rest[i] >= '0' && rest[i] <= '9') || rest[i] == '.') {
+			i++
+		}
+		if i == 0 {
+			return false
+		}
+		suffix := rest[i:]
+		return suffix == "" || suffix == "-minimal" || suffix == "-defaults" || suffix == "-stdlib"
+	case "node":
+		if lowerPkg == "node" || lowerPkg == "nodejs" {
+			return true
+		}
+		if strings.HasPrefix(lowerPkg, "nodejs") && len(lowerPkg) > len("nodejs") {
+			next := lowerPkg[len("nodejs")]
+			return pkgIsSepByte(next) || (next >= '0' && next <= '9')
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func pkgProcMatchesAlias(proc, alias string) bool {
+	if proc == alias {
+		return true
+	}
+	// Short/ambiguous daemon names must match exactly or at a separator boundary, never via substring.
+	switch alias {
+	case "master", "named", "java", "node", "beam", "beam.smp", "slapd", "smbd", "nmbd", "varnishd", "sshd", "mysqld", "mariadbd", "dockerd", "docker-proxy":
+		return pkgTokenHasBoundary(proc, alias)
+	default:
+		return pkgTokenHasBoundaryOrDigit(proc, alias)
+	}
 }
 
 func packageMatchesProcName(lowerPkg, proc string) bool {
@@ -964,18 +1608,17 @@ func packageMatchesProcName(lowerPkg, proc string) bool {
 	if lowerPkg == proc {
 		return true
 	}
-	// Require boundary or >=4 chars to avoid short dpkg name FPs (e.g. "ed" in "redis-server", "at" in "tomcat", "apr" in "haproxy", "dd" in "caddy").
-	if len(proc) >= 4 && strings.HasPrefix(lowerPkg, proc) {
-		if len(lowerPkg) == len(proc) {
-			return true
-		}
-		next := lowerPkg[len(proc)]
-		if next == '-' || next == '_' || next == '.' || (next >= '0' && next <= '9') {
-			return true
-		}
+	if pkgIsInterpreterOrAmbiguousProc(proc) {
+		return false
 	}
-	if len(lowerPkg) >= 4 {
+	// Require separator boundary (or version digit) and >=4 chars to avoid short dpkg name FPs
+	// (e.g. "ed" in "redis-server", "at" in "tomcat", "apr" in "haproxy", "dd" in "caddy").
+	if len(proc) >= 4 && pkgTokenHasBoundaryOrDigit(lowerPkg, proc) {
+		return true
+	}
+	if len(lowerPkg) >= 4 && !pkgIsInterpreterOrAmbiguousProc(lowerPkg) {
 		if strings.HasPrefix(proc, lowerPkg+"-") || strings.HasPrefix(proc, lowerPkg+"_") ||
+			strings.HasPrefix(proc, lowerPkg+".") || strings.HasPrefix(proc, lowerPkg+":") ||
 			strings.HasSuffix(proc, "-"+lowerPkg) || strings.HasSuffix(proc, "_"+lowerPkg) ||
 			strings.Contains(proc, "-"+lowerPkg+"-") {
 			return true
@@ -989,6 +1632,9 @@ func correlatePackageExposure(pkgName string, ports []core.PortExposure) (servic
 		return "", false
 	}
 	lowerPkg := strings.ToLower(strings.TrimSpace(pkgName))
+	if lowerPkg == "" {
+		return "", false
+	}
 	for _, pe := range ports {
 		if !pe.Public {
 			continue
@@ -1000,10 +1646,30 @@ func correlatePackageExposure(pkgName string, ports []core.PortExposure) (servic
 		if packageMatchesProcName(lowerPkg, proc) {
 			return pe.ProcessName, true
 		}
+		// Strict runtime matching for python/node so python3-* / node-* libraries do not over-match.
+		if (pkgProcMatchesAlias(proc, "python") || pkgProcMatchesAlias(proc, "uvicorn") || pkgProcMatchesAlias(proc, "gunicorn")) &&
+			pkgMatchesRuntime(lowerPkg, "python") {
+			return pe.ProcessName, true
+		}
+		if (pkgProcMatchesAlias(proc, "node") || pkgProcMatchesAlias(proc, "nodejs")) &&
+			pkgMatchesRuntime(lowerPkg, "node") {
+			return pe.ProcessName, true
+		}
+		// Match RPM/Debian java-*-openjdk packages when java is listening.
+		if pkgProcMatchesAlias(proc, "java") && strings.Contains(lowerPkg, "-openjdk") {
+			return pe.ProcessName, true
+		}
 		for pkgPrefix, procNames := range servicePackageAliases {
-			if strings.HasPrefix(lowerPkg, pkgPrefix) {
+			matchedPkg := false
+			switch pkgPrefix {
+			case "php", "postgres", "postgresql", "mysql", "mariadb", "apache", "openjdk", "erlang", "samba", "varnish", "redis", "openssh", "nginx":
+				matchedPkg = pkgTokenHasBoundaryOrDigit(lowerPkg, pkgPrefix)
+			default:
+				matchedPkg = pkgTokenHasBoundary(lowerPkg, pkgPrefix)
+			}
+			if matchedPkg {
 				for _, pn := range procNames {
-					if proc == pn || strings.Contains(proc, pn) {
+					if pkgProcMatchesAlias(proc, pn) {
 						return pe.ProcessName, true
 					}
 				}
@@ -1013,18 +1679,46 @@ func correlatePackageExposure(pkgName string, ports []core.PortExposure) (servic
 	return "", false
 }
 
+// vulnNormalizeGoVersion strips ` X:...` GOEXPERIMENT suffixes and normalizes
+// Go toolchain version strings to SemVer (e.g. "go1.23rc1" -> "1.23.0-rc.1",
+// "go1.23beta2" -> "1.23.0-beta.2", "go1.23" -> "1.23.0").
+func vulnNormalizeGoVersion(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(s, " \t"); idx > 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimPrefix(s, "go")
+	s = strings.TrimPrefix(s, "v")
+	if m := vulnReGoPre.FindStringSubmatch(s); len(m) == 6 {
+		patch := m[3]
+		if patch == "" {
+			patch = "0"
+		}
+		return fmt.Sprintf("%s.%s.%s-%s.%s", m[1], m[2], patch, m[4], m[5])
+	}
+	if m := vulnReGoTwoPart.FindStringSubmatch(s); len(m) == 3 {
+		return m[1] + "." + m[2] + ".0"
+	}
+	return s
+}
+
 func extractGoModuleRefs(info *debug.BuildInfo, ageDays float64) []PackageRef {
 	var refs []PackageRef
 	if info == nil {
 		return nil
 	}
 	if info.GoVersion != "" {
-		refs = append(refs, PackageRef{
-			Name:      "stdlib",
-			Version:   strings.TrimPrefix(info.GoVersion, "go"),
-			Ecosystem: "Go",
-			BinaryAge: ageDays,
-		})
+		if normVer := vulnNormalizeGoVersion(info.GoVersion); normVer != "" {
+			refs = append(refs, PackageRef{
+				Name:      "stdlib",
+				Version:   normVer,
+				Ecosystem: "Go",
+				BinaryAge: ageDays,
+			})
+		}
 	}
 	if info.Main.Path != "" && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		refs = append(refs, PackageRef{
@@ -1122,7 +1816,7 @@ type osvAffected struct {
 			Fixed        string `json:"fixed,omitempty"`
 			LastAffected string `json:"last_affected,omitempty"`
 		} `json:"events"`
-	} `json:"ranges"`
+	} `json:"ranges,omitempty"`
 	EcosystemSpecific struct {
 		UbuntuPriority string `json:"ubuntu_priority"`
 		Severity       string `json:"severity"`
@@ -1146,14 +1840,14 @@ type osvVuln struct {
 	ID        string   `json:"id"`
 	Modified  string   `json:"modified,omitempty"`
 	Withdrawn string   `json:"withdrawn,omitempty"`
-	Aliases   []string `json:"aliases"`
+	Aliases   []string `json:"aliases,omitempty"`
 	Upstream  []string `json:"upstream,omitempty"`
-	Summary   string   `json:"summary"`
-	Details   string   `json:"details"`
+	Summary   string   `json:"summary,omitempty"`
+	Details   string   `json:"details,omitempty"`
 	Severity  []struct {
 		Type  string `json:"type"`
 		Score string `json:"score"`
-	} `json:"severity"`
+	} `json:"severity,omitempty"`
 	DatabaseSpecific struct {
 		Severity       string `json:"severity"`
 		UbuntuPriority string `json:"ubuntu_priority"`
@@ -1162,7 +1856,22 @@ type osvVuln struct {
 		Severity       string `json:"severity"`
 		UbuntuPriority string `json:"ubuntu_priority"`
 	} `json:"ecosystem_specific"`
-	Affected []osvAffected `json:"affected"`
+	Affected []osvAffected `json:"affected,omitempty"`
+}
+
+type osvDetailCacheEntry struct {
+	Vuln     osvVuln `json:"vuln"`
+	LastUsed int64   `json:"last_used"`
+}
+
+type osvDetailCacheFile struct {
+	Version int                   `json:"version"`
+	Entries []osvDetailCacheEntry `json:"entries"`
+}
+
+type vulnKEVCacheFile struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	CVEs      []string  `json:"cves"`
 }
 
 func (v osvVuln) isStub() bool {
@@ -1258,26 +1967,438 @@ func deriveOSVVulnBaseURL(batchURL string) string {
 	return trimmed + "/vulns/"
 }
 
+func vulnTruncateUTF8(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func osvCompactAffected(affected []osvAffected) []osvAffected {
+	if len(affected) == 0 {
+		return nil
+	}
+	out := make([]osvAffected, 0, len(affected))
+	for _, aff := range affected {
+		var compact osvAffected
+		compact.Package.Name = strings.TrimSpace(aff.Package.Name)
+		compact.Package.Ecosystem = strings.TrimSpace(aff.Package.Ecosystem)
+		compact.EcosystemSpecific.UbuntuPriority = strings.TrimSpace(aff.EcosystemSpecific.UbuntuPriority)
+		compact.EcosystemSpecific.Severity = strings.TrimSpace(aff.EcosystemSpecific.Severity)
+		compact.EcosystemSpecific.Urgency = strings.TrimSpace(aff.EcosystemSpecific.Urgency)
+		compact.DatabaseSpecific.UbuntuPriority = strings.TrimSpace(aff.DatabaseSpecific.UbuntuPriority)
+		compact.DatabaseSpecific.Severity = strings.TrimSpace(aff.DatabaseSpecific.Severity)
+
+		for _, r := range aff.Ranges {
+			var evs []struct {
+				Introduced   string `json:"introduced,omitempty"`
+				Fixed        string `json:"fixed,omitempty"`
+				LastAffected string `json:"last_affected,omitempty"`
+			}
+			for _, ev := range r.Events {
+				intro := strings.TrimSpace(ev.Introduced)
+				fixed := strings.TrimSpace(ev.Fixed)
+				last := strings.TrimSpace(ev.LastAffected)
+				if intro == "" && fixed == "" && last == "" {
+					continue
+				}
+				evs = append(evs, struct {
+					Introduced   string `json:"introduced,omitempty"`
+					Fixed        string `json:"fixed,omitempty"`
+					LastAffected string `json:"last_affected,omitempty"`
+				}{
+					Introduced:   intro,
+					Fixed:        fixed,
+					LastAffected: last,
+				})
+			}
+			if len(evs) > 0 {
+				compact.Ranges = append(compact.Ranges, struct {
+					Type   string `json:"type"`
+					Events []struct {
+						Introduced   string `json:"introduced,omitempty"`
+						Fixed        string `json:"fixed,omitempty"`
+						LastAffected string `json:"last_affected,omitempty"`
+					} `json:"events"`
+				}{
+					Type:   strings.TrimSpace(r.Type),
+					Events: evs,
+				})
+			}
+		}
+
+		if len(aff.EcosystemSpecific.Binaries) > 0 {
+			seenBin := make(map[string]struct{}, len(aff.EcosystemSpecific.Binaries))
+			for _, b := range aff.EcosystemSpecific.Binaries {
+				bn := strings.TrimSpace(b.BinaryName)
+				if bn == "" {
+					continue
+				}
+				k := strings.ToLower(bn)
+				if _, dup := seenBin[k]; dup {
+					continue
+				}
+				seenBin[k] = struct{}{}
+				compact.EcosystemSpecific.Binaries = append(compact.EcosystemSpecific.Binaries, struct {
+					BinaryName    string `json:"binary_name"`
+					BinaryVersion string `json:"binary_version"`
+				}{
+					BinaryName: bn,
+				})
+			}
+		}
+
+		// Preserve GOOS applicability for isNonLinuxOnlyGoAdvisory in 1 compact entry.
+		if len(aff.EcosystemSpecific.Imports) > 0 {
+			appliesLinux := false
+			var firstNonLinux string
+			for _, imp := range aff.EcosystemSpecific.Imports {
+				if len(imp.GOOS) == 0 {
+					appliesLinux = true
+					break
+				}
+				for _, osName := range imp.GOOS {
+					trimmed := strings.TrimSpace(osName)
+					if strings.EqualFold(trimmed, "linux") {
+						appliesLinux = true
+						break
+					}
+					if firstNonLinux == "" && trimmed != "" {
+						firstNonLinux = trimmed
+					}
+				}
+				if appliesLinux {
+					break
+				}
+			}
+			goos := []string{"linux"}
+			if !appliesLinux && firstNonLinux != "" {
+				goos = []string{firstNonLinux}
+			}
+			compact.EcosystemSpecific.Imports = []struct {
+				Path string   `json:"path"`
+				GOOS []string `json:"goos"`
+			}{
+				{GOOS: goos},
+			}
+		}
+
+		hasSev := compact.EcosystemSpecific.UbuntuPriority != "" ||
+			compact.EcosystemSpecific.Severity != "" ||
+			compact.EcosystemSpecific.Urgency != "" ||
+			compact.DatabaseSpecific.UbuntuPriority != "" ||
+			compact.DatabaseSpecific.Severity != ""
+		if len(compact.Ranges) == 0 && len(compact.EcosystemSpecific.Binaries) == 0 &&
+			len(compact.EcosystemSpecific.Imports) == 0 && !hasSev {
+			continue
+		}
+		out = append(out, compact)
+	}
+	return out
+}
+
 func compactOSVVuln(v osvVuln) osvVuln {
-	if len(v.Details) > 512 {
-		v.Details = v.Details[:512]
+	var out osvVuln
+	out.ID = strings.TrimSpace(v.ID)
+	out.Modified = strings.TrimSpace(v.Modified)
+	out.Withdrawn = strings.TrimSpace(v.Withdrawn)
+	for _, a := range v.Aliases {
+		if t := strings.TrimSpace(a); t != "" {
+			out.Aliases = append(out.Aliases, t)
+		}
 	}
-	if len(v.Summary) > 512 {
-		v.Summary = v.Summary[:512]
+	for _, u := range v.Upstream {
+		if t := strings.TrimSpace(u); t != "" {
+			out.Upstream = append(out.Upstream, t)
+		}
 	}
-	return v
+	summary := strings.TrimSpace(v.Summary)
+	if summary == "" {
+		summary = strings.TrimSpace(v.Details)
+	}
+	out.Summary = vulnTruncateUTF8(summary, vulnMaxSummaryBytes)
+	// Details is dropped after compacting into Summary to keep RSS and disk cache small.
+	for _, s := range v.Severity {
+		score := strings.TrimSpace(s.Score)
+		if score == "" {
+			continue
+		}
+		out.Severity = append(out.Severity, struct {
+			Type  string `json:"type"`
+			Score string `json:"score"`
+		}{
+			Type:  strings.TrimSpace(s.Type),
+			Score: score,
+		})
+	}
+	out.DatabaseSpecific.Severity = strings.TrimSpace(v.DatabaseSpecific.Severity)
+	out.DatabaseSpecific.UbuntuPriority = strings.TrimSpace(v.DatabaseSpecific.UbuntuPriority)
+	out.EcosystemSpecific.Severity = strings.TrimSpace(v.EcosystemSpecific.Severity)
+	out.EcosystemSpecific.UbuntuPriority = strings.TrimSpace(v.EcosystemSpecific.UbuntuPriority)
+	out.Affected = osvCompactAffected(v.Affected)
+	return out
+}
+
+func vulnWriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if path == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".vigil-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (c *VulnsCollector) osvDetailCachePath() string {
+	if c.cachePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.cachePath), vulnDetailCacheFilename)
+}
+
+func (c *VulnsCollector) vulnKEVCachePath() string {
+	if c.cachePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.cachePath), vulnKEVCacheFilename)
+}
+
+func (c *VulnsCollector) vulnTouchLocked(id string) {
+	if c.vulnCacheTouch == nil {
+		c.vulnCacheTouch = make(map[string]int64)
+	}
+	ts := time.Now().UnixNano()
+	if ts <= c.vulnCacheSeq {
+		ts = c.vulnCacheSeq + 1
+	}
+	c.vulnCacheSeq = ts
+	c.vulnCacheTouch[id] = ts
+}
+
+func (c *VulnsCollector) vulnEvictLocked(keepID string) {
+	if len(c.vulnCache) <= maxVulnCacheEntries {
+		return
+	}
+	type kv struct {
+		id    string
+		touch int64
+	}
+	items := make([]kv, 0, len(c.vulnCache))
+	for k := range c.vulnCache {
+		if k == keepID {
+			continue
+		}
+		items = append(items, kv{id: k, touch: c.vulnCacheTouch[k]})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].touch != items[j].touch {
+			return items[i].touch < items[j].touch
+		}
+		return items[i].id < items[j].id
+	})
+	excess := len(c.vulnCache) - maxVulnCacheEntries
+	for i := 0; i < excess && i < len(items); i++ {
+		delete(c.vulnCache, items[i].id)
+		delete(c.vulnCacheTouch, items[i].id)
+	}
+}
+
+func (c *VulnsCollector) ensureOSVDetailCacheLoaded() {
+	c.mu.RLock()
+	loaded := c.vulnCacheLoaded
+	c.mu.RUnlock()
+	if loaded {
+		return
+	}
+
+	path := c.osvDetailCachePath()
+	var parsed osvDetailCacheFile
+	if path != "" {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			_ = json.Unmarshal(data, &parsed)
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.vulnCacheLoaded {
+		return
+	}
+	c.vulnCacheLoaded = true
+	if c.vulnCache == nil {
+		c.vulnCache = make(map[string]osvVuln)
+	}
+	if c.vulnCacheTouch == nil {
+		c.vulnCacheTouch = make(map[string]int64)
+	}
+	for _, entry := range parsed.Entries {
+		id := strings.TrimSpace(entry.Vuln.ID)
+		if id == "" {
+			continue
+		}
+		// Never overwrite an entry already seeded in memory.
+		if _, exists := c.vulnCache[id]; exists {
+			continue
+		}
+		c.vulnCache[id] = compactOSVVuln(entry.Vuln)
+		touch := entry.LastUsed
+		if touch <= 0 {
+			touch = 1
+		}
+		c.vulnCacheTouch[id] = touch
+		if touch > c.vulnCacheSeq {
+			c.vulnCacheSeq = touch
+		}
+	}
+	c.vulnEvictLocked("")
+}
+
+func (c *VulnsCollector) saveOSVDetailCache() {
+	path := c.osvDetailCachePath()
+	if path == "" {
+		return
+	}
+	c.mu.RLock()
+	entries := make([]osvDetailCacheEntry, 0, len(c.vulnCache))
+	for id, v := range c.vulnCache {
+		if id == "" {
+			continue
+		}
+		entries = append(entries, osvDetailCacheEntry{
+			Vuln:     v,
+			LastUsed: c.vulnCacheTouch[id],
+		})
+	}
+	c.mu.RUnlock()
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].LastUsed != entries[j].LastUsed {
+			return entries[i].LastUsed < entries[j].LastUsed
+		}
+		return entries[i].Vuln.ID < entries[j].Vuln.ID
+	})
+	if len(entries) > maxVulnCacheEntries {
+		entries = entries[len(entries)-maxVulnCacheEntries:]
+	}
+	payload := osvDetailCacheFile{
+		Version: 1,
+		Entries: entries,
+	}
+	if data, err := json.Marshal(payload); err == nil {
+		_ = vulnWriteFileAtomic(path, data, 0o600)
+	}
+}
+
+func (c *VulnsCollector) saveKEVCache(kevSet map[string]struct{}) {
+	path := c.vulnKEVCachePath()
+	if path == "" || len(kevSet) == 0 {
+		return
+	}
+	cves := make([]string, 0, len(kevSet))
+	for id := range kevSet {
+		cves = append(cves, id)
+	}
+	sort.Strings(cves)
+	data, err := json.Marshal(vulnKEVCacheFile{
+		UpdatedAt: time.Now().UTC(),
+		CVEs:      cves,
+	})
+	if err == nil {
+		_ = vulnWriteFileAtomic(path, data, 0o600)
+	}
+}
+
+func (c *VulnsCollector) getOrLoadKEVCache() map[string]struct{} {
+	c.mu.RLock()
+	if len(c.kevSet) > 0 {
+		out := make(map[string]struct{}, len(c.kevSet))
+		for k := range c.kevSet {
+			out[k] = struct{}{}
+		}
+		c.mu.RUnlock()
+		return out
+	}
+	alreadyLoaded := c.kevLoaded
+	c.mu.RUnlock()
+	if alreadyLoaded {
+		return nil
+	}
+
+	path := c.vulnKEVCachePath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	var cached vulnKEVCacheFile
+	if err := json.Unmarshal(data, &cached); err != nil || len(cached.CVEs) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(cached.CVEs))
+	for _, id := range cached.CVEs {
+		if norm := strings.ToUpper(strings.TrimSpace(id)); norm != "" {
+			set[norm] = struct{}{}
+		}
+	}
+	c.mu.Lock()
+	if len(c.kevSet) == 0 && len(set) > 0 {
+		c.kevSet = set
+	}
+	c.kevLoaded = true
+	c.mu.Unlock()
+	return set
 }
 
 func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id, expectedModified string) (osvVuln, bool) {
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") {
 		return osvVuln{}, false
 	}
-	c.mu.RLock()
+	c.mu.Lock()
 	cached, ok := c.vulnCache[id]
-	c.mu.RUnlock()
 	if ok && (expectedModified == "" || cached.Modified == expectedModified) {
+		c.vulnTouchLocked(id)
+		c.mu.Unlock()
 		return cached, true
 	}
+	c.mu.Unlock()
 
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -1294,7 +2415,7 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 		return osvVuln{}, false
 	}
 	var detail osvVuln
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&detail); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, osvMaxDetailBodyBytes)).Decode(&detail); err != nil {
 		return osvVuln{}, false
 	}
 	if detail.ID == "" {
@@ -1308,27 +2429,21 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 	if c.vulnCache == nil {
 		c.vulnCache = make(map[string]osvVuln)
 	}
-	if len(c.vulnCache) >= maxVulnCacheEntries {
-		evict := len(c.vulnCache) - maxVulnCacheEntries + 64
-		for k := range c.vulnCache {
-			if k == id {
-				continue
-			}
-			delete(c.vulnCache, k)
-			evict--
-			if evict <= 0 {
-				break
-			}
-		}
-	}
 	c.vulnCache[id] = detail
+	c.vulnTouchLocked(id)
+	c.vulnEvictLocked(id)
 	c.mu.Unlock()
 	return detail, true
 }
 
-func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp, kevSet map[string]struct{}) {
+// enrichOSVStubs hydrates OSV querybatch {id, modified} stubs from the persistent detail cache
+// and bounded concurrent GET /v1/vulns/<id> calls. Returns partial=true when stubs were
+// truncated by maxVulnDetailFetch or any detail fetch failed/was canceled.
+func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp, kevSet map[string]struct{}) bool {
+	c.ensureOSVDetailCacheLoaded()
+
 	// Pass 1: hydrate fresh cache hits in-place BEFORE counting toward maxVulnDetailFetch.
-	c.mu.RLock()
+	c.mu.Lock()
 	for bi := range batches {
 		for ri := range batches[bi].Results {
 			for vi := range batches[bi].Results[ri].Vulns {
@@ -1337,12 +2452,13 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 					continue
 				}
 				if cached, ok := c.vulnCache[v.ID]; ok && (v.Modified == "" || cached.Modified == v.Modified) {
+					c.vulnTouchLocked(v.ID)
 					batches[bi].Results[ri].Vulns[vi] = cached
 				}
 			}
 		}
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
 	// Pass 2: collect remaining uncached/stale stubs up to maxVulnDetailFetch, prioritizing:
 	// (0) KEV+Exposed, (1) KEV, (2) Exposed+GHSA/GO/CVE, (3) Exposed, (4) Listening+GHSA/GO/CVE,
@@ -1401,6 +2517,7 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 		}
 	}
 
+	truncated := len(bestTier) > maxVulnDetailFetch
 	seen := make(map[string]struct{}, maxVulnDetailFetch)
 	var todo []stubReq
 	for t := 0; t < numTiers && len(todo) < maxVulnDetailFetch; t++ {
@@ -1417,12 +2534,13 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 		}
 	}
 	if len(todo) == 0 {
-		return
+		return truncated
 	}
 
 	baseURL := deriveOSVVulnBaseURL(batchURL)
 	fetched := make(map[string]osvVuln, len(todo))
 	var fmu sync.Mutex
+	var failed atomic.Int32
 	sem := make(chan struct{}, vulnDetailConc)
 	var wg sync.WaitGroup
 	for _, item := range todo {
@@ -1434,32 +2552,36 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				failed.Add(1)
 				return
 			}
 			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, item.id, item.modified); ok {
 				fmu.Lock()
 				fetched[item.id] = d
 				fmu.Unlock()
+			} else {
+				failed.Add(1)
 			}
 		}()
 	}
 	wg.Wait()
 
-	if len(fetched) == 0 {
-		return
-	}
-	for bi := range batches {
-		for ri := range batches[bi].Results {
-			for vi := range batches[bi].Results[ri].Vulns {
-				v := batches[bi].Results[ri].Vulns[vi]
-				if v.isStub() {
-					if d, ok := fetched[v.ID]; ok {
-						batches[bi].Results[ri].Vulns[vi] = d
+	if len(fetched) > 0 {
+		c.saveOSVDetailCache()
+		for bi := range batches {
+			for ri := range batches[bi].Results {
+				for vi := range batches[bi].Results[ri].Vulns {
+					v := batches[bi].Results[ri].Vulns[vi]
+					if v.isStub() {
+						if d, ok := fetched[v.ID]; ok {
+							batches[bi].Results[ri].Vulns[vi] = d
+						}
 					}
 				}
 			}
 		}
 	}
+	return truncated || failed.Load() > 0 || len(fetched) < len(todo)
 }
 
 // cvss31Roundup implements the FIRST CVSS v3.1 Appendix A Roundup function.
@@ -1817,7 +2939,7 @@ func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
 		return best
 	}
 
-	if hostEco := strings.TrimSpace(pkg.Ecosystem); hostEco != "" {
+	if hostEco := vulnPkgEffectiveEcosystem(pkg); hostEco != "" {
 		bestMatched := 0.0
 		for _, aff := range v.Affected {
 			if aff.Package.Ecosystem != "" && !osvEcosystemMatches(aff.Package.Ecosystem, hostEco) {
@@ -1849,7 +2971,15 @@ func parseOSVCVSSForPkg(v osvVuln, pkg PackageRef, isKEV bool) float64 {
 
 func normalizeOSVEcosystem(eco string) string {
 	s := strings.ToLower(strings.TrimSpace(eco))
-	if strings.HasPrefix(s, "ubuntu:") && !strings.Contains(s, ":pro:") && strings.HasSuffix(s, ":lts") {
+	if strings.HasPrefix(s, "ubuntu:pro:") {
+		rest := strings.TrimPrefix(s, "ubuntu:pro:")
+		rest = strings.TrimSuffix(rest, ":lts")
+		if rest != "" && !strings.Contains(rest, ":") {
+			return "ubuntu:pro:" + rest
+		}
+		return s
+	}
+	if strings.HasPrefix(s, "ubuntu:") && strings.HasSuffix(s, ":lts") {
 		base := strings.TrimSuffix(s, ":lts")
 		if strings.Count(base, ":") == 1 {
 			return base
@@ -1870,10 +3000,34 @@ func osvEcosystemMatches(affEco, hostEco string) bool {
 	if a == h {
 		return true
 	}
-	if (strings.Contains(a, ":pro:") || strings.Contains(a, "esm")) && !strings.Contains(h, ":pro:") {
+	affIsPro := strings.Contains(a, ":pro:") || strings.Contains(a, "esm")
+	hostIsPro := strings.Contains(h, ":pro:") || strings.Contains(h, "esm")
+	if affIsPro && !hostIsPro {
 		return false
 	}
-	return normalizeOSVEcosystem(a) == normalizeOSVEcosystem(h)
+	normA := normalizeOSVEcosystem(a)
+	normH := normalizeOSVEcosystem(h)
+	if normA == normH {
+		return true
+	}
+	// Ubuntu Pro hosts also receive standard Ubuntu updates for the same release.
+	if hostIsPro && !affIsPro && strings.HasPrefix(normH, "ubuntu:pro:") {
+		baseHost := "ubuntu:" + strings.TrimPrefix(normH, "ubuntu:pro:")
+		return normA == baseHost
+	}
+	return false
+}
+
+func osvIsNumericIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseSemverTuple(v string) (major, minor, patch int, pre string, ok bool) {
@@ -1891,6 +3045,9 @@ func parseSemverTuple(v string) (major, minor, patch int, pre string, ok bool) {
 	if len(parts) < 2 || len(parts) > 3 {
 		return 0, 0, 0, "", false
 	}
+	if !osvIsNumericIdent(parts[0]) || !osvIsNumericIdent(parts[1]) {
+		return 0, 0, 0, "", false
+	}
 	maj, err := strconv.Atoi(parts[0])
 	if err != nil {
 		return 0, 0, 0, "", false
@@ -1901,6 +3058,9 @@ func parseSemverTuple(v string) (major, minor, patch int, pre string, ok bool) {
 	}
 	pat := 0
 	if len(parts) == 3 {
+		if !osvIsNumericIdent(parts[2]) {
+			return 0, 0, 0, "", false
+		}
 		pat, err = strconv.Atoi(parts[2])
 		if err != nil {
 			return 0, 0, 0, "", false
@@ -1909,6 +3069,8 @@ func parseSemverTuple(v string) (major, minor, patch int, pre string, ok bool) {
 	return maj, min, pat, pre, true
 }
 
+// compareSemver implements SemVer 2.0.0 precedence comparison, including
+// numeric comparison of dot-separated prerelease identifiers (v1.0.0-rc.10 > v1.0.0-rc.2).
 func compareSemver(a, b string) (int, bool) {
 	aMaj, aMin, aPat, aPre, okA := parseSemverTuple(a)
 	bMaj, bMin, bPat, bPre, okB := parseSemverTuple(b)
@@ -1940,21 +3102,64 @@ func compareSemver(a, b string) (int, bool) {
 		return 1, true // release > prerelease
 	case bPre == "":
 		return -1, true
-	case aPre < bPre:
+	}
+	aIDs := strings.Split(aPre, ".")
+	bIDs := strings.Split(bPre, ".")
+	for i := 0; i < len(aIDs) && i < len(bIDs); i++ {
+		ai, bi := aIDs[i], bIDs[i]
+		if ai == bi {
+			continue
+		}
+		aNum := osvIsNumericIdent(ai)
+		bNum := osvIsNumericIdent(bi)
+		switch {
+		case aNum && bNum:
+			if c := dpkgCompareDecimal(ai, bi); c != 0 {
+				return c, true
+			}
+		case aNum && !bNum:
+			return -1, true // SemVer 2.0.0 §11.4.3: numeric < non-numeric
+		case !aNum && bNum:
+			return 1, true
+		default:
+			if ai < bi {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	switch {
+	case len(aIDs) < len(bIDs):
 		return -1, true
-	default:
+	case len(aIDs) > len(bIDs):
 		return 1, true
+	default:
+		return 0, true
 	}
 }
 
 func firstFixedInAffected(aff osvAffected, pkgVersion string) string {
+	return vulnFirstFixedInAffected(aff, pkgVersion, aff.Package.Ecosystem)
+}
+
+func vulnFirstFixedInAffected(aff osvAffected, pkgVersion, hostEco string) string {
 	pkgVer := strings.TrimSpace(pkgVersion)
+	effEco := strings.TrimSpace(aff.Package.Ecosystem)
+	if effEco == "" {
+		effEco = strings.TrimSpace(hostEco)
+	}
 	for _, r := range aff.Ranges {
-		isSemver := strings.EqualFold(strings.TrimSpace(r.Type), "SEMVER")
+		rType := strings.ToUpper(strings.TrimSpace(r.Type))
+		if rType == "GIT" {
+			continue
+		}
+		isSemver := rType == "SEMVER" || (rType == "" && strings.EqualFold(effEco, "Go"))
 		if isSemver && pkgVer != "" {
-			if _, _, _, _, ok := parseSemverTuple(pkgVer); ok {
+			normPkg := vulnNormalizeGoVersion(pkgVer)
+			if _, _, _, _, ok := parseSemverTuple(normPkg); ok {
 				curIntro := ""
 				inOpenRange := false
+				bestFix := ""
 				for _, ev := range r.Events {
 					if intro := strings.TrimSpace(ev.Introduced); intro != "" {
 						curIntro = intro
@@ -1962,15 +3167,20 @@ func firstFixedInAffected(aff osvAffected, pkgVersion string) string {
 						continue
 					}
 					if fixed := strings.TrimSpace(ev.Fixed); fixed != "" {
+						normFixed := vulnNormalizeGoVersion(fixed)
 						introOK := curIntro == "" || curIntro == "0"
 						if !introOK {
-							if cmp, ok := compareSemver(pkgVer, curIntro); ok && cmp >= 0 {
+							if cmp, ok := compareSemver(normPkg, vulnNormalizeGoVersion(curIntro)); ok && cmp >= 0 {
 								introOK = true
 							}
 						}
 						if introOK {
-							if cmp, ok := compareSemver(pkgVer, fixed); ok && cmp < 0 {
-								return fixed
+							if cmp, ok := compareSemver(normPkg, normFixed); ok && cmp < 0 {
+								if bestFix == "" {
+									bestFix = fixed
+								} else if cmp2, ok2 := compareSemver(normFixed, vulnNormalizeGoVersion(bestFix)); ok2 && cmp2 < 0 {
+									bestFix = fixed
+								}
 							}
 						}
 						curIntro = ""
@@ -1982,6 +3192,9 @@ func firstFixedInAffected(aff osvAffected, pkgVersion string) string {
 						inOpenRange = false
 					}
 				}
+				if bestFix != "" {
+					return bestFix
+				}
 				if inOpenRange {
 					// Current branch is affected with no fixed event yet (do not borrow another branch's fix).
 					continue
@@ -1989,6 +3202,50 @@ func firstFixedInAffected(aff osvAffected, pkgVersion string) string {
 				continue
 			}
 		}
+
+		// Evaluate ECOSYSTEM ranges (and any range carrying an ecosystem or introduced event)
+		// against pkgVersion so fixed <= pkgVersion is never returned as PatchAvailable.
+		hasIntro := false
+		for _, ev := range r.Events {
+			if strings.TrimSpace(ev.Introduced) != "" {
+				hasIntro = true
+				break
+			}
+		}
+		isEcoRange := rType == "ECOSYSTEM" || (rType == "" && (strings.TrimSpace(aff.Package.Ecosystem) != "" || hasIntro))
+		if isEcoRange && pkgVer != "" {
+			curIntro := ""
+			bestFix := ""
+			for _, ev := range r.Events {
+				if intro := strings.TrimSpace(ev.Introduced); intro != "" {
+					curIntro = intro
+					continue
+				}
+				if fixed := strings.TrimSpace(ev.Fixed); fixed != "" {
+					introOK := curIntro == "" || curIntro == "0"
+					if !introOK {
+						if vulnCompareEcosystemVersion(effEco, pkgVer, curIntro) >= 0 {
+							introOK = true
+						}
+					}
+					if introOK && vulnCompareEcosystemVersion(effEco, pkgVer, fixed) < 0 {
+						if bestFix == "" || vulnCompareEcosystemVersion(effEco, fixed, bestFix) < 0 {
+							bestFix = fixed
+						}
+					}
+					curIntro = ""
+					continue
+				}
+				if last := strings.TrimSpace(ev.LastAffected); last != "" {
+					curIntro = ""
+				}
+			}
+			if bestFix != "" {
+				return bestFix
+			}
+			continue
+		}
+
 		for _, ev := range r.Events {
 			if fixed := strings.TrimSpace(ev.Fixed); fixed != "" {
 				return fixed
@@ -2015,17 +3272,16 @@ func extractOSVPatchVersion(v osvVuln, pkg PackageRef) string {
 			break
 		}
 	}
+	pkgName := strings.TrimSpace(pkg.Name)
+	hostEco := vulnPkgEffectiveEcosystem(pkg)
 	if !hasScoped {
 		for _, aff := range v.Affected {
-			if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+			if fixed := vulnFirstFixedInAffected(aff, pkg.Version, hostEco); fixed != "" {
 				return fixed
 			}
 		}
 		return ""
 	}
-
-	pkgName := strings.TrimSpace(pkg.Name)
-	hostEco := strings.TrimSpace(pkg.Ecosystem)
 
 	// Pass 1: exact package name + exact ecosystem match.
 	for _, aff := range v.Affected {
@@ -2040,12 +3296,12 @@ func extractOSVPatchVersion(v osvVuln, pkg PackageRef) string {
 		if affEco != "" && !strings.EqualFold(affEco, hostEco) {
 			continue
 		}
-		if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+		if fixed := vulnFirstFixedInAffected(aff, pkg.Version, hostEco); fixed != "" {
 			return fixed
 		}
 	}
 
-	// Pass 2: exact package name + release-compatible ecosystem match (e.g. Ubuntu:20.04 <-> Ubuntu:20.04:LTS).
+	// Pass 2: exact package name + release-compatible ecosystem match (e.g. Ubuntu:20.04 <-> Ubuntu:20.04:LTS, Ubuntu:Pro).
 	for _, aff := range v.Affected {
 		affName := strings.TrimSpace(aff.Package.Name)
 		affEco := strings.TrimSpace(aff.Package.Ecosystem)
@@ -2058,7 +3314,7 @@ func extractOSVPatchVersion(v osvVuln, pkg PackageRef) string {
 		if !osvEcosystemMatches(affEco, hostEco) {
 			continue
 		}
-		if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+		if fixed := vulnFirstFixedInAffected(aff, pkg.Version, hostEco); fixed != "" {
 			return fixed
 		}
 	}
@@ -2069,7 +3325,7 @@ func extractOSVPatchVersion(v osvVuln, pkg PackageRef) string {
 			continue
 		}
 		if affectedMatchesBinary(aff, pkgName) {
-			if fixed := firstFixedInAffected(aff, pkg.Version); fixed != "" {
+			if fixed := vulnFirstFixedInAffected(aff, pkg.Version, hostEco); fixed != "" {
 				return fixed
 			}
 		}
@@ -2087,6 +3343,90 @@ func normalizeCVEID(raw string) string {
 		}
 	}
 	return up
+}
+
+// vulnSelectCanonicalCVE chooses the canonical CVE/advisory ID and KEV status for an OSV
+// record: preserves an existing CVE-* ID (unless another alias is in CISA KEV), prefers a
+// KEV CVE alias when multiple aliases exist, and never blindly overwrites with the last alias.
+func vulnSelectCanonicalCVE(v osvVuln, kevSet map[string]struct{}) (cve string, isKEV bool) {
+	base := normalizeCVEID(v.ID)
+	if base == "" {
+		base = strings.TrimSpace(v.ID)
+	}
+	baseIsKEV := false
+	if _, ok := kevSet[base]; ok {
+		baseIsKEV = true
+	}
+	if _, ok := kevSet[strings.ToUpper(strings.TrimSpace(v.ID))]; ok {
+		baseIsKEV = true
+	}
+
+	anyKEV := baseIsKEV
+	var firstAliasCVE, firstKEVAliasCVE string
+	for _, a := range v.Aliases {
+		norm := normalizeCVEID(a)
+		if norm == "" {
+			continue
+		}
+		_, inKEV := kevSet[norm]
+		if inKEV {
+			anyKEV = true
+		}
+		if strings.HasPrefix(norm, "CVE-") {
+			if firstAliasCVE == "" {
+				firstAliasCVE = norm
+			}
+			if inKEV && firstKEVAliasCVE == "" {
+				firstKEVAliasCVE = norm
+			}
+		}
+	}
+
+	var upstreamCVEs []string
+	var firstKEVUpstreamCVE string
+	for _, u := range v.Upstream {
+		norm := normalizeCVEID(u)
+		if norm == "" {
+			continue
+		}
+		_, inKEV := kevSet[norm]
+		if inKEV {
+			anyKEV = true
+		}
+		if strings.HasPrefix(norm, "CVE-") {
+			upstreamCVEs = append(upstreamCVEs, norm)
+			if inKEV && firstKEVUpstreamCVE == "" {
+				firstKEVUpstreamCVE = norm
+			}
+		}
+	}
+
+	if strings.HasPrefix(base, "CVE-") {
+		switch {
+		case baseIsKEV:
+			cve = base
+		case firstKEVAliasCVE != "":
+			cve = firstKEVAliasCVE
+		case firstKEVUpstreamCVE != "":
+			cve = firstKEVUpstreamCVE
+		default:
+			cve = base
+		}
+	} else {
+		switch {
+		case firstKEVAliasCVE != "":
+			cve = firstKEVAliasCVE
+		case firstAliasCVE != "":
+			cve = firstAliasCVE
+		case firstKEVUpstreamCVE != "":
+			cve = firstKEVUpstreamCVE
+		case len(upstreamCVEs) == 1:
+			cve = upstreamCVEs[0]
+		default:
+			cve = base
+		}
+	}
+	return cve, anyKEV
 }
 
 func postOSVBatch(ctx context.Context, client *http.Client, endpoint string, queries []osvQueryItem) (osvBatchResp, error) {
@@ -2109,7 +3449,7 @@ func postOSVBatch(ctx context.Context, client *http.Client, endpoint string, que
 		return osvBatchResp{}, fmt.Errorf("OSV querybatch status %d", resp.StatusCode)
 	}
 	var parsed osvBatchResp
-	decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
+	decErr := json.NewDecoder(io.LimitReader(resp.Body, osvMaxBatchBodyBytes)).Decode(&parsed)
 	_ = resp.Body.Close()
 	if decErr != nil {
 		return osvBatchResp{}, decErr
@@ -2120,15 +3460,24 @@ func postOSVBatch(ctx context.Context, client *http.Client, endpoint string, que
 // QueryOSVBatch queries OSV.dev querybatch in chunks of 500, follows next_page_token pagination,
 // enriches {id, modified} stubs via bounded GET /v1/vulns/<id> calls, and annotates CISA KEV status.
 func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, kevSet map[string]struct{}) ([]core.VulnFinding, error) {
+	findings, partial, err := c.queryOSVBatchInternal(ctx, pkgs, kevSet)
+	c.mu.Lock()
+	c.lastQueryPartial = partial
+	c.mu.Unlock()
+	return findings, err
+}
+
+func (c *VulnsCollector) queryOSVBatchInternal(ctx context.Context, pkgs []PackageRef, kevSet map[string]struct{}) ([]core.VulnFinding, bool, error) {
 	c.mu.RLock()
 	endpoint := c.osvURL
 	client := c.httpClient
 	c.mu.RUnlock()
 
 	if len(pkgs) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
+	partial := false
 	var batches []osvBatchResp
 	for start := 0; start < len(pkgs); start += osvBatchChunkSize {
 		end := start + osvBatchChunkSize
@@ -2140,11 +3489,14 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 		for i, p := range chunk {
 			queries[i].Version = p.Version
 			queries[i].Package.Name = p.Name
-			queries[i].Package.Ecosystem = p.Ecosystem
+			queries[i].Package.Ecosystem = vulnPkgEffectiveEcosystem(p)
 		}
 		parsed, err := postOSVBatch(ctx, client, endpoint, queries)
 		if err != nil {
-			return nil, err
+			return nil, true, err
+		}
+		if len(parsed.Results) != len(chunk) {
+			partial = true
 		}
 
 		// Follow per-query next_page_token pagination (bounded by maxOSVBatchPages).
@@ -2178,7 +3530,11 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 			}
 			nextResp, err := postOSVBatch(ctx, client, endpoint, nextQueries)
 			if err != nil {
-				break // keep already-fetched pages on transient pagination error
+				partial = true
+				break // keep already-fetched pages on transient pagination error, but mark partial
+			}
+			if len(nextResp.Results) != len(nextQueries) {
+				partial = true
 			}
 			for j, origIdx := range nextIndices {
 				if j >= len(nextResp.Results) {
@@ -2201,13 +3557,22 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				parsed.Results[origIdx].NextPageToken = sub.NextPageToken
 			}
 		}
+		// If any query still has an unconsumed NextPageToken after maxOSVBatchPages, mark partial.
+		for i := 0; i < len(parsed.Results) && i < len(chunk); i++ {
+			if strings.TrimSpace(parsed.Results[i].NextPageToken) != "" {
+				partial = true
+				break
+			}
+		}
 
 		batches = append(batches, parsed)
 	}
 
 	// Real OSV.dev querybatch returns {id, modified} stubs; fetch full advisory details
 	// gracefully (leaving full mock querybatch responses untouched).
-	c.enrichOSVStubs(ctx, client, endpoint, pkgs, batches, kevSet)
+	if c.enrichOSVStubs(ctx, client, endpoint, pkgs, batches, kevSet) {
+		partial = true
+	}
 
 	now := time.Now().UTC()
 	var findings []core.VulnFinding
@@ -2226,39 +3591,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				if isNonLinuxOnlyGoAdvisory(v, p) {
 					continue
 				}
-				cve := normalizeCVEID(v.ID)
-				if cve == "" {
-					cve = v.ID
-				}
-				isKEV := false
-				if _, ok := kevSet[cve]; ok {
-					isKEV = true
-				}
-				if _, ok := kevSet[strings.ToUpper(v.ID)]; ok {
-					isKEV = true
-				}
-				for _, a := range v.Aliases {
-					norm := normalizeCVEID(a)
-					if strings.HasPrefix(norm, "CVE-") {
-						cve = norm
-					}
-					if _, ok := kevSet[norm]; ok {
-						isKEV = true
-					}
-				}
-				var upstreamCVEs []string
-				for _, u := range v.Upstream {
-					norm := normalizeCVEID(u)
-					if strings.HasPrefix(norm, "CVE-") {
-						upstreamCVEs = append(upstreamCVEs, norm)
-						if _, ok := kevSet[norm]; ok {
-							isKEV = true
-						}
-					}
-				}
-				if !strings.HasPrefix(cve, "CVE-") && len(upstreamCVEs) == 1 {
-					cve = upstreamCVEs[0]
-				}
+				cve, isKEV := vulnSelectCanonicalCVE(v, kevSet)
 				if v.isStub() && !isKEV && !p.Exposed && strings.TrimSpace(p.Service) == "" {
 					continue
 				}
@@ -2267,9 +3600,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				if summary == "" {
 					summary = v.Details
 				}
-				if len(summary) > 280 {
-					summary = summary[:280]
-				}
+				summary = vulnTruncateUTF8(summary, vulnMaxSummaryBytes)
 				cvss := parseOSVCVSSForPkg(v, p, isKEV)
 				findings = append(findings, core.VulnFinding{
 					ID:             fmt.Sprintf("%s:%s:%s@%s", c.nodeID, cve, p.Name, p.Version),
@@ -2292,7 +3623,7 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 			}
 		}
 	}
-	return filterAndDeduplicateVulns(findings), nil
+	return filterAndDeduplicateVulns(findings), partial, nil
 }
 
 // isNonLinuxOnlyGoAdvisory reports whether a Go OSV advisory applies strictly to
@@ -2378,84 +3709,349 @@ func mergeServiceNames(a, b string) string {
 	return strings.Join(out, ",")
 }
 
-// comparePkgVersion compares package versions so older/lower versions sort first (-1).
-// Uses semver comparison when both versions parse as semver, falling back to natural
-// segment-by-segment numeric/lexicographic comparison (handling dpkg versions like
-// 2.35-0ubuntu3.11 vs 2.35-0ubuntu3.18).
-func comparePkgVersion(a, b string) int {
+func dpkgCompareDecimal(a, b string) int {
+	sa := strings.TrimLeft(a, "0")
+	sb := strings.TrimLeft(b, "0")
+	if len(sa) != len(sb) {
+		if len(sa) < len(sb) {
+			return -1
+		}
+		return 1
+	}
+	if sa < sb {
+		return -1
+	}
+	if sa > sb {
+		return 1
+	}
+	return 0
+}
+
+func dpkgSplitEpoch(v string) (string, string) {
+	if idx := strings.IndexByte(v, ':'); idx > 0 && osvIsNumericIdent(v[:idx]) {
+		return v[:idx], v[idx+1:]
+	}
+	return "0", v
+}
+
+// dpkgCharOrder implements Debian Policy §5.6.12 character sorting:
+// '~' (-1) < end-of-string (0) < letters ('A'..'Z', 'a'..'z') < non-letters (byte + 256).
+func dpkgCharOrder(c byte) int {
+	if c == '~' {
+		return -1
+	}
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return int(c)
+	}
+	return int(c) + 256
+}
+
+// dpkgCompareVerRev implements dpkg's exact verrevcmp algorithm.
+func dpkgCompareVerRev(a, b string) int {
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	ia, ib := 0, 0
+	for ia < len(a) || ib < len(b) {
+		// Compare non-digit runs using dpkgCharOrder ('~' < end < letters < non-letters).
+		for (ia < len(a) && !isDigit(a[ia])) || (ib < len(b) && !isDigit(b[ib])) {
+			oa, ob := 0, 0
+			if ia < len(a) && !isDigit(a[ia]) {
+				oa = dpkgCharOrder(a[ia])
+				ia++
+			}
+			if ib < len(b) && !isDigit(b[ib]) {
+				ob = dpkgCharOrder(b[ib])
+				ib++
+			}
+			if oa != ob {
+				if oa < ob {
+					return -1
+				}
+				return 1
+			}
+		}
+		// Compare digit runs numerically (ignoring leading zeros).
+		for ia < len(a) && a[ia] == '0' {
+			ia++
+		}
+		for ib < len(b) && b[ib] == '0' {
+			ib++
+		}
+		firstDiff := 0
+		for ia < len(a) && isDigit(a[ia]) && ib < len(b) && isDigit(b[ib]) {
+			if firstDiff == 0 && a[ia] != b[ib] {
+				if a[ia] < b[ib] {
+					firstDiff = -1
+				} else {
+					firstDiff = 1
+				}
+			}
+			ia++
+			ib++
+		}
+		if ia < len(a) && isDigit(a[ia]) {
+			return 1
+		}
+		if ib < len(b) && isDigit(b[ib]) {
+			return -1
+		}
+		if firstDiff != 0 {
+			return firstDiff
+		}
+	}
+	return 0
+}
+
+// dpkgCompareVersion implements true Debian dpkg [epoch:]upstream[-debian] comparison.
+func dpkgCompareVersion(a, b string) int {
 	a = strings.TrimSpace(a)
 	b = strings.TrimSpace(b)
 	if a == b {
 		return 0
 	}
-	if cmp, ok := compareSemver(a, b); ok {
-		return cmp
+	epA, restA := dpkgSplitEpoch(a)
+	epB, restB := dpkgSplitEpoch(b)
+	if c := dpkgCompareDecimal(epA, epB); c != 0 {
+		return c
 	}
-	// Strip optional dpkg epoch ("1:2.3.4") and compare epochs numerically first.
-	splitEpoch := func(v string) (int, string) {
-		if idx := strings.IndexByte(v, ':'); idx > 0 {
-			if ep, err := strconv.Atoi(v[:idx]); err == nil {
-				return ep, v[idx+1:]
-			}
+	splitRev := func(s string) (string, string) {
+		if idx := strings.LastIndexByte(s, '-'); idx >= 0 {
+			return s[:idx], s[idx+1:]
 		}
-		return 0, v
+		return s, ""
 	}
-	epA, restA := splitEpoch(a)
-	epB, restB := splitEpoch(b)
-	if epA != epB {
-		if epA < epB {
-			return -1
-		}
-		return 1
+	upA, revA := splitRev(restA)
+	upB, revB := splitRev(restB)
+	if c := dpkgCompareVerRev(upA, upB); c != 0 {
+		return c
 	}
-	// Natural digit-run vs non-digit-run comparison.
+	return dpkgCompareVerRev(revA, revB)
+}
+
+// rpmCompareSegment implements RPM's exact rpmvercmp algorithm ('~' < end < '^' < segments,
+// numeric segments > alpha segments).
+func rpmCompareSegment(a, b string) int {
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	isAlpha := func(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+	isAlnum := func(c byte) bool { return isDigit(c) || isAlpha(c) }
+
 	ia, ib := 0, 0
-	for ia < len(restA) && ib < len(restB) {
-		da := restA[ia] >= '0' && restA[ia] <= '9'
-		db := restB[ib] >= '0' && restB[ib] <= '9'
-		if da && db {
-			ja := ia
-			for ja < len(restA) && restA[ja] >= '0' && restA[ja] <= '9' {
-				ja++
-			}
-			jb := ib
-			for jb < len(restB) && restB[jb] >= '0' && restB[jb] <= '9' {
-				jb++
-			}
-			na, errA := strconv.ParseUint(restA[ia:ja], 10, 64)
-			nb, errB := strconv.ParseUint(restB[ib:jb], 10, 64)
-			if errA == nil && errB == nil && na != nb {
-				if na < nb {
-					return -1
-				}
+	for ia < len(a) || ib < len(b) {
+		for ia < len(a) && !isAlnum(a[ia]) && a[ia] != '~' && a[ia] != '^' {
+			ia++
+		}
+		for ib < len(b) && !isAlnum(b[ib]) && b[ib] != '~' && b[ib] != '^' {
+			ib++
+		}
+		// '~' sorts before everything, including end-of-string.
+		if (ia < len(a) && a[ia] == '~') || (ib < len(b) && b[ib] == '~') {
+			if ia >= len(a) || a[ia] != '~' {
 				return 1
 			}
-			if restA[ia:ja] != restB[ib:jb] {
-				if restA[ia:ja] < restB[ib:jb] {
+			if ib >= len(b) || b[ib] != '~' {
+				return -1
+			}
+			ia++
+			ib++
+			continue
+		}
+		// '^' sorts after end-of-string, before any non-caret segment.
+		if (ia < len(a) && a[ia] == '^') || (ib < len(b) && b[ib] == '^') {
+			if ia >= len(a) {
+				return -1
+			}
+			if ib >= len(b) {
+				return 1
+			}
+			if a[ia] != '^' {
+				return 1
+			}
+			if b[ib] != '^' {
+				return -1
+			}
+			ia++
+			ib++
+			continue
+		}
+		if ia >= len(a) || ib >= len(b) {
+			break
+		}
+		da := isDigit(a[ia])
+		db := isDigit(b[ib])
+		if da != db {
+			if da {
+				return 1 // numeric > alpha in RPM
+			}
+			return -1
+		}
+		if da {
+			ja, jb := ia, ib
+			for ja < len(a) && isDigit(a[ja]) {
+				ja++
+			}
+			for jb < len(b) && isDigit(b[jb]) {
+				jb++
+			}
+			if c := dpkgCompareDecimal(a[ia:ja], b[ib:jb]); c != 0 {
+				return c
+			}
+			ia, ib = ja, jb
+		} else {
+			ja, jb := ia, ib
+			for ja < len(a) && isAlpha(a[ja]) {
+				ja++
+			}
+			for jb < len(b) && isAlpha(b[jb]) {
+				jb++
+			}
+			if a[ia:ja] != b[ib:jb] {
+				if a[ia:ja] < b[ib:jb] {
 					return -1
 				}
 				return 1
 			}
 			ia, ib = ja, jb
-			continue
 		}
-		if restA[ia] != restB[ib] {
-			if restA[ia] < restB[ib] {
-				return -1
-			}
-			return 1
-		}
-		ia++
-		ib++
 	}
-	switch {
-	case len(restA)-ia < len(restB)-ib:
-		return -1
-	case len(restA)-ia > len(restB)-ib:
-		return 1
-	default:
+	if ia >= len(a) && ib >= len(b) {
 		return 0
 	}
+	if ia >= len(a) {
+		return -1
+	}
+	return 1
+}
+
+// rpmCompareVersion compares RPM [epoch:]version[-release] strings.
+func rpmCompareVersion(a, b string) int {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	epA, restA := dpkgSplitEpoch(a)
+	epB, restB := dpkgSplitEpoch(b)
+	if c := dpkgCompareDecimal(epA, epB); c != 0 {
+		return c
+	}
+	splitRel := func(s string) (string, string) {
+		if idx := strings.LastIndexByte(s, '-'); idx >= 0 {
+			return s[:idx], s[idx+1:]
+		}
+		return s, ""
+	}
+	verA, relA := splitRel(restA)
+	verB, relB := splitRel(restB)
+	if c := rpmCompareSegment(verA, verB); c != 0 {
+		return c
+	}
+	return rpmCompareSegment(relA, relB)
+}
+
+func apkSuffixRank(tag string) (int, bool) {
+	switch strings.ToLower(tag) {
+	case "alpha":
+		return -4, true
+	case "beta":
+		return -3, true
+	case "pre":
+		return -2, true
+	case "rc":
+		return -1, true
+	case "cvs":
+		return 1, true
+	case "svn":
+		return 2, true
+	case "git":
+		return 3, true
+	case "hg":
+		return 4, true
+	case "p":
+		return 5, true
+	default:
+		return 0, false
+	}
+}
+
+// apkCompareVersion compares Alpine APK versions (<ver>[_<suffix><num>]-r<rev>).
+func apkCompareVersion(a, b string) int {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	splitRev := func(v string) (string, string) {
+		if idx := strings.LastIndex(v, "-r"); idx > 0 && osvIsNumericIdent(v[idx+2:]) {
+			return v[:idx], v[idx+2:]
+		}
+		return v, "0"
+	}
+	splitPre := func(v string) (base string, rank int, num string) {
+		if idx := strings.IndexByte(v, '_'); idx > 0 {
+			rest := v[idx+1:]
+			i := 0
+			for i < len(rest) && ((rest[i] >= 'a' && rest[i] <= 'z') || (rest[i] >= 'A' && rest[i] <= 'Z')) {
+				i++
+			}
+			if r, ok := apkSuffixRank(rest[:i]); ok {
+				return v[:idx], r, rest[i:]
+			}
+		}
+		return v, 0, ""
+	}
+	va, ra := splitRev(a)
+	vb, rb := splitRev(b)
+	ba, rankA, numA := splitPre(va)
+	bb, rankB, numB := splitPre(vb)
+	if c := dpkgCompareVerRev(ba, bb); c != 0 {
+		return c
+	}
+	if rankA != rankB {
+		if rankA < rankB {
+			return -1
+		}
+		return 1
+	}
+	if numA != numB {
+		if c := dpkgCompareVerRev(numA, numB); c != 0 {
+			return c
+		}
+	}
+	return dpkgCompareDecimal(ra, rb)
+}
+
+// vulnCompareEcosystemVersion dispatches version comparison by ecosystem:
+// SemVer 2.0 strictly for Go, RPM EVR for RPM distros, APK for Alpine, and dpkg for Debian/Ubuntu/default.
+func vulnCompareEcosystemVersion(ecosystem, a, b string) int {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	eco := strings.ToLower(strings.TrimSpace(ecosystem))
+	switch {
+	case eco == "go":
+		if cmp, ok := compareSemver(vulnNormalizeGoVersion(a), vulnNormalizeGoVersion(b)); ok {
+			return cmp
+		}
+		return dpkgCompareVersion(a, b)
+	case strings.HasPrefix(eco, "red hat") || strings.HasPrefix(eco, "rhel") ||
+		strings.HasPrefix(eco, "rocky") || strings.HasPrefix(eco, "alma") ||
+		strings.HasPrefix(eco, "fedora") || strings.HasPrefix(eco, "amazon") ||
+		strings.HasPrefix(eco, "oracle") || strings.HasPrefix(eco, "opensuse") ||
+		strings.HasPrefix(eco, "suse") || strings.HasPrefix(eco, "centos"):
+		return rpmCompareVersion(a, b)
+	case strings.HasPrefix(eco, "alpine"):
+		return apkCompareVersion(a, b)
+	default:
+		return dpkgCompareVersion(a, b)
+	}
+}
+
+// comparePkgVersion compares package versions so older/lower versions sort first (-1),
+// using true Debian dpkg version ordering (handling epochs, '~' backports, '+deb'/'+' suffixes,
+// and numeric runs without SemVer '+' truncation or lexicographic prerelease bugs).
+func comparePkgVersion(a, b string) int {
+	return dpkgCompareVersion(a, b)
 }
 
 // filterAndDeduplicateVulns drops redundant zero-CVSS non-KEV distro umbrella advisories
@@ -2497,7 +4093,7 @@ func filterAndDeduplicateVulns(findings []core.VulnFinding) []core.VulnFinding {
 		}
 		if idx, dup := idxByKey[dk]; dup {
 			cur := &out[idx]
-			if comparePkgVersion(f.Version, cur.Version) < 0 {
+			if vulnCompareEcosystemVersion(f.Ecosystem, f.Version, cur.Version) < 0 {
 				cur.Version = f.Version
 				cur.ID = fmt.Sprintf("%s:%s:%s@%s", cur.NodeID, cur.CVE, cur.Pkg, cur.Version)
 				if f.PatchAvailable && f.PatchVersion != "" {
@@ -2558,10 +4154,9 @@ func (c *VulnsCollector) saveCache(findings []core.VulnFinding) {
 	if c.cachePath == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(c.cachePath), 0o700)
 	data, err := json.Marshal(findings)
 	if err == nil {
-		_ = os.WriteFile(c.cachePath, data, 0o600)
+		_ = vulnWriteFileAtomic(c.cachePath, data, 0o600)
 	}
 }
 

@@ -2,6 +2,9 @@ package telegram
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,23 +13,86 @@ import (
 	"vigil/internal/core"
 )
 
+func (b *Bot) touchShortIDLocked(tok string) {
+	for i, existing := range b.shortIDOrder {
+		if existing == tok {
+			if i < len(b.shortIDOrder)-1 {
+				copy(b.shortIDOrder[i:], b.shortIDOrder[i+1:])
+				b.shortIDOrder[len(b.shortIDOrder)-1] = tok
+			}
+			return
+		}
+	}
+	b.shortIDOrder = append(b.shortIDOrder, tok)
+}
+
+func (b *Bot) persistShortID(tok, arg string) {
+	if b.store == nil || tok == "" || arg == "" {
+		return
+	}
+	encoded, err := json.Marshal(arg)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := b.store.SetBaseline(ctx, shortIDBaselinePrefix+tok, string(encoded)); err != nil {
+		b.logger.Debug("telegram: persist short callback alias failed", "alias", tok, "err", err)
+	}
+}
+
+func (b *Bot) loadPersistedShortID(tok string) (string, bool) {
+	if b.store == nil || tok == "" {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	bl, err := b.store.GetBaseline(ctx, shortIDBaselinePrefix+tok)
+	if err != nil || bl == nil || strings.TrimSpace(bl.ValueJSON) == "" {
+		return "", false
+	}
+	var full string
+	if err := json.Unmarshal([]byte(bl.ValueJSON), &full); err != nil {
+		return "", false
+	}
+	return full, full != ""
+}
+
+func (b *Bot) deletePersistedShortID(tok string) {
+	if b.store == nil || tok == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = b.store.DeleteBaseline(ctx, shortIDBaselinePrefix+tok)
+}
+
 func (b *Bot) callbackData(verb, arg string) string {
 	prefix := "act:" + verb + ":"
-	if len(prefix)+len(arg) <= MaxCallbackDataBytes {
+	if len(prefix)+len(arg) <= MaxCallbackDataBytes && !strings.HasPrefix(arg, "#") {
 		return prefix + arg
 	}
 	tok := shortCallbackToken(arg)
+	var evicted []string
 	b.mu.Lock()
-	if _, exists := b.shortIDs[tok]; !exists {
-		b.shortIDOrder = append(b.shortIDOrder, tok)
+	if b.shortIDs == nil {
+		b.shortIDs = make(map[string]string)
 	}
 	b.shortIDs[tok] = arg
+	b.touchShortIDLocked(tok)
 	for len(b.shortIDs) > maxTrackedEntries && len(b.shortIDOrder) > 0 {
 		oldest := b.shortIDOrder[0]
 		b.shortIDOrder = b.shortIDOrder[1:]
 		delete(b.shortIDs, oldest)
+		evicted = append(evicted, oldest)
 	}
 	b.mu.Unlock()
+
+	b.persistShortID(tok, arg)
+	for _, old := range evicted {
+		b.deletePersistedShortID(old)
+	}
+
 	b.logger.Debug("telegram: registered short callback alias", "alias", tok, "verb", verb, "target_len", len(arg))
 	return prefix + tok
 }
@@ -36,10 +102,33 @@ func (b *Bot) resolveCallbackTarget(target string) (string, bool) {
 		return target, true
 	}
 	b.mu.Lock()
-	full, ok := b.shortIDs[target]
+	if full, ok := b.shortIDs[target]; ok && full != "" {
+		b.touchShortIDLocked(target)
+		b.mu.Unlock()
+		return full, true
+	}
 	b.mu.Unlock()
+
+	full, ok := b.loadPersistedShortID(target)
 	if !ok || full == "" {
 		return "", false
+	}
+	var evicted []string
+	b.mu.Lock()
+	if b.shortIDs == nil {
+		b.shortIDs = make(map[string]string)
+	}
+	b.shortIDs[target] = full
+	b.touchShortIDLocked(target)
+	for len(b.shortIDs) > maxTrackedEntries && len(b.shortIDOrder) > 0 {
+		oldest := b.shortIDOrder[0]
+		b.shortIDOrder = b.shortIDOrder[1:]
+		delete(b.shortIDs, oldest)
+		evicted = append(evicted, oldest)
+	}
+	b.mu.Unlock()
+	for _, old := range evicted {
+		b.deletePersistedShortID(old)
 	}
 	return full, true
 }
@@ -65,7 +154,7 @@ func (b *Bot) releaseInFlight(key string) {
 
 func isDedupCallbackVerb(verb string) bool {
 	switch verb {
-	case "resolve", "contain", "freeze", "disable", "confirm_cloudlock", "confirm_cloudoff", "undo", "notme":
+	case "resolve", "contain", "freeze", "disable", "trust", "mute", "confirm_cloudlock", "confirm_cloudoff", "undo", "notme":
 		return true
 	default:
 		return false
@@ -73,13 +162,8 @@ func isDedupCallbackVerb(verb string) bool {
 }
 
 func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) {
-	if cb.Message == nil {
-		b.logger.Warn("telegram: dropped callback query without message", "callback_id", cb.ID)
-		return
-	}
-	chatID := cb.Message.Chat.ID
-	if !b.isAllowed(chatID) {
-		b.logger.Warn("telegram: dropped unauthorized callback", "chat_id", chatID)
+	if !b.isCallbackAuthorized(cb) {
+		b.logUnauthorizedUpdate(Update{CallbackQuery: cb})
 		return
 	}
 
@@ -150,11 +234,46 @@ func (b *Bot) loadIncident(ctx context.Context, id string) (*core.Incident, erro
 }
 
 func isIncidentActionClosed(status string) bool {
-	switch status {
-	case core.IncidentStatusResolving, core.IncidentStatusResolved, core.IncidentStatusContained:
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case core.IncidentStatusResolving,
+		core.IncidentStatusResolved,
+		core.IncidentStatusContained,
+		core.IncidentStatusIgnored,
+		core.IncidentStatusMuted:
 		return true
 	default:
 		return false
+	}
+}
+
+func (b *Bot) claimIncidentForResolve(ctx context.Context, incID string) (claimed bool, alreadyStatus string, err error) {
+	atomicStore, ok := b.store.(core.IncidentAtomicStore)
+	if !ok {
+		return false, "", nil
+	}
+	okClaim, claimErr := atomicStore.ClaimIncidentForResolve(ctx, incID)
+	if claimErr != nil {
+		return false, "", claimErr
+	}
+	if !okClaim {
+		status := core.IncidentStatusResolving
+		if latest, gErr := b.loadIncident(ctx, incID); gErr == nil && latest != nil && latest.Status != "" {
+			status = latest.Status
+		}
+		return false, status, nil
+	}
+	return true, "", nil
+}
+
+func (b *Bot) revertResolvingIfUnchanged(ctx context.Context, incID string) {
+	if b.store == nil || incID == "" {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	latest, err := b.store.GetIncident(rCtx, incID)
+	if err == nil && latest != nil && latest.Status == core.IncidentStatusResolving {
+		_ = b.store.UpdateIncidentStatus(rCtx, incID, core.IncidentStatusOpen)
 	}
 }
 
@@ -181,6 +300,29 @@ func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, ac
 		return
 	}
 
+	claimed, existingStatus, claimErr := b.claimIncidentForResolve(ctx, inc.ID)
+	if claimErr != nil {
+		b.logger.Warn("telegram: claim incident for resolve failed", "incident_id", inc.ID, "err", claimErr)
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, true)
+		return
+	}
+	if existingStatus != "" {
+		b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, existingStatus), true)
+		return
+	}
+	resolveCompleted := false
+	if claimed {
+		defer func() {
+			if !resolveCompleted {
+				b.revertResolvingIfUnchanged(ctx, inc.ID)
+			}
+		}()
+	}
+
+	if cb.Message != nil {
+		b.recordMessageID(inc.ID, cb.Message.Chat.ID, cb.Message.MessageID)
+	}
+
 	// Acknowledge callback immediately before potentially slow multi-turn remediation.
 	b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbRunningFmt, label), false)
 
@@ -191,6 +333,7 @@ func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, ac
 		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", EscapeHTML(label), FormatCode(incID), EscapeHTML(err.Error())))
 		return
 	}
+	resolveCompleted = true
 	if updated != nil {
 		_ = b.NotifyIncident(ctx, updated)
 	}
@@ -215,11 +358,43 @@ func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
 			b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, inc.Status), true)
 			return
 		}
+		claimed, existingStatus, claimErr := b.claimIncidentForResolve(ctx, inc.ID)
+		if claimErr != nil {
+			b.logger.Warn("telegram: claim incident for disable failed", "incident_id", inc.ID, "err", claimErr)
+			b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, true)
+			return
+		}
+		if existingStatus != "" {
+			b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, existingStatus), true)
+			return
+		}
+		disableCompleted := false
+		if claimed {
+			defer func() {
+				if !disableCompleted {
+					b.revertResolvingIfUnchanged(ctx, inc.ID)
+				}
+			}()
+		}
+
+		if cb.Message != nil {
+			b.recordMessageID(inc.ID, cb.Message.Chat.ID, cb.Message.MessageID)
+		}
+
 		b.answerCallback(ctx, cb.ID, ui.CbDisableRunning, false)
 		res, err := b.callbacks.OnDisableService(ctx, inc)
 		if err != nil {
 			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbDisableErrorPrefix)+EscapeHTML(err.Error()))
 			return
+		}
+		disableCompleted = true
+		if claimed && b.store != nil {
+			if latest, gErr := b.store.GetIncident(ctx, inc.ID); gErr == nil && latest != nil && latest.Status == core.IncidentStatusResolving {
+				if uErr := b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr == nil {
+					latest.Status = core.IncidentStatusResolved
+					_ = b.NotifyIncident(ctx, latest)
+				}
+			}
 		}
 		if res != "" {
 			b.replyHTML(ctx, cb.Message.Chat.ID, "⛔ "+EscapeHTML(res))
@@ -274,10 +449,24 @@ func (b *Bot) cbUndo(ctx context.Context, cb *CallbackQuery, actionID string) {
 
 func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
 	ui := b.ui()
+	incKey := "incident-action:" + incID
+	if !b.acquireInFlight(incKey) {
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, false)
+		return
+	}
+	defer b.releaseInFlight(incKey)
+
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
 		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
+	}
+	if isIncidentActionClosed(inc.Status) {
+		b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, inc.Status), true)
+		return
+	}
+	if cb.Message != nil {
+		b.recordMessageID(inc.ID, cb.Message.Chat.ID, cb.Message.MessageID)
 	}
 	if b.callbacks.OnTrust != nil {
 		if err := b.callbacks.OnTrust(ctx, inc, defaultTrustDays); err != nil {
@@ -291,25 +480,39 @@ func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
 			}
 		}
 	} else if b.store != nil {
-		exp := b.now().UTC().Add(time.Duration(defaultTrustDays) * 24 * time.Hour)
+		now := b.now().UTC()
+		exp := now.Add(time.Duration(defaultTrustDays) * 24 * time.Hour)
 		matchExpr := inc.Fingerprint
 		if matchExpr == "" {
 			matchExpr = inc.ID
 		}
 		rule := &core.TrustRule{
-			ID:        fmt.Sprintf("trust-%s-%d", inc.ID, b.now().Unix()),
+			ID:        fmt.Sprintf("trust-%s-%d", inc.ID, now.Unix()),
 			Scope:     "fingerprint",
 			MatchExpr: matchExpr,
 			Note:      "trusted 30d via telegram",
 			ExpiresAt: &exp,
-			CreatedAt: b.now().UTC(),
+			CreatedAt: now,
 		}
 		if err := b.store.SaveTrustRule(ctx, rule); err != nil {
 			b.answerCallback(ctx, cb.ID, ui.CbTrustSaveErrorToast, true)
 			return
 		}
-		_ = b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusIgnored)
+		if err := b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusIgnored); err != nil {
+			b.answerCallback(ctx, cb.ID, ui.CbTrustErrorToast, true)
+			return
+		}
 		inc.Status = core.IncidentStatusIgnored
+		inc.UpdatedAt = now
+		if b.bus != nil {
+			b.bus.Publish(core.BusEvent{
+				Type:       "incident_updated",
+				NodeID:     inc.NodeID,
+				IncidentID: inc.ID,
+				Payload:    *inc,
+				TS:         inc.UpdatedAt,
+			})
+		}
 	}
 	b.answerCallback(ctx, cb.ID, ui.CbTrusted30dToast, false)
 	_ = b.NotifyIncident(ctx, inc)
@@ -326,7 +529,7 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, ui.CbInspectHeaderFmt, FormatCode(inc.ID))
-	fmt.Fprintf(&sb, "<b>%s</b>\n", EscapeHTML(inc.Title))
+	fmt.Fprintf(&sb, "<b>%s</b>\n", EscapeHTML(TruncateRunes(inc.Title, 200)))
 	fmt.Fprintf(&sb, "%s: %s | %s: %s | %s: %s\n",
 		EscapeHTML(ui.LabelNode), FormatCode(inc.NodeID),
 		EscapeHTML(ui.LabelSource), FormatCode(inc.Source),
@@ -362,7 +565,10 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 			}
 			for i := 0; i < maxItems; i++ {
 				it := items[i]
-				fmt.Fprintf(&sb, "• %s (%s): %s\n", FormatCode(it.Kind), FormatCode(it.Path), EscapeHTML(TruncateRunes(it.Summary, 140)))
+				fmt.Fprintf(&sb, "• %s (%s): %s\n",
+					FormatCode(TruncateRunes(it.Kind, 60)),
+					FormatCode(TruncateRunes(it.Path, 200)),
+					EscapeHTML(TruncateRunes(it.Summary, 140)))
 			}
 			if len(items) > maxItems {
 				sb.WriteString(ui.andMore(len(items) - maxItems))
@@ -375,82 +581,183 @@ func (b *Bot) cbInspect(ctx context.Context, cb *CallbackQuery, incID string) {
 
 func (b *Bot) cbMute(ctx context.Context, cb *CallbackQuery, incID string) {
 	ui := b.ui()
+	incKey := "incident-action:" + incID
+	if !b.acquireInFlight(incKey) {
+		b.answerCallback(ctx, cb.ID, ui.CbIncidentBusy, false)
+		return
+	}
+	defer b.releaseInFlight(incKey)
+
 	inc, err := b.loadIncident(ctx, incID)
 	if err != nil {
 		b.answerCallback(ctx, cb.ID, ui.CbIncidentNotFound, true)
 		return
 	}
+	if isIncidentActionClosed(inc.Status) {
+		b.answerCallback(ctx, cb.ID, fmt.Sprintf(ui.CbIncidentStatusFmt, inc.Status), true)
+		return
+	}
+	if cb.Message != nil {
+		b.recordMessageID(inc.ID, cb.Message.Chat.ID, cb.Message.MessageID)
+	}
+	now := b.now().UTC()
 	if b.store != nil {
-		if err := b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusMuted); err != nil {
-			b.answerCallback(ctx, cb.ID, ui.CbMuteErrorToast, true)
-			return
-		}
-		exp := b.now().UTC().Add(defaultMuteDuration)
+		exp := now.Add(defaultMuteDuration)
 		matchExpr := inc.Fingerprint
 		if matchExpr == "" {
 			matchExpr = inc.ID
 		}
-		_ = b.store.SaveTrustRule(ctx, &core.TrustRule{
-			ID:        fmt.Sprintf("mute-%s-%d", inc.ID, b.now().Unix()),
+		if err := b.store.SaveTrustRule(ctx, &core.TrustRule{
+			ID:        fmt.Sprintf("mute-%s-%d", inc.ID, now.Unix()),
 			Scope:     "fingerprint",
 			MatchExpr: matchExpr,
 			Note:      "muted 24h via telegram",
 			ExpiresAt: &exp,
-			CreatedAt: b.now().UTC(),
-		})
+			CreatedAt: now,
+		}); err != nil {
+			b.answerCallback(ctx, cb.ID, ui.CbMuteErrorToast, true)
+			return
+		}
+		if err := b.store.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusMuted); err != nil {
+			b.answerCallback(ctx, cb.ID, ui.CbMuteErrorToast, true)
+			return
+		}
 	}
 	inc.Status = core.IncidentStatusMuted
+	inc.UpdatedAt = now
+	if b.bus != nil {
+		b.bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         inc.UpdatedAt,
+		})
+	}
 	b.answerCallback(ctx, cb.ID, ui.CbMuted24hToast, false)
 	_ = b.NotifyIncident(ctx, inc)
 }
 
 const cloudConfirmTTL = 5 * time.Minute
 
-func (b *Bot) recordCloudConfirmPrompt(confirmVerb, nodeID string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.cloudConfirmAt == nil {
-		b.cloudConfirmAt = make(map[string]time.Time)
+func (b *Bot) pruneCloudConfirmsLocked(now time.Time) {
+	for k, e := range b.cloudConfirms {
+		if now.After(e.expiresAt) {
+			delete(b.cloudConfirms, k)
+		}
 	}
-	b.cloudConfirmAt[confirmVerb+":"+nodeID] = b.now()
+	for len(b.cloudConfirms) >= maxCloudConfirmEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, e := range b.cloudConfirms {
+			if first || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(b.cloudConfirms, oldestKey)
+	}
 }
 
-func (b *Bot) consumeCloudConfirmPrompt(confirmVerb, nodeID string) (expired bool) {
-	key := confirmVerb + ":" + nodeID
+func (b *Bot) recordCloudConfirmPrompt(confirmVerb, nodeID string, chatID int64) (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate cloud confirmation nonce: %w", err)
+	}
+	nonce := hex.EncodeToString(raw[:])
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.cloudConfirmAt == nil {
-		return false
+	if b.cloudConfirms == nil {
+		b.cloudConfirms = make(map[string]cloudConfirmEntry)
 	}
-	ts, ok := b.cloudConfirmAt[key]
+	now := b.now()
+	b.pruneCloudConfirmsLocked(now)
+	b.cloudConfirms[nonce] = cloudConfirmEntry{
+		verb:      confirmVerb,
+		nodeID:    nodeID,
+		chatID:    chatID,
+		expiresAt: now.Add(cloudConfirmTTL),
+	}
+	return nonce, nil
+}
+
+// consumeCloudConfirmPrompt validates and consumes a single-use cloud confirmation nonce.
+// It strictly FAILS CLOSED (expired=true) whenever the pending map is nil, the nonce is
+// missing, already consumed, cancelled, bound to another verb/chat, or past the 5m TTL.
+func (b *Bot) consumeCloudConfirmPrompt(confirmVerb, nonce string, chatID int64) (nodeID string, expired bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cloudConfirms == nil || nonce == "" {
+		return "", true
+	}
+	now := b.now()
+	for k, e := range b.cloudConfirms {
+		if now.After(e.expiresAt) {
+			delete(b.cloudConfirms, k)
+		}
+	}
+	entry, ok := b.cloudConfirms[nonce]
 	if !ok {
-		return false
+		return "", true
 	}
-	delete(b.cloudConfirmAt, key)
-	return b.now().Sub(ts) > cloudConfirmTTL
+	if entry.verb != confirmVerb {
+		return "", true
+	}
+	if entry.chatID != 0 && chatID != 0 && entry.chatID != chatID {
+		return "", true
+	}
+	delete(b.cloudConfirms, nonce)
+	if now.After(entry.expiresAt) {
+		return "", true
+	}
+	return entry.nodeID, false
+}
+
+func (b *Bot) cancelCloudConfirmPrompt(target string, chatID int64) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cloudConfirms == nil {
+		return target
+	}
+	if entry, ok := b.cloudConfirms[target]; ok {
+		if entry.chatID == 0 || chatID == 0 || entry.chatID == chatID {
+			delete(b.cloudConfirms, target)
+			return entry.nodeID
+		}
+	}
+	for nonce, entry := range b.cloudConfirms {
+		if entry.nodeID == target && (entry.chatID == 0 || chatID == 0 || entry.chatID == chatID) {
+			delete(b.cloudConfirms, nonce)
+		}
+	}
+	return target
 }
 
 func (b *Bot) cbCloudConfirmPrompt(ctx context.Context, cb *CallbackQuery, confirmVerb, nodeID string) {
 	ui := b.ui()
+	nonce, err := b.recordCloudConfirmPrompt(confirmVerb, nodeID, cb.Message.Chat.ID)
+	if err != nil {
+		b.logger.Error("telegram: failed to create cloud confirmation nonce", "node_id", nodeID, "err", err)
+		b.answerCallback(ctx, cb.ID, ui.CbConfirmErrorToast, true)
+		return
+	}
 	b.answerCallback(ctx, cb.ID, "", false)
-	b.recordCloudConfirmPrompt(confirmVerb, nodeID)
 	actionLabel := ui.BtnCloudLock
 	if confirmVerb == "confirm_cloudoff" {
 		actionLabel = ui.BtnSnapOff
 	}
-	confirmText := fmt.Sprintf("⚠️ Confirm %s on %s? (expires in 5m)", EscapeHTML(actionLabel), FormatCode(nodeID))
-	btnConfirm := "⚠️ Confirm"
-	btnCancel := "Cancel"
-	if b.lang == "ru" {
-		confirmText = fmt.Sprintf("⚠️ Подтвердить «%s» для узла %s? (5 мин)", EscapeHTML(actionLabel), FormatCode(nodeID))
-		btnConfirm = "⚠️ Подтвердить"
-		btnCancel = "Отмена"
-	}
+	confirmText := fmt.Sprintf(ui.CbCloudConfirmPromptFmt, EscapeHTML(actionLabel), FormatCode(nodeID))
 	markup := &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: btnConfirm, CallbackData: b.callbackData(confirmVerb, nodeID)},
-				{Text: btnCancel, CallbackData: b.callbackData("cancel_cloud", nodeID)},
+				{Text: ui.CbCloudConfirmBtn, CallbackData: b.callbackData(confirmVerb, nonce)},
+				{Text: ui.CbCloudCancelBtn, CallbackData: b.callbackData("cancel_cloud", nonce)},
 			},
 		},
 	}
@@ -463,29 +770,23 @@ func (b *Bot) cbCloudConfirmPrompt(ctx context.Context, cb *CallbackQuery, confi
 	})
 }
 
-func (b *Bot) cbCloudCancel(ctx context.Context, cb *CallbackQuery, nodeID string) {
-	b.consumeCloudConfirmPrompt("confirm_cloudlock", nodeID)
-	b.consumeCloudConfirmPrompt("confirm_cloudoff", nodeID)
-	msg := "Cancelled"
-	if b.lang == "ru" {
-		msg = "Отменено"
-	}
-	b.answerCallback(ctx, cb.ID, msg, false)
+func (b *Bot) cbCloudCancel(ctx context.Context, cb *CallbackQuery, target string) {
+	ui := b.ui()
+	displayNode := b.cancelCloudConfirmPrompt(target, cb.Message.Chat.ID)
+	b.answerCallback(ctx, cb.ID, ui.CbCloudCancelled, false)
 	_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
 		ChatID:    cb.Message.Chat.ID,
 		MessageID: cb.Message.MessageID,
-		Text:      fmt.Sprintf("%s (%s).", EscapeHTML(msg), FormatCode(nodeID)),
+		Text:      fmt.Sprintf("%s (%s).", EscapeHTML(ui.CbCloudCancelled), FormatCode(displayNode)),
 		ParseMode: ParseModeHTML,
 	})
 }
 
-func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string) {
+func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nonce string) {
 	ui := b.ui()
-	if b.consumeCloudConfirmPrompt("confirm_cloudlock", nodeID) {
-		msg := "Confirmation expired — tap Cloud Lock again."
-		if b.lang == "ru" {
-			msg = "Срок подтверждения истёк — нажмите кнопку снова."
-		}
+	nodeID, expired := b.consumeCloudConfirmPrompt("confirm_cloudlock", nonce, cb.Message.Chat.ID)
+	if expired {
+		msg := ui.CbCloudConfirmExpiredLock
 		b.answerCallback(ctx, cb.ID, msg, true)
 		_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
 			ChatID:    cb.Message.Chat.ID,
@@ -495,6 +796,13 @@ func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string)
 		})
 		return
 	}
+	cloudKey := "cloud-action:" + nodeID
+	if !b.acquireInFlight(cloudKey) {
+		b.answerCallback(ctx, cb.ID, ui.CbActionInProgress, false)
+		return
+	}
+	defer b.releaseInFlight(cloudKey)
+
 	if b.callbacks.OnCloudLock == nil {
 		b.answerCallback(ctx, cb.ID, ui.CbCloudLockNotWired, true)
 		return
@@ -517,13 +825,11 @@ func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nodeID string)
 	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("🔌 <b>%s (%s):</b> %s", EscapeHTML(ui.CbCloudLockLabel), FormatCode(nodeID), EscapeHTML(res)))
 }
 
-func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nodeID string) {
+func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nonce string) {
 	ui := b.ui()
-	if b.consumeCloudConfirmPrompt("confirm_cloudoff", nodeID) {
-		msg := "Confirmation expired — tap Snap+Off again."
-		if b.lang == "ru" {
-			msg = "Срок подтверждения истёк — нажмите кнопку снова."
-		}
+	nodeID, expired := b.consumeCloudConfirmPrompt("confirm_cloudoff", nonce, cb.Message.Chat.ID)
+	if expired {
+		msg := ui.CbCloudConfirmExpiredOff
 		b.answerCallback(ctx, cb.ID, msg, true)
 		_, _ = b.client.EditMessageText(ctx, EditMessageTextRequest{
 			ChatID:    cb.Message.Chat.ID,
@@ -533,6 +839,13 @@ func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nodeID string) 
 		})
 		return
 	}
+	cloudKey := "cloud-action:" + nodeID
+	if !b.acquireInFlight(cloudKey) {
+		b.answerCallback(ctx, cb.ID, ui.CbActionInProgress, false)
+		return
+	}
+	defer b.releaseInFlight(cloudKey)
+
 	if b.callbacks.OnCloudSnapOff == nil {
 		b.answerCallback(ctx, cb.ID, ui.CbCloudOffNotWired, true)
 		return
