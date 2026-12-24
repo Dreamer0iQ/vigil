@@ -22,24 +22,20 @@
 
 ## Quick Start
 
-`solo` and `hub` require **PostgreSQL 16** (no SQLite); remote `node` sensors are completely stateless and hold zero DB, LLM, or Telegram secrets.
+- **`solo` (1 VPS)** defaults to pure-Go **SQLite (`modernc.org/sqlite`, WAL mode, `CGO_ENABLED=0`)** — zero Docker or PostgreSQL required (opt in to PostgreSQL 16 with `--db-driver postgres`).
+- **`hub` (fleet)** defaults to **PostgreSQL 16** (or `--db-driver sqlite` for small homelabs `<= ~10` nodes). Remote **`node`** sensors are completely stateless and hold zero DB, LLM, or Telegram secrets.
+- Secrets can live in `/etc/vigil/vigil.env` (`0600`, loaded automatically via systemd `EnvironmentFile=-/etc/vigil/vigil.env`).
 
 ```sh
-# 1. PostgreSQL 16 (solo / hub only — bound to 127.0.0.1)
-export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
-docker run -d --name vigil-postgres --restart unless-stopped \
-  -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" -e POSTGRES_DB=vigil \
-  -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine
-
-# 2. Install (SHA-256 verified) & run interactive wizard + systemd setup
+# 1. Single VPS (solo — SQLite WAL default, SHA-256 verified binary + systemd setup)
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh
-# Reconfigure anytime: sudo vigil setup
+# Reconfigure anytime: sudo vigil setup  (pass --db-driver postgres for PostgreSQL 16)
 
-# 3. Print Web UI access token & SSH tunnel command (127.0.0.1:9090)
+# 2. Print Web UI access token & SSH tunnel command (127.0.0.1:9090)
 sudo vigil token
 ```
 
-**Hub + Remote Node:** mint a one-time token on the hub (`/addnode prod-eu-1` in Telegram or **Nodes → Add Node** in the Web UI), then enroll each node (outbound-only TLS/WS, no inbound ports):
+**Hub + Remote Nodes:** run PostgreSQL 16 natively or via `docker compose up -d postgres` (or start the **Hub-only** distroless control plane + Postgres stack with `docker compose --profile app up -d`; `solo` and `node` require native Linux systemd install). Mint a one-time token on the hub (`/addnode prod-eu-1` in Telegram or **Nodes → Add Node** in the Web UI), then enroll each node (outbound-only TLS/WS, no inbound ports):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \
@@ -51,18 +47,36 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
 
 | Sector | Capabilities |
 | :--- | :--- |
-| **Perimeter & Ports** | `UFW`/`nftables` + CrowdSec integration, exposed socket audit, `.env` leak detection, and open-proxy/SSRF probes |
-| **Intrusion & Canary** | Linux `fanotify` kernel PID traps on canary paths & `/etc/vigil` (`inotify` fallback), persistence checks, and auth log gap detection |
-| **OSV & KEV Vulns** | Live `dpkg`/`apk` and Go `debug/buildinfo` scanning against OSV.dev + CISA KEV, correlated with exposed ports, plus targeted `patch_package` |
+| **Perimeter & Ports** | `UFW`/`nftables` + CrowdSec integration, exposed TCP/UDP socket audit, `.env` leak detection, and open-proxy/SSRF probes |
+| **Intrusion & Canary** | Linux `fanotify` kernel PID traps on canary paths, `/etc/vigil`, and `/etc/vigil/vigil.env` (`inotify` fallback), persistence checks, and auth log gap detection |
+| **OSV & KEV Vulns** | Live `dpkg`/`apk`/`rpm` and Go `debug/buildinfo` scanning against OSV.dev + CISA KEV, correlated with exposed ports, plus targeted `patch_package` |
 | **Survival & Disk** | Zero-token Linux PSI (CPU/mem/IO), OOM/disk/inode monitoring, and allowlisted `/clean` Smart Cleanup for caches & stale `/tmp` |
-| **AI Triage & Policy** | Dual-pass sanitizer + triage across any OpenAI-compatible LLM (DeepSeek, OpenRouter, OpenCode, Ollama/vLLM), daily USD cap, anti-lockout `PolicyGuard`, 24h Undo, Dead-Man's Switch, and 26 typed tools (zero shell exec) |
-| **Signed Hub Chain** | Outbound-only WebSocket sensors, Ed25519 hash-chained append-only PostgreSQL 16 `event_chain`, and out-of-band Cloud Kill-Switch (Hetzner, Proxmox, Webhook) |
+| **AI Triage & Policy** | Dual-pass sanitizer + triage across any OpenAI-compatible LLM (DeepSeek, OpenRouter, OpenCode, Ollama/vLLM), daily USD cap, anti-lockout `PolicyGuard`, 24h Undo, Dead-Man's Switch, and **26 typed tools** (16 read-only + 10 action, zero shell exec) |
+| **Signed Hub Chain** | Outbound-only WebSocket sensors, Ed25519 hash-chained append-only `event_chain` (PostgreSQL 16 or SQLite WAL, verifiable via `vigil chain verify`), and out-of-band Cloud Kill-Switch (Hetzner, Proxmox, Webhook) |
 
 ## Control Plane
 
 - **Web UI (`127.0.0.1:9090`)** — Embedded zero-CDN React/Mantine dashboard with SSE live stream, Hub → Node Defense Graph, incident traces, vulnerability matrix, and Prometheus `/metrics`.
 - **Telegram Bot (`en` / `ru`, fail-closed)** — In-place incident approvals and slash commands: `/status`, `/scan`, `/hunt`, `/clean`, `/vulns`, `/addnode`, `/undo`, `/stop` (pause), `/resume`, and `/ask`.
-- **CLI** — `vigil setup`, `vigil doctor`, `vigil status`, `vigil scan`, `vigil hunt`, `vigil vulns`, `vigil undo`, `vigil migrate`, `vigil nodes re-pin`, `vigil token`.
+- **CLI & Sentinel TUI** — Local Linux daemon commands (`vigil setup`, `vigil doctor`, `vigil status`, `vigil scan`, `vigil hunt`, `vigil vulns`, `vigil undo`, `vigil migrate`, `vigil nodes re-pin --all --sha256 <hex>`, `vigil chain verify <node-id>`, `vigil archive-chain <node-id> --through-seq <N> --out <file>`, `vigil token`) plus a cross-platform SSH key-only TUI & CLI client for macOS, Linux, and Windows.
+
+## Laptop Control (SSH Key-Only TUI & CLI)
+
+Manage remote Linux Hubs from macOS (`arm64`/`amd64`), Linux, or Windows (`amd64`) using **SSH public-key auth only** (`ssh-agent` / `~/.ssh/config`, host-key pinning, zero passwords, zero local port forwarding):
+
+```sh
+# macOS client (SHA-256 verified, no sudo/systemd)
+curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh
+
+# Linux laptop client-only (skips local daemon & systemd setup)
+curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- --skip-setup
+
+vigil connect                     # pair Hub from ~/.ssh/config or pass ops@prod-hub
+vigil                             # launch Sentinel TUI (`vigil ui` / `tui` / `dash`)
+vigil status                      # fleet health, alerts, and AI spend (--json, -H <hub>)
+vigil clean                       # Smart Disk & Cache Hygiene analysis & confirmation
+vigil ask "why did disk spike?"   # read-only AI check on your Hub or node
+```
 
 <details>
 <summary>Screenshots</summary>
@@ -84,8 +98,8 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
 
 ## Docs
 
-- [docs/architecture.md](docs/architecture.md) — 4-layer defense model, Ed25519 pinning, `event_chain`, and Cloud Kill-Switch
-- [docs/deployment.md](docs/deployment.md) — PostgreSQL 16 retention & backups, Auto-TLS, Web UI TLS, `/metrics`, reverse proxies, Tailscale, systemd
+- [docs/architecture.md](docs/architecture.md) — 4-layer defense model, Ed25519 pinning, `event_chain`, typed tools, and Cloud Kill-Switch
+- [docs/deployment.md](docs/deployment.md) — SQLite WAL & PostgreSQL 16, `vigil.env`, `event_chain` verify/archive, Hub-only Docker, reverse proxies, Tailscale, systemd
 - [docs/providers-and-budget.md](docs/providers-and-budget.md) — LLM presets (DeepSeek, OpenRouter, OpenCode, Ollama/vLLM, custom), prompt caching, budget caps
 - [docs/README.md](docs/README.md) — Documentation index, resource footprint, and troubleshooting FAQ
 

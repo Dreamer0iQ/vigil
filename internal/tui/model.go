@@ -1,0 +1,1883 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"vigil/internal/core"
+)
+
+const (
+	defaultWidth        = 120
+	defaultHeight       = 36
+	pollInterval        = 15 * time.Second
+	toastDuration       = 4500 * time.Millisecond
+	sseDebounceInterval = 500 * time.Millisecond
+)
+
+type overlayKind int
+
+const (
+	overlayNone overlayKind = iota
+	overlayConfirm
+	overlayHubs
+	overlayHelp
+)
+
+type confirmKind int
+
+const (
+	confirmNone confirmKind = iota
+	confirmResolveIncident
+	confirmTrustIncident
+	confirmUndoAudit
+	confirmQuarantineVuln
+	confirmAcceptVuln
+	confirmExecuteClean
+	confirmKillSwitch
+	confirmRemoveHub
+)
+
+type confirmState struct {
+	kind          confirmKind
+	title         string
+	target        string
+	risk          string
+	summary       string
+	plan          string
+	id            string
+	nodeID        string
+	extra         string
+	boolVal       bool
+	returnOverlay overlayKind
+}
+
+type connectFocus int
+
+const (
+	connectFocusSuggestions connectFocus = iota
+	connectFocusTarget
+	connectFocusName
+)
+
+type hubModalState struct {
+	hubs            []SavedHub
+	selectedHubIdx  int
+	suggestions     []SSHHostSuggestion
+	selectedSuggIdx int
+	connectMode     bool
+	focus           connectFocus
+	targetInput     textInput
+	nameInput       textInput
+	connecting      bool
+	connectStatus   string
+	connectLogs     []string
+	connectErr      string
+	switching       bool
+}
+
+type askTurn struct {
+	Role   string // "user" or "vigil"
+	NodeID string
+	Text   string
+	At     time.Time
+	IsErr  bool
+}
+
+type quickPrompt struct {
+	Key    string
+	Label  string
+	Prompt string
+}
+
+var askQuickPrompts = []quickPrompt{
+	{
+		Key:    "1",
+		Label:  "Disk check",
+		Prompt: "Analyze disk usage on this host and list safe cache/log cleanup opportunities without touching user or database data.",
+	},
+	{
+		Key:    "2",
+		Label:  "24h Threats",
+		Prompt: "Summarize security alerts, suspicious logins, anomalous processes, and threats observed over the last 24 hours.",
+	},
+	{
+		Key:    "3",
+		Label:  "Priority KEV patches",
+		Prompt: "List the highest-priority CISA KEV and internet-exposed CVEs to patch first, with exact remediation steps.",
+	},
+}
+
+// streamControl stores cancellation state safely across value copies of Model.
+type streamControl struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (sc *streamControl) Replace(cancel context.CancelFunc) {
+	if sc == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	sc.mu.Lock()
+	prev := sc.cancel
+	sc.cancel = cancel
+	sc.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+func (sc *streamControl) Cancel() {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	prev := sc.cancel
+	sc.cancel = nil
+	sc.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+// --- Bubble Tea Messages ---
+
+type overviewLoadedMsg struct {
+	gen  int
+	snap *OverviewSnapshot
+	err  error
+}
+
+type nodeContextLoadedMsg struct {
+	gen      int
+	nodeID   string
+	ports    []core.PortExposure
+	services []core.ServiceStatus
+	err      error
+}
+
+type incidentsLoadedMsg struct {
+	gen   int
+	items []core.Incident
+	err   error
+}
+
+type incidentDetailLoadedMsg struct {
+	gen    int
+	id     string
+	detail *IncidentDetail
+	err    error
+}
+
+type vulnsLoadedMsg struct {
+	gen   int
+	items []core.VulnFinding
+	err   error
+}
+
+type auditLoadedMsg struct {
+	gen   int
+	items []core.ActionRecord
+	err   error
+}
+
+type actionDoneMsg struct {
+	gen              int
+	toast            string
+	isErr            bool
+	refreshOverview  bool
+	refreshIncidents bool
+	refreshVulns     bool
+	refreshAudit     bool
+}
+
+type huntDoneMsg struct {
+	gen    int
+	nodeID string
+	inc    *core.Incident
+	err    error
+}
+
+type cleanDoneMsg struct {
+	gen    int
+	nodeID string
+	report *CleanReport
+	err    error
+}
+
+type askDoneMsg struct {
+	gen    int
+	nodeID string
+	answer string
+	err    error
+}
+
+type killSwitchDoneMsg struct {
+	gen    int
+	paused bool
+	err    error
+}
+
+type streamStartedMsg struct {
+	gen int
+	ch  <-chan StreamUpdate
+	err error
+}
+
+type streamEventMsg struct {
+	gen int
+	ev  StreamUpdate
+	ch  <-chan StreamUpdate
+}
+
+type streamClosedMsg struct {
+	gen int
+}
+
+type sseFlushMsg struct {
+	gen int
+}
+
+type pollTickMsg struct {
+	t time.Time
+}
+
+type toastClearMsg struct {
+	seq int
+}
+
+type hubSwitchedMsg struct {
+	gen     int
+	backend Backend
+	name    string
+	err     error
+}
+
+type connectStep struct {
+	status  string
+	done    bool
+	backend Backend
+	name    string
+	err     error
+}
+
+type hubConnectStepMsg struct {
+	gen  int
+	step connectStep
+	ch   <-chan connectStep
+}
+
+type hubRemovedMsg struct {
+	name string
+	err  error
+}
+
+// Model implements tea.Model for the Vigil Sentinel TUI.
+type Model struct {
+	ctx         context.Context
+	backend     Backend
+	hubMgr      HubManager
+	version     string
+	tab         Tab
+	width       int
+	height      int
+	nowFn       func() time.Time
+	streamCtrl  *streamControl
+	streamGen   int
+	connectCtrl *streamControl
+	connectGen  int
+
+	// Live / sync status & SSE refresh coalescing
+	liveConnected     bool
+	sseCount          int
+	loadingOverview   bool
+	lastSyncAt        time.Time
+	lastErr           string
+	sseDebounce       time.Duration
+	lastSSERefreshAt  time.Time
+	sseFlushScheduled bool
+	sseDirtyOverview  bool
+	sseDirtyIncidents bool
+	sseDirtyVulns     bool
+	sseDirtyAudit     bool
+	sseDirtyIncID     string
+	sseDirtyNodeID    string
+	inFlightOverview  bool
+	inFlightIncidents bool
+	inFlightVulns     bool
+	inFlightAudit     bool
+	inFlightNodeCtx   string
+	inFlightIncDetail string
+
+	// Fleet / Overview
+	overview          *OverviewSnapshot
+	selectedNodeIdx   int
+	portsByNode       map[string][]core.PortExposure
+	servicesByNode    map[string][]core.ServiceStatus
+	loadingNodeDetail string
+
+	// Incidents
+	incidents            []core.Incident
+	incidentFilterStatus string // "open" or "" (all)
+	incidentFilterNode   string // "" (all) or nodeID
+	selectedIncidentIdx  int
+	incidentDetails      map[string]*IncidentDetail
+	activeIncidentID     string
+	showTrace            bool
+	incidentVP           viewport.Model
+	auditActions         []core.ActionRecord
+
+	// Vulns
+	vulns              []core.VulnFinding
+	vulnKEVExposedOnly bool
+	vulnFilterNode     string
+	selectedVulnIdx    int
+	scanningVulns      bool
+
+	// Cleanup
+	cleanNodeID       string
+	cleanReports      map[string]*CleanReport
+	cleanRunning      bool
+	cleanSelectedCand int
+
+	// Ask AI
+	askNodeID   string
+	askMessages []askTurn
+	askInput    textInput
+	askVP       viewport.Model
+	askWaiting  bool
+
+	// Shared widgets & notifications
+	spin      spinner.Model
+	busyLabel string
+	toastText string
+	toastErr  bool
+	toastSeq  int
+
+	// Overlays
+	overlay  overlayKind
+	confirm  confirmState
+	hubModal hubModalState
+}
+
+// NewModel creates a ready-to-run Vigil TUI model for interactive use or unit testing.
+func NewModel(opts Options) Model {
+	sp := spinner.New(
+		spinner.WithSpinner(spinner.MiniDot),
+		spinner.WithStyle(lipgloss.NewStyle().Foreground(colEmerald)),
+	)
+
+	askIn := newTextInput()
+	askIn.Prompt = "❯ "
+	askIn.Placeholder = "Ask vigil in English or Russian... (Enter sends, Esc unfocuses)"
+	askIn.PromptStyle = stEmeraldBold
+	askIn.TextStyle = stText
+	askIn.PlaceholderStyle = stDim
+	askIn.CharLimit = 2000
+	askIn.Width = 60
+
+	targetIn := newTextInput()
+	targetIn.Prompt = "ssh ❯ "
+	targetIn.Placeholder = "user@host[:port] or ~/.ssh/config alias"
+	targetIn.PromptStyle = stEmeraldBold
+	targetIn.TextStyle = stText
+	targetIn.PlaceholderStyle = stDim
+	targetIn.CharLimit = 256
+	targetIn.Width = 44
+
+	nameIn := newTextInput()
+	nameIn.Prompt = "name ❯ "
+	nameIn.Placeholder = "optional hub name (auto-detected if blank)"
+	nameIn.PromptStyle = stCyan
+	nameIn.TextStyle = stText
+	nameIn.PlaceholderStyle = stDim
+	nameIn.CharLimit = 64
+	nameIn.Width = 44
+
+	initTab := opts.InitialTab
+	if initTab < TabOverview || initTab >= tabCount {
+		initTab = TabOverview
+	}
+
+	m := Model{
+		ctx:                  context.Background(),
+		backend:              opts.Backend,
+		hubMgr:               opts.HubManager,
+		version:              opts.Version,
+		tab:                  initTab,
+		width:                defaultWidth,
+		height:               defaultHeight,
+		nowFn:                time.Now,
+		streamCtrl:           &streamControl{},
+		connectCtrl:          &streamControl{},
+		sseDebounce:          sseDebounceInterval,
+		portsByNode:          make(map[string][]core.PortExposure),
+		servicesByNode:       make(map[string][]core.ServiceStatus),
+		incidentFilterStatus: core.IncidentStatusOpen,
+		incidentDetails:      make(map[string]*IncidentDetail),
+		incidentVP:           viewport.New(60, 20),
+		cleanReports:         make(map[string]*CleanReport),
+		askInput:             askIn,
+		askVP:                viewport.New(80, 16),
+		spin:                 sp,
+		hubModal: hubModalState{
+			targetInput: targetIn,
+			nameInput:   nameIn,
+		},
+	}
+
+	if initTab == TabAsk && opts.Backend != nil {
+		m.askInput.Focus()
+	}
+
+	if opts.Backend == nil {
+		m.openHubModal()
+	}
+
+	m.resizeViewports()
+	m.syncAskViewport(false)
+	return m
+}
+
+// Run launches the interactive full-screen Vigil TUI until the user quits or ctx is canceled.
+func Run(ctx context.Context, opts Options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m := NewModel(opts)
+	m.ctx = ctx
+
+	p := tea.NewProgram(
+		m,
+		tea.WithAltScreen(),
+		tea.WithContext(ctx),
+	)
+	finalModel, err := p.Run()
+	if fm, ok := finalModel.(Model); ok {
+		fm.streamCtrl.Cancel()
+		fm.connectCtrl.Cancel()
+	}
+	return err
+}
+
+// Init kicks off initial data fetching, SSE subscription, spinner, and fallback poll ticker.
+func (m Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{
+		m.spin.Tick,
+		schedulePollTick(),
+	}
+	if m.backend != nil {
+		cmds = append(cmds, m.bootstrapBackendCmds()...)
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m Model) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m Model) isWide() bool {
+	return m.width >= 104
+}
+
+func (m Model) workspaceHeight() int {
+	h := m.height - 4 // 3-line header (brand, tabs, divider) + 1-line footer
+	if h < 8 {
+		return 8
+	}
+	return h
+}
+
+func (m Model) hubMeta() HubMeta {
+	if m.overview != nil && (m.overview.Hub.Name != "" || m.overview.Hub.SSHTarget != "" || m.overview.Hub.Version != "") {
+		return m.overview.Hub
+	}
+	if m.backend != nil {
+		return m.backend.Meta()
+	}
+	return HubMeta{
+		Name:      "no hub",
+		AuthLabel: "disconnected",
+		Version:   m.version,
+	}
+}
+
+func (m Model) nodes() []NodeRow {
+	if m.overview == nil {
+		return nil
+	}
+	return m.overview.Nodes
+}
+
+func (m Model) selectedNode() (NodeRow, bool) {
+	ns := m.nodes()
+	if len(ns) == 0 {
+		return NodeRow{}, false
+	}
+	idx := clampInt(m.selectedNodeIdx, 0, len(ns)-1)
+	return ns[idx], true
+}
+
+func (m Model) nodeNameByID(id string) string {
+	if id == "" {
+		return "all"
+	}
+	for _, n := range m.nodes() {
+		if n.ID == id {
+			if n.Name != "" {
+				return SanitizeTerminalText(n.Name, false)
+			}
+			return SanitizeTerminalText(n.ID, false)
+		}
+	}
+	return SanitizeTerminalText(id, false)
+}
+
+func (m Model) activeCleanNodeID() string {
+	if m.cleanNodeID != "" {
+		return m.cleanNodeID
+	}
+	if n, ok := m.selectedNode(); ok {
+		return n.ID
+	}
+	return ""
+}
+
+func (m Model) cleanNodeRow() (NodeRow, bool) {
+	id := m.activeCleanNodeID()
+	for _, n := range m.nodes() {
+		if n.ID == id {
+			return n, true
+		}
+	}
+	return m.selectedNode()
+}
+
+func (m *Model) sseDebounceWindow() time.Duration {
+	if m.sseDebounce > 0 {
+		return m.sseDebounce
+	}
+	return sseDebounceInterval
+}
+
+func (m *Model) dispatchOverviewCoalesced() tea.Cmd {
+	if m.backend == nil || m.inFlightOverview {
+		return nil
+	}
+	m.inFlightOverview = true
+	return m.fetchOverviewCmd()
+}
+
+func (m *Model) dispatchIncidentsCoalesced() tea.Cmd {
+	if m.backend == nil || m.inFlightIncidents {
+		return nil
+	}
+	m.inFlightIncidents = true
+	return m.fetchIncidentsCmd()
+}
+
+func (m *Model) dispatchVulnsCoalesced() tea.Cmd {
+	if m.backend == nil || m.inFlightVulns {
+		return nil
+	}
+	m.inFlightVulns = true
+	return m.fetchVulnsCmd()
+}
+
+func (m *Model) dispatchAuditCoalesced() tea.Cmd {
+	if m.backend == nil || m.inFlightAudit {
+		return nil
+	}
+	m.inFlightAudit = true
+	return m.fetchAuditCmd()
+}
+
+func (m *Model) dispatchNodeContextCoalesced(nodeID string) tea.Cmd {
+	if m.backend == nil || nodeID == "" || m.inFlightNodeCtx == nodeID {
+		return nil
+	}
+	m.inFlightNodeCtx = nodeID
+	return m.fetchNodeContextCmd(nodeID)
+}
+
+func (m *Model) dispatchIncidentDetailCoalesced(id string) tea.Cmd {
+	if m.backend == nil || id == "" || m.inFlightIncDetail == id {
+		return nil
+	}
+	m.inFlightIncDetail = id
+	return m.fetchIncidentDetailCmd(id)
+}
+
+func (m *Model) hasDirtySSERefresh() bool {
+	return m.sseDirtyOverview || m.sseDirtyIncidents || m.sseDirtyVulns ||
+		m.sseDirtyAudit || m.sseDirtyIncID != "" || m.sseDirtyNodeID != ""
+}
+
+func (m *Model) flushDirtySSERefreshes(now time.Time) []tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	var cmds []tea.Cmd
+	dispatchedAny := false
+
+	if m.sseDirtyOverview && !m.inFlightOverview {
+		m.sseDirtyOverview = false
+		if c := m.dispatchOverviewCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyIncidents && !m.inFlightIncidents {
+		m.sseDirtyIncidents = false
+		if c := m.dispatchIncidentsCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyVulns && !m.inFlightVulns {
+		m.sseDirtyVulns = false
+		if c := m.dispatchVulnsCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyAudit && !m.inFlightAudit {
+		m.sseDirtyAudit = false
+		if c := m.dispatchAuditCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyIncID != "" && m.inFlightIncDetail != m.sseDirtyIncID {
+		id := m.sseDirtyIncID
+		m.sseDirtyIncID = ""
+		if c := m.dispatchIncidentDetailCoalesced(id); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyNodeID != "" && m.inFlightNodeCtx != m.sseDirtyNodeID {
+		nid := m.sseDirtyNodeID
+		m.sseDirtyNodeID = ""
+		if c := m.dispatchNodeContextCoalesced(nid); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+
+	if dispatchedAny {
+		m.lastSSERefreshAt = now
+	}
+	if m.hasDirtySSERefresh() && !m.sseFlushScheduled {
+		m.sseFlushScheduled = true
+		cmds = append(cmds, scheduleSSEFlush(m.streamGen, m.sseDebounceWindow()))
+	}
+	return cmds
+}
+
+func (m *Model) scheduleOrFlushSSERefresh() []tea.Cmd {
+	now := m.now()
+	win := m.sseDebounceWindow()
+	if m.lastSSERefreshAt.IsZero() || now.Sub(m.lastSSERefreshAt) >= win {
+		return m.flushDirtySSERefreshes(now)
+	}
+	if !m.sseFlushScheduled {
+		m.sseFlushScheduled = true
+		wait := win - now.Sub(m.lastSSERefreshAt)
+		if wait < 10*time.Millisecond {
+			wait = 10 * time.Millisecond
+		}
+		return []tea.Cmd{scheduleSSEFlush(m.streamGen, wait)}
+	}
+	return nil
+}
+
+func scheduleSSEFlush(gen int, delay time.Duration) tea.Cmd {
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return sseFlushMsg{gen: gen}
+	})
+}
+
+// Update handles all Bubble Tea messages, keyboard shortcuts, overlays, and async results.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		m.resizeViewports()
+		m.syncIncidentViewport(false)
+		m.syncAskViewport(false)
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
+
+	case pollTickMsg:
+		cmds = append(cmds, schedulePollTick())
+		if m.backend != nil && m.overlay == overlayNone {
+			if c := m.dispatchOverviewCoalesced(); c != nil {
+				cmds = append(cmds, c)
+			}
+			if m.tab == TabIncidents {
+				if c := m.dispatchIncidentsCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
+				if c := m.dispatchAuditCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
+			} else if m.tab == TabVulns {
+				if c := m.dispatchVulnsCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
+			}
+		}
+		return m, tea.Batch(cmds...)
+
+	case toastClearMsg:
+		if msg.seq == m.toastSeq {
+			m.toastText = ""
+			m.toastErr = false
+		}
+		return m, nil
+
+	case overviewLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightOverview = false
+		m.loadingOverview = false
+		if msg.err != nil {
+			m.lastErr = SanitizeTerminalText(msg.err.Error(), false)
+			cmds = append(cmds, m.setToast("Overview sync failed: "+m.lastErr, true))
+			return m, tea.Batch(cmds...)
+		}
+		m.lastErr = ""
+		m.overview = msg.snap
+		if msg.snap != nil && !msg.snap.UpdatedAt.IsZero() {
+			m.lastSyncAt = msg.snap.UpdatedAt
+		} else {
+			m.lastSyncAt = m.now()
+		}
+		if len(m.nodes()) > 0 {
+			m.selectedNodeIdx = clampInt(m.selectedNodeIdx, 0, len(m.nodes())-1)
+			if m.cleanNodeID == "" {
+				m.cleanNodeID = m.nodes()[m.selectedNodeIdx].ID
+			}
+			if sel, ok := m.selectedNode(); ok {
+				if _, hasPorts := m.portsByNode[sel.ID]; !hasPorts {
+					if c := m.dispatchNodeContextCoalesced(sel.ID); c != nil {
+						cmds = append(cmds, c)
+					}
+				}
+			}
+		}
+		return m, tea.Batch(cmds...)
+
+	case nodeContextLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		if m.inFlightNodeCtx == msg.nodeID {
+			m.inFlightNodeCtx = ""
+		}
+		if m.loadingNodeDetail == msg.nodeID {
+			m.loadingNodeDetail = ""
+		}
+		if msg.err == nil {
+			m.portsByNode[msg.nodeID] = msg.ports
+			m.servicesByNode[msg.nodeID] = msg.services
+		}
+		return m, nil
+
+	case incidentsLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightIncidents = false
+		if msg.err != nil {
+			// Clamp selection against currently filtered items even on fetch errors.
+			if filtered := m.filteredIncidents(); len(filtered) > 0 {
+				m.selectedIncidentIdx = clampInt(m.selectedIncidentIdx, 0, len(filtered)-1)
+			} else {
+				m.selectedIncidentIdx = 0
+			}
+			return m, m.setToast("Incidents load failed: "+msg.err.Error(), true)
+		}
+		m.incidents = msg.items
+		filtered := m.filteredIncidents()
+		if len(filtered) > 0 {
+			m.selectedIncidentIdx = clampInt(m.selectedIncidentIdx, 0, len(filtered)-1)
+			sel := filtered[m.selectedIncidentIdx]
+			reset := sel.ID != m.activeIncidentID
+			m.activeIncidentID = sel.ID
+			m.syncIncidentViewport(reset)
+			if c := m.dispatchIncidentDetailCoalesced(sel.ID); c != nil {
+				cmds = append(cmds, c)
+			}
+		} else {
+			m.selectedIncidentIdx = 0
+			m.activeIncidentID = ""
+			m.syncIncidentViewport(true)
+		}
+		return m, tea.Batch(cmds...)
+
+	case incidentDetailLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		if m.inFlightIncDetail == msg.id {
+			m.inFlightIncDetail = ""
+		}
+		if msg.err == nil && msg.detail != nil {
+			m.incidentDetails[msg.id] = msg.detail
+			if msg.id == m.activeIncidentID {
+				m.syncIncidentViewport(false)
+			}
+		}
+		return m, nil
+
+	case vulnsLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightVulns = false
+		m.scanningVulns = false
+		if msg.err != nil {
+			if filtered := m.filteredVulns(); len(filtered) > 0 {
+				m.selectedVulnIdx = clampInt(m.selectedVulnIdx, 0, len(filtered)-1)
+			} else {
+				m.selectedVulnIdx = 0
+			}
+			return m, m.setToast("Vulns load failed: "+msg.err.Error(), true)
+		}
+		m.vulns = msg.items
+		filtered := m.filteredVulns()
+		if len(filtered) > 0 {
+			m.selectedVulnIdx = clampInt(m.selectedVulnIdx, 0, len(filtered)-1)
+		} else {
+			m.selectedVulnIdx = 0
+		}
+		return m, nil
+
+	case auditLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightAudit = false
+		if msg.err == nil {
+			m.auditActions = msg.items
+			if m.tab == TabIncidents {
+				m.syncIncidentViewport(false)
+			}
+		}
+		return m, nil
+
+	case actionDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.busyLabel = ""
+		m.scanningVulns = false
+		cmds = append(cmds, m.setToast(msg.toast, msg.isErr))
+		if msg.refreshOverview {
+			cmds = append(cmds, m.fetchOverviewCmd())
+		}
+		if msg.refreshIncidents {
+			cmds = append(cmds, m.fetchIncidentsCmd())
+		}
+		if msg.refreshVulns {
+			cmds = append(cmds, m.fetchVulnsCmd())
+		}
+		if msg.refreshAudit {
+			cmds = append(cmds, m.fetchAuditCmd())
+		}
+		return m, tea.Batch(cmds...)
+
+	case huntDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Threat hunt failed: "+msg.err.Error(), true)
+		}
+		if msg.inc != nil {
+			cmds = append(cmds, m.setToast("Threat hunt found: "+truncateDisplay(msg.inc.Title, 44), false))
+			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd())
+		} else {
+			cmds = append(cmds, m.setToast("Threat hunt clean on "+m.nodeNameByID(msg.nodeID), false))
+			cmds = append(cmds, m.fetchOverviewCmd())
+		}
+		return m, tea.Batch(cmds...)
+
+	case cleanDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.cleanRunning = false
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Smart cleanup failed: "+msg.err.Error(), true)
+		}
+		if msg.report != nil {
+			nodeID := msg.report.NodeID
+			if nodeID == "" {
+				nodeID = msg.nodeID
+			}
+			m.cleanReports[nodeID] = msg.report
+			m.cleanSelectedCand = 0
+			cmds = append(cmds, m.setToast(
+				fmt.Sprintf("Cleanup ready: %s reclaimable on %s", formatMB(msg.report.TotalReclaimMB), m.nodeNameByID(nodeID)),
+				false,
+			))
+			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd())
+		}
+		return m, tea.Batch(cmds...)
+
+	case askDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.askWaiting = false
+		if msg.err != nil {
+			m.askMessages = append(m.askMessages, askTurn{
+				Role:   "vigil",
+				NodeID: msg.nodeID,
+				Text:   "Error: " + msg.err.Error(),
+				At:     m.now(),
+				IsErr:  true,
+			})
+			cmds = append(cmds, m.setToast("Ask AI error: "+msg.err.Error(), true))
+		} else {
+			m.askMessages = append(m.askMessages, askTurn{
+				Role:   "vigil",
+				NodeID: msg.nodeID,
+				Text:   strings.TrimSpace(msg.answer),
+				At:     m.now(),
+			})
+		}
+		m.syncAskViewport(true)
+		return m, tea.Batch(cmds...)
+
+	case killSwitchDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Kill switch failed: "+msg.err.Error(), true)
+		}
+		if m.overview != nil {
+			m.overview.Hub.Paused = msg.paused
+		}
+		if msg.paused {
+			cmds = append(cmds, m.setToast("AI Kill Switch ENGAGED (autonomous AI paused)", false))
+		} else {
+			cmds = append(cmds, m.setToast("AI Kill Switch RELEASED (AI triage resumed)", false))
+		}
+		cmds = append(cmds, m.fetchOverviewCmd())
+		return m, tea.Batch(cmds...)
+
+	case streamStartedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		if msg.err != nil || msg.ch == nil {
+			m.liveConnected = false
+			return m, nil
+		}
+		m.liveConnected = true
+		return m, waitStreamCmd(m.ctx, m.streamGen, msg.ch)
+
+	case streamEventMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.liveConnected = true
+		m.sseCount++
+		m.lastSyncAt = m.now()
+		cmds = append(cmds, waitStreamCmd(m.ctx, m.streamGen, msg.ch))
+
+		// Coalesce/debounce SSE-triggered refreshes to prevent HTTP fan-out storms.
+		m.sseDirtyOverview = true
+		evType := strings.ToLower(msg.ev.Type)
+		switch {
+		case strings.Contains(evType, "vuln"):
+			m.sseDirtyVulns = true
+		case strings.Contains(evType, "audit") || strings.Contains(evType, "action"):
+			m.sseDirtyAudit = true
+			m.sseDirtyIncidents = true
+		default:
+			m.sseDirtyIncidents = true
+			if msg.ev.IncidentID != "" && msg.ev.IncidentID == m.activeIncidentID {
+				m.sseDirtyIncID = msg.ev.IncidentID
+			}
+			if m.tab == TabVulns {
+				m.sseDirtyVulns = true
+			}
+		}
+		if msg.ev.NodeID != "" {
+			if sel, ok := m.selectedNode(); ok && sel.ID == msg.ev.NodeID {
+				m.sseDirtyNodeID = sel.ID
+			}
+		}
+		cmds = append(cmds, m.scheduleOrFlushSSERefresh()...)
+		return m, tea.Batch(cmds...)
+
+	case sseFlushMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.sseFlushScheduled = false
+		cmds = append(cmds, m.flushDirtySSERefreshes(m.now())...)
+		return m, tea.Batch(cmds...)
+
+	case streamClosedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.liveConnected = false
+		return m, nil
+
+	case hubSwitchedMsg:
+		if msg.gen != m.connectGen {
+			return m, nil
+		}
+		m.hubModal.switching = false
+		if msg.err != nil {
+			m.hubModal.connectErr = SanitizeTerminalText(msg.err.Error(), false)
+			return m, m.setToast("Hub switch failed: "+m.hubModal.connectErr, true)
+		}
+		if msg.backend == nil {
+			m.hubModal.connectErr = "hub switch returned no backend"
+			return m, m.setToast("Hub switch failed: no backend returned", true)
+		}
+		m.resetForNewBackend(msg.backend)
+		m.overlay = overlayNone
+		cmds = append(cmds, m.setToast("Connected to hub "+SanitizeTerminalText(msg.name, false), false))
+		cmds = append(cmds, m.bootstrapBackendCmds()...)
+		return m, tea.Batch(cmds...)
+
+	case hubConnectStepMsg:
+		if msg.gen != m.connectGen {
+			return m, nil
+		}
+		if !msg.step.done {
+			if cleanStatus := strings.TrimSpace(SanitizeTerminalText(msg.step.status, false)); cleanStatus != "" {
+				m.hubModal.connectStatus = cleanStatus
+				m.hubModal.connectLogs = append(m.hubModal.connectLogs, cleanStatus)
+				if len(m.hubModal.connectLogs) > 5 {
+					m.hubModal.connectLogs = m.hubModal.connectLogs[len(m.hubModal.connectLogs)-5:]
+				}
+			}
+			return m, waitConnectStepCmd(m.ctx, msg.gen, msg.ch)
+		}
+		m.hubModal.connecting = false
+		if msg.step.err != nil {
+			m.hubModal.connectErr = SanitizeTerminalText(msg.step.err.Error(), false)
+			m.hubModal.connectStatus = ""
+			return m, m.setToast("Connect failed: "+m.hubModal.connectErr, true)
+		}
+		if msg.step.backend == nil {
+			m.hubModal.connectErr = "connection completed without a live backend"
+			m.hubModal.connectStatus = ""
+			return m, m.setToast("Connect failed: no backend returned", true)
+		}
+		m.resetForNewBackend(msg.step.backend)
+		m.overlay = overlayNone
+		hubLabel := SanitizeTerminalText(msg.step.name, false)
+		if hubLabel == "" {
+			hubLabel = SanitizeTerminalText(msg.step.backend.Meta().Name, false)
+		}
+		if hubLabel == "" {
+			hubLabel = "remote hub"
+		}
+		cmds = append(cmds, m.setToast("Paired & connected to "+hubLabel, false))
+		cmds = append(cmds, m.bootstrapBackendCmds()...)
+		return m, tea.Batch(cmds...)
+
+	case hubRemovedMsg:
+		if msg.err != nil {
+			m.hubModal.connectErr = SanitizeTerminalText(msg.err.Error(), false)
+			if m.backend == nil {
+				m.overlay = overlayHubs
+			}
+			return m, m.setToast("Remove failed: "+m.hubModal.connectErr, true)
+		}
+		m.refreshHubLists()
+		if len(m.hubModal.hubs) == 0 && m.overlay == overlayHubs {
+			m.enterSmartConnectMode()
+		}
+		return m, m.setToast("Removed saved hub "+SanitizeTerminalText(msg.name, false), false)
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	return m, nil
+}
+
+func (m *Model) resetForNewBackend(b Backend) {
+	m.streamCtrl.Cancel()
+	m.streamGen++
+	m.backend = b
+	m.liveConnected = false
+	m.sseCount = 0
+	m.lastSSERefreshAt = time.Time{}
+	m.sseFlushScheduled = false
+	m.sseDirtyOverview = false
+	m.sseDirtyIncidents = false
+	m.sseDirtyVulns = false
+	m.sseDirtyAudit = false
+	m.sseDirtyIncID = ""
+	m.sseDirtyNodeID = ""
+	m.inFlightOverview = false
+	m.inFlightIncidents = false
+	m.inFlightVulns = false
+	m.inFlightAudit = false
+	m.inFlightNodeCtx = ""
+	m.inFlightIncDetail = ""
+	m.overview = nil
+	m.selectedNodeIdx = 0
+	m.portsByNode = make(map[string][]core.PortExposure)
+	m.servicesByNode = make(map[string][]core.ServiceStatus)
+	m.incidents = nil
+	m.incidentDetails = make(map[string]*IncidentDetail)
+	m.selectedIncidentIdx = 0
+	m.activeIncidentID = ""
+	m.auditActions = nil
+	m.vulns = nil
+	m.selectedVulnIdx = 0
+	m.cleanNodeID = ""
+	m.cleanReports = make(map[string]*CleanReport)
+	m.cleanRunning = false
+	m.askNodeID = ""
+	m.askWaiting = false
+	m.lastErr = ""
+	m.busyLabel = ""
+	m.syncIncidentViewport(true)
+	m.syncAskViewport(false)
+}
+
+func (m *Model) bootstrapBackendCmds() []tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	m.loadingOverview = true
+	m.inFlightOverview = true
+	m.inFlightIncidents = true
+	m.inFlightVulns = true
+	m.inFlightAudit = true
+	return []tea.Cmd{
+		m.fetchOverviewCmd(),
+		m.fetchIncidentsCmd(),
+		m.fetchVulnsCmd(),
+		m.fetchAuditCmd(),
+		m.startStreamCmd(),
+	}
+}
+
+func (m *Model) setToast(text string, isErr bool) tea.Cmd {
+	m.toastSeq++
+	m.toastText = SanitizeTerminalText(text, false)
+	m.toastErr = isErr
+	seq := m.toastSeq
+	return tea.Tick(toastDuration, func(time.Time) tea.Msg {
+		return toastClearMsg{seq: seq}
+	})
+}
+
+func (m *Model) resizeViewports() {
+	wsH := m.workspaceHeight()
+
+	// Incident dossier viewport dimensions.
+	var incW, incH int
+	if m.isWide() {
+		leftW := (m.width * 42) / 100
+		rightW := m.width - leftW
+		incW = rightW - 4
+		incH = wsH - 6 // panel border(2) + header(2) + action bar(2)
+	} else {
+		topH := (wsH * 40) / 100
+		if topH < 6 {
+			topH = 6
+		}
+		botH := wsH - topH
+		incW = m.width - 4
+		incH = botH - 6
+	}
+	if incW < 20 {
+		incW = 20
+	}
+	if incH < 4 {
+		incH = 4
+	}
+	m.incidentVP.Width = incW
+	m.incidentVP.Height = incH
+
+	// Ask AI viewport & input dimensions.
+	askW := m.width - 4
+	if askW < 20 {
+		askW = 20
+	}
+	askH := wsH - 9 // top context bar(3) + panel border(2)+header(2) + input box(3) - overlap
+	if askH < 4 {
+		askH = 4
+	}
+	m.askVP.Width = askW
+	m.askVP.Height = askH
+	inW := m.width - 10
+	if inW < 16 {
+		inW = 16
+	}
+	m.askInput.Width = inW
+
+	// Hub Smart Connect inputs (cap cleanly for narrow terminals down to 40x12).
+	effW := m.width
+	if effW < 40 {
+		effW = 40
+	}
+	maxModalW := effW - 2
+	modalW := clampInt(effW-4, min(48, maxModalW), min(78, maxModalW))
+	hubInW := clampInt(modalW-16, 12, 54)
+	m.hubModal.targetInput.Width = hubInW
+	m.hubModal.nameInput.Width = hubInW
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+
+	// Ctrl+C always quits cleanly from anywhere.
+	if k == "ctrl+c" {
+		m.streamCtrl.Cancel()
+		m.connectCtrl.Cancel()
+		return m, tea.Quit
+	}
+
+	// Active overlay always intercepts keys first.
+	switch m.overlay {
+	case overlayConfirm:
+		return m.handleConfirmKey(msg)
+	case overlayHubs:
+		return m.handleHubModalKey(msg)
+	case overlayHelp:
+		switch k {
+		case "?", "esc", "q", "enter":
+			m.overlay = overlayNone
+		}
+		return m, nil
+	}
+
+	// When Ask AI textinput is focused, route typing directly into it.
+	if m.tab == TabAsk && m.askInput.Focused() {
+		return m.handleAskFocusedKey(msg)
+	}
+
+	// Tab-specific priority keys that intentionally shadow global keys:
+	// On Vulns tab, lowercase 'q' quarantines the selected CVE (opens Confirm Modal); 'Q' quits.
+	if m.tab == TabVulns && k == "q" {
+		return m.handleVulnsKey(msg)
+	}
+	// On Ask AI tab when unfocused, '1', '2', '3' trigger the 3 one-key quick prompts.
+	if m.tab == TabAsk && (k == "1" || k == "2" || k == "3") {
+		return m.handleAskUnfocusedKey(msg)
+	}
+
+	// Global navigation & utility shortcuts.
+	switch k {
+	case "q", "Q":
+		m.streamCtrl.Cancel()
+		m.connectCtrl.Cancel()
+		return m, tea.Quit
+	case "?":
+		m.overlay = overlayHelp
+		return m, nil
+	case "H":
+		m.openHubModal()
+		return m, nil
+	case "P":
+		if m.backend == nil {
+			return m, m.setToast("Connect to a hub first ([H])", true)
+		}
+		nextPaused := !m.hubMeta().Paused
+		title := "Engage AI Kill Switch"
+		risk := "HIGH"
+		summary := "Pause all autonomous AI triage, threat hunting, and remediation across this hub. Passive $0 telemetry stays active."
+		if !nextPaused {
+			title = "Release AI Kill Switch"
+			risk = "MEDIUM"
+			summary = "Resume AI triage and operator-approved remediations on this hub."
+		}
+		m.confirm = confirmState{
+			kind:    confirmKillSwitch,
+			title:   title,
+			target:  m.hubMeta().Name,
+			risk:    risk,
+			summary: summary,
+			boolVal: nextPaused,
+		}
+		m.overlay = overlayConfirm
+		return m, nil
+	case "/":
+		return m.jumpToAskForSelectedNode()
+	case "1", "f1":
+		return m.switchTab(TabOverview)
+	case "2", "f2":
+		return m.switchTab(TabIncidents)
+	case "3", "f3":
+		return m.switchTab(TabVulns)
+	case "4", "f4":
+		return m.switchTab(TabCleanup)
+	case "5", "f5":
+		return m.switchTab(TabAsk)
+	case "tab", "]":
+		return m.switchTab((m.tab + 1) % tabCount)
+	case "shift+tab", "[":
+		return m.switchTab((m.tab + tabCount - 1) % tabCount)
+	case "R":
+		if m.backend != nil {
+			return m, tea.Batch(
+				m.setToast("Refreshing fleet telemetry...", false),
+				m.fetchOverviewCmd(),
+				m.fetchIncidentsCmd(),
+				m.fetchVulnsCmd(),
+				m.fetchAuditCmd(),
+			)
+		}
+		return m, nil
+	}
+
+	// Delegate remaining keys to the active tab.
+	switch m.tab {
+	case TabOverview:
+		return m.handleOverviewKey(msg)
+	case TabIncidents:
+		return m.handleIncidentsKey(msg)
+	case TabVulns:
+		return m.handleVulnsKey(msg)
+	case TabCleanup:
+		return m.handleCleanupKey(msg)
+	case TabAsk:
+		return m.handleAskUnfocusedKey(msg)
+	}
+	return m, nil
+}
+
+func (m Model) switchTab(target Tab) (tea.Model, tea.Cmd) {
+	if target < TabOverview || target >= tabCount {
+		target = TabOverview
+	}
+	m.tab = target
+	var cmds []tea.Cmd
+	if target != TabAsk {
+		m.askInput.Blur()
+	}
+	switch target {
+	case TabOverview:
+		if m.backend != nil {
+			cmds = append(cmds, m.fetchOverviewCmd())
+			if sel, ok := m.selectedNode(); ok {
+				cmds = append(cmds, m.fetchNodeContextCmd(sel.ID))
+			}
+		}
+	case TabIncidents:
+		if m.backend != nil {
+			cmds = append(cmds, m.fetchIncidentsCmd(), m.fetchAuditCmd())
+		}
+		m.syncIncidentViewport(false)
+	case TabVulns:
+		if m.backend != nil {
+			cmds = append(cmds, m.fetchVulnsCmd())
+		}
+	case TabCleanup:
+		if m.cleanNodeID == "" {
+			if sel, ok := m.selectedNode(); ok {
+				m.cleanNodeID = sel.ID
+			}
+		}
+	case TabAsk:
+		m.syncAskViewport(false)
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) jumpToAskForSelectedNode() (tea.Model, tea.Cmd) {
+	if sel, ok := m.selectedNode(); ok {
+		m.askNodeID = sel.ID
+	}
+	m.tab = TabAsk
+	cmd := m.askInput.Focus()
+	m.syncAskViewport(false)
+	return m, cmd
+}
+
+// --- Async Commands ---
+
+func schedulePollTick() tea.Cmd {
+	return tea.Tick(pollInterval, func(t time.Time) tea.Msg {
+		return pollTickMsg{t: t}
+	})
+}
+
+func (m Model) fetchOverviewCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		snap, err := b.FetchOverview(rctx)
+		return overviewLoadedMsg{gen: gen, snap: snap, err: err}
+	}
+}
+
+func (m Model) fetchNodeContextCmd(nodeID string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil || nodeID == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		ports, errP := b.FetchPorts(rctx, nodeID)
+		svcs, errS := b.FetchServices(rctx, nodeID)
+		err := errP
+		if err == nil {
+			err = errS
+		}
+		return nodeContextLoadedMsg{
+			gen:      gen,
+			nodeID:   nodeID,
+			ports:    ports,
+			services: svcs,
+			err:      err,
+		}
+	}
+}
+
+func (m Model) fetchIncidentsCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	status := m.incidentFilterStatus
+	nodeID := m.incidentFilterNode
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		items, err := b.FetchIncidents(rctx, nodeID, status)
+		return incidentsLoadedMsg{gen: gen, items: items, err: err}
+	}
+}
+
+func (m Model) fetchIncidentDetailCmd(id string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil || id == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		detail, err := b.FetchIncidentDetail(rctx, id)
+		return incidentDetailLoadedMsg{gen: gen, id: id, detail: detail, err: err}
+	}
+}
+
+func (m Model) fetchVulnsCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	nodeID := m.vulnFilterNode
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		items, err := b.FetchVulns(rctx, nodeID)
+		return vulnsLoadedMsg{gen: gen, items: items, err: err}
+	}
+}
+
+func (m Model) fetchAuditCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		items, err := b.FetchAudit(rctx)
+		return auditLoadedMsg{gen: gen, items: items, err: err}
+	}
+}
+
+func (m Model) startStreamCmd() tea.Cmd {
+	b := m.backend
+	parentCtx := m.ctx
+	gen := m.streamGen
+	ctrl := m.streamCtrl
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		sctx, cancel := context.WithCancel(parentCtx)
+		ctrl.Replace(cancel)
+		ch, err := b.Subscribe(sctx)
+		if err != nil {
+			ctrl.Cancel()
+			return streamStartedMsg{gen: gen, err: err}
+		}
+		return streamStartedMsg{gen: gen, ch: ch}
+	}
+}
+
+func waitStreamCmd(ctx context.Context, gen int, ch <-chan StreamUpdate) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case <-ctx.Done():
+			return streamClosedMsg{gen: gen}
+		case ev, ok := <-ch:
+			if !ok {
+				return streamClosedMsg{gen: gen}
+			}
+			return streamEventMsg{gen: gen, ev: ev, ch: ch}
+		}
+	}
+}
+
+func waitConnectStepCmd(ctx context.Context, gen int, ch <-chan connectStep) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case <-ctx.Done():
+			return hubConnectStepMsg{gen: gen, step: connectStep{done: true, err: ctx.Err()}, ch: ch}
+		case step, ok := <-ch:
+			if !ok {
+				return hubConnectStepMsg{
+					gen:  gen,
+					step: connectStep{done: true, err: errors.New("connection closed unexpectedly")},
+					ch:   ch,
+				}
+			}
+			return hubConnectStepMsg{gen: gen, step: step, ch: ch}
+		}
+	}
+}
+
+// --- Top-Level View Renderer ---
+
+// View renders the complete Sentinel Terminal UI frame.
+func (m Model) View() string {
+	w := m.width
+	h := m.height
+	if w < 40 {
+		w = 40
+	}
+	if h < 12 {
+		h = 12
+	}
+
+	header := m.renderHeader(w)
+	var body string
+	switch m.tab {
+	case TabOverview:
+		body = m.renderOverview(w, m.workspaceHeight())
+	case TabIncidents:
+		body = m.renderIncidents(w, m.workspaceHeight())
+	case TabVulns:
+		body = m.renderVulns(w, m.workspaceHeight())
+	case TabCleanup:
+		body = m.renderCleanup(w, m.workspaceHeight())
+	case TabAsk:
+		body = m.renderAsk(w, m.workspaceHeight())
+	}
+	footer := m.renderFooter(w)
+
+	base := lipgloss.JoinVertical(lipgloss.Left, header, body, footer)
+
+	switch m.overlay {
+	case overlayConfirm:
+		return m.renderConfirmOverlay(w, h)
+	case overlayHubs:
+		return m.renderHubOverlay(w, h)
+	case overlayHelp:
+		return m.renderHelpOverlay(w, h)
+	default:
+		return base
+	}
+}
+
+func (m Model) renderHeader(w int) string {
+	meta := m.hubMeta()
+
+	// Line 1: ◎ vigil · <hub-name> (ssh-key ✓ user@host) · ● LIVE [· ⏸ PAUSED] · Nodes X/Y · Alerts N · AI $X/$Y
+	brand := stBrandMark.Render("◎") + " " + stBrand.Render("vigil")
+	hubName := strings.TrimSpace(SanitizeTerminalText(meta.Name, false))
+	if hubName == "" {
+		hubName = "local"
+	}
+	authPart := truncateDisplay(meta.AuthLabel, 18)
+	targetPart := truncateDisplay(meta.SSHTarget, 32)
+	var connLabel string
+	switch {
+	case authPart != "" && targetPart != "":
+		connLabel = stEmerald.Render(authPart) + " " + stDim.Render(targetPart)
+	case authPart != "":
+		connLabel = stEmerald.Render(authPart)
+	case targetPart != "":
+		connLabel = stDim.Render(targetPart)
+	}
+	hubMax := 20
+	if w < 56 {
+		hubMax = 10
+	}
+	left := brand + stFaint.Render(" · ") + stTextBold.Render(truncateDisplay(hubName, hubMax))
+	if connLabel != "" && w >= 92 {
+		left += " " + stDim.Render("(") + connLabel + stDim.Render(")")
+	} else if authPart != "" && w >= 72 {
+		left += " " + stEmerald.Render(authPart)
+	}
+
+	var rightParts []string
+	// Connection status pill (highest priority)
+	switch {
+	case m.backend == nil:
+		rightParts = append(rightParts, stRedBold.Render("✕ NO HUB"))
+	case m.liveConnected:
+		rightParts = append(rightParts, stEmeraldBold.Render("● LIVE"))
+	case m.backend.Connected():
+		rightParts = append(rightParts, stAmber.Render("◌ SYNC"))
+	default:
+		rightParts = append(rightParts, stRed.Render("● OFFLINE"))
+	}
+
+	// Kill switch badge prioritized right after connection status so narrow terminals never drop it first.
+	if meta.Paused {
+		rightParts = append(rightParts, stPausedBadge.Render("⏸ PAUSED"))
+	}
+
+	// Fleet node count
+	onlineCount := 0
+	totalNodes := len(m.nodes())
+	for _, n := range m.nodes() {
+		if n.Status == core.NodeStatusOnline {
+			onlineCount++
+		}
+	}
+	nodeColor := stEmerald
+	if totalNodes == 0 {
+		nodeColor = stDim
+	} else if onlineCount < totalNodes {
+		nodeColor = stAmber
+	}
+	rightParts = append(rightParts, stMuted.Render("Nodes ")+nodeColor.Render(fmt.Sprintf("%d/%d", onlineCount, totalNodes)))
+
+	// Open alerts count
+	openInc := 0
+	openCrit := 0
+	if m.overview != nil {
+		openInc = m.overview.OpenIncidents
+		openCrit = m.overview.OpenCritical
+	} else {
+		for _, inc := range m.incidents {
+			if inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving {
+				openInc++
+				if inc.Severity == core.SeverityCritical {
+					openCrit++
+				}
+			}
+		}
+	}
+	if openCrit > 0 {
+		rightParts = append(rightParts, stRedBold.Render(fmt.Sprintf("Alerts %d (%d CRIT)", openInc, openCrit)))
+	} else if openInc > 0 {
+		rightParts = append(rightParts, stAmberBold.Render(fmt.Sprintf("Alerts %d", openInc)))
+	} else {
+		rightParts = append(rightParts, stDim.Render("Alerts 0"))
+	}
+
+	// AI Spend / Budget
+	if w >= 88 && (meta.DailyBudgetUSD > 0 || meta.DailySpendUSD > 0) {
+		spendStr := fmt.Sprintf("AI $%.2f/$%.2f", meta.DailySpendUSD, meta.DailyBudgetUSD)
+		spendStyle := stCyan
+		if meta.DailyBudgetUSD > 0 && meta.DailySpendUSD/meta.DailyBudgetUSD >= 0.85 {
+			spendStyle = stAmberBold
+		}
+		rightParts = append(rightParts, spendStyle.Render(spendStr))
+	}
+
+	sep := stFaint.Render(" · ")
+	right := strings.Join(rightParts, sep)
+	// If line 1 is too wide for narrow terminals, trim least urgent segments gracefully.
+	for lipgloss.Width(left)+lipgloss.Width(right)+2 > w && len(rightParts) > 2 {
+		rightParts = rightParts[:len(rightParts)-1]
+		right = strings.Join(rightParts, sep)
+	}
+	line1 := joinLeftRight(left, right, w)
+
+	// Line 2: Tab strip + right-aligned [H] Hubs [?] Help
+	var tabs []string
+	tabDefs := []struct {
+		t     Tab
+		num   string
+		label string
+		badge int
+	}{
+		{TabOverview, "1", "Overview", 0},
+		{TabIncidents, "2", "Incidents", openInc},
+		{TabVulns, "3", "Vulns", m.openVulnsCount()},
+		{TabCleanup, "4", "Cleanup", 0},
+		{TabAsk, "5", "Ask AI", 0},
+	}
+	for _, td := range tabDefs {
+		label := td.label
+		if td.badge > 0 && w >= 104 {
+			label = fmt.Sprintf("%s %d", td.label, td.badge)
+		}
+		if m.tab == td.t {
+			tabs = append(tabs, stTabActive.Render(
+				stTabActiveKey.Render("["+td.num+"]")+" "+label,
+			))
+		} else {
+			tabs = append(tabs, stTabInactive.Render(
+				stTabInactiveKey.Render("["+td.num+"]")+" "+label,
+			))
+		}
+	}
+	tabStrip := strings.Join(tabs, " ")
+	rightActions := stKeyCap.Render(" H ") + " " + stMuted.Render("Hubs") + "  " +
+		stKeyCap.Render(" ? ") + " " + stMuted.Render("Help")
+	if lipgloss.Width(tabStrip)+lipgloss.Width(rightActions)+2 > w {
+		rightActions = stDim.Render("[H] [?]")
+	}
+	line2 := joinLeftRight(tabStrip, rightActions, w)
+	divider := lipgloss.NewStyle().Foreground(colBorder).Render(strings.Repeat("─", w))
+
+	return lipgloss.JoinVertical(lipgloss.Left, line1, line2, divider)
+}
+
+func (m Model) openVulnsCount() int {
+	if m.overview != nil && m.overview.OpenVulns > 0 {
+		return m.overview.OpenVulns
+	}
+	c := 0
+	for _, v := range m.vulns {
+		if v.Status == core.VulnStatusOpen || v.Status == "" {
+			c++
+		}
+	}
+	return c
+}
+
+func (m Model) renderFooter(w int) string {
+	var hints string
+	switch m.tab {
+	case TabOverview:
+		hints = "↑/↓ Node · s Scan · c Clean · h Hunt · / Ask AI · P Pause AI · r Refresh · q Quit"
+	case TabIncidents:
+		hints = "↑/↓ Select · Enter/a Resolve · m Mute · T Trust · t Trace · u Undo · f Filter · n Node · q Quit"
+	case TabVulns:
+		hints = "↑/↓ Select · k KEV/Exp · n Node · S Rescan · q Quarantine · x Accept · Q Quit"
+	case TabCleanup:
+		hints = "n Node · r Analyze · Enter Execute Safe Plan · ↑/↓ Candidates · q Quit"
+	case TabAsk:
+		if m.askInput.Focused() {
+			hints = "Enter Send · Esc Unfocus (Quick Prompts & Tabs) · Ctrl+N Target Node · Ctrl+C Quit"
+		} else {
+			hints = "i/Enter Type · 1-3 Quick Prompt · Ctrl+N Node · ↑/↓ Scroll · Tab Switch Tab · q Quit"
+		}
+	}
+
+	var right string
+	switch {
+	case m.busyLabel != "":
+		right = m.spin.View() + " " + stCyan.Render(truncateDisplay(m.busyLabel, 38))
+	case m.cleanRunning:
+		right = m.spin.View() + " " + stCyan.Render("Analyzing disk hygiene...")
+	case m.askWaiting:
+		right = m.spin.View() + " " + stCyan.Render("AI investigating...")
+	case m.toastText != "":
+		if m.toastErr {
+			right = stToastErr.Render("✗ " + truncateDisplay(m.toastText, 44))
+		} else {
+			right = stToastOK.Render("✓ " + truncateDisplay(m.toastText, 44))
+		}
+	case !m.lastSyncAt.IsZero():
+		right = stDim.Render("Synced " + m.lastSyncAt.Format("15:04:05"))
+	default:
+		right = stDim.Render("Ready")
+	}
+
+	availHints := w - lipgloss.Width(right) - 3
+	if availHints < 12 {
+		availHints = 12
+	}
+	left := stDim.Render(truncateDisplay(hints, availHints))
+	return joinLeftRight(left, right, w)
+}
+
+// Helper for sorting nodes or finding latest undoable audit action.
+func (m Model) latestUndoableAction(preferIncidentID, preferNodeID string) (core.ActionRecord, bool) {
+	candidates := make([]core.ActionRecord, 0, len(m.auditActions))
+	for _, a := range m.auditActions {
+		if a.Status == core.ActionStatusApplied || a.Status == core.ActionStatusConfirmed {
+			candidates = append(candidates, a)
+		}
+	}
+	if len(candidates) == 0 {
+		return core.ActionRecord{}, false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
+	})
+	if preferIncidentID != "" {
+		for _, a := range candidates {
+			if a.IncidentID == preferIncidentID {
+				return a, true
+			}
+		}
+	}
+	if preferNodeID != "" {
+		for _, a := range candidates {
+			if a.NodeID == preferNodeID {
+				return a, true
+			}
+		}
+	}
+	return candidates[0], true
+}

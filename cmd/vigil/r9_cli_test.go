@@ -1,7 +1,8 @@
+//go:build linux
+
 package main
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,25 +37,6 @@ func TestRenderSystemdUnitRoleMemoryMax(t *testing.T) {
 			}
 		})
 	}
-}
-
-func captureStdout(t *testing.T, fn func() error) (string, error) {
-	t.Helper()
-	origStdout := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stdout = w
-	runErr := fn()
-	_ = w.Close()
-	os.Stdout = origStdout
-	out, readErr := io.ReadAll(r)
-	_ = r.Close()
-	if readErr != nil {
-		t.Fatalf("read captured stdout: %v", readErr)
-	}
-	return string(out), runErr
 }
 
 func TestSubcommandHelpExitsZero(t *testing.T) {

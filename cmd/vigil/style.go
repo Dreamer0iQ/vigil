@@ -120,8 +120,9 @@ func severityBadge(s styler, sev string) string {
 
 func truncate(s string, max int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if max <= 3 || len(s) <= max {
+	runes := []rune(s)
+	if max <= 3 || len(runes) <= max {
 		return s
 	}
-	return s[:max-3] + "..."
+	return string(runes[:max-3]) + "..."
 }

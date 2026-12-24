@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -133,12 +135,12 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 		t.Fatalf("ResolveConfigPath default returned empty path")
 	}
 
-	flagPath, _, _, rest, err := extractGlobalFlags([]string{"status", "--config", "/tmp/c.yaml"})
+	flagPath, _, _, _, rest, err := extractGlobalFlags([]string{"status", "--config", "/tmp/c.yaml"})
 	if err != nil || flagPath != "/tmp/c.yaml" || len(rest) != 1 || rest[0] != "status" {
 		t.Fatalf("extractGlobalFlags trailing: got (%q, %v, %v)", flagPath, rest, err)
 	}
 
-	flagPath, _, _, rest, err = extractGlobalFlags([]string{"-c=/tmp/d.yaml", "scan"})
+	flagPath, _, _, _, rest, err = extractGlobalFlags([]string{"-c=/tmp/d.yaml", "scan"})
 	if err != nil || flagPath != "/tmp/d.yaml" || len(rest) != 1 || rest[0] != "scan" {
 		t.Fatalf("extractGlobalFlags equals: got (%q, %v, %v)", flagPath, rest, err)
 	}
@@ -150,7 +152,7 @@ func TestResolveConfigPathAndGlobalFlag(t *testing.T) {
 		{"--config=", "status"},
 		{"-c=", "status"},
 	} {
-		if _, _, _, _, err := extractGlobalFlags(bad); err == nil {
+		if _, _, _, _, _, err := extractGlobalFlags(bad); err == nil {
 			t.Fatalf("expected error for dangling config flag %v", bad)
 		}
 	}
@@ -797,6 +799,7 @@ func TestRunUndoFallsBackToDiskWhenPostgresUnreachable(t *testing.T) {
 	cfgPath := filepath.Join(tmp, "solo-undo.yaml")
 	if err := runSetup(cfgPath, []string{
 		"--role", "solo",
+		"--node-name", "solo-host",
 		"--db-host", "127.0.0.1",
 		"--db-port", "1",
 		"--non-interactive",

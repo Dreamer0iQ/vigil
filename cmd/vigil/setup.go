@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -29,9 +32,93 @@ import (
 	"vigil/internal/hub"
 	"vigil/internal/store"
 	"vigil/internal/telegram"
+	"vigil/internal/tui"
 )
 
 const systemdUnitPath = "/etc/systemd/system/vigil.service"
+
+// Testable hooks for systemd lifecycle and Telegram pairing in setup.go.
+var (
+	setupIsRootFn        = app.IsRoot
+	setupServiceActiveFn = func() bool {
+		if _, err := exec.LookPath("systemctl"); err != nil {
+			return false
+		}
+		return exec.Command("systemctl", "is-active", "--quiet", "vigil").Run() == nil
+	}
+	setupSystemctlFn = func(args ...string) ([]byte, error) {
+		return exec.Command("systemctl", args...).CombinedOutput()
+	}
+	setupWriteUnitFileFn = func(path string, data []byte) error {
+		// #nosec G306 -- systemd unit files in /etc/systemd/system require 0644 permissions
+		return os.WriteFile(path, data, 0o644)
+	}
+	setupWaitForPairedChatIDFn = telegram.WaitForPairedChatID
+	setupIsStdinTTYFn          = isStdinTTY
+)
+
+func normalizeSetupDBDriver(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "sqlite", "sqlite3":
+		return "sqlite", nil
+	case "postgres", "postgresql", "pg":
+		return "postgres", nil
+	default:
+		return "", fmt.Errorf("invalid --db-driver %q (expected sqlite or postgres)", raw)
+	}
+}
+
+// writeSecretFileAtomic writes a secret file atomically (CreateTemp + Chmod 0600 + Sync + Rename)
+// inside a 0700 parent directory so pre-existing loose permissions are tightened and symlinks
+// cannot redirect writes.
+func writeSecretFileAtomic(targetPath string, data []byte) error {
+	cleanPath := filepath.Clean(targetPath)
+	dir := filepath.Dir(cleanPath)
+	// #nosec G703 -- secret path derived from operator-configured DataDir/KeyPath
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// #nosec G302,G703 -- tighten existing parent directory permissions to 0700 (owner rwx required for dir traversal)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".vigil-secret-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		// #nosec G703 -- cleanup temp file created in operator-configured secret dir
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		// #nosec G703 -- cleanup temp file created in operator-configured secret dir
+		_ = os.Remove(tmpName)
+		return err
+	}
+	// #nosec G703 -- atomic rename into operator-configured secret path
+	if err := os.Rename(tmpName, cleanPath); err != nil {
+		// #nosec G703 -- cleanup temp file created in operator-configured secret dir
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
 
 func runSetup(cfgPath string, args []string) error {
 	st := newStyler(os.Stdout)
@@ -40,12 +127,14 @@ func runSetup(cfgPath string, args []string) error {
 	roleFlag := fs.String("role", "", "Operating role: solo, hub, or node")
 	joinURL := fs.String("join", "", "Hub URL to join (implies --role node)")
 	hubURL := fs.String("hub", "", "Alias for --join (Hub URL to join; implies --role node)")
-	joinToken := fs.String("token", "", "One-time node join token")
+	joinToken := fs.String("token", "", "One-time node join token (or env VIGIL_JOIN_TOKEN)")
 	hubFP := fs.String("hub-fp", "", "Pinned Hub Ed25519 SHA256 fingerprint (optional; TOFU if empty)")
 	tlsFP := fs.String("tls-fp", "", "Pinned Hub Auto-TLS CA/cert SHA256 fingerprint (optional; blocks TOFU MITM before first dial)")
 	nodeName := fs.String("node-name", "", "Node display name/ID (defaults to hostname)")
 
-	dbURL := fs.String("db-url", "", "PostgreSQL connection URL/DSN (solo/hub only)")
+	dbDriver := fs.String("db-driver", "", "Database driver: sqlite or postgres (default: sqlite for solo, postgres for hub)")
+	dbPath := fs.String("db-path", "", "SQLite database file path (implies --db-driver sqlite; default <data_dir>/vigil.db)")
+	dbURL := fs.String("db-url", "", "PostgreSQL connection URL/DSN (implies --db-driver postgres; solo/hub only)")
 	dbHost := fs.String("db-host", "", "PostgreSQL host (default 127.0.0.1)")
 	dbPort := fs.Int("db-port", 0, "PostgreSQL port (default 5432)")
 	dbUser := fs.String("db-user", "", "PostgreSQL user (default vigil)")
@@ -75,7 +164,7 @@ func runSetup(cfgPath string, args []string) error {
 
 	autoFreeze := fs.Bool("auto-freeze", false, "Allow SIGSTOP auto-freeze of non-interactive canary triggers")
 	noSystemd := fs.Bool("no-systemd", false, "Skip writing /etc/systemd/system/vigil.service")
-	startDaemon := fs.Bool("start", false, "Run systemctl daemon-reload && systemctl enable --now vigil after saving config (defaults to true with --join)")
+	startDaemon := fs.Bool("start", false, "Run systemctl daemon-reload && systemctl enable/restart vigil after saving config (defaults to true with --join)")
 	nonInteractive := fs.Bool("non-interactive", false, "Skip all interactive prompts (use flags and defaults)")
 
 	fs.SetOutput(io.Discard)
@@ -105,7 +194,25 @@ func runSetup(cfgPath string, args []string) error {
 		*joinURL = strings.TrimSpace(*hubURL)
 	}
 
-	interactive := shouldRunInteractive(isStdinTTY(), *nonInteractive, visited)
+	// Validate DB flag combinations upfront before touching config or stopping any daemon.
+	normDriver, err := normalizeSetupDBDriver(*dbDriver)
+	if err != nil {
+		return err
+	}
+	anyPGFieldFlag := visited["db-host"] || visited["db-port"] ||
+		visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
+	anyPGFlag := visited["db-url"] || anyPGFieldFlag
+	if visited["db-path"] && anyPGFlag {
+		return errors.New("--db-path cannot be combined with PostgreSQL flags (--db-url/--db-host/--db-port/--db-user/--db-pass/--db-name/--db-sslmode)")
+	}
+	if normDriver == "sqlite" && anyPGFlag {
+		return errors.New("--db-driver sqlite cannot be combined with PostgreSQL flags (--db-url/--db-host/--db-port/--db-user/--db-pass/--db-name/--db-sslmode)")
+	}
+	if normDriver == "postgres" && visited["db-path"] {
+		return errors.New("--db-driver postgres cannot be combined with --db-path")
+	}
+
+	interactive := shouldRunInteractive(setupIsStdinTTYFn(), *nonInteractive, visited)
 	var reader *bufio.Reader
 	if interactive {
 		reader = bufio.NewReader(os.Stdin)
@@ -153,12 +260,29 @@ func runSetup(cfgPath string, args []string) error {
 		cfg.Security.AutoFreezeEnabled = *autoFreeze
 	}
 
-	// Auto-detect owner SSH public key fingerprints.
+	// Auto-detect owner SSH public key fingerprints (including SUDO_USER home).
 	sshFiles := detectAuthorizedKeysFiles()
 	fps := parseSSHAuthorizedKeysFiles(sshFiles)
 	if len(fps) > 0 {
 		cfg.Security.OwnerSSHFingerprints = mergeUnique(cfg.Security.OwnerSSHFingerprints, fps)
 		st.ok(os.Stdout, "captured %d owner SSH key fingerprint(s)", len(fps))
+	}
+
+	// Track whether we stopped a running vigil.service before mutating /etc/vigil or keys/*
+	// so reconfiguring an active daemon never triggers a self-tamper MAYDAY alert.
+	stoppedActiveService := false
+	stopActiveServiceBeforeMutate := func() {
+		if stoppedActiveService || !setupIsRootFn() || *noSystemd {
+			return
+		}
+		if setupServiceActiveFn() {
+			st.info(os.Stdout, "stopping active vigil.service before updating config and keys...")
+			if out, sErr := setupSystemctlFn("stop", "vigil"); sErr != nil {
+				st.warn(os.Stdout, "systemctl stop vigil failed: %v (%s)", sErr, strings.TrimSpace(string(out)))
+			} else {
+				stoppedActiveService = true
+			}
+		}
 	}
 
 	if cfg.Role == core.RoleNode {
@@ -181,6 +305,18 @@ func runSetup(cfgPath string, args []string) error {
 			return errors.New("node role requires --join <hub_url>")
 		}
 
+		// Read join token from --token, VIGIL_JOIN_TOKEN env var, or interactive secret prompt.
+		tok := strings.TrimSpace(*joinToken)
+		if tok == "" {
+			tok = strings.TrimSpace(os.Getenv("VIGIL_JOIN_TOKEN"))
+		}
+		if tok == "" && interactive {
+			tok = promptSecret(reader, os.Stdout, "One-time join token (optional if already enrolled)", false)
+		}
+
+		// Stop any active daemon BEFORE creating/writing keys/* or config.yaml.
+		stopActiveServiceBeforeMutate()
+
 		// Pre-generate node Ed25519 keypair.
 		kPath := app.NodeKeyPath(cfg)
 		cfg.Hub.KeyPath = kPath
@@ -190,45 +326,44 @@ func runSetup(cfgPath string, args []string) error {
 		}
 		st.ok(os.Stdout, "node keypair ready %s", hub.PubKeyFingerprint(pub))
 
-		// Persist pre-pinned Hub TLS CA/cert fingerprint (0600) before first dial so
+		// Persist pre-pinned Hub TLS CA/cert fingerprint atomically (0600) before first dial so
 		// TOFU join-token MITM is blocked from the very first TLS handshake.
 		if strings.TrimSpace(cfg.Hub.HubTLSCertFP) != "" {
 			tlsFPPath := filepath.Clean(filepath.Join(filepath.Dir(kPath), "hub_tls_fp"))
-			// #nosec G703 -- hub_tls_fp path derived from operator-configured DataDir/KeyPath
-			if err := os.MkdirAll(filepath.Dir(tlsFPPath), 0o700); err != nil {
-				return fmt.Errorf("create keys dir: %w", err)
-			}
-			// #nosec G703 -- hub_tls_fp written with strict 0600 permissions inside DataDir
-			if err := os.WriteFile(tlsFPPath, []byte(strings.TrimSpace(cfg.Hub.HubTLSCertFP)+"\n"), 0o600); err != nil {
+			if err := writeSecretFileAtomic(tlsFPPath, []byte(strings.TrimSpace(cfg.Hub.HubTLSCertFP)+"\n")); err != nil {
 				return fmt.Errorf("save hub TLS fingerprint: %w", err)
 			}
 			st.ok(os.Stdout, "hub TLS CA fingerprint pinned %s", cfg.Hub.HubTLSCertFP)
 		}
 
 		// Persist join token atomically with 0600 permissions if supplied.
-		tok := strings.TrimSpace(*joinToken)
-		if tok == "" && interactive {
-			tok = promptSecret(reader, os.Stdout, "One-time join token (optional if already enrolled)", false)
-		}
 		if tok != "" {
 			tPath := filepath.Clean(app.JoinTokenPath(cfg))
-			// #nosec G703 -- join token path derived from operator-configured DataDir
-			if err := os.MkdirAll(filepath.Dir(tPath), 0o700); err != nil {
-				return fmt.Errorf("create keys dir: %w", err)
-			}
-			// #nosec G703 -- join token file written with strict 0600 permissions inside DataDir
-			if err := os.WriteFile(tPath, []byte(tok+"\n"), 0o600); err != nil {
+			if err := writeSecretFileAtomic(tPath, []byte(tok+"\n")); err != nil {
 				return fmt.Errorf("save join token: %w", err)
 			}
 			st.ok(os.Stdout, "join token saved to %s (0600)", tPath)
 		}
 	} else {
-		// Brain roles: solo or hub — configure PostgreSQL (node role requires no DB).
-		anyDBFieldFlag := visited["db-host"] || visited["db-port"] ||
-			visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
+		// Brain roles: solo or hub — configure SQLite (default for solo) or PostgreSQL 16 (default for hub).
+		if normDriver != "" {
+			cfg.Database.Driver = normDriver
+			if normDriver == "sqlite" {
+				cfg.Database.DSN = ""
+			}
+		} else if visited["db-path"] {
+			cfg.Database.Driver = "sqlite"
+			cfg.Database.DSN = ""
+		} else if anyPGFlag {
+			cfg.Database.Driver = "postgres"
+		}
+
+		if visited["db-path"] {
+			cfg.Database.Path = strings.TrimSpace(*dbPath)
+		}
 		if visited["db-url"] {
 			cfg.Database.DSN = strings.TrimSpace(*dbURL)
-		} else if anyDBFieldFlag {
+		} else if anyPGFieldFlag {
 			// Explicit component flags override any previously persisted DSN.
 			cfg.Database.DSN = ""
 		}
@@ -251,138 +386,186 @@ func runSetup(cfgPath string, args []string) error {
 			cfg.Database.SSLMode = strings.TrimSpace(*dbSSLMode)
 		}
 
-		anyDBFlag := visited["db-url"] || anyDBFieldFlag
+		anyDBFlag := visited["db-driver"] || visited["db-path"] || anyPGFlag
 		if interactive && !anyDBFlag {
-			dsnDefault := cfg.Database.DSN
-			dsnInput := promptDefault(reader, "PostgreSQL URL/DSN (enter to configure host/port/user fields)", dsnDefault)
-			if strings.TrimSpace(dsnInput) != "" {
-				cfg.Database.DSN = strings.TrimSpace(dsnInput)
-			} else {
+			defaultDriver := cfg.EffectiveDBDriver()
+			if defaultDriver == "" {
+				defaultDriver = "sqlite"
+			}
+			chosenRaw := promptDefault(reader, "Database driver (sqlite / postgres)", defaultDriver)
+			chosenDriver, dErr := normalizeSetupDBDriver(chosenRaw)
+			if dErr != nil {
+				return dErr
+			}
+			if chosenDriver == "" {
+				chosenDriver = defaultDriver
+			}
+			cfg.Database.Driver = chosenDriver
+			if chosenDriver == "sqlite" {
 				cfg.Database.DSN = ""
-				cfg.Database.Host = promptDefault(reader, "PostgreSQL host", nonEmpty(cfg.Database.Host, "127.0.0.1"))
-				portStr := promptDefault(reader, "PostgreSQL port", strconv.Itoa(nonZeroPort(cfg.Database.Port, 5432)))
-				if p, pErr := strconv.Atoi(strings.TrimSpace(portStr)); pErr == nil && p > 0 {
-					cfg.Database.Port = p
+				cfg.Database.Path = promptDefault(reader, "SQLite database path", cfg.EffectiveDBPath())
+			} else {
+				// Never echo raw cfg.Database.DSN (may contain plaintext password).
+				// Display RedactedDSN() and read any new DSN without echo via promptSecret.
+				keepExistingDSN := false
+				if cfg.Database.DSN != "" {
+					st.info(os.Stdout, "existing PostgreSQL DSN: %s", cfg.Database.RedactedDSN())
+					keepAns := strings.ToLower(promptDefault(reader, "Keep existing PostgreSQL DSN? (y/n)", "y"))
+					keepExistingDSN = keepAns == "y" || keepAns == "yes"
 				}
-				cfg.Database.User = promptDefault(reader, "PostgreSQL user", nonEmpty(cfg.Database.User, "vigil"))
-				passInput := promptSecret(reader, os.Stdout, "PostgreSQL password", cfg.Database.Password != "")
-				if passInput != "" {
-					cfg.Database.Password = passInput
+				if !keepExistingDSN {
+					dsnInput := promptSecret(reader, os.Stdout, "PostgreSQL URL/DSN (enter to configure host/port/user fields)", false)
+					if strings.TrimSpace(dsnInput) != "" {
+						cfg.Database.DSN = strings.TrimSpace(dsnInput)
+					} else {
+						cfg.Database.DSN = ""
+						cfg.Database.Host = promptDefault(reader, "PostgreSQL host", nonEmpty(cfg.Database.Host, "127.0.0.1"))
+						portStr := promptDefault(reader, "PostgreSQL port", strconv.Itoa(nonZeroPort(cfg.Database.Port, 5432)))
+						if p, pErr := strconv.Atoi(strings.TrimSpace(portStr)); pErr == nil && p > 0 {
+							cfg.Database.Port = p
+						}
+						cfg.Database.User = promptDefault(reader, "PostgreSQL user", nonEmpty(cfg.Database.User, "vigil"))
+						passInput := promptSecret(reader, os.Stdout, "PostgreSQL password", cfg.Database.Password != "")
+						if passInput != "" {
+							cfg.Database.Password = passInput
+						}
+						cfg.Database.Name = promptDefault(reader, "PostgreSQL database", nonEmpty(cfg.Database.Name, "vigil"))
+						cfg.Database.SSLMode = promptDefault(reader, "PostgreSQL sslmode", nonEmpty(cfg.Database.SSLMode, "disable"))
+					}
 				}
-				cfg.Database.Name = promptDefault(reader, "PostgreSQL database", nonEmpty(cfg.Database.Name, "vigil"))
-				cfg.Database.SSLMode = promptDefault(reader, "PostgreSQL sslmode", nonEmpty(cfg.Database.SSLMode, "disable"))
 			}
 		}
 
+		effectiveDriver := cfg.EffectiveDBDriver()
+		if cfg.Role == core.RoleHub && effectiveDriver == "sqlite" {
+			st.warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
+		}
+
 		if interactive {
-			testAns := strings.ToLower(promptDefault(reader, "Test PostgreSQL connection now? (y/n)", "y"))
-			if testAns == "y" || testAns == "yes" {
+			if effectiveDriver == "sqlite" {
 				pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				pgStore, pErr := store.Open(pCtx, cfg.Database.EffectiveDSN(), 2)
-				if pErr != nil {
-					st.warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
-					pgHost := cfg.Database.Host
-					pgPort := cfg.Database.Port
-					pgUser := nonEmpty(cfg.Database.User, "vigil")
-					pgDB := nonEmpty(cfg.Database.Name, "vigil")
-					pgPass := cfg.Database.Password
-					if cfg.Database.DSN != "" {
-						if u, uErr := url.Parse(cfg.Database.DSN); uErr == nil {
-							if h := u.Hostname(); h != "" {
-								pgHost = h
-							}
-							if pStr := u.Port(); pStr != "" {
-								if parsedPort, pErr2 := strconv.Atoi(pStr); pErr2 == nil && parsedPort > 0 {
-									pgPort = parsedPort
-								}
-							}
-							if u.User != nil {
-								if un := u.User.Username(); un != "" {
-									pgUser = un
-								}
-								if pw, hasPW := u.User.Password(); hasPW && pw != "" {
-									pgPass = pw
-								}
-							}
-							if dbp := strings.TrimPrefix(u.Path, "/"); dbp != "" {
-								pgDB = dbp
-							}
-						}
-					}
-					if pgPort <= 0 || pgPort > 65535 {
-						pgPort = 5432
-					}
-					isLocalPG := pgHost == "" || pgHost == "127.0.0.1" || strings.EqualFold(pgHost, "localhost")
-					dockerCmdRedacted := fmt.Sprintf("docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=%s -e POSTGRES_PASSWORD='<your-password>' -e POSTGRES_DB=%s -p 127.0.0.1:%d:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine", pgUser, pgDB, pgPort)
-					if _, lookErr := exec.LookPath("docker"); lookErr == nil && isLocalPG && pgPass != "" {
-						startPG := strings.ToLower(promptDefault(reader, "Start standalone PostgreSQL 16 Docker container now? (y/n)", "y"))
-						if startPG == "y" || startPG == "yes" {
-							validPGIdent := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-							var out []byte
-							var runErr error
-							if !validPGIdent.MatchString(pgUser) || !validPGIdent.MatchString(pgDB) {
-								runErr = fmt.Errorf("invalid PostgreSQL user or database identifier (allowed: [a-zA-Z0-9_-]{1,64})")
-							} else {
-								// #nosec G702 -- pgUser/pgDB validated against [a-zA-Z0-9_-]{1,64}, pgPort clamped to 1..65535, POSTGRES_* passed via Env
-								dockerCmd := exec.Command("docker", "run", "-d", "--name", "vigil-postgres", "--restart", "unless-stopped",
-									"-e", "POSTGRES_USER",
-									"-e", "POSTGRES_PASSWORD",
-									"-e", "POSTGRES_DB",
-									"-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
-									"-v", "vigil-pgdata:/var/lib/postgresql/data",
-									"postgres:16-alpine")
-								dockerCmd.Env = append(os.Environ(),
-									"POSTGRES_USER="+pgUser,
-									"POSTGRES_PASSWORD="+pgPass,
-									"POSTGRES_DB="+pgDB,
-								)
-								out, runErr = dockerCmd.CombinedOutput()
-								if runErr != nil && strings.Contains(strings.ToLower(string(out)), "already in use") {
-									out, runErr = exec.Command("docker", "start", "vigil-postgres").CombinedOutput()
-								}
-							}
-							if runErr != nil {
-								st.warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
-								st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
-							} else {
-								st.ok(os.Stdout, "started standalone PostgreSQL 16 container (vigil-postgres on 127.0.0.1:%d); waiting for readiness…", pgPort)
-								ready := false
-								for attempt := 0; attempt < 10; attempt++ {
-									time.Sleep(time.Second)
-									rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-									rs, rErr := store.Open(rCtx, cfg.Database.EffectiveDSN(), 2)
-									if rErr == nil {
-										if pingErr := rs.Ping(rCtx); pingErr == nil {
-											ready = true
-										}
-										_ = rs.Close()
-									}
-									rCancel()
-									if ready {
-										break
-									}
-								}
-								if ready {
-									st.ok(os.Stdout, "PostgreSQL is ready (%s)", cfg.Database.RedactedDSN())
-								} else {
-									st.warn(os.Stdout, "PostgreSQL container started but did not accept connections yet; check 'docker logs vigil-postgres'")
-								}
-							}
-						} else {
-							st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
-						}
-					} else {
-						st.info(os.Stdout, "start standalone PostgreSQL 16: %s", dockerCmdRedacted)
-					}
+				sqStore, sErr := store.OpenSQLite(pCtx, cfg.EffectiveDBPath())
+				if sErr != nil {
+					st.warn(os.Stdout, "SQLite open/migrate failed (%s): %v", cfg.EffectiveDBPath(), sErr)
 				} else {
-					if pingErr := pgStore.Ping(pCtx); pingErr != nil {
-						st.warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
+					if pingErr := sqStore.Ping(pCtx); pingErr != nil {
+						st.warn(os.Stdout, "SQLite ping failed (%s): %v", cfg.EffectiveDBPath(), pingErr)
 					} else {
-						st.ok(os.Stdout, "PostgreSQL reachable (%s)", cfg.Database.RedactedDSN())
+						st.ok(os.Stdout, "SQLite database ready (%s, WAL mode)", cfg.EffectiveDBPath())
 					}
-					_ = pgStore.Close()
+					_ = sqStore.Close()
 				}
 				cancel()
+			} else {
+				testAns := strings.ToLower(promptDefault(reader, "Test PostgreSQL connection now? (y/n)", "y"))
+				if testAns == "y" || testAns == "yes" {
+					pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					pgStore, pErr := store.Open(pCtx, cfg.Database.EffectiveDSN(), 2)
+					if pErr != nil {
+						st.warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
+						pgHost := cfg.Database.Host
+						pgPort := cfg.Database.Port
+						pgUser := nonEmpty(cfg.Database.User, "vigil")
+						pgDB := nonEmpty(cfg.Database.Name, "vigil")
+						pgPass := cfg.Database.Password
+						if cfg.Database.DSN != "" {
+							if u, uErr := url.Parse(cfg.Database.DSN); uErr == nil {
+								if h := u.Hostname(); h != "" {
+									pgHost = h
+								}
+								if pStr := u.Port(); pStr != "" {
+									if parsedPort, pErr2 := strconv.Atoi(pStr); pErr2 == nil && parsedPort > 0 {
+										pgPort = parsedPort
+									}
+								}
+								if u.User != nil {
+									if un := u.User.Username(); un != "" {
+										pgUser = un
+									}
+									if pw, hasPW := u.User.Password(); hasPW && pw != "" {
+										pgPass = pw
+									}
+								}
+								if dbp := strings.TrimPrefix(u.Path, "/"); dbp != "" {
+									pgDB = dbp
+								}
+							}
+						}
+						if pgPort <= 0 || pgPort > 65535 {
+							pgPort = 5432
+						}
+						isLocalPG := pgHost == "" || pgHost == "127.0.0.1" || strings.EqualFold(pgHost, "localhost")
+						dockerCmdRedacted := fmt.Sprintf("docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=%s -e POSTGRES_PASSWORD='<your-password>' -e POSTGRES_DB=%s -p 127.0.0.1:%d:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine", pgUser, pgDB, pgPort)
+						if _, lookErr := exec.LookPath("docker"); lookErr == nil && isLocalPG && pgPass != "" {
+							startPG := strings.ToLower(promptDefault(reader, "Start standalone PostgreSQL 16 Docker container now? (y/n)", "y"))
+							if startPG == "y" || startPG == "yes" {
+								validPGIdent := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+								var out []byte
+								var runErr error
+								if !validPGIdent.MatchString(pgUser) || !validPGIdent.MatchString(pgDB) {
+									runErr = fmt.Errorf("invalid PostgreSQL user or database identifier (allowed: [a-zA-Z0-9_-]{1,64})")
+								} else {
+									// #nosec G702 -- pgUser/pgDB validated against [a-zA-Z0-9_-]{1,64}, pgPort clamped to 1..65535, POSTGRES_* passed via Env
+									dockerCmd := exec.Command("docker", "run", "-d", "--name", "vigil-postgres", "--restart", "unless-stopped",
+										"-e", "POSTGRES_USER",
+										"-e", "POSTGRES_PASSWORD",
+										"-e", "POSTGRES_DB",
+										"-p", fmt.Sprintf("127.0.0.1:%d:5432", pgPort),
+										"-v", "vigil-pgdata:/var/lib/postgresql/data",
+										"postgres:16-alpine")
+									dockerCmd.Env = append(os.Environ(),
+										"POSTGRES_USER="+pgUser,
+										"POSTGRES_PASSWORD="+pgPass,
+										"POSTGRES_DB="+pgDB,
+									)
+									out, runErr = dockerCmd.CombinedOutput()
+									if runErr != nil && strings.Contains(strings.ToLower(string(out)), "already in use") {
+										out, runErr = exec.Command("docker", "start", "vigil-postgres").CombinedOutput()
+									}
+								}
+								if runErr != nil {
+									st.warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
+									st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+								} else {
+									st.ok(os.Stdout, "started standalone PostgreSQL 16 container (vigil-postgres on 127.0.0.1:%d); waiting for readiness…", pgPort)
+									ready := false
+									for attempt := 0; attempt < 10; attempt++ {
+										time.Sleep(time.Second)
+										rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+										rs, rErr := store.Open(rCtx, cfg.Database.EffectiveDSN(), 2)
+										if rErr == nil {
+											if pingErr := rs.Ping(rCtx); pingErr == nil {
+												ready = true
+											}
+											_ = rs.Close()
+										}
+										rCancel()
+										if ready {
+											break
+										}
+									}
+									if ready {
+										st.ok(os.Stdout, "PostgreSQL is ready (%s)", cfg.Database.RedactedDSN())
+									} else {
+										st.warn(os.Stdout, "PostgreSQL container started but did not accept connections yet; check 'docker logs vigil-postgres'")
+									}
+								}
+							} else {
+								st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+							}
+						} else {
+							st.info(os.Stdout, "start standalone PostgreSQL 16: %s", dockerCmdRedacted)
+						}
+					} else {
+						if pingErr := pgStore.Ping(pCtx); pingErr != nil {
+							st.warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
+						} else {
+							st.ok(os.Stdout, "PostgreSQL reachable (%s)", cfg.Database.RedactedDSN())
+						}
+						_ = pgStore.Close()
+					}
+					cancel()
+				}
 			}
 		}
 
@@ -445,15 +628,30 @@ func runSetup(cfgPath string, args []string) error {
 			cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, *tgChatID)
 		} else if cfg.Telegram.BotToken != "" && len(cfg.Telegram.AllowedChatIDs) == 0 {
 			if interactive {
-				st.info(os.Stdout, "Send /start to your Telegram bot within 90s to capture your chat ID...")
-				wCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-				id, name, wErr := telegram.WaitForChatID(wCtx, cfg.Telegram.BotToken)
-				cancel()
-				if wErr != nil {
-					st.warn(os.Stdout, "could not auto-detect Telegram chat ID: %v (set telegram.allowed_chat_ids later)", wErr)
+				nonce, nErr := telegram.GeneratePairingNonce()
+				if nErr != nil {
+					st.warn(os.Stdout, "could not generate Telegram pairing nonce: %v (set telegram.allowed_chat_ids later)", nErr)
 				} else {
-					cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, id)
-					st.ok(os.Stdout, "authorized Telegram chat %d (%s)", id, name)
+					st.info(os.Stdout, "Send '/start %s' to your Telegram bot within 90s to capture your chat ID...", nonce)
+					wCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+					id, name, wErr := setupWaitForPairedChatIDFn(wCtx, cfg.Telegram.BotToken, nonce)
+					cancel()
+					if wErr != nil {
+						st.warn(os.Stdout, "could not auto-detect Telegram chat ID: %v (set telegram.allowed_chat_ids later)", wErr)
+					} else {
+						safeName := tui.SanitizeTerminalText(name, false)
+						confirmAns := strings.ToLower(strings.TrimSpace(promptDefault(
+							reader,
+							fmt.Sprintf("Authorize Telegram chat %d (%s)? [y/N]", id, safeName),
+							"n",
+						)))
+						if confirmAns == "y" || confirmAns == "yes" {
+							cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, id)
+							st.ok(os.Stdout, "authorized Telegram chat %d (%s)", id, safeName)
+						} else {
+							st.warn(os.Stdout, "Telegram chat %d (%s) not authorized — set telegram.allowed_chat_ids manually if needed", id, safeName)
+						}
+					}
 				}
 			} else {
 				st.warn(os.Stdout, "tg-token set without --tg-chat-id; run interactively or pass --tg-chat-id")
@@ -493,6 +691,7 @@ func runSetup(cfgPath string, args []string) error {
 			} else {
 				st.warn(os.Stdout, "hub.url is unset; pass --hub-url wss://<host>:8443 so /addnode generates reachable join commands")
 			}
+			stopActiveServiceBeforeMutate()
 			hKeyPath := app.HubKeyPath(cfg)
 			cfg.Hub.KeyPath = hKeyPath
 			pub, _, err := hub.LoadOrCreateKeyPair(hKeyPath)
@@ -520,21 +719,32 @@ func runSetup(cfgPath string, args []string) error {
 		cfg.Cloud.WebhookURL = strings.TrimSpace(*cloudWebhookURL)
 	}
 
+	// Stop active vigil.service before writing /etc/vigil/config.yaml if not already stopped.
+	stopActiveServiceBeforeMutate()
+
 	if err := cfg.Save(cfgPath); err != nil {
 		return err
 	}
 	st.ok(os.Stdout, "saved config %s (0600)", cfgPath)
 
 	// Install hardened systemd unit when running as root.
-	shouldStart := *startDaemon || (*joinURL != "" && !visited["start"])
-	if app.IsRoot() && !*noSystemd {
+	shouldStart := *startDaemon || (*joinURL != "" && !visited["start"]) || (stoppedActiveService && !visited["start"])
+	if setupIsRootFn() && !*noSystemd {
 		binPath, err := os.Executable()
 		if err != nil || binPath == "" {
 			binPath = "/usr/local/bin/vigil"
 		}
-		unit := renderSystemdUnit(binPath, cfgPath, cfg.Role)
-		// #nosec G306 -- systemd unit files in /etc/systemd/system require 0644 permissions
-		if err := os.WriteFile(systemdUnitPath, []byte(unit), 0o644); err != nil {
+		var extraRW []string
+		if cfg.Role != core.RoleNode && cfg.EffectiveDBDriver() == "sqlite" {
+			dbDir := filepath.Dir(cfg.EffectiveDBPath())
+			if dbDir != "" && dbDir != "/var/lib/vigil" {
+				extraRW = append(extraRW, dbDir)
+			}
+		}
+		unit, uErr := renderSystemdUnitChecked(binPath, cfgPath, cfg.Role, extraRW...)
+		if uErr != nil {
+			st.warn(os.Stdout, "refusing to write %s: %v", systemdUnitPath, uErr)
+		} else if err := setupWriteUnitFileFn(systemdUnitPath, []byte(unit)); err != nil {
 			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
 		} else {
 			st.ok(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
@@ -543,18 +753,20 @@ func runSetup(cfgPath string, args []string) error {
 				shouldStart = ans == "y" || ans == "yes"
 			}
 			if shouldStart {
-				if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+				if out, err := setupSystemctlFn("daemon-reload"); err != nil {
 					st.warn(os.Stdout, "systemctl daemon-reload failed: %v (%s)", err, strings.TrimSpace(string(out)))
-				} else if out, err := exec.Command("systemctl", "enable", "--now", "vigil").CombinedOutput(); err != nil {
-					st.warn(os.Stdout, "systemctl enable --now vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
+				} else if out, err := setupSystemctlFn("enable", "vigil"); err != nil {
+					st.warn(os.Stdout, "systemctl enable vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
+				} else if out, err := setupSystemctlFn("restart", "vigil"); err != nil {
+					st.warn(os.Stdout, "systemctl restart vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
 				} else {
 					st.ok(os.Stdout, "vigil service enabled and started")
 				}
 			} else {
-				st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable --now vigil")
+				st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable vigil && systemctl restart vigil")
 			}
 		}
-	} else if !*noSystemd && !app.IsRoot() {
+	} else if !*noSystemd && !setupIsRootFn() {
 		st.info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
 	}
 
@@ -595,20 +807,77 @@ func systemdGoMemLimitForRole(role core.Role) string {
 	}
 }
 
-func renderSystemdUnit(binPath, cfgPath string, role core.Role) string {
-	rwPaths := mergeUnique(
-		[]string{"/var/lib/vigil", "/etc/vigil", "-/etc/ufw", "-/etc/nftables.conf"},
-		[]string{filepath.Dir(cfgPath)},
-	)
+func validateAndAbsSystemdPath(label, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty systemd %s path", label)
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("systemd %s path contains control character or newline", label)
+		}
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute systemd %s path: %w", label, err)
+	}
+	for _, r := range abs {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("resolved systemd %s path contains control character or newline", label)
+		}
+	}
+	return abs, nil
+}
+
+func formatSystemdPathArg(p string) string {
+	if strings.ContainsAny(p, " \t\"'\\") {
+		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(p)
+		return `"` + escaped + `"`
+	}
+	return p
+}
+
+func renderSystemdUnitChecked(binPath, cfgPath string, role core.Role, extraRWPaths ...string) (string, error) {
+	absBin, err := validateAndAbsSystemdPath("binary", binPath)
+	if err != nil {
+		return "", err
+	}
+	absCfg, err := validateAndAbsSystemdPath("config", cfgPath)
+	if err != nil {
+		return "", err
+	}
+	absCfgDir, err := validateAndAbsSystemdPath("config directory", filepath.Dir(absCfg))
+	if err != nil {
+		return "", err
+	}
+
+	rawRW := []string{"/var/lib/vigil", "/etc/vigil", "-/etc/ufw", "-/etc/nftables.conf", absCfgDir}
+	for _, extra := range extraRWPaths {
+		if strings.TrimSpace(extra) == "" {
+			continue
+		}
+		absExtra, eErr := validateAndAbsSystemdPath("ReadWritePaths", extra)
+		if eErr != nil {
+			return "", eErr
+		}
+		rawRW = append(rawRW, absExtra)
+	}
+	uniqueRW := mergeUnique(rawRW, nil)
+	formattedRW := make([]string, 0, len(uniqueRW))
+	for _, p := range uniqueRW {
+		formattedRW = append(formattedRW, formatSystemdPathArg(p))
+	}
+
 	memMax := systemdMemoryMaxForRole(role)
 	goMemLimit := systemdGoMemLimitForRole(role)
 	return fmt.Sprintf(`[Unit]
 Description=vigil autonomous Linux security and survival sentinel
-After=network-online.target
+After=network-online.target postgresql.service docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/vigil/vigil.env
 ExecStart=%s start --config %s
 Restart=always
 RestartSec=5
@@ -618,6 +887,14 @@ CPUQuota=15%%
 OOMScoreAdjust=-500
 NoNewPrivileges=false
 ProtectSystem=full
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+# Keep ProtectControlGroups=false so IntrusionCollector can use cgroup.freeze on compromised processes.
+ProtectControlGroups=false
 ReadWritePaths=%s
 # Vigil must inspect the real host /tmp and /var/tmp for SUID drops, disk exhaustion, and forensic save_evidence.
 PrivateTmp=false
@@ -625,10 +902,32 @@ LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
-`, binPath, cfgPath, memMax, goMemLimit, strings.Join(rwPaths, " "))
+`, formatSystemdPathArg(absBin), formatSystemdPathArg(absCfg), memMax, goMemLimit, strings.Join(formattedRW, " ")), nil
+}
+
+func renderSystemdUnit(binPath, cfgPath string, role core.Role, extraRWPaths ...string) string {
+	unit, err := renderSystemdUnitChecked(binPath, cfgPath, role, extraRWPaths...)
+	if err != nil {
+		return ""
+	}
+	return unit
 }
 
 func detectAuthorizedKeysFiles() []string {
+	home, _ := os.UserHomeDir()
+	sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER"))
+	return detectAuthorizedKeysFilesWithEnv(home, sudoUser, func(username string) string {
+		if u, err := user.Lookup(username); err == nil && u != nil && strings.TrimSpace(u.HomeDir) != "" {
+			return u.HomeDir
+		}
+		if username != "" && !strings.ContainsAny(username, "/\\") && username != "." && username != ".." {
+			return filepath.Join("/home", username)
+		}
+		return ""
+	})
+}
+
+func detectAuthorizedKeysFilesWithEnv(home, sudoUser string, lookupHome func(string) string) []string {
 	var paths []string
 	seen := map[string]struct{}{}
 	add := func(p string) {
@@ -641,8 +940,13 @@ func detectAuthorizedKeysFiles() []string {
 			paths = append(paths, clean)
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if strings.TrimSpace(home) != "" {
 		add(filepath.Join(home, ".ssh", "authorized_keys"))
+	}
+	if sudoUser != "" && sudoUser != "root" && lookupHome != nil {
+		if sudoHome := strings.TrimSpace(lookupHome(sudoUser)); sudoHome != "" {
+			add(filepath.Join(sudoHome, ".ssh", "authorized_keys"))
+		}
 	}
 	add("/root/.ssh/authorized_keys")
 	return paths
@@ -785,7 +1089,8 @@ func shouldRunInteractive(stdinTTY, nonInteractive bool, visited map[string]bool
 	if visited["join"] || visited["hub"] {
 		return false
 	}
-	anyDBFlag := visited["db-url"] || visited["db-host"] || visited["db-port"] ||
+	anyDBFlag := visited["db-driver"] || visited["db-path"] ||
+		visited["db-url"] || visited["db-host"] || visited["db-port"] ||
 		visited["db-user"] || visited["db-pass"] || visited["db-name"] || visited["db-sslmode"]
 	if visited["role"] && (anyDBFlag || visited["hub-listen"] || visited["hub-url"] || visited["provider"] || visited["api-key"] || visited["tg-token"]) {
 		return false

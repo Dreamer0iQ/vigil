@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -228,7 +230,7 @@ func TestHealthcheckRoleAwareNodeAndDB503(t *testing.T) {
 }
 
 func TestGlobalLogLevelFlagAndEnv(t *testing.T) {
-	cfgPath, lvl, logFmt, rest, err := extractGlobalFlags([]string{"--log-level", "debug", "--log-format", "json", "-c", "/tmp/a.yaml", "start"})
+	cfgPath, _, lvl, logFmt, rest, err := extractGlobalFlags([]string{"--log-level", "debug", "--log-format", "json", "-c", "/tmp/a.yaml", "start"})
 	if err != nil {
 		t.Fatalf("extractGlobalFlags: %v", err)
 	}
@@ -236,15 +238,15 @@ func TestGlobalLogLevelFlagAndEnv(t *testing.T) {
 		t.Fatalf("unexpected extracted flags: cfg=%q lvl=%q fmt=%q rest=%v", cfgPath, lvl, logFmt, rest)
 	}
 
-	_, lvl, logFmt, rest, err = extractGlobalFlags([]string{"start", "--log-level=warn", "--log-format=text"})
+	_, _, lvl, logFmt, rest, err = extractGlobalFlags([]string{"start", "--log-level=warn", "--log-format=text"})
 	if err != nil || lvl != "warn" || logFmt != "text" || len(rest) != 1 || rest[0] != "start" {
 		t.Fatalf("unexpected --log-level=warn result: lvl=%q fmt=%q rest=%v err=%v", lvl, logFmt, rest, err)
 	}
 
-	if _, _, _, _, err := extractGlobalFlags([]string{"--log-level"}); err == nil {
+	if _, _, _, _, _, err := extractGlobalFlags([]string{"--log-level"}); err == nil {
 		t.Fatalf("expected error for dangling --log-level")
 	}
-	if _, _, _, _, err := extractGlobalFlags([]string{"--log-format"}); err == nil {
+	if _, _, _, _, _, err := extractGlobalFlags([]string{"--log-format"}); err == nil {
 		t.Fatalf("expected error for dangling --log-format")
 	}
 
