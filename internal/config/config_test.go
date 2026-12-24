@@ -927,3 +927,508 @@ func TestNonLoopbackBaseURLWithoutPresetDefaultsToCustom(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseDriverPathTargetAndMaxConns(t *testing.T) {
+	// Default solo config -> sqlite under DataDir/vigil.db, max_conns=10.
+	solo := DefaultConfig()
+	if got := solo.EffectiveDBDriver(); got != "sqlite" {
+		t.Fatalf("solo default EffectiveDBDriver() = %q, want sqlite", got)
+	}
+	if got := solo.EffectiveDBPath(); got != "/var/lib/vigil/vigil.db" {
+		t.Fatalf("solo default EffectiveDBPath() = %q, want /var/lib/vigil/vigil.db", got)
+	}
+	if got := solo.EffectiveDBTarget(); got != "sqlite:/var/lib/vigil/vigil.db" {
+		t.Fatalf("solo EffectiveDBTarget() = %q", got)
+	}
+	if got := solo.DisplayDBTarget(); got != "/var/lib/vigil/vigil.db" {
+		t.Fatalf("solo DisplayDBTarget() = %q", got)
+	}
+	if got := solo.EffectiveDBMaxConns(); got != 10 {
+		t.Fatalf("solo EffectiveDBMaxConns() = %d, want 10", got)
+	}
+
+	// Custom DataDir and explicit Database.Path.
+	solo.DataDir = "/srv/vigil-data"
+	if got := solo.EffectiveDBPath(); got != "/srv/vigil-data/vigil.db" {
+		t.Fatalf("custom DataDir EffectiveDBPath() = %q", got)
+	}
+	solo.Database.Path = "/mnt/fast/custom.db"
+	if got := solo.EffectiveDBPath(); got != "/mnt/fast/custom.db" {
+		t.Fatalf("explicit Path EffectiveDBPath() = %q", got)
+	}
+	if got := solo.EffectiveDBTarget(); got != "sqlite:/mnt/fast/custom.db" {
+		t.Fatalf("explicit Path EffectiveDBTarget() = %q", got)
+	}
+
+	// Hub role defaults to postgres and EffectiveDBMaxConns=25 when unset/default 10.
+	hubCfg := DefaultConfig()
+	hubCfg.Role = core.RoleHub
+	if got := hubCfg.EffectiveDBDriver(); got != "postgres" {
+		t.Fatalf("hub default EffectiveDBDriver() = %q, want postgres", got)
+	}
+	if got := hubCfg.EffectiveDBMaxConns(); got != 25 {
+		t.Fatalf("hub default EffectiveDBMaxConns() = %d, want 25", got)
+	}
+	hubCfg.Database.MaxConns = 0
+	if got := hubCfg.EffectiveDBMaxConns(); got != 25 {
+		t.Fatalf("hub zero EffectiveDBMaxConns() = %d, want 25", got)
+	}
+	hubCfg.Database.MaxConns = 50
+	if got := hubCfg.EffectiveDBMaxConns(); got != 50 {
+		t.Fatalf("hub custom EffectiveDBMaxConns() = %d, want 50", got)
+	}
+	hubCfg.Database.MaxConns = 6
+	if got := hubCfg.EffectiveDBMaxConns(); got != 6 {
+		t.Fatalf("hub small custom EffectiveDBMaxConns() = %d, want 6", got)
+	}
+
+	// Hub + explicit sqlite is allowed.
+	hubSQLite := DefaultConfig()
+	hubSQLite.Role = core.RoleHub
+	hubSQLite.Database.Driver = "sqlite3"
+	if err := hubSQLite.Validate(); err != nil {
+		t.Fatalf("hub + sqlite3 should validate cleanly: %v", err)
+	}
+	if got := hubSQLite.EffectiveDBDriver(); got != "sqlite" {
+		t.Fatalf("sqlite3 should normalize to sqlite, got %q", got)
+	}
+
+	// Node role defaults to "" (DB-free).
+	nodeCfg := DefaultConfig()
+	nodeCfg.Role = core.RoleNode
+	if got := nodeCfg.EffectiveDBDriver(); got != "" {
+		t.Fatalf("node EffectiveDBDriver() = %q, want empty", got)
+	}
+	if got := nodeCfg.EffectiveDBTarget(); got != "" || nodeCfg.DisplayDBTarget() != "" {
+		t.Fatalf("node targets should be empty, got target=%q display=%q", got, nodeCfg.DisplayDBTarget())
+	}
+
+	// Explicit PG config on solo preserves PostgreSQL seamlessly.
+	pgCases := []struct {
+		name   string
+		mutate func(*DatabaseConfig)
+	}{
+		{"dsn", func(d *DatabaseConfig) { d.DSN = "postgres://vigil:pw@127.0.0.1:5432/vigil" }},
+		{"password", func(d *DatabaseConfig) { d.Password = "secret" }},
+		{"sslmode", func(d *DatabaseConfig) { d.SSLMode = "require" }},
+		{"host", func(d *DatabaseConfig) { d.Host = "db.internal" }},
+		{"port", func(d *DatabaseConfig) { d.Port = 5433 }},
+		{"user", func(d *DatabaseConfig) { d.User = "customuser" }},
+		{"name", func(d *DatabaseConfig) { d.Name = "customdb" }},
+	}
+	for _, tc := range pgCases {
+		t.Run("solo_explicit_pg_"+tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			tc.mutate(&c.Database)
+			if got := c.EffectiveDBDriver(); got != "postgres" {
+				t.Fatalf("EffectiveDBDriver() = %q, want postgres", got)
+			}
+			if got := c.DisplayDBTarget(); containsSubstr(got, "secret") || containsSubstr(got, ":pw@") {
+				t.Fatalf("DisplayDBTarget() leaked secret: %q", got)
+			}
+		})
+	}
+
+	// Explicit driver aliases normalize cleanly; invalid drivers fail Validate().
+	for raw, want := range map[string]string{
+		"sqlite":     "sqlite",
+		"SQLITE3":    "sqlite",
+		"postgres":   "postgres",
+		"PostgreSQL": "postgres",
+		"pg":         "postgres",
+	} {
+		c := DefaultConfig()
+		c.Database.Driver = raw
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Validate(%q): %v", raw, err)
+		}
+		if got := c.EffectiveDBDriver(); got != want {
+			t.Fatalf("EffectiveDBDriver(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	badDriver := DefaultConfig()
+	badDriver.Database.Driver = "mysql"
+	if err := badDriver.Validate(); err == nil {
+		t.Fatal("expected Validate() error for unsupported database.driver")
+	}
+}
+
+func TestWave0EnvOverridesAndSanitizedSave(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vigil.yaml")
+	if err := os.WriteFile(path, []byte("role: solo\nnode_name: test-box\n"), 0o600); err != nil {
+		t.Fatalf("write seed yaml: %v", err)
+	}
+
+	t.Setenv("VIGIL_ROLE", "hub")
+	t.Setenv("VIGIL_DB_DRIVER", "sqlite")
+	t.Setenv("VIGIL_DB_PATH", "/tmp/env-vigil.db")
+	t.Setenv("VIGIL_DB_PASSWORD", "env-db-pass-secret")
+	t.Setenv("VIGIL_TIER2_API_KEY", "env-tier2-api-secret")
+	t.Setenv("VIGIL_WEB_LISTEN", "0.0.0.0:9090")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Role != core.RoleHub {
+		t.Fatalf("VIGIL_ROLE not applied: %q", cfg.Role)
+	}
+	if cfg.Database.Driver != "sqlite" || cfg.Database.Path != "/tmp/env-vigil.db" || cfg.Database.Password != "env-db-pass-secret" {
+		t.Fatalf("DB env overrides not applied: %+v", cfg.Database)
+	}
+	if cfg.Provider.Tier2APIKey != "env-tier2-api-secret" {
+		t.Fatalf("VIGIL_TIER2_API_KEY not applied: %q", cfg.Provider.Tier2APIKey)
+	}
+	if cfg.Web.Listen != "0.0.0.0:9090" {
+		t.Fatalf("VIGIL_WEB_LISTEN not applied: %q", cfg.Web.Listen)
+	}
+
+	// Saving must NOT persist env-sourced overrides or secrets into config.yaml.
+	cfg.NodeName = "updated-box"
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	raw := string(rawBytes)
+	for _, forbidden := range []string{
+		"env-db-pass-secret",
+		"env-tier2-api-secret",
+		"/tmp/env-vigil.db",
+		"0.0.0.0:9090",
+		"role: hub",
+	} {
+		if containsSubstr(raw, forbidden) {
+			t.Fatalf("Save persisted env override %q into YAML:\n%s", forbidden, raw)
+		}
+	}
+	if !containsSubstr(raw, "updated-box") {
+		t.Fatalf("Save dropped non-env mutation:\n%s", raw)
+	}
+
+	// Invalid VIGIL_ROLE fails closed on Load().
+	t.Setenv("VIGIL_ROLE", "invalid-role")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected Load() error for invalid VIGIL_ROLE")
+	}
+}
+
+func TestRedactedDSNUnparseableURIFallback(t *testing.T) {
+	cases := []struct {
+		name      string
+		dsn       string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "unescaped_percent_in_password",
+			dsn:       "postgres://admin:p%ssword@db.internal:5432/vigil?sslmode=require",
+			want:      "postgres://admin:***@db.internal:5432/vigil?sslmode=require",
+			forbidden: []string{"p%ssword"},
+		},
+		{
+			name:      "unescaped_percent_and_at_and_query_password",
+			dsn:       "postgresql://admin:p@ss%word@db.internal:5432/vigil?password=q%secret&sslmode=require",
+			want:      "postgresql://admin:***@db.internal:5432/vigil?password=***&sslmode=require",
+			forbidden: []string{"p@ss%word", "q%secret"},
+		},
+		{
+			name:      "password_with_spaces_and_percent",
+			dsn:       "POSTGRES://vigil:my pass%1@10.0.0.2:5432/vigil",
+			want:      "POSTGRES://vigil:***@10.0.0.2:5432/vigil",
+			forbidden: []string{"my pass%1"},
+		},
+		{
+			name:      "query_only_password_on_malformed_uri",
+			dsn:       "postgres://vigil@db.internal:5432/vigil?password=bad%2pass&sslmode=require",
+			want:      "postgres://vigil@db.internal:5432/vigil?password=***&sslmode=require",
+			forbidden: []string{"bad%2pass"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (DatabaseConfig{DSN: tc.dsn}).RedactedDSN()
+			if got != tc.want {
+				t.Fatalf("RedactedDSN() = %q, want %q", got, tc.want)
+			}
+			for _, f := range tc.forbidden {
+				if containsSubstr(got, f) {
+					t.Fatalf("RedactedDSN() leaked %q in %q", f, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCloudConfigHardeningAndInstanceIDValidation(t *testing.T) {
+	validIDs := []struct {
+		provider string
+		id       string
+	}{
+		{"hetzner", "123456"},
+		{"hetzner", "1"},
+		{"proxmox", "pve1/qemu/101"},
+		{"proxmox", "pve-node.01/lxc/200"},
+		{"webhook", "node-eu-1"},
+		{"webhook", "tenant:vm/42@prod"},
+	}
+	for _, tc := range validIDs {
+		if err := ValidateCloudInstanceID(tc.provider, tc.id); err != nil {
+			t.Errorf("ValidateCloudInstanceID(%q, %q) unexpected error: %v", tc.provider, tc.id, err)
+		}
+	}
+
+	invalidIDs := []struct {
+		provider string
+		id       string
+	}{
+		{"hetzner", ""},
+		{"hetzner", "0"},
+		{"hetzner", "-42"},
+		{"hetzner", "abc"},
+		{"hetzner", "123/456"},
+		{"proxmox", "101"},
+		{"proxmox", "pve1/101"},
+		{"proxmox", "pve1/kvm/101"},
+		{"proxmox", "pve1/qemu/0"},
+		{"proxmox", "pve1/qemu/abc"},
+		{"proxmox", "../qemu/101"},
+		{"proxmox", "/pve1/qemu/101"},
+		{"webhook", ""},
+		{"webhook", "has space"},
+		{"webhook", "bad/../id"},
+		{"webhook", "bad?query=1"},
+		{"aws", "i-12345"},
+		{"", "12345"},
+	}
+	for _, tc := range invalidIDs {
+		if err := ValidateCloudInstanceID(tc.provider, tc.id); err == nil {
+			t.Errorf("ValidateCloudInstanceID(%q, %q) expected error, got nil", tc.provider, tc.id)
+		}
+	}
+
+	// Valid hardened CloudConfig round-trip + Validate().
+	validFP := "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg := DefaultConfig()
+	cfg.Cloud = CloudConfig{
+		Provider:       "proxmox",
+		Endpoint:       "https://pve.internal.example:8006",
+		InstanceID:     "pve1/qemu/101",
+		WebhookURL:     "https://hooks.example.com/kill?wait=true",
+		TLSCAFile:      "/etc/pve/pve-root-ca.pem",
+		TLSCertFP:      validFP,
+		HTTPTimeoutSec: 60,
+	}
+	cfg.Telegram.AllowedUserIDs = []int64{42001, 42002}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid CloudConfig failed Validate(): %v", err)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cloud.yaml")
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Cloud.TLSCAFile != "/etc/pve/pve-root-ca.pem" ||
+		loaded.Cloud.TLSCertFP != validFP ||
+		loaded.Cloud.HTTPTimeoutSec != 60 {
+		t.Fatalf("CloudConfig new fields round-trip mismatch: %+v", loaded.Cloud)
+	}
+	if len(loaded.Telegram.AllowedUserIDs) != 2 || loaded.Telegram.AllowedUserIDs[0] != 42001 {
+		t.Fatalf("Telegram.AllowedUserIDs round-trip mismatch: %+v", loaded.Telegram.AllowedUserIDs)
+	}
+
+	// Loopback HTTP endpoints/webhooks are permitted (for local proxies/tests).
+	loopbackCfg := DefaultConfig()
+	loopbackCfg.Cloud.Endpoint = "http://127.0.0.1:8006"
+	loopbackCfg.Cloud.WebhookURL = "http://localhost:9000/hook?k=1"
+	if err := loopbackCfg.Validate(); err != nil {
+		t.Fatalf("loopback HTTP CloudConfig should validate: %v", err)
+	}
+
+	// Colon-separated raw 64-hex SHA-256 fingerprint is accepted.
+	colonFP := DefaultConfig()
+	colonFP.Cloud.TLSCertFP = "01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef"
+	if err := colonFP.Validate(); err != nil {
+		t.Fatalf("colon-separated TLSCertFP should validate: %v", err)
+	}
+
+	// Invalid CloudConfig / NodeCloudBindings cases must fail Validate().
+	badConfigs := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"unknown_provider", func(c *Config) { c.Cloud.Provider = "digitalocean" }},
+		{"binding_bad_hetzner_id", func(c *Config) {
+			c.Hub.NodeCloudBindings = map[string]CloudBindingConfig{"edge-1": {Provider: "hetzner", InstanceID: "not-digits"}}
+		}},
+		{"non_loopback_http_endpoint", func(c *Config) { c.Cloud.Endpoint = "http://pve.example.com:8006" }},
+		{"endpoint_with_query", func(c *Config) { c.Cloud.Endpoint = "https://pve.example.com:8006?foo=bar" }},
+		{"endpoint_with_fragment", func(c *Config) { c.Cloud.Endpoint = "https://pve.example.com:8006#frag" }},
+		{"endpoint_with_userinfo", func(c *Config) { c.Cloud.Endpoint = "https://user:pass@pve.example.com:8006" }},
+		{"non_loopback_http_webhook", func(c *Config) { c.Cloud.WebhookURL = "http://hooks.example.com/kill" }},
+		{"tls_ca_traversal", func(c *Config) { c.Cloud.TLSCAFile = "/etc/vigil/../../etc/shadow" }},
+		{"tls_ca_control_char", func(c *Config) { c.Cloud.TLSCAFile = "/etc/vigil/ca.pem\n" }},
+		{"tls_cert_fp_short", func(c *Config) { c.Cloud.TLSCertFP = "SHA256:0123456789abcdef" }},
+		{"tls_cert_fp_non_hex", func(c *Config) {
+			c.Cloud.TLSCertFP = "SHA256:" + "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+		}},
+		{"timeout_negative", func(c *Config) { c.Cloud.HTTPTimeoutSec = -1 }},
+		{"timeout_excessive", func(c *Config) { c.Cloud.HTTPTimeoutSec = 601 }},
+		{"binding_empty_node", func(c *Config) {
+			c.Hub.NodeCloudBindings = map[string]CloudBindingConfig{"": {Provider: "hetzner", InstanceID: "123"}}
+		}},
+		{"binding_bad_provider", func(c *Config) {
+			c.Hub.NodeCloudBindings = map[string]CloudBindingConfig{"edge-1": {Provider: "aws", InstanceID: "123"}}
+		}},
+		{"binding_bad_proxmox_id", func(c *Config) {
+			c.Hub.NodeCloudBindings = map[string]CloudBindingConfig{"edge-1": {Provider: "proxmox", InstanceID: "100"}}
+		}},
+	}
+	for _, tc := range badConfigs {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestConfigHasPlaintextSecrets(t *testing.T) {
+	dir := t.TempDir()
+
+	// Empty path, missing file, and empty YAML return false.
+	if ConfigHasPlaintextSecrets("") {
+		t.Fatal("empty path should return false")
+	}
+	if ConfigHasPlaintextSecrets(filepath.Join(dir, "missing.yaml")) {
+		t.Fatal("missing file should return false")
+	}
+	emptyPath := filepath.Join(dir, "empty.yaml")
+	if err := os.WriteFile(emptyPath, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write empty: %v", err)
+	}
+	if ConfigHasPlaintextSecrets(emptyPath) {
+		t.Fatal("empty YAML should return false")
+	}
+
+	// Malformed YAML fails closed (returns true).
+	badPath := filepath.Join(dir, "malformed.yaml")
+	if err := os.WriteFile(badPath, []byte("provider: [unclosed\n"), 0o600); err != nil {
+		t.Fatalf("write malformed: %v", err)
+	}
+	if !ConfigHasPlaintextSecrets(badPath) {
+		t.Fatal("malformed YAML must fail closed (true)")
+	}
+
+	// Clean env-only config with passwordless PG DSN must return false even when secrets exist in env.
+	t.Setenv("VIGIL_API_KEY", "sk-env-only")
+	t.Setenv("VIGIL_DB_PASSWORD", "db-env-only")
+	cleanPath := filepath.Join(dir, "clean.yaml")
+	cleanYAML := `role: solo
+node_name: vps-1
+database:
+  driver: postgres
+  dsn: postgres://vigil@127.0.0.1:5432/vigil?sslmode=disable
+provider:
+  preset: openrouter
+`
+	if err := os.WriteFile(cleanPath, []byte(cleanYAML), 0o600); err != nil {
+		t.Fatalf("write clean: %v", err)
+	}
+	if ConfigHasPlaintextSecrets(cleanPath) {
+		t.Fatal("clean config without YAML secrets must return false even when env secrets are set")
+	}
+
+	// Libpq DSN without password returns false.
+	libpqClean := filepath.Join(dir, "libpq-clean.yaml")
+	if err := os.WriteFile(libpqClean, []byte("database:\n  dsn: \"host=127.0.0.1 user=vigil dbname=vigil\"\n"), 0o600); err != nil {
+		t.Fatalf("write libpq clean: %v", err)
+	}
+	if ConfigHasPlaintextSecrets(libpqClean) {
+		t.Fatal("passwordless libpq DSN must return false")
+	}
+
+	// Every single secret field must trigger true.
+	secretCases := []struct {
+		name string
+		yaml string
+	}{
+		{"api_key", "provider:\n  api_key: sk-123\n"},
+		{"tier2_api_key", "provider:\n  tier2_api_key: sk-t2\n"},
+		{"fallback_api_key", "provider:\n  fallback_api_key: sk-fb\n"},
+		{"bot_token", "telegram:\n  bot_token: 123:abc\n"},
+		{"web_auth_token", "web:\n  auth_token: tok-1\n"},
+		{"db_password", "database:\n  password: secret\n"},
+		{"db_dsn_userinfo", "database:\n  dsn: postgres://vigil:secret@127.0.0.1:5432/vigil\n"},
+		{"db_dsn_query", "database:\n  dsn: postgres://vigil@127.0.0.1:5432/vigil?password=secret\n"},
+		{"db_dsn_query_unescaped_percent", "database:\n  dsn: postgres://vigil@127.0.0.1:5432/vigil?password=bad%2pass&sslmode=require\n"},
+		{"db_dsn_unescaped_percent", "database:\n  dsn: postgres://vigil:p%ss@127.0.0.1:5432/vigil\n"},
+		{"db_dsn_libpq", "database:\n  dsn: \"host=127.0.0.1 password='my secret' dbname=vigil\"\n"},
+		{"cloud_api_token", "cloud:\n  api_token: hcloud-tok\n"},
+		{"cloud_webhook_secret", "cloud:\n  webhook_secret: wh-sec\n"},
+		{"cloud_webhook_headers", "cloud:\n  webhook_headers:\n    Authorization: Bearer xyz\n"},
+		{"alert_webhook_url", "alerting:\n  alert_webhook_url: https://hooks.slack.com/services/T/B/SECRET\n"},
+		{"alert_webhook_secret", "alerting:\n  alert_webhook_secret: alert-sec\n"},
+	}
+	for _, tc := range secretCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write %s: %v", tc.name, err)
+			}
+			if !ConfigHasPlaintextSecrets(p) {
+				t.Fatalf("ConfigHasPlaintextSecrets(%s) = false, want true", tc.name)
+			}
+		})
+	}
+}
+
+func TestOpenCodePresetRealisticPricingAndSaveDirPerms(t *testing.T) {
+	def, ok := Presets["opencode"]
+	if !ok {
+		t.Fatal("missing opencode preset")
+	}
+	if def.InputCostPerM != 0.45 || def.OutputCostPerM != 1.80 || def.CachedInputCostPerM != 0.045 {
+		t.Fatalf("unexpected opencode pricing: %+v", def)
+	}
+
+	cfg := DefaultConfig()
+	if err := cfg.ApplyPreset("opencode"); err != nil {
+		t.Fatalf("ApplyPreset(opencode): %v", err)
+	}
+	if cfg.Provider.InputCostPerM != 0.45 || cfg.Provider.OutputCostPerM != 1.80 || cfg.Provider.CachedInputCostPerM != 0.045 {
+		t.Fatalf("applied opencode pricing mismatch: %+v", cfg.Provider)
+	}
+
+	// Pre-existing 0755 config dir is tightened to 0700 by Save().
+	dir := filepath.Join(t.TempDir(), "etc-vigil")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("Chmod 0755: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected Save() to tighten dir perms to 0700, got %o", perm)
+	}
+}

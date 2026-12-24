@@ -2,19 +2,27 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion     int   = 8
+	latestSchemaVersion     int   = 9
 	// migrationDisableTimeoutSQL disables the pool's 15s statement_timeout for the
 	// current migration transaction so DDL and index creation never abort mid-flight.
 	migrationDisableTimeoutSQL = `SET LOCAL statement_timeout = '0'`
+	// migrationLockTimeoutSQL prevents DDL from queuing indefinitely behind active
+	// queries and causing an ACCESS EXCLUSIVE lock pile-up on a live Hub.
+	migrationLockTimeoutSQL = `SET LOCAL lock_timeout = '5s'`
 )
 
-// LatestSchemaVersion returns the latest built-in PostgreSQL schema version.
+// LatestSchemaVersion returns the latest built-in schema version shared across
+// PostgreSQL and SQLite stores.
 func LatestSchemaVersion() int {
 	return latestSchemaVersion
 }
@@ -329,61 +337,142 @@ var schemaMigrations = []schemaMigration{
 			  AND i.fingerprint = 'heartbeat_timeout:' || n.id`,
 		},
 	},
+	{
+		version: 9,
+		stmts: []string{
+			// Persist structured operator-approved remediation plans on incidents.
+			`ALTER TABLE incidents ADD COLUMN IF NOT EXISTS planned_actions_json TEXT NOT NULL DEFAULT '[]'`,
+			// Persist staged binary re-pin window metadata on nodes.
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pending_binary_sha256 TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pending_binary_until TIMESTAMPTZ`,
+			// Hot query & retention indexes identified in store ops audit.
+			`CREATE INDEX IF NOT EXISTS idx_audit_actions_created_at ON audit_actions (created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_incidents_node_created ON incidents (node_id, created_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_vulns_node_status_rank ON vulns (node_id, status, kev DESC, cvss DESC, detected_at DESC)`,
+			// Prefix LIKE indexes usable under non-C UTF-8 database collations.
+			`CREATE INDEX IF NOT EXISTS idx_incidents_node_fp_pattern ON incidents (node_id, fingerprint text_pattern_ops)`,
+			`CREATE INDEX IF NOT EXISTS idx_baselines_key_pattern ON baselines (key text_pattern_ops)`,
+		},
+	},
+}
+
+func isLockTimeoutErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 func (s *PostgresStore) migrate(ctx context.Context) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin postgres migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Disable the pool's 15s runtime statement_timeout BEFORE acquiring the
-	// advisory lock so waiting on a concurrent migration never aborts mid-wait,
-	// and DDL/index creation never aborts mid-flight.
-	if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
-		return fmt.Errorf("disable postgres migration statement_timeout: %w", err)
-	}
-
-	// Serialize concurrent Open() / migrate() callers across processes so DDL and
-	// trigger installation never contend or stall live event_chain writers.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationAdvisoryLockID); err != nil {
-		return fmt.Errorf("acquire postgres migration lock: %w", err)
-	}
-
+	// Fast-path schema version inspection before acquiring any DDL lock.
 	var reg *string
-	if err := tx.QueryRow(ctx, `SELECT to_regclass('schema_migrations')::text`).Scan(&reg); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('schema_migrations')::text`).Scan(&reg); err != nil {
 		return fmt.Errorf("check schema_migrations: %w", err)
 	}
 	var currentVersion int
 	if reg != nil {
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&currentVersion); err != nil {
+		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&currentVersion); err != nil {
 			return fmt.Errorf("read schema_migrations version: %w", err)
 		}
 	}
-	if currentVersion >= latestSchemaVersion {
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("commit postgres migration check: %w", err)
-		}
+	if currentVersion > latestSchemaVersion {
+		return fmt.Errorf("postgres schema version %d is newer than supported version %d (binary downgrade detected)", currentVersion, latestSchemaVersion)
+	}
+	if currentVersion == latestSchemaVersion {
 		return nil
 	}
 
+	const maxLockRetries = 3
 	for _, mig := range schemaMigrations {
 		if mig.version <= currentVersion {
 			continue
 		}
-		for _, stmt := range mig.stmts {
-			if _, err := tx.Exec(ctx, stmt); err != nil {
-				return fmt.Errorf("migrate postgres v%d: %w", mig.version, err)
+		var lastErr error
+		for attempt := 0; attempt < maxLockRetries; attempt++ {
+			applied, err := func() (bool, error) {
+				tx, err := s.pool.Begin(ctx)
+				if err != nil {
+					return false, fmt.Errorf("begin postgres migration v%d: %w", mig.version, err)
+				}
+				committed := false
+				defer func() {
+					if !committed {
+						rollbackPGXTx(tx)
+					}
+				}()
+
+				// Disable the pool's 15s runtime statement_timeout BEFORE acquiring the
+				// advisory lock so waiting on a concurrent migration never aborts mid-wait,
+				// and DDL/index creation never aborts mid-flight.
+				if _, err := tx.Exec(ctx, migrationDisableTimeoutSQL); err != nil {
+					return false, fmt.Errorf("disable postgres migration statement_timeout: %w", err)
+				}
+
+				// Serialize concurrent Open() / migrate() callers across processes.
+				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationAdvisoryLockID); err != nil {
+					return false, fmt.Errorf("acquire postgres migration lock: %w", err)
+				}
+
+				// Re-check schema version under the advisory lock in case another
+				// process finished upgrading while we waited.
+				var lockedReg *string
+				if err := tx.QueryRow(ctx, `SELECT to_regclass('schema_migrations')::text`).Scan(&lockedReg); err != nil {
+					return false, fmt.Errorf("check schema_migrations under lock: %w", err)
+				}
+				var lockedVersion int
+				if lockedReg != nil {
+					if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&lockedVersion); err != nil {
+						return false, fmt.Errorf("read schema_migrations version under lock: %w", err)
+					}
+				}
+				if lockedVersion > latestSchemaVersion {
+					return false, fmt.Errorf("postgres schema version %d is newer than supported version %d (binary downgrade detected)", lockedVersion, latestSchemaVersion)
+				}
+				if mig.version <= lockedVersion {
+					if err := tx.Commit(ctx); err != nil {
+						return false, fmt.Errorf("commit postgres migration check v%d: %w", mig.version, err)
+					}
+					committed = true
+					currentVersion = lockedVersion
+					return true, nil
+				}
+
+				// Bound DDL lock wait so an ACCESS EXCLUSIVE lock never queues behind
+				// long-running live queries and stalls all Hub reads/writes.
+				if _, err := tx.Exec(ctx, migrationLockTimeoutSQL); err != nil {
+					return false, fmt.Errorf("set postgres migration lock_timeout: %w", err)
+				}
+
+				for _, stmt := range mig.stmts {
+					if _, err := tx.Exec(ctx, stmt); err != nil {
+						return false, fmt.Errorf("migrate postgres v%d: %w", mig.version, err)
+					}
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING`, mig.version); err != nil {
+					return false, fmt.Errorf("record schema_migrations v%d: %w", mig.version, err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return false, fmt.Errorf("commit postgres migration v%d: %w", mig.version, err)
+				}
+				committed = true
+				currentVersion = mig.version
+				return true, nil
+			}()
+			if err == nil && applied {
+				lastErr = nil
+				break
+			}
+			lastErr = err
+			if !isLockTimeoutErr(err) || attempt+1 >= maxLockRetries {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
 			}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING`, mig.version); err != nil {
-			return fmt.Errorf("record schema_migrations v%d: %w", mig.version, err)
+		if lastErr != nil {
+			return lastErr
 		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit postgres migration: %w", err)
 	}
 	return nil
 }

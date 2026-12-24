@@ -242,6 +242,15 @@ type VulnFinding struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// PlannedAction defines a structured, collector-validated remediation step
+// approved by an operator and enforced during PhaseResolve.
+type PlannedAction struct {
+	Tool   string         `json:"tool"`
+	Op     string         `json:"op,omitempty"`
+	Target string         `json:"target,omitempty"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
 // Incident is a deduplicated security or operational event tracked through triage and resolution.
 type Incident struct {
 	ID                string            `json:"id"`
@@ -255,6 +264,7 @@ type Incident struct {
 	CanResolve        bool              `json:"can_resolve"`
 	RecommendedAction RecommendedAction `json:"recommended_action"`
 	ProposedPlan      string            `json:"proposed_plan"`
+	PlannedActions    []PlannedAction   `json:"planned_actions,omitempty"`
 	RiskLevel         string            `json:"risk_level"`
 	Status            string            `json:"status"` // open, resolving, resolved, contained, muted, ignored
 	TGMessageID       int64             `json:"tg_message_id"`
@@ -325,20 +335,22 @@ type Baseline struct {
 
 // NodeInfo tracks a managed node's identity, heartbeat, integrity chain head, and cloud binding.
 type NodeInfo struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	PubKeyFP        string    `json:"pubkey_fp"`
-	Status          string    `json:"status"` // online, offline, tampered
-	LastHeartbeat   time.Time `json:"last_heartbeat"`
-	LastSeq         int64     `json:"last_seq"`
-	LastHash        string    `json:"last_hash"`
-	BinarySHA256    string    `json:"binary_sha256"`
-	RemoteAddr      string    `json:"remote_addr"`
-	CloudProvider   string    `json:"cloud_provider"`
-	CloudInstanceID string    `json:"cloud_instance_id"`
-	BootID          string    `json:"boot_id"`
-	UptimeSec       int64     `json:"uptime_sec"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                  string     `json:"id"`
+	Name                string     `json:"name"`
+	PubKeyFP            string     `json:"pubkey_fp"`
+	Status              string     `json:"status"` // online, offline, tampered
+	LastHeartbeat       time.Time  `json:"last_heartbeat"`
+	LastSeq             int64      `json:"last_seq"`
+	LastHash            string     `json:"last_hash"`
+	BinarySHA256        string     `json:"binary_sha256"`
+	PendingBinarySHA256 string     `json:"pending_binary_sha256,omitempty"`
+	PendingBinaryUntil  *time.Time `json:"pending_binary_until,omitempty"`
+	RemoteAddr          string     `json:"remote_addr"`
+	CloudProvider       string     `json:"cloud_provider"`
+	CloudInstanceID     string     `json:"cloud_instance_id"`
+	BootID              string     `json:"boot_id"`
+	UptimeSec           int64      `json:"uptime_sec"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // SignedEvent is an entry in the append-only, hash-chained, signed event log.
@@ -706,4 +718,38 @@ type HubDispatcher interface {
 type Notifier interface {
 	NotifyIncident(ctx context.Context, inc *Incident) error
 	NotifyText(ctx context.Context, text string) error
+}
+
+// IncidentAtomicStore is an optional Store extension providing targeted atomic
+// updates and compare-and-swap transitions for incidents without full-row clobbering.
+type IncidentAtomicStore interface {
+	UpdateIncidentTGMessageID(ctx context.Context, id string, msgID int) error
+	ClaimIncidentForResolve(ctx context.Context, id string) (bool, error)
+	ResetOrphanedResolvingIncidents(ctx context.Context) (int64, error)
+	SaveTriageResult(ctx context.Context, inc Incident) error
+	ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]Incident, error)
+}
+
+// VulnSyncStore is an optional Store extension that atomically upserts and
+// reconciles a node's vulnerability inventory in a single transaction.
+type VulnSyncStore interface {
+	SyncNodeVulns(ctx context.Context, nodeID string, findings []VulnFinding, complete bool) (int64, error)
+}
+
+// FingerprintResolverStore is an optional Store extension resolving active
+// incidents whose fingerprint starts with a given prefix.
+type FingerprintResolverStore interface {
+	ResolveIncidentsByFingerprint(ctx context.Context, nodeID, fingerprintPrefix string) (int64, error)
+}
+
+// HeartbeatTouchStore is an optional Store extension performing lightweight
+// heartbeat timestamp and uptime updates without full-row node rewrites.
+type HeartbeatTouchStore interface {
+	TouchNodeHeartbeat(ctx context.Context, nodeID string, hb time.Time, uptimeSec int64) error
+}
+
+// CloudUnlocker is an optional CloudController extension that reverses a
+// prior FirewallLock using the saved pre-lock snapshot JSON.
+type CloudUnlocker interface {
+	FirewallUnlock(ctx context.Context, instanceID, snapshotJSON string) error
 }

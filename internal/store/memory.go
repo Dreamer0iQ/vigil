@@ -2,8 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"sort"
 	"strings"
@@ -25,7 +29,7 @@ type metricsEntry struct {
 }
 
 // MemoryStore is a thread-safe in-memory implementation of core.Store matching PostgresStore
-// semantics for fast unit tests without requiring a running PostgreSQL instance.
+// and SQLiteStore semantics for fast unit tests without external database dependencies.
 type MemoryStore struct {
 	mu sync.RWMutex
 
@@ -42,8 +46,6 @@ type MemoryStore struct {
 	evidence   map[string]core.EvidenceItem
 	metrics    []metricsEntry
 }
-
-var _ core.Store = (*MemoryStore)(nil)
 
 // NewMemoryStore initializes an empty thread-safe in-memory store.
 func NewMemoryStore() *MemoryStore {
@@ -74,6 +76,20 @@ func cloneTimePtr(t *time.Time) *time.Time {
 	}
 	u := t.UTC()
 	return &u
+}
+
+func cloneIncident(inc core.Incident) core.Incident {
+	inc.PlannedActions = clonePlannedActions(inc.PlannedActions)
+	inc.CreatedAt = inc.CreatedAt.UTC()
+	inc.UpdatedAt = inc.UpdatedAt.UTC()
+	return inc
+}
+
+func cloneNode(n core.NodeInfo) core.NodeInfo {
+	n.PendingBinaryUntil = cloneTimePtr(n.PendingBinaryUntil)
+	n.LastHeartbeat = n.LastHeartbeat.UTC()
+	n.UpdatedAt = n.UpdatedAt.UTC()
+	return n
 }
 
 func cloneAction(rec core.ActionRecord) core.ActionRecord {
@@ -112,9 +128,7 @@ func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error 
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	stored := *inc
-	stored.CreatedAt = stored.CreatedAt.UTC()
-	stored.UpdatedAt = stored.UpdatedAt.UTC()
+	stored := cloneIncident(*inc)
 	if stored.Fingerprint != "" && isActiveIncidentStatus(stored.Status) {
 		for id, other := range m.incidents {
 			if id == stored.ID {
@@ -133,8 +147,8 @@ func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error 
 }
 
 // UpsertSignalIncident atomically inserts a new open incident or updates only
-// (evidence, updated_at, severity) on an existing open/resolving incident with
-// the same (node_id, fingerprint), matching PostgresStore semantics.
+// (title, evidence, updated_at, monotonic severity) on an existing open incident
+// with the same (node_id, fingerprint), matching PostgresStore/SQLiteStore semantics.
 func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident) (*core.Incident, bool, error) {
 	now := time.Now().UTC()
 	if inc.CreatedAt.IsZero() {
@@ -170,26 +184,29 @@ func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident
 			}
 		}
 		if found {
-			match.Title = inc.Title
-			match.Evidence = inc.Evidence
-			match.UpdatedAt = inc.UpdatedAt.UTC()
+			incomingUpdated := inc.UpdatedAt.UTC()
+			if match.Status == core.IncidentStatusOpen &&
+				!incomingUpdated.Before(match.UpdatedAt) &&
+				severityRank(inc.Severity) >= severityRank(match.Severity) {
+				match.Title = inc.Title
+				match.Evidence = inc.Evidence
+				match.UpdatedAt = incomingUpdated
+			}
 			if severityRank(inc.Severity) > severityRank(match.Severity) {
 				match.Severity = inc.Severity
 			}
 			m.incidents[matchID] = match
-			cp := match
+			cp := cloneIncident(match)
 			return &cp, false, nil
 		}
 	}
 
-	stored := *inc
-	stored.CreatedAt = stored.CreatedAt.UTC()
-	stored.UpdatedAt = stored.UpdatedAt.UTC()
+	stored := cloneIncident(*inc)
 	if existing, ok := m.incidents[inc.ID]; ok {
 		stored.CreatedAt = existing.CreatedAt
 	}
 	m.incidents[inc.ID] = stored
-	cp := stored
+	cp := cloneIncident(stored)
 	return &cp, true, nil
 }
 
@@ -215,7 +232,7 @@ func (m *MemoryStore) GetIncident(_ context.Context, id string) (*core.Incident,
 	if !ok {
 		return nil, core.ErrNotFound
 	}
-	cp := inc
+	cp := cloneIncident(inc)
 	return &cp, nil
 }
 
@@ -228,14 +245,14 @@ func (m *MemoryStore) GetIncidentByFingerprint(_ context.Context, nodeID, finger
 			continue
 		}
 		if best == nil {
-			cp := inc
+			cp := cloneIncident(inc)
 			best = &cp
 			continue
 		}
 		incActive := isActiveIncidentStatus(inc.Status)
 		bestActive := isActiveIncidentStatus(best.Status)
 		if (incActive && !bestActive) || (incActive == bestActive && inc.UpdatedAt.After(best.UpdatedAt)) {
-			cp := inc
+			cp := cloneIncident(inc)
 			best = &cp
 		}
 	}
@@ -262,7 +279,7 @@ func (m *MemoryStore) ListIncidents(_ context.Context, filter core.IncidentFilte
 		if filter.Source != "" && inc.Source != filter.Source {
 			continue
 		}
-		out = append(out, inc)
+		out = append(out, cloneIncident(inc))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
@@ -342,6 +359,121 @@ func (m *MemoryStore) ResolveIncidentsByFingerprint(_ context.Context, nodeID, f
 	return count, nil
 }
 
+// UpdateIncidentTGMessageID updates only tg_message_id for an incident without
+// clobbering concurrent status, severity, triage, or evidence fields.
+func (m *MemoryStore) UpdateIncidentTGMessageID(_ context.Context, id string, msgID int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inc, ok := m.incidents[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	inc.TGMessageID = int64(msgID)
+	m.incidents[id] = inc
+	return nil
+}
+
+// ClaimIncidentForResolve atomically transitions an incident from 'open' to 'resolving'.
+func (m *MemoryStore) ClaimIncidentForResolve(_ context.Context, id string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inc, ok := m.incidents[id]
+	if !ok || inc.Status != core.IncidentStatusOpen {
+		return false, nil
+	}
+	inc.Status = core.IncidentStatusResolving
+	inc.UpdatedAt = time.Now().UTC()
+	m.incidents[id] = inc
+	return true, nil
+}
+
+// ResetOrphanedResolvingIncidents resets stuck 'resolving' incidents back to 'open'.
+func (m *MemoryStore) ResetOrphanedResolvingIncidents(_ context.Context) (int64, error) {
+	now := time.Now().UTC()
+	var count int64
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, inc := range m.incidents {
+		if inc.Status == core.IncidentStatusResolving {
+			inc.Status = core.IncidentStatusOpen
+			inc.UpdatedAt = now
+			m.incidents[id] = inc
+			count++
+		}
+	}
+	return count, nil
+}
+
+// SaveTriageResult updates triage and planning fields with monotonic severity
+// upgrade only when the incident is still open or resolving.
+func (m *MemoryStore) SaveTriageResult(_ context.Context, inc core.Incident) error {
+	updatedAt := inc.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	recAction := inc.RecommendedAction
+	if recAction == "" {
+		recAction = core.ActionNone
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.incidents[inc.ID]
+	if !ok || !isActiveIncidentStatus(existing.Status) {
+		return nil
+	}
+	existing.Summary = inc.Summary
+	existing.Verdict = inc.Verdict
+	existing.CanResolve = inc.CanResolve
+	existing.RecommendedAction = recAction
+	existing.ProposedPlan = inc.ProposedPlan
+	existing.PlannedActions = clonePlannedActions(inc.PlannedActions)
+	existing.RiskLevel = inc.RiskLevel
+	if updatedAt.After(existing.UpdatedAt) {
+		existing.UpdatedAt = updatedAt
+	}
+	if severityRank(inc.Severity) > severityRank(existing.Severity) {
+		existing.Severity = inc.Severity
+	}
+	m.incidents[inc.ID] = existing
+	return nil
+}
+
+// ListActiveTamperIncidents returns active ('open'/'resolving') incidents matching
+// nodeID and fingerprints without loading full evidence blobs.
+func (m *MemoryStore) ListActiveTamperIncidents(_ context.Context, nodeID string, fingerprints []string) ([]core.Incident, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	fps := dedupeStrings(fingerprints)
+	if nodeID == "" || len(fps) == 0 {
+		return nil, nil
+	}
+	fpSet := make(map[string]struct{}, len(fps))
+	for _, fp := range fps {
+		fpSet[fp] = struct{}{}
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []core.Incident
+	for _, inc := range m.incidents {
+		if inc.NodeID != nodeID || !isActiveIncidentStatus(inc.Status) {
+			continue
+		}
+		if _, ok := fpSet[inc.Fingerprint]; !ok {
+			continue
+		}
+		cp := cloneIncident(inc)
+		cp.Evidence = ""
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) DeleteIncident(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -407,6 +539,9 @@ func (m *MemoryStore) SaveAction(_ context.Context, rec *core.ActionRecord) erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.actions[rec.ID]; ok {
+		if existing.NodeID != rec.NodeID {
+			return fmt.Errorf("%w: action %q belongs to another node", ErrCrossNodeConflict, rec.ID)
+		}
 		existing.Status = rec.Status
 		existing.SnapshotJSON = rec.SnapshotJSON
 		existing.DeadmanExpiresAt = cloneTimePtr(rec.DeadmanExpiresAt)
@@ -654,8 +789,7 @@ func (m *MemoryStore) UpsertVuln(_ context.Context, v *core.VulnFinding) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.upsertVulnLocked(*v)
-	return nil
+	return m.upsertVulnLocked(*v)
 }
 
 // UpsertVulnsBatch atomically upserts all vulnerability findings under a single lock acquisition.
@@ -666,6 +800,13 @@ func (m *MemoryStore) UpsertVulnsBatch(_ context.Context, vulns []core.VulnFindi
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Pre-validate cross-node ownership so a rejected batch leaves state unchanged.
+	for i := range vulns {
+		v := vulns[i]
+		if existing, ok := m.vulns[v.ID]; ok && existing.NodeID != v.NodeID {
+			return fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, v.ID)
+		}
+	}
 	for _, v := range vulns {
 		if v.DetectedAt.IsZero() {
 			v.DetectedAt = now
@@ -676,13 +817,18 @@ func (m *MemoryStore) UpsertVulnsBatch(_ context.Context, vulns []core.VulnFindi
 		if v.Status == "" {
 			v.Status = core.VulnStatusOpen
 		}
-		m.upsertVulnLocked(v)
+		if err := m.upsertVulnLocked(v); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (m *MemoryStore) upsertVulnLocked(v core.VulnFinding) {
+func (m *MemoryStore) upsertVulnLocked(v core.VulnFinding) error {
 	if existing, ok := m.vulns[v.ID]; ok {
+		if existing.NodeID != v.NodeID {
+			return fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, v.ID)
+		}
 		existing.KEV = v.KEV
 		existing.CVSS = v.CVSS
 		existing.Version = v.Version
@@ -696,12 +842,13 @@ func (m *MemoryStore) upsertVulnLocked(v core.VulnFinding) {
 		}
 		existing.UpdatedAt = v.UpdatedAt.UTC()
 		m.vulns[v.ID] = existing
-		return
+		return nil
 	}
 	cp := v
 	cp.DetectedAt = cp.DetectedAt.UTC()
 	cp.UpdatedAt = cp.UpdatedAt.UTC()
 	m.vulns[v.ID] = cp
+	return nil
 }
 
 func (m *MemoryStore) GetVuln(_ context.Context, id string) (*core.VulnFinding, error) {
@@ -737,6 +884,9 @@ func (m *MemoryStore) ListVulns(_ context.Context, nodeID, status string) ([]cor
 		}
 		return out[i].DetectedAt.After(out[j].DetectedAt)
 	})
+	if len(out) > defaultListVulnsLimit {
+		out = out[:defaultListVulnsLimit]
+	}
 	return out, nil
 }
 
@@ -831,6 +981,70 @@ func (m *MemoryStore) ReconcileNodeVulns(_ context.Context, nodeID string, activ
 	return count, nil
 }
 
+// SyncNodeVulns atomically upserts findings for nodeID and, when complete is true,
+// reconciles previously-open findings absent from findings to 'fixed' (including
+// when len(findings) == 0).
+func (m *MemoryStore) SyncNodeVulns(_ context.Context, nodeID string, findings []core.VulnFinding, complete bool) (int64, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	sorted := make([]core.VulnFinding, len(findings))
+	copy(sorted, findings)
+	for i := range sorted {
+		if sorted[i].NodeID == "" {
+			sorted[i].NodeID = nodeID
+		} else if sorted[i].NodeID != nodeID {
+			return 0, fmt.Errorf("%w: vuln %q node_id %q does not match sync node %q", ErrCrossNodeConflict, sorted[i].ID, sorted[i].NodeID, nodeID)
+		}
+		if sorted[i].DetectedAt.IsZero() {
+			sorted[i].DetectedAt = now
+		}
+		if sorted[i].UpdatedAt.IsZero() {
+			sorted[i].UpdatedAt = now
+		}
+		if sorted[i].Status == "" {
+			sorted[i].Status = core.VulnStatusOpen
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range sorted {
+		if existing, ok := m.vulns[sorted[i].ID]; ok && existing.NodeID != sorted[i].NodeID {
+			return 0, fmt.Errorf("%w: vuln %q belongs to another node", ErrCrossNodeConflict, sorted[i].ID)
+		}
+	}
+
+	active := make(map[string]struct{}, len(sorted))
+	for i := range sorted {
+		if err := m.upsertVulnLocked(sorted[i]); err != nil {
+			return 0, err
+		}
+		active[sorted[i].ID] = struct{}{}
+	}
+
+	var reconciled int64
+	if complete {
+		for id, v := range m.vulns {
+			if v.NodeID != nodeID || v.Status != core.VulnStatusOpen {
+				continue
+			}
+			if _, ok := active[id]; !ok {
+				v.Status = core.VulnStatusFixed
+				v.UpdatedAt = now
+				m.vulns[id] = v
+				reconciled++
+			}
+		}
+	}
+	return reconciled, nil
+}
+
 // --- Nodes ---
 
 func (m *MemoryStore) UpsertNode(_ context.Context, node *core.NodeInfo) error {
@@ -847,9 +1061,7 @@ func (m *MemoryStore) UpsertNode(_ context.Context, node *core.NodeInfo) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := *node
-	cp.LastHeartbeat = cp.LastHeartbeat.UTC()
-	cp.UpdatedAt = cp.UpdatedAt.UTC()
+	cp := cloneNode(*node)
 	if existing, ok := m.nodes[node.ID]; ok {
 		cp.CloudProvider = existing.CloudProvider
 		cp.CloudInstanceID = existing.CloudInstanceID
@@ -865,7 +1077,7 @@ func (m *MemoryStore) GetNode(_ context.Context, id string) (*core.NodeInfo, err
 	if !ok {
 		return nil, core.ErrNotFound
 	}
-	cp := n
+	cp := cloneNode(n)
 	return &cp, nil
 }
 
@@ -874,7 +1086,7 @@ func (m *MemoryStore) ListNodes(_ context.Context) ([]core.NodeInfo, error) {
 	defer m.mu.RUnlock()
 	out := make([]core.NodeInfo, 0, len(m.nodes))
 	for _, n := range m.nodes {
-		out = append(out, n)
+		out = append(out, cloneNode(n))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
@@ -898,6 +1110,8 @@ func (m *MemoryStore) SetNodeCloudBinding(_ context.Context, nodeID, provider, i
 	return nil
 }
 
+// DeleteNode deletes an enrolled node and cascades cleanup of its hub-scoped
+// baselines (hub:*:<id>), vulns, incidents, and node_snapshots without touching event_chain.
 func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -905,6 +1119,22 @@ func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
 		return core.ErrNotFound
 	}
 	delete(m.nodes, id)
+	delete(m.snapshots, id)
+	for vid, v := range m.vulns {
+		if v.NodeID == id {
+			delete(m.vulns, vid)
+		}
+	}
+	for iid, inc := range m.incidents {
+		if inc.NodeID == id {
+			delete(m.incidents, iid)
+		}
+	}
+	for key := range m.baselines {
+		if isHubNodeBaselineKey(key, id) {
+			delete(m.baselines, key)
+		}
+	}
 	return nil
 }
 
@@ -986,6 +1216,58 @@ func (m *MemoryStore) GetLastSignedEvent(_ context.Context, nodeID string) (*cor
 	return best, nil
 }
 
+// ArchiveEventChain exports event_chain rows for nodeID (seq <= maxSeq, or all
+// rows when maxSeq <= 0) as JSONL without mutating event_chain.
+func (m *MemoryStore) ArchiveEventChain(_ context.Context, nodeID string, maxSeq int64, w io.Writer) (*EventChainArchiveResult, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, errors.New("node_id is required")
+	}
+	if w == nil {
+		return nil, errors.New("archive writer is required")
+	}
+
+	m.mu.RLock()
+	var matched []core.SignedEvent
+	for k, ev := range m.eventChain {
+		if k.nodeID != nodeID {
+			continue
+		}
+		if maxSeq > 0 && k.seq > maxSeq {
+			continue
+		}
+		matched = append(matched, ev)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].Seq < matched[j].Seq
+	})
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(w, hasher)
+	res := &EventChainArchiveResult{NodeID: nodeID}
+	for i := range matched {
+		ev := matched[i]
+		ev.TS = ev.TS.UTC()
+		line, err := json.Marshal(&ev)
+		if err != nil {
+			return nil, fmt.Errorf("marshal event_chain seq %d: %w", ev.Seq, err)
+		}
+		if _, err := mw.Write(append(line, '\n')); err != nil {
+			return nil, fmt.Errorf("write event_chain seq %d: %w", ev.Seq, err)
+		}
+		if res.Count == 0 {
+			res.MinSeq = ev.Seq
+		}
+		res.MaxSeq = ev.Seq
+		res.TipHash = ev.Hash
+		res.Count++
+	}
+	res.SHA256 = hex.EncodeToString(hasher.Sum(nil))
+	return res, nil
+}
+
 // --- LLM usage ---
 
 func (m *MemoryStore) RecordLLMUsage(_ context.Context, usage *core.LLMUsage) error {
@@ -1055,6 +1337,9 @@ func (m *MemoryStore) SaveEvidence(_ context.Context, ev *core.EvidenceItem) err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.evidence[ev.ID]; ok {
+		if existing.NodeID != ev.NodeID {
+			return fmt.Errorf("%w: evidence %q belongs to another node", ErrCrossNodeConflict, ev.ID)
+		}
 		existing.Kind = ev.Kind
 		existing.Path = ev.Path
 		existing.Summary = ev.Summary
@@ -1292,10 +1577,15 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 			}
 		}
 		for id, ev := range m.evidence {
-			if ev.IncidentID != "" && ev.CreatedAt.Before(cutoff) {
-				if _, exists := m.incidents[ev.IncidentID]; !exists {
-					delete(m.evidence, id)
-				}
+			if !ev.CreatedAt.Before(cutoff) {
+				continue
+			}
+			if ev.IncidentID == "" {
+				delete(m.evidence, id)
+				continue
+			}
+			if _, exists := m.incidents[ev.IncidentID]; !exists {
+				delete(m.evidence, id)
 			}
 		}
 	}
@@ -1317,9 +1607,21 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 			}
 		}
 		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
+		staleAcceptedCutoff := now.AddDate(0, 0, -staleAcceptedVulnsRetentionDays)
 		for id, v := range m.vulns {
-			if v.Status == core.VulnStatusFixed && v.UpdatedAt.Before(fixedVulnCutoff) {
+			if (v.Status == core.VulnStatusFixed && v.UpdatedAt.Before(fixedVulnCutoff)) ||
+				((v.Status == core.VulnStatusAccepted || v.Status == core.VulnStatusQuarantined) && v.UpdatedAt.Before(staleAcceptedCutoff)) {
 				delete(m.vulns, id)
+			}
+		}
+		actionDays := policy.ResolvedIncidentsDays
+		if actionDays <= 0 {
+			actionDays = terminalActionsRetentionDays
+		}
+		actionCutoff := now.AddDate(0, 0, -actionDays)
+		for id, act := range m.actions {
+			if isTerminalActionStatus(act.Status) && act.CreatedAt.Before(actionCutoff) {
+				delete(m.actions, id)
 			}
 		}
 		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
@@ -1338,6 +1640,15 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 func isPrunableIncidentStatus(status string) bool {
 	switch status {
 	case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored, core.IncidentStatusMuted:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalActionStatus(status string) bool {
+	switch status {
+	case core.ActionStatusConfirmed, core.ActionStatusUndone, core.ActionStatusAutoReverted, core.ActionStatusFailed:
 		return true
 	default:
 		return false
