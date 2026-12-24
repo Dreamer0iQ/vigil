@@ -5,7 +5,7 @@
 # Local host protection (`solo` and `node` roles) requires native Linux systemd
 # installation for host /proc, fanotify, systemd, UFW/nftables, and package managers.
 
-FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 WORKDIR /src
 
