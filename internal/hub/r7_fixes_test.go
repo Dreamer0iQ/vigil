@@ -78,6 +78,7 @@ func TestNodeClientOnSelfWriteAndChainStateOutsideKeys(t *testing.T) {
 		JoinToken:         tok,
 		PrivateKey:        priv,
 		KeyPath:           keyPath,
+		AllowTOFU:         true,
 		HeartbeatInterval: 2 * time.Second,
 		InitialBackoff:    15 * time.Millisecond,
 		MaxBackoff:        50 * time.Millisecond,
@@ -220,8 +221,8 @@ func TestProbeNodeExternalIgnoresHTTPProxy(t *testing.T) {
 	if err == nil || res.Reachable {
 		t.Fatalf("expected IMDS probe blocked even with HTTP_PROXY set, got res=%+v err=%v", res, err)
 	}
-	if !strings.Contains(err.Error(), "egress SSRF blocked") {
-		t.Fatalf("expected egress SSRF blocked error, got: %v", err)
+	if !strings.Contains(err.Error(), "egress IP blocked by netguard") {
+		t.Fatalf("expected netguard blocked error, got: %v", err)
 	}
 	if hits := proxyHits.Load(); hits != 0 {
 		t.Fatalf("HTTP_PROXY bypassed safeEgressDialContext in ProbeNodeExternal: proxy hits=%d", hits)
@@ -384,18 +385,20 @@ func TestMidSessionTamperQuarantineAndDispatchCommandGate(t *testing.T) {
 	delete(srv.conns, "mid-id")
 	srv.mu.Unlock()
 
-	// 5. RePinNode queries ONLY active statuses (open & resolving), never unbounded Status="".
+	// 5. RePinNode uses targeted ListActiveTamperIncidents (0 unbounded ListIncidents scans).
+	st.listIncidentsCalls.Store(0)
+	st.tamperQueryCalls.Store(0)
 	st.mu.Lock()
 	st.seenStatuses = nil
 	st.mu.Unlock()
 	if _, err := srv.RePinNode(ctx, "mid-bin", shaGood); err != nil {
 		t.Fatalf("RePinNode(mid-bin): %v", err)
 	}
-	st.mu.Lock()
-	repinStatuses := append([]string(nil), st.seenStatuses...)
-	st.mu.Unlock()
-	if len(repinStatuses) != 2 || repinStatuses[0] != core.IncidentStatusOpen || repinStatuses[1] != core.IncidentStatusResolving {
-		t.Fatalf("RePinNode queried statuses %v, want [open resolving]", repinStatuses)
+	if calls := st.tamperQueryCalls.Load(); calls != 1 {
+		t.Fatalf("RePinNode ran %d ListActiveTamperIncidents queries, want 1", calls)
+	}
+	if calls := st.listIncidentsCalls.Load(); calls != 0 {
+		t.Fatalf("RePinNode ran %d unbounded ListIncidents queries, want 0", calls)
 	}
 	// After RePinNode resolved binary_sha256 on mid-bin, reconnect with shaGood succeeds!
 	if err := doSingleHello(ctx, wsURL, "mid-bin", "", priv1, shaGood); err != nil {

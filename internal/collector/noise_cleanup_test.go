@@ -226,18 +226,19 @@ func TestAuditPersistenceSkipsRootDeletedArtifactIncludesCommMemfdAndNewFile(t *
 
 	byDetail := make(map[string]AuditFinding, len(deleted))
 	for _, f := range deleted {
-		if f.Severity != core.SeverityInfo {
-			t.Errorf("expected SeverityInfo for deleted_binary, got %s", f.Severity)
-		}
 		byDetail[f.Detail] = f
 	}
 	wantNginx := "PID 500 (nginx) running deleted binary /usr/sbin/nginx (deleted)"
-	if _, ok := byDetail[wantNginx]; !ok {
+	if f, ok := byDetail[wantNginx]; !ok {
 		t.Errorf("missing expected detail %q in %+v", wantNginx, deleted)
+	} else if f.Severity != core.SeverityInfo {
+		t.Errorf("expected SeverityInfo for system deleted_binary %q, got %s", wantNginx, f.Severity)
 	}
 	wantUnknown := "PID 501 (unknown) running deleted binary /opt/app/worker (deleted)"
-	if _, ok := byDetail[wantUnknown]; !ok {
+	if f, ok := byDetail[wantUnknown]; !ok {
 		t.Errorf("missing expected detail %q in %+v", wantUnknown, deleted)
+	} else if f.Severity != core.SeverityHigh {
+		t.Errorf("expected SeverityHigh for non-system deleted_binary %q, got %s", wantUnknown, f.Severity)
 	}
 
 	// Pass 2: dropping a new persistence file after baseline MUST emit persistence_drift.
@@ -724,7 +725,7 @@ func TestDDOSLogsSSHSpoofOverlongLineAndEOFSeek(t *testing.T) {
 		t.Fatalf("unexpected SSH brute IPs: %+v (sigs=%+v)", gotIPs, sigs)
 	}
 
-	// 2. readNewLines seeks to EOF on first call and survives >64KB overlong lines on subsequent calls.
+	// 2. readNewLines seeks to EOF on first call and survives >256KB overlong lines on subsequent calls.
 	logPath := filepath.Join(t.TempDir(), "access.log")
 	if err := os.WriteFile(logPath, []byte("historical-line-1\nhistorical-line-2\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -736,7 +737,7 @@ func TestDDOSLogsSSHSpoofOverlongLineAndEOFSeek(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(strings.Repeat("X", 70*1024) + "\n")
+	_, _ = f.WriteString(strings.Repeat("X", 300*1024) + "\n")
 	_, _ = f.WriteString("fresh-after-huge-line\n")
 	_ = f.Close()
 
@@ -772,22 +773,43 @@ func TestManagerForceImmediateCooldown(t *testing.T) {
 		t.Fatalf("expected urgent ForceImmediate signal accepted after 2m cooldown (even within 10m dedupWindow)")
 	}
 
-	// Unchanged persistent survival signals are rate-limited to the 6h heartbeat
-	// to avoid flooding append-only event_chain, while severity escalation bypasses dedup.
+	// Unchanged persistent survival disk signals are rate-limited to the 6h heartbeat,
+	// while concurrent critical OOM uses its own urgent survival:n1:oom fingerprint (2m cooldown).
 	surv := core.Signal{
 		Source:         "survival",
 		NodeID:         "n1",
-		Fingerprint:    "survival:n1",
+		Fingerprint:    "survival:n1:disk:/",
 		Title:          "disk 98%",
 		Severity:       core.SeverityCritical,
 		ForceImmediate: true,
+		RawData:        map[string]any{"status": core.SurvivalCritical},
 	}
 	if !mgr.Accept(context.Background(), surv) {
 		t.Fatalf("expected initial survival critical signal accepted")
 	}
+	oomSig := core.Signal{
+		Source:         "survival",
+		NodeID:         "n1",
+		Fingerprint:    "survival:n1:oom",
+		Title:          "OOM killer triggered",
+		Severity:       core.SeverityCritical,
+		ForceImmediate: true,
+		RawData:        map[string]any{"status": core.SurvivalCritical, "oom_kills_recent": 1},
+	}
+	if !mgr.Accept(context.Background(), oomSig) {
+		t.Fatalf("expected concurrent survival:n1:oom accepted while survival:n1:disk:/ is open")
+	}
 	now = now.Add(30 * time.Minute)
 	if mgr.Accept(context.Background(), surv) {
-		t.Fatalf("expected unchanged persistent survival signal suppressed within 6h heartbeat")
+		t.Fatalf("expected unchanged persistent survival disk signal suppressed within 6h heartbeat")
+	}
+	if !mgr.Accept(context.Background(), oomSig) {
+		t.Fatalf("expected urgent survival:n1:oom accepted after 2m cooldown")
+	}
+	// Clearing fingerprint on resolution allows immediate recurrence within 6h.
+	mgr.ClearFingerprint(surv.Fingerprint)
+	if !mgr.Accept(context.Background(), surv) {
+		t.Fatalf("expected survival disk signal accepted immediately after ClearFingerprint")
 	}
 	now = now.Add(6 * time.Hour)
 	if !mgr.Accept(context.Background(), surv) {

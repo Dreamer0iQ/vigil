@@ -16,6 +16,10 @@ import (
 const (
 	defaultIngestDBTimeout   = 20 * time.Second
 	heartbeatDBWriteInterval = 60 * time.Second
+	maxVulnChunkCount        = 64
+	maxVulnBatchIDs          = 5000
+	vulnChunkBatchTTL        = 5 * time.Minute
+	maxFutureEventSkew       = 5 * time.Minute
 )
 
 type vulnReconciler interface {
@@ -30,7 +34,23 @@ type incidentLifecycleStore interface {
 	ResolveIncidentsByFingerprint(ctx context.Context, nodeID, fingerprintPrefix string) (int64, error)
 }
 
+func (s *Server) pruneExpiredVulnBatches(now time.Time) {
+	s.mu.Lock()
+	for id, b := range s.vulnChunkBatches {
+		if b == nil || now.Sub(b.updatedAt) > vulnChunkBatchTTL {
+			delete(s.vulnChunkBatches, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Envelope) bool {
+	now := time.Now().UTC()
+	if sess.hbLimiter != nil && !sess.hbLimiter.allow(now) {
+		s.sendError(ctx, sess, "rate_limited", "heartbeat rate limit exceeded")
+		return false
+	}
+
 	var hb HeartbeatPayload
 	if err := json.Unmarshal(env.Payload, &hb); err != nil {
 		s.sendError(ctx, sess, "bad_heartbeat", err.Error())
@@ -44,7 +64,6 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 		s.sendError(ctx, sess, "bad_heartbeat_nonce", "heartbeat session nonce mismatch")
 		return false
 	}
-	now := time.Now().UTC()
 	if hb.TS.IsZero() {
 		s.sendError(ctx, sess, "bad_heartbeat_ts", "heartbeat timestamp is required")
 		return false
@@ -78,27 +97,35 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 	prevBootID := node.BootID
 	prevStatus := node.Status
 	prevBinarySHA := node.BinarySHA256
-	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256(dbCtx, &node, hb.BinarySHA256)
+	// Never auto-pin or promote on MsgHeartbeat (isHello == false).
+	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256Mode(dbCtx, &node, hb.BinarySHA256, false)
 
 	node.BootID = hb.BootID
 	node.UptimeSec = hb.UptimeSec
 	node.LastHeartbeat = now
 	node.UpdatedAt = now
 
-	metadataChanged := mismatch || prevBootID != node.BootID || prevStatus != node.Status || prevBinarySHA != node.BinarySHA256
 	s.mu.Lock()
 	s.nodes[node.ID] = node
 	lastWrite := s.lastHeartbeatDBWrite[node.ID]
+	lastBootWrite := s.lastBootIDDBWrite[node.ID]
 	hbInterval := s.heartbeatDBInterval
 	s.mu.Unlock()
 	if hbInterval <= 0 {
 		hbInterval = heartbeatDBWriteInterval
 	}
 
+	// Throttle repeated BootID flapping so a compromised node cannot force UpsertNode per frame.
+	bootChangedForDB := prevBootID != node.BootID && (prevBootID == "" || lastBootWrite.IsZero() || now.Sub(lastBootWrite) >= hbInterval)
+	metadataChanged := mismatch || bootChangedForDB || prevStatus != node.Status || prevBinarySHA != node.BinarySHA256
+
 	if metadataChanged {
 		s.saveNode(dbCtx, node)
 		s.mu.Lock()
 		s.lastHeartbeatDBWrite[node.ID] = now
+		if bootChangedForDB {
+			s.lastBootIDDBWrite[node.ID] = now
+		}
 		s.mu.Unlock()
 	} else if s.cfg.Store != nil && (lastWrite.IsZero() || now.Sub(lastWrite) >= hbInterval) {
 		var dbErr error
@@ -151,6 +178,12 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 }
 
 func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env Envelope) bool {
+	now := time.Now().UTC()
+	if sess.telemLimiter != nil && !sess.telemLimiter.allow(now) {
+		s.sendError(ctx, sess, "rate_limited", "telemetry rate limit exceeded")
+		return false
+	}
+
 	var tp TelemetryPayload
 	if err := json.Unmarshal(env.Payload, &tp); err != nil {
 		s.sendError(ctx, sess, "bad_telemetry", err.Error())
@@ -167,7 +200,6 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		s.sendError(ctx, sess, "bad_telemetry_nonce", "telemetry session nonce mismatch")
 		return false
 	}
-	now := time.Now().UTC()
 	if tp.TS.IsZero() {
 		s.sendError(ctx, sess, "bad_telemetry_ts", "telemetry timestamp is required")
 		return false
@@ -177,14 +209,34 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		s.sendError(ctx, sess, "stale_telemetry", "telemetry timestamp outside allowed skew window")
 		return false
 	}
-	if err := VerifyBytes(sess.pubKey, canonicalTelemetryBytes(tp), env.Signature); err != nil {
-		dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-		s.flagIdentityTamperedSession(dbCtx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, err), sess, "invalid telemetry signature")
-		dbCancel()
-		return true
+
+	// Verify wire payload signature first (rolling-upgrade safe), falling back to legacy struct hash.
+	rawSigErr := VerifyBytes(sess.pubKey, canonicalRawEnvelopeBytes(MsgNodeTelemetry, "", tp.NodeID, tp.SessionNonce, tp.TS, env.Payload), env.Signature)
+	if rawSigErr != nil {
+		if legacyErr := VerifyBytes(sess.pubKey, canonicalTelemetryBytes(tp), env.Signature); legacyErr != nil {
+			dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+			s.flagIdentityTamperedSession(dbCtx, sess.nodeID, fmt.Sprintf("invalid telemetry signature from %s: %v", sess.nodeID, rawSigErr), sess, "invalid telemetry signature")
+			dbCancel()
+			return true
+		}
 	}
 
-	// Enforce session node_id ownership on all nested telemetry payloads.
+	// Enforce strict bounds on vuln chunk metadata BEFORE allocating any map or acquiring nodeLock.
+	if tp.VulnChunkCount < 0 || tp.VulnChunkCount > maxVulnChunkCount {
+		s.sendError(ctx, sess, "bad_vuln_chunks", fmt.Sprintf("vuln_chunk_count %d out of allowed range [0, %d]", tp.VulnChunkCount, maxVulnChunkCount))
+		return false
+	}
+	if tp.VulnChunkIndex < 0 {
+		s.sendError(ctx, sess, "bad_vuln_chunks", "vuln_chunk_index must be >= 0")
+		return false
+	}
+	if tp.VulnChunkCount > 1 && tp.VulnChunkIndex >= tp.VulnChunkCount {
+		s.sendError(ctx, sess, "bad_vuln_chunks", fmt.Sprintf("vuln_chunk_index %d out of range for vuln_chunk_count %d", tp.VulnChunkIndex, tp.VulnChunkCount))
+		return false
+	}
+
+	// Enforce session node_id ownership and deterministic vulnerability IDs / open status
+	// so a compromised node can never overwrite or silence another node's findings.
 	if tp.Snapshot != nil {
 		tp.Snapshot.NodeID = sess.nodeID
 		if tp.Snapshot.CollectedAt.IsZero() {
@@ -199,9 +251,12 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 	}
 	for i := range tp.Vulns {
 		tp.Vulns[i].NodeID = sess.nodeID
+		tp.Vulns[i].ID = fmt.Sprintf("%s:%s:%s@%s", sess.nodeID, tp.Vulns[i].CVE, tp.Vulns[i].Pkg, tp.Vulns[i].Version)
+		tp.Vulns[i].Status = core.VulnStatusOpen
 	}
 
-	isFinalVulnChunk := len(tp.Vulns) > 0 && (tp.VulnChunkCount <= 1 || tp.VulnChunkIndex >= tp.VulnChunkCount-1)
+	hasVulnPayload := len(tp.Vulns) > 0 || tp.VulnsComplete
+	isFinalVulnChunk := hasVulnPayload && (tp.VulnChunkCount <= 1 || tp.VulnChunkIndex >= tp.VulnChunkCount-1)
 
 	lock := s.getNodeLock(sess.nodeID)
 	lock.Lock()
@@ -217,73 +272,148 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 				s.log.Warn("failed to persist remote node metrics", "node_id", sess.nodeID, "err", err)
 			}
 		}
-		if len(tp.Vulns) > 0 {
-			upsertOK := true
-			if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
-				upsertOK = false
-				s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
-			}
-			var activeIDs []string
-			canReconcile := false
+		if hasVulnPayload {
+			syncStore, hasSyncStore := s.cfg.Store.(core.VulnSyncStore)
 			if tp.VulnChunkCount <= 1 {
 				s.mu.Lock()
 				delete(s.vulnChunkBatches, sess.nodeID)
 				s.mu.Unlock()
-				if upsertOK {
-					activeIDs = make([]string, 0, len(tp.Vulns))
-					for _, v := range tp.Vulns {
-						if v.ID != "" {
-							activeIDs = append(activeIDs, v.ID)
+				if hasSyncStore {
+					if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, tp.VulnsComplete); err != nil {
+						s.log.Warn("failed to sync remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "complete", tp.VulnsComplete, "err", err)
+					}
+				} else {
+					upsertOK := true
+					if len(tp.Vulns) > 0 {
+						if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+							upsertOK = false
+							s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
 						}
 					}
-					canReconcile = len(activeIDs) > 0
+					if upsertOK && tp.VulnsComplete {
+						activeIDs := make([]string, 0, len(tp.Vulns))
+						seen := make(map[string]struct{}, len(tp.Vulns))
+						for _, v := range tp.Vulns {
+							if v.ID == "" {
+								continue
+							}
+							if _, dup := seen[v.ID]; dup {
+								continue
+							}
+							seen[v.ID] = struct{}{}
+							activeIDs = append(activeIDs, v.ID)
+						}
+						if reconciler, ok := s.cfg.Store.(vulnReconciler); ok {
+							if _, rErr := reconciler.ReconcileNodeVulns(dbCtx, sess.nodeID, activeIDs); rErr != nil {
+								s.log.Warn("failed to reconcile remote node vulns", "node_id", sess.nodeID, "err", rErr)
+							}
+						}
+					}
 				}
 			} else {
+				// Multi-chunk vuln batch: persist non-final chunks immediately with complete=false,
+				// accumulate deduplicated IDs/findings up to maxVulnBatchIDs (5000), and expire stale batches >5m.
+				upsertOK := true
+				if len(tp.Vulns) > 0 && !isFinalVulnChunk {
+					if hasSyncStore {
+						if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, false); err != nil {
+							upsertOK = false
+							s.log.Warn("failed to sync remote node vuln chunk", "node_id", sess.nodeID, "chunk", tp.VulnChunkIndex, "err", err)
+						}
+					} else if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+						upsertOK = false
+						s.log.Warn("failed to batch-persist remote node vuln chunk", "node_id", sess.nodeID, "chunk", tp.VulnChunkIndex, "err", err)
+					}
+				}
+
+				var activeIDs []string
+				var fullFindings []core.VulnFinding
+				canReconcile := false
+
 				s.mu.Lock()
+				for id, b := range s.vulnChunkBatches {
+					if b == nil || now.Sub(b.updatedAt) > vulnChunkBatchTTL {
+						delete(s.vulnChunkBatches, id)
+					}
+				}
 				batch := s.vulnChunkBatches[sess.nodeID]
 				if tp.VulnChunkIndex == 0 {
 					batch = &vulnChunkBatch{
-						expected: tp.VulnChunkCount,
-						received: make(map[int]struct{}, tp.VulnChunkCount),
+						expected:  tp.VulnChunkCount,
+						received:  make(map[int]struct{}),
+						idSet:     make(map[string]struct{}),
+						updatedAt: now,
 					}
 					s.vulnChunkBatches[sess.nodeID] = batch
 				} else if batch == nil || batch.expected != tp.VulnChunkCount {
-					// Chunk 0 was missing or chunk count changed mid-batch: mark failed so
+					// Chunk 0 was missing, expired, or chunk count changed mid-batch: mark failed so
 					// reconciliation never wipes vulns from missing chunks.
 					batch = &vulnChunkBatch{
-						expected: tp.VulnChunkCount,
-						received: make(map[int]struct{}, tp.VulnChunkCount),
-						failed:   true,
+						expected:  tp.VulnChunkCount,
+						received:  make(map[int]struct{}),
+						idSet:     make(map[string]struct{}),
+						failed:    true,
+						updatedAt: now,
 					}
 					s.vulnChunkBatches[sess.nodeID] = batch
 				}
+				batch.updatedAt = now
 				if upsertOK {
-					if tp.VulnChunkIndex >= 0 && tp.VulnChunkIndex < batch.expected {
-						batch.received[tp.VulnChunkIndex] = struct{}{}
-					} else {
-						batch.failed = true
-					}
+					batch.received[tp.VulnChunkIndex] = struct{}{}
 					for _, v := range tp.Vulns {
-						if v.ID != "" {
-							batch.ids = append(batch.ids, v.ID)
+						if v.ID == "" {
+							continue
 						}
+						if _, dup := batch.idSet[v.ID]; dup {
+							continue
+						}
+						if len(batch.idSet) >= maxVulnBatchIDs {
+							batch.failed = true
+							break
+						}
+						batch.idSet[v.ID] = struct{}{}
+						batch.ids = append(batch.ids, v.ID)
+						batch.findings = append(batch.findings, v)
 					}
 				} else {
 					batch.failed = true
 				}
 				if isFinalVulnChunk {
-					if !batch.failed && len(batch.received) == batch.expected && len(batch.ids) > 0 {
+					if !batch.failed && len(batch.received) == batch.expected && tp.VulnsComplete {
 						activeIDs = batch.ids
+						fullFindings = batch.findings
 						canReconcile = true
 					}
 					delete(s.vulnChunkBatches, sess.nodeID)
 				}
 				s.mu.Unlock()
-			}
-			if isFinalVulnChunk && canReconcile {
-				if reconciler, ok := s.cfg.Store.(vulnReconciler); ok {
-					if _, rErr := reconciler.ReconcileNodeVulns(dbCtx, sess.nodeID, activeIDs); rErr != nil {
-						s.log.Warn("failed to reconcile remote node vulns", "node_id", sess.nodeID, "err", rErr)
+
+				if isFinalVulnChunk {
+					if hasSyncStore {
+						if canReconcile {
+							if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, fullFindings, true); err != nil {
+								s.log.Warn("failed to sync & reconcile multi-chunk remote node vulns", "node_id", sess.nodeID, "err", err)
+							}
+						} else if len(tp.Vulns) > 0 {
+							if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, false); err != nil {
+								s.log.Warn("failed to sync final partial remote node vuln chunk", "node_id", sess.nodeID, "err", err)
+							}
+						}
+					} else {
+						finalUpsertOK := true
+						if len(tp.Vulns) > 0 {
+							if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+								finalUpsertOK = false
+								s.log.Warn("failed to batch-persist final remote node vuln chunk", "node_id", sess.nodeID, "err", err)
+							}
+						}
+						if finalUpsertOK && canReconcile {
+							if reconciler, ok := s.cfg.Store.(vulnReconciler); ok {
+								if _, rErr := reconciler.ReconcileNodeVulns(dbCtx, sess.nodeID, activeIDs); rErr != nil {
+									s.log.Warn("failed to reconcile remote node vulns", "node_id", sess.nodeID, "err", rErr)
+								}
+							}
+						}
 					}
 				}
 			}
@@ -302,35 +432,77 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		s.cfg.OnNodeTelemetry(ctx, sess.nodeID, tp.Snapshot, tp.Metrics, tp.Vulns)
 	}
 	if isFinalVulnChunk && s.cfg.OnNodeVulnsSynced != nil {
-		nodeID := sess.nodeID
-		cb := s.cfg.OnNodeVulnsSynced
-		chunkVulns := make([]core.VulnFinding, len(tp.Vulns))
-		copy(chunkVulns, tp.Vulns)
-		s.mu.Lock()
-		closed := s.closed
-		if !closed {
-			s.wg.Add(1)
-		}
-		s.mu.Unlock()
-		if !closed {
-			go func() {
-				defer s.wg.Done()
-				syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultIngestDBTimeout)
-				defer syncCancel()
-				synced := chunkVulns
-				if s.cfg.Store != nil {
-					if all, err := s.cfg.Store.ListVulns(syncCtx, nodeID, core.VulnStatusOpen); err == nil && len(all) > 0 {
-						synced = all
-					}
-				}
-				cb(syncCtx, nodeID, synced)
-			}()
-		}
+		s.scheduleNodeVulnsSynced(sess.nodeID, tp.Vulns)
 	}
 	return false
 }
 
+// scheduleNodeVulnsSynced runs OnNodeVulnsSynced in a per-node singleflight/coalescing loop
+// so rapid telemetry bursts never spawn unbounded goroutines or saturate the DB pool.
+func (s *Server) scheduleNodeVulnsSynced(nodeID string, latestChunk []core.VulnFinding) {
+	chunkCopy := make([]core.VulnFinding, len(latestChunk))
+	copy(chunkCopy, latestChunk)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.vulnSyncFallback[nodeID] = chunkCopy
+	s.vulnSyncPending[nodeID] = true
+	if s.vulnSyncRunning[nodeID] {
+		s.mu.Unlock()
+		return
+	}
+	s.vulnSyncRunning[nodeID] = true
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	cb := s.cfg.OnNodeVulnsSynced
+	go func(id string) {
+		defer s.wg.Done()
+		for {
+			s.mu.Lock()
+			if s.closed || !s.vulnSyncPending[id] {
+				delete(s.vulnSyncPending, id)
+				delete(s.vulnSyncRunning, id)
+				delete(s.vulnSyncFallback, id)
+				s.mu.Unlock()
+				return
+			}
+			s.vulnSyncPending[id] = false
+			fallback := s.vulnSyncFallback[id]
+			s.mu.Unlock()
+
+			syncCtx, syncCancel := context.WithTimeout(context.Background(), defaultIngestDBTimeout)
+			synced := fallback
+			if s.cfg.Store != nil {
+				if all, err := s.cfg.Store.ListVulns(syncCtx, id, core.VulnStatusOpen); err == nil {
+					if len(all) > 0 || len(fallback) == 0 {
+						synced = all
+					}
+				}
+			}
+			cb(syncCtx, id, synced)
+			syncCancel()
+		}
+	}(nodeID)
+}
+
 func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env Envelope, isMayday bool) bool {
+	now := time.Now().UTC()
+	if isMayday {
+		if sess.maydayLimiter != nil && !sess.maydayLimiter.allow(now) {
+			s.sendError(ctx, sess, "rate_limited", "mayday rate limit exceeded")
+			return false
+		}
+	} else {
+		if sess.eventLimiter != nil && !sess.eventLimiter.allow(now) {
+			s.sendError(ctx, sess, "rate_limited", "event rate limit exceeded")
+			return false
+		}
+	}
+
 	var ev core.SignedEvent
 	if err := json.Unmarshal(env.Payload, &ev); err != nil {
 		s.sendError(ctx, sess, "bad_event", err.Error())
@@ -365,6 +537,15 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			sess.close(websocket.StatusPolicyViolation, "log_tampering")
 		}
 		return true
+	}
+
+	// Reject future-dated events (> now + 5m) before appending to event_chain so forged
+	// far-future timestamps cannot evade retention pruning while keeping chain hashes intact.
+	if ev.TS.After(now.Add(maxFutureEventSkew)) {
+		lock.Unlock()
+		dbCancel()
+		s.sendError(ctx, sess, "future_event_ts", "event timestamp exceeds allowed future skew (+5m)")
+		return false
 	}
 
 	lastSeq, lastHash := node.LastSeq, node.LastHash
@@ -453,7 +634,7 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		}
 	}
 
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	node.LastSeq = ev.Seq
 	node.LastHash = ev.Hash
 	node.LastHeartbeat = now

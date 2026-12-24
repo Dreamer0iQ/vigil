@@ -86,8 +86,29 @@ func (m *mockTGServer) handle(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"id": 42, "is_bot": true, "username": "vigil_test_bot"}})
 	case "getUpdates":
-		upds := m.updates
-		m.updates = nil
+		reqOffset := int64(0)
+		if v, ok := body["offset"].(float64); ok {
+			reqOffset = int64(v)
+		}
+		if reqOffset == -1 {
+			if len(m.updates) > 1 {
+				m.updates = m.updates[len(m.updates)-1:]
+			}
+			upds := append([]Update(nil), m.updates...)
+			m.mu.Unlock()
+			writeJSON(w, map[string]any{"ok": true, "result": upds})
+			return
+		}
+		if reqOffset > 0 {
+			kept := m.updates[:0]
+			for _, u := range m.updates {
+				if u.UpdateID >= reqOffset {
+					kept = append(kept, u)
+				}
+			}
+			m.updates = kept
+		}
+		upds := append([]Update(nil), m.updates...)
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{"ok": true, "result": upds})
 	case "sendMessage":
@@ -106,7 +127,7 @@ func (m *mockTGServer) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"message_id": int64(mid), "chat": map[string]any{"id": int64(chatID)}}})
-	case "answerCallbackQuery":
+	case "answerCallbackQuery", "setMyCommands", "sendChatAction":
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{"ok": true, "result": true})
 	default:
@@ -138,25 +159,75 @@ func (m *mockTGServer) enqueueUpdates(upds ...Update) {
 	m.updates = append(m.updates, upds...)
 }
 
+func (m *mockTGServer) pendingUpdatesCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.updates)
+}
+
 func (m *mockTGServer) resetCalls() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = nil
 }
 
+func privateMsg(chatID, msgID int64, text string) *Message {
+	return &Message{
+		MessageID: msgID,
+		From:      &User{ID: chatID, Username: "owner"},
+		Chat:      Chat{ID: chatID, Type: "private"},
+		Text:      text,
+	}
+}
+
+func privateCB(cbID string, chatID, msgID int64, data string) *CallbackQuery {
+	return &CallbackQuery{
+		ID:      cbID,
+		From:    User{ID: chatID, Username: "owner"},
+		Message: &Message{MessageID: msgID, Chat: Chat{ID: chatID, Type: "private"}},
+		Data:    data,
+	}
+}
+
+func extractPromptCallbacks(t *testing.T, send recordedCall) (confirmData, cancelData string) {
+	t.Helper()
+	rm, ok := send.Body["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing reply_markup in prompt sendMessage: %+v", send.Body)
+	}
+	rows, ok := rm["inline_keyboard"].([]any)
+	if !ok || len(rows) == 0 {
+		t.Fatalf("missing inline_keyboard rows: %+v", rm)
+	}
+	btns, ok := rows[0].([]any)
+	if !ok || len(btns) < 2 {
+		t.Fatalf("expected >= 2 buttons in prompt row, got %+v", rows[0])
+	}
+	b0, _ := btns[0].(map[string]any)
+	b1, _ := btns[1].(map[string]any)
+	confirmData, _ = b0["callback_data"].(string)
+	cancelData, _ = b1["callback_data"].(string)
+	if confirmData == "" || cancelData == "" {
+		t.Fatalf("missing callback_data in prompt buttons: %+v", btns)
+	}
+	return confirmData, cancelData
+}
+
 // --- Minimal in-memory fakes for core interfaces ---
 
 type fakeStore struct {
 	core.Store
-	mu        sync.Mutex
-	incidents map[string]*core.Incident
-	actions   map[string]*core.ActionRecord
-	trust     []*core.TrustRule
-	vulns     []core.VulnFinding
-	spend     map[string]*core.DailySpend
-	steps     map[string][]core.AgentStep
-	evidence  map[string][]core.EvidenceItem
-	metrics   []core.SurvivalMetrics
+	mu           sync.Mutex
+	incidents    map[string]*core.Incident
+	actions      map[string]*core.ActionRecord
+	trust        []*core.TrustRule
+	vulns        []core.VulnFinding
+	spend        map[string]*core.DailySpend
+	steps        map[string][]core.AgentStep
+	evidence     map[string][]core.EvidenceItem
+	metrics      []core.SurvivalMetrics
+	baselines    map[string]core.Baseline
+	saveTrustErr error
 }
 
 func newFakeStore() *fakeStore {
@@ -166,6 +237,7 @@ func newFakeStore() *fakeStore {
 		spend:     make(map[string]*core.DailySpend),
 		steps:     make(map[string][]core.AgentStep),
 		evidence:  make(map[string][]core.EvidenceItem),
+		baselines: make(map[string]core.Baseline),
 	}
 }
 
@@ -215,6 +287,9 @@ func (s *fakeStore) UpdateIncidentStatus(_ context.Context, id, status string) e
 func (s *fakeStore) SaveTrustRule(_ context.Context, r *core.TrustRule) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saveTrustErr != nil {
+		return s.saveTrustErr
+	}
 	cp := *r
 	s.trust = append(s.trust, &cp)
 	return nil
@@ -270,6 +345,46 @@ func (s *fakeStore) ListMetrics(_ context.Context, _ string, _ time.Time, limit 
 		return s.metrics[:limit], nil
 	}
 	return append([]core.SurvivalMetrics(nil), s.metrics...), nil
+}
+
+func (s *fakeStore) SetBaseline(_ context.Context, key, valueJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.baselines == nil {
+		s.baselines = make(map[string]core.Baseline)
+	}
+	s.baselines[key] = core.Baseline{Key: key, ValueJSON: valueJSON, UpdatedAt: time.Now().UTC()}
+	return nil
+}
+
+func (s *fakeStore) GetBaseline(_ context.Context, key string) (*core.Baseline, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.baselines[key]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	cp := b
+	return &cp, nil
+}
+
+func (s *fakeStore) ListBaselines(_ context.Context, prefix string) ([]core.Baseline, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Baseline
+	for k, v := range s.baselines {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) DeleteBaseline(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.baselines, key)
+	return nil
 }
 
 type fakeAgent struct {
@@ -391,7 +506,7 @@ func (h *fakeHub) CreateJoinToken(name string) (string, error) {
 
 // --- Tests ---
 
-func newTestBot(t *testing.T, srv *mockTGServer, store *fakeStore, agent *fakeAgent, hub *fakeHub, cbs Callbacks, fixedNow time.Time) *Bot {
+func newTestBot(t *testing.T, srv *mockTGServer, st core.Store, agent *fakeAgent, hub *fakeHub, cbs Callbacks, fixedNow time.Time) *Bot {
 	t.Helper()
 	client := NewClient(srv.tokenStr, WithBaseURL(srv.server.URL))
 	return New(Options{
@@ -403,7 +518,7 @@ func newTestBot(t *testing.T, srv *mockTGServer, store *fakeStore, agent *fakeAg
 			DigestHourUTC:   8,
 		},
 		Client:         client,
-		Store:          store,
+		Store:          st,
 		Agent:          agent,
 		Hub:            hub,
 		Callbacks:      cbs,
@@ -586,28 +701,40 @@ func TestCallbacksResolveTrustMuteUndoCloudLock(t *testing.T) {
 	}
 
 	bot := newTestBot(t, srv, store, agent, nil, cbs, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
-	inc := &core.Incident{ID: "inc-9", NodeID: "node-a", Title: "Test inc", Severity: core.SeverityHigh, Fingerprint: "fp-9", Status: core.IncidentStatusOpen, TGMessageID: 101}
-	_ = store.SaveIncident(context.Background(), inc)
+	_ = store.SaveIncident(context.Background(), &core.Incident{ID: "inc-9", NodeID: "node-a", Title: "Test inc resolve", Severity: core.SeverityHigh, Fingerprint: "fp-9", Status: core.IncidentStatusOpen, TGMessageID: 101})
+	_ = store.SaveIncident(context.Background(), &core.Incident{ID: "inc-10", NodeID: "node-a", Title: "Test inc trust", Severity: core.SeverityHigh, Fingerprint: "fp-10", Status: core.IncidentStatusOpen, TGMessageID: 102})
+	_ = store.SaveIncident(context.Background(), &core.Incident{ID: "inc-11", NodeID: "node-a", Title: "Test inc mute", Severity: core.SeverityHigh, Fingerprint: "fp-11", Status: core.IncidentStatusOpen, TGMessageID: 103})
 	store.actions["act-77"] = &core.ActionRecord{ID: "act-77", Status: core.ActionStatusApplied}
 
 	dataCases := []string{
 		"act:resolve:inc-9",
-		"act:trust:inc-9",
-		"act:mute:inc-9",
+		"act:trust:inc-10",
+		"act:mute:inc-11",
 		"act:undo:act-77",
 		"act:cloudlock:node-a",
-		"act:confirm_cloudlock:node-a",
-		"act:keep:act-77",
-		"act:notme:2001:db8::42",
 	}
 	for i, d := range dataCases {
 		bot.HandleUpdate(context.Background(), Update{
-			UpdateID: int64(i + 1),
-			CallbackQuery: &CallbackQuery{
-				ID:      "cb-" + d,
-				Message: &Message{MessageID: 101, Chat: Chat{ID: 1001}},
-				Data:    d,
-			},
+			UpdateID:      int64(i + 1),
+			CallbackQuery: privateCB("cb-"+d, 1001, 101, d),
+		})
+	}
+	// Extract single-use cryptographic confirmation nonce from cloudlock prompt.
+	sends := srv.getCalls("sendMessage")
+	if len(sends) == 0 {
+		t.Fatal("expected cloudlock confirmation prompt sendMessage")
+	}
+	confirmData, _ := extractPromptCallbacks(t, sends[len(sends)-1])
+
+	followUpCases := []string{
+		confirmData,
+		"act:keep:act-77",
+		"act:notme:2001:db8::42",
+	}
+	for i, d := range followUpCases {
+		bot.HandleUpdate(context.Background(), Update{
+			UpdateID:      int64(len(dataCases) + i + 1),
+			CallbackQuery: privateCB("cb-f-"+d, 1001, 101, d),
 		})
 	}
 
@@ -617,7 +744,7 @@ func TestCallbacksResolveTrustMuteUndoCloudLock(t *testing.T) {
 	if trustedDays != 30 {
 		t.Fatalf("expected trust callback with 30 days, got %d", trustedDays)
 	}
-	muted, _ := store.GetIncident(context.Background(), "inc-9")
+	muted, _ := store.GetIncident(context.Background(), "inc-11")
 	if muted.Status != core.IncidentStatusMuted {
 		t.Fatalf("expected incident status muted, got %q", muted.Status)
 	}
@@ -633,8 +760,9 @@ func TestCallbacksResolveTrustMuteUndoCloudLock(t *testing.T) {
 	if bannedIP != "2001:db8::42" {
 		t.Fatalf("expected IPv6 notme callback to pass full IP, got %q", bannedIP)
 	}
-	if answers := srv.getCalls("answerCallbackQuery"); len(answers) != len(dataCases) {
-		t.Fatalf("expected %d answerCallbackQuery calls, got %d", len(dataCases), len(answers))
+	totalCBs := len(dataCases) + len(followUpCases)
+	if answers := srv.getCalls("answerCallbackQuery"); len(answers) != totalCBs {
+		t.Fatalf("expected %d answerCallbackQuery calls, got %d", totalCBs, len(answers))
 	}
 }
 
@@ -690,7 +818,7 @@ func TestCommandsAndFreeTextChat(t *testing.T) {
 		srv.resetCalls()
 		bot.HandleUpdate(context.Background(), Update{
 			UpdateID: 1,
-			Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: text},
+			Message:  privateMsg(1001, 1, text),
 		})
 		sends := srv.getCalls("sendMessage")
 		if len(sends) != 1 {
@@ -762,14 +890,19 @@ func TestCommandsAndFreeTextChat(t *testing.T) {
 
 func TestWaitForChatID(t *testing.T) {
 	srv := newMockTGServer(t, "setup-token")
+	nowUnix := time.Now().Unix()
+
+	// Pre-setup backlog /start from an attacker must be drained and ignored.
 	srv.enqueueUpdates(
 		Update{
 			UpdateID: 10,
-			Message:  &Message{MessageID: 1, Chat: Chat{ID: 111, Username: "other"}, Text: "hello"},
-		},
-		Update{
-			UpdateID: 11,
-			Message:  &Message{MessageID: 2, Chat: Chat{ID: 777888, Username: "owner_dev"}, Text: "/start@vigil_bot"},
+			Message: &Message{
+				MessageID: 1,
+				From:      &User{ID: 666, Username: "attacker"},
+				Chat:      Chat{ID: 666, Type: "private", Username: "attacker"},
+				Date:      nowUnix - 60,
+				Text:      "/start",
+			},
 		},
 	)
 
@@ -777,6 +910,39 @@ func TestWaitForChatID(t *testing.T) {
 	defer cancel()
 
 	client := NewClient("setup-token", WithBaseURL(srv.server.URL))
+	go func() {
+		// Wait until backlog drain (offset=-1) has occurred, then enqueue fresh updates.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(srv.getCalls("getUpdates")) >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		srv.enqueueUpdates(
+			Update{
+				UpdateID: 11,
+				Message: &Message{
+					MessageID: 2,
+					From:      &User{ID: 111, Username: "other"},
+					Chat:      Chat{ID: 111, Type: "private", Username: "other"},
+					Date:      time.Now().Unix(),
+					Text:      "hello",
+				},
+			},
+			Update{
+				UpdateID: 12,
+				Message: &Message{
+					MessageID: 3,
+					From:      &User{ID: 777888, Username: "owner_dev"},
+					Chat:      Chat{ID: 777888, Type: "private", Username: "owner_dev"},
+					Date:      time.Now().Unix(),
+					Text:      "/start@vigil_bot",
+				},
+			},
+		)
+	}()
+
 	chatID, label, err := WaitForChatIDWithClient(ctx, client)
 	if err != nil {
 		t.Fatalf("WaitForChatIDWithClient error: %v", err)
@@ -786,6 +952,9 @@ func TestWaitForChatID(t *testing.T) {
 	}
 	if label != "@owner_dev" {
 		t.Fatalf("expected label=@owner_dev, got %q", label)
+	}
+	if srv.pendingUpdatesCount() != 0 {
+		t.Fatalf("expected offset ack to drain matched update, pending=%d", srv.pendingUpdatesCount())
 	}
 }
 
@@ -836,12 +1005,8 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 
 	// OnConfirm is invoked by act:keep: (disarming Dead-Man's Switch).
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 1,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-keep",
-			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
-			Data:    "act:keep:act-dm-1",
-		},
+		UpdateID:      1,
+		CallbackQuery: privateCB("cb-keep", 1001, 1, "act:keep:act-dm-1"),
 	})
 	if confirmedID != "act-dm-1" {
 		t.Fatalf("OnConfirm got %q, want act-dm-1", confirmedID)
@@ -873,12 +1038,8 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 		t.Fatalf("lock callback_data too long: %d bytes", len(lockData))
 	}
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 2,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-lock",
-			Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
-			Data:    lockData,
-		},
+		UpdateID:      2,
+		CallbackQuery: privateCB("cb-lock", 1001, 2, lockData),
 	})
 	if lockedNode != "" {
 		t.Fatalf("first cloudlock tap must prompt for confirmation, got lockedNode=%q", lockedNode)
@@ -887,21 +1048,13 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 	if len(confirmSends) < 2 {
 		t.Fatalf("expected confirmation prompt sendMessage, got %d", len(confirmSends))
 	}
-	cRM, _ := confirmSends[len(confirmSends)-1].Body["reply_markup"].(map[string]any)
-	cRows, _ := cRM["inline_keyboard"].([]any)
-	cBtns, _ := cRows[0].([]any)
-	cBtn, _ := cBtns[0].(map[string]any)
-	confirmData, _ := cBtn["callback_data"].(string)
+	confirmData, _ := extractPromptCallbacks(t, confirmSends[len(confirmSends)-1])
 	if len(confirmData) > MaxCallbackDataBytes {
 		t.Fatalf("confirm callback_data too long: %d bytes", len(confirmData))
 	}
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 3,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-lock-confirm",
-			Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
-			Data:    confirmData,
-		},
+		UpdateID:      3,
+		CallbackQuery: privateCB("cb-lock-confirm", 1001, 3, confirmData),
 	})
 	if lockedNode != longNodeID {
 		t.Fatalf("expected full long nodeID %q, got %q", longNodeID, lockedNode)
@@ -910,12 +1063,8 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 	// Unknown short alias is rejected cleanly.
 	lockedNode = ""
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 3,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-stale",
-			Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
-			Data:    "act:cloudlock:#deadbeef0000",
-		},
+		UpdateID:      3,
+		CallbackQuery: privateCB("cb-stale", 1001, 2, "act:cloudlock:#deadbeef0000"),
 	})
 	if lockedNode != "" {
 		t.Fatalf("expected stale short alias to be rejected, got %q", lockedNode)
@@ -931,7 +1080,7 @@ func TestOnConfirmTamperAlertAndLongNodeCallback(t *testing.T) {
 	srv.resetCalls()
 	noURLBot.HandleUpdate(context.Background(), Update{
 		UpdateID: 4,
-		Message:  &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/addnode edge-2"},
+		Message:  privateMsg(1001, 3, "/addnode edge-2"),
 	})
 	sends = srv.getCalls("sendMessage")
 	if len(sends) != 1 || strings.Contains(sends[0].Body["text"].(string), "<hub-url>") {
@@ -970,7 +1119,7 @@ func TestBotRunStopPreemptsSlowCommandsAndSetsPausedBeforeCancel(t *testing.T) {
 	// Enqueue slow /hunt first; it must run in worker pool without blocking getUpdates.
 	srv.enqueueUpdates(Update{
 		UpdateID: 1,
-		Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt"},
+		Message:  privateMsg(1001, 1, "/hunt"),
 	})
 	select {
 	case <-huntStarted:
@@ -982,7 +1131,7 @@ func TestBotRunStopPreemptsSlowCommandsAndSetsPausedBeforeCancel(t *testing.T) {
 	// While /hunt is blocked, /stop must be fetched and executed immediately.
 	srv.enqueueUpdates(Update{
 		UpdateID: 2,
-		Message:  &Message{MessageID: 2, Chat: Chat{ID: 1001}, Text: "/stop"},
+		Message:  privateMsg(1001, 2, "/stop"),
 	})
 	select {
 	case <-huntCanceled:
@@ -1091,12 +1240,8 @@ func TestTruncateHTMLAndPlainTextFallbackAndListCaps(t *testing.T) {
 	}
 	bot := newTestBot(t, tgSrv, st, nil, nil, Callbacks{}, time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 1,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-insp",
-			Message: &Message{MessageID: 10, Chat: Chat{ID: 1001}},
-			Data:    "act:inspect:inc-ev",
-		},
+		UpdateID:      1,
+		CallbackQuery: privateCB("cb-insp", 1001, 10, "act:inspect:inc-ev"),
 	})
 	sends := tgSrv.getCalls("sendMessage")
 	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "… and 5 more") {
@@ -1167,12 +1312,17 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 	lockEntered := make(chan struct{})
 	releaseLock := make(chan struct{})
 	var lockCount atomic.Int32
+	var offCount atomic.Int32
 	cbs := Callbacks{
 		OnCloudLock: func(_ context.Context, _ string) (string, error) {
 			lockCount.Add(1)
 			close(lockEntered)
 			<-releaseLock
 			return "locked", nil
+		},
+		OnCloudSnapOff: func(_ context.Context, _ string) (string, error) {
+			offCount.Add(1)
+			return "powered off", nil
 		},
 	}
 
@@ -1188,12 +1338,8 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		bot.HandleUpdate(context.Background(), Update{
-			UpdateID: 1,
-			CallbackQuery: &CallbackQuery{
-				ID:      "cb-res-1",
-				Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
-				Data:    "act:resolve:inc-open",
-			},
+			UpdateID:      1,
+			CallbackQuery: privateCB("cb-res-1", 1001, 1, "act:resolve:inc-open"),
 		})
 	}()
 
@@ -1211,20 +1357,12 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 
 	// Concurrent duplicate resolve and concurrent contain on same incident must be deduplicated.
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 2,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-res-dup",
-			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
-			Data:    "act:resolve:inc-open",
-		},
+		UpdateID:      2,
+		CallbackQuery: privateCB("cb-res-dup", 1001, 1, "act:resolve:inc-open"),
 	})
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 3,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-contain-dup",
-			Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}},
-			Data:    "act:contain:inc-open",
-		},
+		UpdateID:      3,
+		CallbackQuery: privateCB("cb-contain-dup", 1001, 1, "act:contain:inc-open"),
 	})
 
 	close(releaseResolve)
@@ -1234,34 +1372,58 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 		t.Fatalf("expected exactly 1 ExecuteResolve call under concurrent duplicate taps, got %d", resolveCount.Load())
 	}
 
-	// 2) Incidents already resolving/resolved/contained must be rejected by cbResolve.
-	for _, status := range []string{core.IncidentStatusResolving, core.IncidentStatusResolved, core.IncidentStatusContained} {
+	// 2) Incidents already resolving/resolved/contained/ignored/muted must be rejected by cbResolve.
+	for _, status := range []string{
+		core.IncidentStatusResolving,
+		core.IncidentStatusResolved,
+		core.IncidentStatusContained,
+		core.IncidentStatusIgnored,
+		core.IncidentStatusMuted,
+	} {
 		id := "inc-" + status
 		_ = st.SaveIncident(context.Background(), &core.Incident{ID: id, NodeID: "n1", Status: status})
 		bot.HandleUpdate(context.Background(), Update{
-			UpdateID: 10,
-			CallbackQuery: &CallbackQuery{
-				ID:      "cb-" + status,
-				Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}},
-				Data:    "act:resolve:" + id,
-			},
+			UpdateID:      10,
+			CallbackQuery: privateCB("cb-"+status, 1001, 2, "act:resolve:"+id),
 		})
 	}
 	if resolveCount.Load() != 1 {
 		t.Fatalf("cbResolve ran on closed/resolving incident: total calls=%d, want 1", resolveCount.Load())
 	}
 
-	// 3) Concurrent duplicate confirm_cloudlock callbacks must be deduplicated.
+	// 3) Direct confirm_cloudlock / confirm_cloudoff with NO preceding prompt (nil cloudConfirms map)
+	// MUST FAIL CLOSED and never invoke OnCloudLock or OnCloudSnapOff!
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID:      18,
+		CallbackQuery: privateCB("cb-lock-unprompted", 1001, 3, "act:confirm_cloudlock:node-x"),
+	})
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID:      19,
+		CallbackQuery: privateCB("cb-off-unprompted", 1001, 3, "act:confirm_cloudoff:node-x"),
+	})
+	if lockCount.Load() != 0 || offCount.Load() != 0 {
+		t.Fatalf("expected unprompted cloud confirms to FAIL CLOSED, got lockCount=%d offCount=%d", lockCount.Load(), offCount.Load())
+	}
+
+	// 4) After a legitimate 2-step prompt, concurrent duplicate confirm_cloudlock taps
+	// must be deduplicated AND replaying the consumed nonce afterward must fail closed.
+	srv.resetCalls()
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID:      20,
+		CallbackQuery: privateCB("cb-lock-prompt", 1001, 3, "act:cloudlock:node-x"),
+	})
+	promptSends := srv.getCalls("sendMessage")
+	if len(promptSends) != 1 {
+		t.Fatalf("expected 1 confirmation prompt sendMessage, got %d", len(promptSends))
+	}
+	confirmData, _ := extractPromptCallbacks(t, promptSends[0])
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		bot.HandleUpdate(context.Background(), Update{
-			UpdateID: 20,
-			CallbackQuery: &CallbackQuery{
-				ID:      "cb-lock-1",
-				Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
-				Data:    "act:confirm_cloudlock:node-x",
-			},
+			UpdateID:      21,
+			CallbackQuery: privateCB("cb-lock-1", 1001, 4, confirmData),
 		})
 	}()
 	select {
@@ -1270,17 +1432,21 @@ func TestCallbackImmediateAnswerStatusGuardAndDedup(t *testing.T) {
 		t.Fatal("OnCloudLock did not start")
 	}
 	bot.HandleUpdate(context.Background(), Update{
-		UpdateID: 21,
-		CallbackQuery: &CallbackQuery{
-			ID:      "cb-lock-dup",
-			Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}},
-			Data:    "act:confirm_cloudlock:node-x",
-		},
+		UpdateID:      22,
+		CallbackQuery: privateCB("cb-lock-dup", 1001, 4, confirmData),
 	})
 	close(releaseLock)
 	wg.Wait()
 	if lockCount.Load() != 1 {
 		t.Fatalf("expected exactly 1 OnCloudLock call under concurrent duplicate taps, got %d", lockCount.Load())
+	}
+	// Replay of the same single-use nonce after completion must FAIL CLOSED.
+	bot.HandleUpdate(context.Background(), Update{
+		UpdateID:      23,
+		CallbackQuery: privateCB("cb-lock-replay", 1001, 4, confirmData),
+	})
+	if lockCount.Load() != 1 {
+		t.Fatalf("expected replayed cloudlock nonce to fail closed, got lockCount=%d", lockCount.Load())
 	}
 }
 
@@ -1350,7 +1516,7 @@ func TestHuntCommandAttachesInlineKeyboard(t *testing.T) {
 
 	bot.HandleUpdate(context.Background(), Update{
 		UpdateID: 1,
-		Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt"},
+		Message:  privateMsg(1001, 1, "/hunt"),
 	})
 
 	sends := srv.getCalls("sendMessage")
@@ -1412,17 +1578,27 @@ func TestI18nEnglishDefaultAndRussianMode(t *testing.T) {
 		OnBanIP:        func(context.Context, string, string) error { return nil },
 	}, now)
 
-	for _, cmd := range []string{"/help", "/status", "/scan", "/hunt", "/vulns", "/ports", "/services", "/deploy", "/work", "/addnode edge-1", "/undo a1", "/unban 1.2.3.4", "/cost", "/ask", "/stop", "/unknown"} {
-		botEN.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: cmd}})
+	for _, cmd := range []string{"/help", "/status", "/scan", "/hunt", "/vulns", "/ports", "/services", "/deploy", "/deploy clear", "/deploy 48h", "/work", "/addnode edge-1", "/undo a1", "/unban 1.2.3.4", "/cost", "/ask", "/clean", "/stop", "/resume", "/unknown"} {
+		botEN.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: privateMsg(1001, 1, cmd)})
 	}
-	_ = botEN.NotifyIncident(context.Background(), inc)
+	if err := botEN.NotifyIncident(context.Background(), inc); err != nil {
+		t.Fatalf("EN NotifyIncident: %v", err)
+	}
 	exp := now.Add(5 * time.Minute)
-	_ = botEN.NotifyDeadmanAction(context.Background(), &core.ActionRecord{ID: "act-1", NodeID: "web-1", ActionType: "firewall_action", Target: "203.0.113.5", DeadmanExpiresAt: &exp})
-	_ = botEN.NotifyOwnerSSHLogin(context.Background(), "web-1", "root", "203.0.113.9", "SHA256:abc")
-	_ = botEN.NotifyTamperAlert(context.Background(), "web-1", "", "tamper detected")
-	_ = botEN.SendDailyDigest(context.Background())
+	if err := botEN.NotifyDeadmanAction(context.Background(), &core.ActionRecord{ID: "act-1", NodeID: "web-1", ActionType: "firewall_action", Target: "203.0.113.5", DeadmanExpiresAt: &exp}); err != nil {
+		t.Fatalf("EN NotifyDeadmanAction: %v", err)
+	}
+	if err := botEN.NotifyOwnerSSHLogin(context.Background(), "web-1", "root", "203.0.113.9", "SHA256:abc"); err != nil {
+		t.Fatalf("EN NotifyOwnerSSHLogin: %v", err)
+	}
+	if err := botEN.NotifyTamperAlert(context.Background(), "web-1", "", "tamper detected"); err != nil {
+		t.Fatalf("EN NotifyTamperAlert: %v", err)
+	}
+	if err := botEN.SendDailyDigest(context.Background()); err != nil {
+		t.Fatalf("EN SendDailyDigest: %v", err)
+	}
 	for _, cbData := range []string{"act:inspect:inc-i18n", "act:keep:act-1", "act:undo:act-1", "act:cloudlock:web-1", "act:cloudoff:web-1", "act:notme:203.0.113.9", "act:badverb:x", "bad"} {
-		botEN.HandleUpdate(context.Background(), Update{UpdateID: 2, CallbackQuery: &CallbackQuery{ID: "cb", Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}}, Data: cbData}})
+		botEN.HandleUpdate(context.Background(), Update{UpdateID: 2, CallbackQuery: privateCB("cb", 1001, 1, cbData)})
 	}
 
 	for _, call := range srvEN.getCalls("") {
@@ -1485,7 +1661,7 @@ func TestI18nEnglishDefaultAndRussianMode(t *testing.T) {
 		t.Errorf("RU owner SSH button = %q, want %q", sshKBRU.InlineKeyboard[0][0].Text, "🚨 Это не я!")
 	}
 	srvRU.resetCalls()
-	botRU.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/help"}})
+	botRU.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: privateMsg(1001, 1, "/help")})
 	helpSends := srvRU.getCalls("sendMessage")
 	if len(helpSends) != 1 || !strings.Contains(helpSends[0].Body["text"].(string), "команды управления") {
 		t.Fatalf("expected Russian /help output, got %+v", helpSends)
@@ -1570,7 +1746,7 @@ func TestDynamicDailyBudgetFromRouterStatus(t *testing.T) {
 		Now:         func() time.Time { return now },
 	})
 
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/cost"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: privateMsg(1001, 1, "/cost")})
 	sends := srv.getCalls("sendMessage")
 	if len(sends) != 1 || !strings.Contains(sends[0].Body["text"].(string), "$7.50") {
 		t.Fatalf("expected /cost to show live router budget $7.50, got %+v", sends)
@@ -1603,28 +1779,28 @@ func TestMultiNodeHuntAskAndPerChatHistoryIsolation(t *testing.T) {
 	bot := newTestBot(t, srv, st, fa, nil, Callbacks{}, now)
 
 	// /hunt msk-node-1 routes to msk-node-1
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/hunt msk-node-1"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: privateMsg(1001, 1, "/hunt msk-node-1")})
 	if fa.huntNode != "msk-node-1" {
 		t.Fatalf("/hunt msk-node-1 routed to %q, want msk-node-1", fa.huntNode)
 	}
 	// /hunt @eu-node-2 also strips optional @ prefix
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 2, Message: &Message{MessageID: 2, Chat: Chat{ID: 1001}, Text: "/hunt @eu-node-2"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 2, Message: privateMsg(1001, 2, "/hunt @eu-node-2")})
 	if fa.huntNode != "eu-node-2" {
 		t.Fatalf("/hunt @eu-node-2 routed to %q, want eu-node-2", fa.huntNode)
 	}
 	// /hunt without arg defaults to b.nodeID ("prod-1")
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 3, Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/hunt"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 3, Message: privateMsg(1001, 3, "/hunt")})
 	if fa.huntNode != "prod-1" {
 		t.Fatalf("/hunt default routed to %q, want prod-1", fa.huntNode)
 	}
 
 	// /ask @msk-node-1 why is disk full?
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 4, Message: &Message{MessageID: 4, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 why is disk full?"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 4, Message: privateMsg(1001, 4, "/ask @msk-node-1 why is disk full?")})
 	// /ask without @node defaults to b.nodeID ("prod-1")
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 5, Message: &Message{MessageID: 5, Chat: Chat{ID: 1001}, Text: "/ask check cpu"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 5, Message: privateMsg(1001, 5, "/ask check cpu")})
 	// /ask @msk-node-1 without question returns usage hint without calling AskChat
 	srv.resetCalls()
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 6, Message: &Message{MessageID: 6, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 6, Message: privateMsg(1001, 6, "/ask @msk-node-1")})
 	usageSends := srv.getCalls("sendMessage")
 	if len(usageSends) != 1 || !strings.Contains(usageSends[0].Body["text"].(string), "Usage:") {
 		t.Fatalf("expected usage hint for /ask @node without question, got %+v", usageSends)
@@ -1679,11 +1855,11 @@ func TestMultiNodeHuntAskAndPerChatHistoryIsolation(t *testing.T) {
 	})
 
 	// Chat 1001 asks on @msk-node-1
-	botIso.HandleUpdate(context.Background(), Update{UpdateID: 10, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 secret-alpha"}})
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 10, Message: privateMsg(1001, 1, "/ask @msk-node-1 secret-alpha")})
 	// Chat 2002 asks on the SAME @msk-node-1 — must NOT see Chat 1001's history
-	botIso.HandleUpdate(context.Background(), Update{UpdateID: 11, Message: &Message{MessageID: 2, Chat: Chat{ID: 2002}, Text: "/ask @msk-node-1 question-beta"}})
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 11, Message: privateMsg(2002, 2, "/ask @msk-node-1 question-beta")})
 	// Chat 1001 follows up on @msk-node-1 — MUST see its own history
-	botIso.HandleUpdate(context.Background(), Update{UpdateID: 12, Message: &Message{MessageID: 3, Chat: Chat{ID: 1001}, Text: "/ask @msk-node-1 followup-alpha"}})
+	botIso.HandleUpdate(context.Background(), Update{UpdateID: 12, Message: privateMsg(1001, 3, "/ask @msk-node-1 followup-alpha")})
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -1738,7 +1914,7 @@ func TestRussianStatusZeroLeakedEnglishLabels(t *testing.T) {
 		Now:    func() time.Time { return now },
 	})
 
-	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/status"}})
+	bot.HandleUpdate(context.Background(), Update{UpdateID: 1, Message: privateMsg(1001, 1, "/status")})
 	sends := srv.getCalls("sendMessage")
 	if len(sends) != 1 {
 		t.Fatalf("expected 1 sendMessage for /status, got %d", len(sends))
@@ -1806,7 +1982,7 @@ func TestAddNodeParityWithSudoAndTLSFingerprint(t *testing.T) {
 		b := New(opts)
 		b.HandleUpdate(context.Background(), Update{
 			UpdateID: 1,
-			Message:  &Message{MessageID: 1, Chat: Chat{ID: 1001}, Text: "/addnode prod-eu-1"},
+			Message:  privateMsg(1001, 1, "/addnode prod-eu-1"),
 		})
 		sends := srv.getCalls("sendMessage")
 		if len(sends) != 1 {

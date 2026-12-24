@@ -47,7 +47,7 @@ func TestRunNodeOnSelfWriteAndGracefulClose(t *testing.T) {
 		HeartbeatTimeout: 30 * time.Second,
 		OnMayday: func(_ context.Context, _ core.NodeInfo, ev core.SignedEvent) {
 			maydayMu.Lock()
-			maydays = append(maydays, ev.EventType)
+			maydays = append(maydays, ev.EventType+":"+ev.PayloadJSON)
 			maydayMu.Unlock()
 		},
 	})
@@ -65,9 +65,16 @@ func TestRunNodeOnSelfWriteAndGracefulClose(t *testing.T) {
 		t.Fatalf("CreateJoinToken: %v", err)
 	}
 
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
+	// Nest beyond IntrusionCollector's /tmp recursive SUID scan depth (4) so
+	// AuditSUID walking /tmp does not open the test's keys/ dir (in production
+	// /etc/vigil and /var/lib/vigil live outside /tmp).
+	root := filepath.Join(t.TempDir(), "fs", "host")
+	cfgDir := filepath.Join(root, "etc", "vigil")
+	dataDir := filepath.Join(root, "var", "lib", "vigil")
 	keysDir := filepath.Join(dataDir, "keys")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfgDir: %v", err)
+	}
 	if err := os.MkdirAll(keysDir, 0o700); err != nil {
 		t.Fatalf("mkdir keysDir: %v", err)
 	}
@@ -76,7 +83,7 @@ func TestRunNodeOnSelfWriteAndGracefulClose(t *testing.T) {
 		t.Fatalf("write join.token: %v", err)
 	}
 
-	cfgPath := filepath.Join(root, "config.yaml")
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
 	cfg := config.DefaultConfig()
 	cfg.Role = core.RoleNode
 	cfg.NodeName = "edge-r7"
@@ -142,6 +149,16 @@ func TestCloudForNodeHubBindingsFallbackAndDBPrecedence(t *testing.T) {
 	var lockedServerIDs []int64
 	hetznerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/servers/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"server": map[string]any{
+					"id":          1,
+					"public_net":  map[string]any{"firewalls": []any{}},
+					"private_net": []any{},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/firewalls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"firewalls": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/firewalls":
 			var body struct {
 				ApplyTo []struct {
@@ -157,7 +174,10 @@ func TestCloudForNodeHubBindingsFallbackAndDBPrecedence(t *testing.T) {
 				mu.Unlock()
 			}
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"firewall": map[string]any{"id": 91}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"firewall": map[string]any{"id": 91},
+				"actions":  []map[string]any{{"id": 1001, "status": "success"}},
+			})
 		default:
 			http.NotFound(w, r)
 		}

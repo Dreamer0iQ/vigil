@@ -5,7 +5,9 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,7 +26,7 @@ const (
 	// DefaultAPIBaseURL is the production Telegram Bot API endpoint.
 	DefaultAPIBaseURL = "https://api.telegram.org"
 
-	// MaxMessageRunes is the Telegram Bot API limit for a single text message.
+	// MaxMessageRunes is the Telegram Bot API limit for a single text message (4096 UTF-16 code units).
 	MaxMessageRunes = 4096
 
 	// MaxCallbackDataBytes is the Telegram Bot API limit for inline callback_data.
@@ -35,6 +37,8 @@ const (
 
 	defaultMaxRateLimitRetries = 3
 	defaultMaxRetryAfter       = 30 * time.Second
+	fallbackTooLongMaxUnits    = 3000
+	waitChatClockSkewSec       = 2
 )
 
 var htmlEscaper = strings.NewReplacer(
@@ -64,13 +68,15 @@ func IsNotModified(err error) bool {
 	return false
 }
 
-// IsMessageNotFound reports whether err indicates an edited message no longer exists.
+// IsMessageNotFound reports whether err indicates an edited message no longer exists
+// or can no longer be edited on Telegram.
 func IsMessageNotFound(err error) bool {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		desc := strings.ToLower(apiErr.Description)
 		return strings.Contains(desc, "message to edit not found") ||
-			strings.Contains(desc, "message identifier is not specified")
+			strings.Contains(desc, "message identifier is not specified") ||
+			strings.Contains(desc, "message can't be edited")
 	}
 	return false
 }
@@ -81,6 +87,16 @@ func IsParseEntitiesError(err error) bool {
 	if errors.As(err, &apiErr) {
 		return apiErr.Code == http.StatusBadRequest &&
 			strings.Contains(strings.ToLower(apiErr.Description), "can't parse entities")
+	}
+	return false
+}
+
+// IsMessageTooLongError reports whether err is Telegram HTTP 400 message-too-long failure.
+func IsMessageTooLongError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(apiErr.Description), "message is too long")
 	}
 	return false
 }
@@ -106,11 +122,12 @@ type Chat struct {
 
 // Message represents a Telegram message returned by the API or updates.
 type Message struct {
-	MessageID int64  `json:"message_id"`
-	From      *User  `json:"from,omitempty"`
-	Chat      Chat   `json:"chat"`
-	Date      int64  `json:"date"`
-	Text      string `json:"text,omitempty"`
+	MessageID      int64    `json:"message_id"`
+	From           *User    `json:"from,omitempty"`
+	Chat           Chat     `json:"chat"`
+	Date           int64    `json:"date"`
+	Text           string   `json:"text,omitempty"`
+	ReplyToMessage *Message `json:"reply_to_message,omitempty"`
 }
 
 // CallbackQuery represents an incoming inline keyboard button press.
@@ -215,6 +232,7 @@ type Client struct {
 	maxRateLimitRetries int
 	maxRetryAfter       time.Duration
 	sleepFn             func(context.Context, time.Duration) error
+	nowFn               func() time.Time
 }
 
 // NewClient creates a new Telegram Bot API client for the given bot token.
@@ -228,6 +246,7 @@ func NewClient(token string, opts ...ClientOption) *Client {
 		maxRateLimitRetries: defaultMaxRateLimitRetries,
 		maxRetryAfter:       defaultMaxRetryAfter,
 		sleepFn:             sleepWithContext,
+		nowFn:               time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -235,6 +254,13 @@ func NewClient(token string, opts ...ClientOption) *Client {
 		}
 	}
 	return c
+}
+
+func (c *Client) nowTime() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 // BaseURL returns the configured API base URL.
@@ -434,6 +460,23 @@ func (c *Client) SendMessage(ctx context.Context, req SendMessageRequest) (*Mess
 		fallback.ParseMode = ""
 		fallback.Text = TruncateRunes(stripHTMLTags(origText), MaxMessageRunes)
 		err = c.call(ctx, "sendMessage", fallback, &msg)
+		if err != nil && IsMessageTooLongError(err) {
+			fallback.Text = TruncateRunes(stripHTMLTags(origText), fallbackTooLongMaxUnits)
+			err = c.call(ctx, "sendMessage", fallback, &msg)
+		}
+	} else if err != nil && IsMessageTooLongError(err) {
+		fallback := req
+		if fallback.ParseMode == ParseModeHTML {
+			fallback.Text = TruncateHTML(origText, fallbackTooLongMaxUnits)
+		} else {
+			fallback.Text = TruncateRunes(origText, fallbackTooLongMaxUnits)
+		}
+		err = c.call(ctx, "sendMessage", fallback, &msg)
+		if err != nil && (IsMessageTooLongError(err) || (fallback.ParseMode != "" && IsParseEntitiesError(err))) {
+			fallback.ParseMode = ""
+			fallback.Text = TruncateRunes(stripHTMLTags(origText), fallbackTooLongMaxUnits)
+			err = c.call(ctx, "sendMessage", fallback, &msg)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -456,6 +499,23 @@ func (c *Client) EditMessageText(ctx context.Context, req EditMessageTextRequest
 		fallback.ParseMode = ""
 		fallback.Text = TruncateRunes(stripHTMLTags(origText), MaxMessageRunes)
 		err = c.call(ctx, "editMessageText", fallback, &msg)
+		if err != nil && IsMessageTooLongError(err) {
+			fallback.Text = TruncateRunes(stripHTMLTags(origText), fallbackTooLongMaxUnits)
+			err = c.call(ctx, "editMessageText", fallback, &msg)
+		}
+	} else if err != nil && IsMessageTooLongError(err) {
+		fallback := req
+		if fallback.ParseMode == ParseModeHTML {
+			fallback.Text = TruncateHTML(origText, fallbackTooLongMaxUnits)
+		} else {
+			fallback.Text = TruncateRunes(origText, fallbackTooLongMaxUnits)
+		}
+		err = c.call(ctx, "editMessageText", fallback, &msg)
+		if err != nil && (IsMessageTooLongError(err) || (fallback.ParseMode != "" && IsParseEntitiesError(err))) {
+			fallback.ParseMode = ""
+			fallback.Text = TruncateRunes(stripHTMLTags(origText), fallbackTooLongMaxUnits)
+			err = c.call(ctx, "editMessageText", fallback, &msg)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -492,8 +552,18 @@ func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string
 	return c.call(ctx, "sendChatAction", req, nil)
 }
 
-// WaitForChatID polls getUpdates until an operator sends /start to the bot,
-// returning their chat ID and display name/username. Used by `vigil setup`.
+// GeneratePairingNonce returns a 128-bit cryptographic random hex nonce suitable
+// for single-use `/start <nonce>` pairing during interactive setup.
+func GeneratePairingNonce() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate pairing nonce: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// WaitForChatID polls getUpdates until an operator sends a fresh private /start
+// to the bot, returning their chat ID and display name/username. Used by `vigil setup`.
 func WaitForChatID(ctx context.Context, token string) (int64, string, error) {
 	return WaitForChatIDWithClient(ctx, NewClient(token))
 }
@@ -501,10 +571,59 @@ func WaitForChatID(ctx context.Context, token string) (int64, string, error) {
 // WaitForChatIDWithClient is like WaitForChatID using a caller-provided Client
 // (for example, one configured with WithBaseURL in tests).
 func WaitForChatIDWithClient(ctx context.Context, client *Client) (int64, string, error) {
+	return waitForChatID(ctx, client, "", false)
+}
+
+// WaitForPairedChatID polls getUpdates until an operator sends a fresh private
+// `/start <nonce>` matching the one-time pairing nonce, defending against
+// unauthenticated first-come takeover during setup.
+func WaitForPairedChatID(ctx context.Context, token, nonce string) (int64, string, error) {
+	return WaitForPairedChatIDWithClient(ctx, NewClient(token), nonce)
+}
+
+// WaitForPairedChatIDWithClient is like WaitForPairedChatID using a caller-provided Client.
+func WaitForPairedChatIDWithClient(ctx context.Context, client *Client, nonce string) (int64, string, error) {
+	return waitForChatID(ctx, client, nonce, true)
+}
+
+func waitForChatID(ctx context.Context, client *Client, nonce string, requireNonce bool) (int64, string, error) {
 	if client == nil {
 		return 0, "", errors.New("telegram client is nil")
 	}
+	nonce = strings.TrimSpace(nonce)
+	if requireNonce && nonce == "" {
+		return 0, "", errors.New("telegram pairing nonce is required")
+	}
+
+	startTime := client.nowTime().Unix()
+
+	// Drain any queued backlog updates before waiting so pre-setup /start messages
+	// sitting in Telegram's 24h queue cannot hijack control-plane setup.
 	var offset int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, "", err
+		}
+		backlog, err := client.GetUpdates(ctx, -1, 0)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, "", ctx.Err()
+			}
+			select {
+			case <-ctx.Done():
+				return 0, "", ctx.Err()
+			case <-time.After(1 * time.Second):
+			}
+			continue
+		}
+		for _, upd := range backlog {
+			if upd.UpdateID >= offset {
+				offset = upd.UpdateID + 1
+			}
+		}
+		break
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
@@ -525,23 +644,44 @@ func WaitForChatIDWithClient(ctx context.Context, client *Client) (int64, string
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			if upd.Message == nil {
+			msg := upd.Message
+			if msg == nil {
 				continue
 			}
-			text := strings.TrimSpace(upd.Message.Text)
+			if msg.Chat.Type != "private" {
+				continue
+			}
+			if msg.From == nil || msg.From.IsBot {
+				continue
+			}
+			if msg.Date < startTime-waitChatClockSkewSec {
+				continue
+			}
+			text := strings.TrimSpace(msg.Text)
 			cmd := strings.Fields(text)
 			if len(cmd) == 0 {
 				continue
 			}
-			first := cmd[0]
+			first := strings.ToLower(cmd[0])
 			if idx := strings.IndexByte(first, '@'); idx >= 0 {
 				first = first[:idx]
 			}
 			if first != "/start" {
 				continue
 			}
-			chat := upd.Message.Chat
-			name := formatChatLabel(chat, upd.Message.From)
+			if requireNonce {
+				if len(cmd) != 2 || subtle.ConstantTimeCompare([]byte(cmd[1]), []byte(nonce)) != 1 {
+					continue
+				}
+			}
+			// Acknowledge offset back to Telegram before returning so Bot.Run
+			// never replays this setup /start or earlier updates on boot.
+			ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, _ = client.GetUpdates(ackCtx, offset, 0)
+			ackCancel()
+
+			chat := msg.Chat
+			name := formatChatLabel(chat, msg.From)
 			return chat.ID, name, nil
 		}
 	}
@@ -579,13 +719,33 @@ func FormatPre(s string) string {
 	return "<pre>" + EscapeHTML(s) + "</pre>"
 }
 
-// TruncateRunes truncates s to at most maxRunes Unicode code points.
+func utf16RuneLen(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// TruncateRunes truncates s to at most maxRunes UTF-16 code units (matching Telegram's
+// message length accounting where astral/emoji code points > U+FFFF count as 2 units).
 // If truncated, an ellipsis is appended while staying within maxRunes.
 func TruncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxRunes {
+	if utf16Len(s) <= maxRunes {
 		return s
 	}
 	if maxRunes == 1 {
@@ -593,25 +753,26 @@ func TruncateRunes(s string, maxRunes int) string {
 	}
 	var b strings.Builder
 	b.Grow(maxRunes)
-	count := 0
+	units := 0
 	for _, r := range s {
-		if count >= maxRunes-1 {
+		u := utf16RuneLen(r)
+		if units+u > maxRunes-1 {
 			break
 		}
 		b.WriteRune(r)
-		count++
+		units += u
 	}
 	b.WriteRune('…')
 	return b.String()
 }
 
-// TruncateHTML truncates Telegram HTML text to at most maxRunes code points without
+// TruncateHTML truncates Telegram HTML text to at most maxRunes UTF-16 code units without
 // splitting HTML entities (&amp;, &lt;, etc.) or leaving unclosed HTML tags.
 func TruncateHTML(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxRunes {
+	if utf16Len(s) <= maxRunes {
 		return s
 	}
 	if maxRunes == 1 {
@@ -620,29 +781,29 @@ func TruncateHTML(s string, maxRunes int) string {
 
 	var out strings.Builder
 	out.Grow(maxRunes)
-	outRunes := 0
+	outUnits := 0
 	var openTags []string
-	closingRunes := 0
+	closingUnits := 0
 
 	for i := 0; i < len(s); {
 		if s[i] == '<' {
 			if end := strings.IndexByte(s[i:], '>'); end > 0 {
 				tag := s[i : i+end+1]
-				tagRunes := utf8.RuneCountInString(tag)
+				tagUnits := utf16Len(tag)
 				inner := strings.TrimSpace(tag[1 : len(tag)-1])
 				switch {
 				case strings.HasPrefix(inner, "/"):
 					name := parseHTMLTagName(inner[1:])
 					if idx := lastTagIndex(openTags, name); idx >= 0 {
-						if outRunes+closingRunes+1 > maxRunes {
+						if outUnits+closingUnits+1 > maxRunes {
 							goto done
 						}
 						for k := len(openTags) - 1; k >= idx; k-- {
 							ct := "</" + openTags[k] + ">"
 							out.WriteString(ct)
-							ctRunes := utf8.RuneCountInString(ct)
-							outRunes += ctRunes
-							closingRunes -= ctRunes
+							ctUnits := utf16Len(ct)
+							outUnits += ctUnits
+							closingUnits -= ctUnits
 						}
 						openTags = openTags[:idx]
 						i += end + 1
@@ -652,24 +813,24 @@ func TruncateHTML(s string, maxRunes int) string {
 					i += end + 1
 					continue
 				case strings.HasSuffix(inner, "/"):
-					if outRunes+tagRunes+closingRunes+1 > maxRunes {
+					if outUnits+tagUnits+closingUnits+1 > maxRunes {
 						goto done
 					}
 					out.WriteString(tag)
-					outRunes += tagRunes
+					outUnits += tagUnits
 					i += end + 1
 					continue
 				default:
 					name := parseHTMLTagName(inner)
 					if name != "" {
-						closeCost := utf8.RuneCountInString(name) + 3
-						if outRunes+tagRunes+closingRunes+closeCost+1 > maxRunes {
+						closeCost := utf16Len(name) + 3
+						if outUnits+tagUnits+closingUnits+closeCost+1 > maxRunes {
 							goto done
 						}
 						out.WriteString(tag)
-						outRunes += tagRunes
+						outUnits += tagUnits
 						openTags = append(openTags, name)
-						closingRunes += closeCost
+						closingUnits += closeCost
 						i += end + 1
 						continue
 					}
@@ -680,23 +841,24 @@ func TruncateHTML(s string, maxRunes int) string {
 		if s[i] == '&' {
 			if entLen := scanHTMLEntity(s[i:]); entLen > 0 {
 				ent := s[i : i+entLen]
-				entRunes := utf8.RuneCountInString(ent)
-				if outRunes+entRunes+closingRunes+1 > maxRunes {
+				entUnits := utf16Len(ent)
+				if outUnits+entUnits+closingUnits+1 > maxRunes {
 					goto done
 				}
 				out.WriteString(ent)
-				outRunes += entRunes
+				outUnits += entUnits
 				i += entLen
 				continue
 			}
 		}
 
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if outRunes+1+closingRunes+1 > maxRunes {
+		rUnits := utf16RuneLen(r)
+		if outUnits+rUnits+closingUnits+1 > maxRunes {
 			goto done
 		}
 		out.WriteRune(r)
-		outRunes++
+		outUnits += rUnits
 		i += size
 	}
 
@@ -759,25 +921,61 @@ func scanHTMLEntity(s string) int {
 	return 0
 }
 
+func isValidHTMLTagInner(inner string) bool {
+	if inner == "" {
+		return false
+	}
+	idx := 0
+	if inner[0] == '/' {
+		idx = 1
+		if idx >= len(inner) {
+			return false
+		}
+	}
+	c := inner[idx]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		return false
+	}
+	for idx < len(inner) {
+		ch := inner[idx]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx < len(inner) {
+		ch := inner[idx]
+		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '/' {
+			return false
+		}
+	}
+	return true
+}
+
 func stripHTMLTags(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	inTag := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '<':
-			inTag = true
-		case '>':
-			if inTag {
-				inTag = false
-			} else {
-				b.WriteByte('>')
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			// Scan ahead for '>' without encountering another '<'.
+			closeIdx := -1
+			for j := i + 1; j < len(s); j++ {
+				if s[j] == '<' {
+					break
+				}
+				if s[j] == '>' {
+					closeIdx = j
+					break
+				}
 			}
-		default:
-			if !inTag {
-				b.WriteByte(s[i])
+			if closeIdx > i+1 && isValidHTMLTagInner(s[i+1:closeIdx]) {
+				i = closeIdx + 1
+				continue
 			}
 		}
+		b.WriteByte(s[i])
+		i++
 	}
 	return html.UnescapeString(b.String())
 }
@@ -791,14 +989,14 @@ func shortCallbackToken(arg string) string {
 
 // callbackData builds compact "act:<verb>:<arg>" callback_data guaranteed <= 64 bytes.
 // It never silently truncates arg to a prefix (which could collide with another node/incident ID);
-// over-length arguments are hashed to a deterministic short token instead.
+// over-length or '#'-prefixed arguments are hashed to a deterministic short token instead.
 func callbackData(verb, arg string) string {
 	prefix := "act:" + verb + ":"
-	if len(prefix)+len(arg) <= MaxCallbackDataBytes {
+	if len(prefix)+len(arg) <= MaxCallbackDataBytes && !strings.HasPrefix(arg, "#") {
 		return prefix + arg
 	}
 	token := shortCallbackToken(arg)
-	slog.Warn("telegram: callback_data exceeds max bytes; using hashed alias",
+	slog.Warn("telegram: callback_data requires hashed alias",
 		"verb", verb, "max_bytes", MaxCallbackDataBytes, "len", len(prefix)+len(arg), "alias", token)
 	if len(prefix)+len(token) <= MaxCallbackDataBytes {
 		return prefix + token

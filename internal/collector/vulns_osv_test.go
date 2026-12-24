@@ -947,3 +947,1054 @@ func TestEnrichOSVStubsPrioritizesExposedListeningAndGHSAGOCVEAheadOfDistroStubs
 		t.Fatalf("expected GO-* stub to resolve KEV alias CVE-2026-9002, got %+v", f)
 	}
 }
+
+func TestVulnsCollectMultiScanCacheConvergenceAndRestartPersistence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var detailHits atomic.Int32
+	giantDetails := strings.Repeat("kernel-usn-cve-entry ", 160000) // ~3.3 MiB (> old 2 MiB cap!)
+	longSummary := strings.Repeat("S", 500)
+
+	kevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"vulnerabilities": []map[string]string{{"cveID": "CVE-2026-0001"}},
+		})
+	}))
+	defer kevSrv.Close()
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/querybatch" {
+			var req struct {
+				Queries []osvQueryItem `json:"queries"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			results := make([]map[string]any, len(req.Queries))
+			for i := range req.Queries {
+				id := fmt.Sprintf("UBUNTU-CVE-2026-%04d", i+1)
+				results[i] = map[string]any{
+					"vulns": []any{map[string]string{"id": id, "modified": "2026-12-20T00:00:00Z"}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/vulns/") {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			detailHits.Add(1)
+			payload := map[string]any{
+				"id":       id,
+				"modified": "2026-12-20T00:00:00Z",
+				"summary":  "advisory " + id,
+				"severity": []map[string]string{
+					{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+				},
+				"affected": []any{
+					map[string]any{
+						"package": map[string]string{"name": "pkg", "ecosystem": "Ubuntu:24.04:LTS"},
+						"ranges": []any{
+							map[string]any{
+								"type": "ECOSYSTEM",
+								"events": []any{
+									map[string]string{"introduced": "0"},
+									map[string]string{"fixed": "2.0.0-1ubuntu1"},
+								},
+							},
+						},
+					},
+				},
+			}
+			if id == "UBUNTU-CVE-2026-0001" {
+				// >3 MiB body + 500-byte summary: verifies 16 MiB detail read limit AND compact <=240B storage.
+				payload["summary"] = longSummary
+				payload["details"] = giantDetails
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer osvSrv.Close()
+
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "vulns-cache.json")
+	sentinelCache := `[{"id":"sentinel:CVE-2020-0001:keep@1.0","cve":"CVE-2020-0001","pkg":"keep","version":"1.0"}]`
+	if err := os.WriteFile(cachePath, []byte(sentinelCache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	totalPkgs := maxVulnDetailFetch + 15
+	pkgs := make([]PackageRef, totalPkgs)
+	for i := 0; i < totalPkgs; i++ {
+		pkgs[i] = PackageRef{
+			Name:      fmt.Sprintf("pkg-%04d", i),
+			Version:   "1.0.0-1ubuntu1",
+			Ecosystem: "Ubuntu:24.04:LTS",
+			Exposed:   i == 0,
+		}
+	}
+
+	// Scan 1 through vc1.Collect(ctx): hits 250-fetch cap -> partial, must NOT overwrite vulns-cache.json,
+	// must NOT wipe c.vulnCache, and MUST persist compact osv-detail-cache.json (0600).
+	vc1 := NewVulnsCollector("node-conv", time.Hour, cachePath)
+	vc1.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	vc1.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
+
+	sigs1, err := vc1.Collect(ctx)
+	if err != nil {
+		t.Fatalf("Scan 1 Collect failed: %v", err)
+	}
+	if vc1.LastScanComplete() {
+		t.Fatalf("expected LastScanComplete()==false when truncated at maxVulnDetailFetch=%d", maxVulnDetailFetch)
+	}
+	if detailHits.Load() != maxVulnDetailFetch {
+		t.Fatalf("Scan 1 detailHits=%d, want %d", detailHits.Load(), maxVulnDetailFetch)
+	}
+	// Sentinel vulns-cache.json must remain untouched on partial scan!
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil || string(rawCache) != sentinelCache {
+		t.Fatalf("partial scan overwrote vulns-cache.json: got=%q err=%v", string(rawCache), err)
+	}
+	// Check osv-detail-cache.json exists with 0600 perms and compact entries (summary <= 240B, details empty).
+	detailPath := filepath.Join(dir, vulnDetailCacheFilename)
+	fi, err := os.Stat(detailPath)
+	if err != nil {
+		t.Fatalf("expected osv-detail-cache.json persisted on disk: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("osv-detail-cache.json perms = %o, want 0600", fi.Mode().Perm())
+	}
+	vc1.mu.RLock()
+	cachedBig, ok := vc1.vulnCache["UBUNTU-CVE-2026-0001"]
+	inMemCount := len(vc1.vulnCache)
+	vc1.mu.RUnlock()
+	if inMemCount != maxVulnDetailFetch || !ok {
+		t.Fatalf("expected c.vulnCache retained (%d entries) with UBUNTU-CVE-2026-0001 after Collect, got len=%d ok=%v", maxVulnDetailFetch, inMemCount, ok)
+	}
+	if len(cachedBig.Summary) > vulnMaxSummaryBytes || cachedBig.Details != "" {
+		t.Fatalf("expected compact cache entry (summary<=%d, details empty), got summary=%d details=%d", vulnMaxSummaryBytes, len(cachedBig.Summary), len(cachedBig.Details))
+	}
+	// Verify aggregateSignals contains 16-char hex digest.
+	if len(sigs1) == 0 {
+		t.Fatalf("expected signals emitted on Scan 1")
+	}
+	digest1, _ := sigs1[0].RawData["digest"].(string)
+	if len(digest1) != 16 {
+		t.Fatalf("expected 16-char hex digest in signal RawData, got %q", digest1)
+	}
+
+	// Scan 2 using a BRAND NEW VulnsCollector pointing to the same cachePath (simulating restart!):
+	// must load 250 cached details from osv-detail-cache.json and fetch ONLY the remaining 15 stubs!
+	detailHits.Store(0)
+	vc2 := NewVulnsCollector("node-conv", time.Hour, cachePath)
+	vc2.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	vc2.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
+
+	if _, err := vc2.Collect(ctx); err != nil {
+		t.Fatalf("Scan 2 Collect failed: %v", err)
+	}
+	if detailHits.Load() != 15 {
+		t.Fatalf("Scan 2 on fresh collector fetched %d details, want 15 (250 reused from disk cache)", detailHits.Load())
+	}
+	if !vc2.LastScanComplete() {
+		t.Fatalf("expected LastScanComplete()==true after converging past 250 cap")
+	}
+	if got := len(vc2.LatestVulns()); got != totalPkgs {
+		t.Fatalf("expected all %d findings after convergence, got %d", totalPkgs, got)
+	}
+	// Now vulns-cache.json MUST be updated with all 265 findings!
+	loaded := vc2.loadCache()
+	if len(loaded) != totalPkgs {
+		t.Fatalf("expected vulns-cache.json saved with %d findings after complete scan, got %d", totalPkgs, len(loaded))
+	}
+
+	// Verify digest changes when a new CVE enters the same severity bucket.
+	sBefore := vc2.aggregateSignals([]core.VulnFinding{
+		{CVE: "CVE-2026-0001", Pkg: "openssl", Version: "1.0", KEV: true, Exposed: true},
+		{CVE: "CVE-2026-0002", Pkg: "nginx", Version: "1.0", KEV: true, Exposed: true},
+	}, time.Now().UTC())
+	sAfter := vc2.aggregateSignals([]core.VulnFinding{
+		{CVE: "CVE-2026-0001", Pkg: "openssl", Version: "1.0", KEV: true, Exposed: true},
+		{CVE: "CVE-2026-0002", Pkg: "nginx", Version: "1.0", KEV: true, Exposed: true},
+		{CVE: "CVE-2026-0003", Pkg: "curl", Version: "1.0", KEV: true, Exposed: true},
+	}, time.Now().UTC())
+	if sBefore[0].RawData["digest"] == sAfter[0].RawData["digest"] {
+		t.Fatalf("expected signal digest to change when new Critical CVE added, both=%v", sBefore[0].RawData["digest"])
+	}
+}
+
+func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	seedCache := func(t *testing.T) (string, string) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "vulns-cache.json")
+		raw := `[{"id":"n1:CVE-2025-9999:openssl@3.0.1","node_id":"n1","cve":"CVE-2025-9999","pkg":"openssl","version":"3.0.1"}]`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p, raw
+	}
+
+	assertCacheUnchanged := func(t *testing.T, path, want string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read cache: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("vulns-cache.json was overwritten on partial/failed scan!\ngot:  %s\nwant: %s", string(got), want)
+		}
+	}
+
+	t.Run("batch HTTP 429 falls back to stale cache with LastScanComplete=false", func(t *testing.T) {
+		cachePath, wantRaw := seedCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{{Name: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu:22.04:LTS"}}
+		})
+		sigs, err := vc.Collect(ctx)
+		if err != nil || sigs != nil {
+			t.Fatalf("expected stale cache fallback (nil, nil), got sigs=%v err=%v", sigs, err)
+		}
+		if vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==false on stale cache fallback")
+		}
+		if len(vc.LatestVulns()) != 1 || vc.LatestVulns()[0].CVE != "CVE-2025-9999" {
+			t.Fatalf("expected cached finding loaded on fallback, got %+v", vc.LatestVulns())
+		}
+		assertCacheUnchanged(t, cachePath, wantRaw)
+	})
+
+	t.Run("detail fetch HTTP 429 marks partial and preserves vulns-cache.json", func(t *testing.T) {
+		cachePath, wantRaw := seedCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/querybatch":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []any{
+						map[string]any{"vulns": []any{map[string]string{"id": "GHSA-1111-2222-3333", "modified": "2026-01-01T00:00:00Z"}}},
+						map[string]any{"vulns": []any{map[string]string{"id": "GHSA-4444-5555-6666", "modified": "2026-01-01T00:00:00Z"}}},
+					},
+				})
+			case "/v1/vulns/GHSA-1111-2222-3333":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "GHSA-1111-2222-3333", "summary": "ok"})
+			case "/v1/vulns/GHSA-4444-5555-6666":
+				w.WriteHeader(http.StatusTooManyRequests)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{
+				{Name: "a", Version: "1.0", Ecosystem: "Go", Exposed: true},
+				{Name: "b", Version: "1.0", Ecosystem: "Go"},
+			}
+		})
+		if _, err := vc.Collect(ctx); err != nil {
+			t.Fatalf("Collect returned unexpected error: %v", err)
+		}
+		if vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==false on detail fetch 429")
+		}
+		assertCacheUnchanged(t, cachePath, wantRaw)
+	})
+
+	t.Run("pagination error on page 2 marks partial and preserves vulns-cache.json", func(t *testing.T) {
+		cachePath, wantRaw := seedCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/querybatch" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var req struct {
+				Queries []osvQueryItem `json:"queries"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Queries) > 0 && req.Queries[0].PageToken != "" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					map[string]any{
+						"vulns":           []any{map[string]any{"id": "CVE-2026-1001", "summary": "page1"}},
+						"next_page_token": "tok-2",
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{{Name: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu:22.04:LTS"}}
+		})
+		if _, err := vc.Collect(ctx); err != nil {
+			t.Fatalf("Collect error: %v", err)
+		}
+		if vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==false on pagination error")
+		}
+		assertCacheUnchanged(t, cachePath, wantRaw)
+	})
+
+	t.Run("hitting maxOSVBatchPages with remaining token marks partial", func(t *testing.T) {
+		cachePath, wantRaw := seedCache(t)
+		var pageNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/querybatch" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			n := pageNum.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					map[string]any{
+						"vulns":           []any{map[string]any{"id": fmt.Sprintf("CVE-2026-%04d", n), "summary": "paged"}},
+						"next_page_token": fmt.Sprintf("tok-%d", n+1),
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{{Name: "linux", Version: "6.8.0", Ecosystem: "Ubuntu:24.04:LTS"}}
+		})
+		if _, err := vc.Collect(ctx); err != nil {
+			t.Fatalf("Collect error: %v", err)
+		}
+		if vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==false when maxOSVBatchPages cap hit with remaining NextPageToken")
+		}
+		assertCacheUnchanged(t, cachePath, wantRaw)
+	})
+
+	t.Run("mismatched resp.Results length marks partial", func(t *testing.T) {
+		cachePath, wantRaw := seedCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/querybatch" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			// 2 packages sent, only 1 result returned!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					map[string]any{"vulns": []any{}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{
+				{Name: "a", Version: "1.0", Ecosystem: "Debian:12"},
+				{Name: "b", Version: "1.0", Ecosystem: "Debian:12"},
+			}
+		})
+		if _, err := vc.Collect(ctx); err != nil {
+			t.Fatalf("Collect error: %v", err)
+		}
+		if vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==false when len(resp.Results) != len(chunk)")
+		}
+		assertCacheUnchanged(t, cachePath, wantRaw)
+	})
+
+	t.Run("explicitly clean 0-finding complete scan sets LastScanComplete=true and updates cache", func(t *testing.T) {
+		cachePath, _ := seedCache(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/querybatch" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{
+					map[string]any{"vulns": []any{}},
+					map[string]any{"vulns": []any{}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		vc := NewVulnsCollector("n1", time.Hour, cachePath)
+		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
+			return []PackageRef{
+				{Name: "a", Version: "1.0", Ecosystem: "Debian:12"},
+				{Name: "b", Version: "1.0", Ecosystem: "Debian:12"},
+			}
+		})
+		if _, err := vc.Collect(ctx); err != nil {
+			t.Fatalf("Collect error: %v", err)
+		}
+		if !vc.LastScanComplete() {
+			t.Fatalf("expected LastScanComplete()==true for clean complete scan")
+		}
+		if got := vc.loadCache(); len(got) != 0 {
+			t.Fatalf("expected clean complete scan to clear old cached vulns, got %+v", got)
+		}
+	})
+}
+
+func TestVulnsKEVPersistenceFallbackAcrossRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var kevFail atomic.Bool
+	kevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if kevFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"vulnerabilities": []map[string]string{{"cveID": "CVE-2026-4444"}},
+		})
+	}))
+	defer kevSrv.Close()
+
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []any{
+				map[string]any{
+					"vulns": []any{
+						map[string]any{
+							"id":      "UBUNTU-CVE-2026-4444",
+							"summary": "Actively exploited vuln",
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer osvSrv.Close()
+
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "vulns-cache.json")
+	pkgs := []PackageRef{{Name: "openssl", Version: "3.0.13-0ubuntu3.1", Ecosystem: "Ubuntu:24.04:LTS", Exposed: true}}
+
+	// Scan 1: CISA KEV succeeds and persists cisa-kev.json (0600).
+	vc1 := NewVulnsCollector("node-kev", time.Hour, cachePath)
+	vc1.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	vc1.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
+	if _, err := vc1.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if vs := vc1.LatestVulns(); len(vs) != 1 || !vs[0].KEV {
+		t.Fatalf("Scan 1 expected KEV=true, got %+v", vs)
+	}
+	kevPath := filepath.Join(dir, vulnKEVCacheFilename)
+	fi, err := os.Stat(kevPath)
+	if err != nil {
+		t.Fatalf("expected cisa-kev.json persisted: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("cisa-kev.json perms = %o, want 0600", fi.Mode().Perm())
+	}
+
+	// Scan 2: Fresh collector (simulating restart) while CISA KEV returns 503.
+	// Must fall back to persisted cisa-kev.json instead of wiping KEV: false!
+	kevFail.Store(true)
+	vc2 := NewVulnsCollector("node-kev", time.Hour, cachePath)
+	vc2.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	vc2.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
+	sigs, err := vc2.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := vc2.LatestVulns(); len(vs) != 1 || !vs[0].KEV {
+		t.Fatalf("Scan 2 after restart+KEV outage wiped KEV! got %+v", vs)
+	}
+	if len(sigs) != 1 || sigs[0].Severity != core.SeverityCritical {
+		t.Fatalf("expected Critical exposed KEV signal preserved via disk KEV fallback, got %+v", sigs)
+	}
+}
+
+func TestVulnsVersionComparatorsAndEcosystemRanges(t *testing.T) {
+	dpkgCases := []struct {
+		a, b string
+		want int
+	}{
+		{"1:9.6p1~rc1", "1:9.6p1", -1},
+		{"3.0.13-0ubuntu3.1~22.04.1", "3.0.13-0ubuntu3.1", -1},
+		{"2.4.57-1+deb12u5", "2.4.57-1+deb12u1", 1},
+		{"2.4.57-1+esm5", "2.4.57-1+esm1", 1},
+		{"2.4.57-1+esm1", "2.4.57-1", 1},
+		{"3.0.13-0ubuntu3.16", "3.0.13-0ubuntu3.9", 1},
+		{"2.35-0ubuntu3.11", "2.35-0ubuntu3.2", 1},
+		{"1.0~~", "1.0~", -1},
+		{"1.0~", "1.0", -1},
+		{"1.0a", "1.0+1", -1}, // letters < non-letters in dpkg
+		{"2:1.0-1", "1:9.9-9", 1},
+		{"1.0-0", "1.0", 0},
+	}
+	for _, tc := range dpkgCases {
+		got := comparePkgVersion(tc.a, tc.b)
+		if got != tc.want {
+			t.Errorf("comparePkgVersion(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		rev := comparePkgVersion(tc.b, tc.a)
+		if rev != -tc.want {
+			t.Errorf("comparePkgVersion(%q, %q) antisymmetry = %d, want %d", tc.b, tc.a, rev, -tc.want)
+		}
+	}
+
+	semverCases := []struct {
+		a, b string
+		want int
+	}{
+		{"v1.0.0-rc.10", "v1.0.0-rc.2", 1},
+		{"v1.0.0-alpha.1", "v1.0.0-alpha.beta", -1},
+		{"v1.0.0-rc.1", "v1.0.0", -1},
+		{"1.23.0-rc.1", "1.23.0", -1},
+		{"1.22.5", "1.22.5+build99", 0},
+	}
+	for _, tc := range semverCases {
+		got, ok := compareSemver(tc.a, tc.b)
+		if !ok || got != tc.want {
+			t.Errorf("compareSemver(%q, %q) = (%d, %v), want (%d, true)", tc.a, tc.b, got, ok, tc.want)
+		}
+		if ecoGot := vulnCompareEcosystemVersion("Go", tc.a, tc.b); ecoGot != tc.want {
+			t.Errorf("vulnCompareEcosystemVersion(Go, %q, %q) = %d, want %d", tc.a, tc.b, ecoGot, tc.want)
+		}
+	}
+
+	rpmCases := []struct {
+		a, b string
+		want int
+	}{
+		{"1:3.0.7-27.el9", "3.0.7-27.el9", 1},
+		{"0:3.0.7-27.el9", "3.0.7-27.el9", 0},
+		{"1.0~rc1-1.el9", "1.0-1.el9", -1},
+		{"1.0^20240101-1.el9", "1.0-1.el9", 1},
+		{"1.0^20240101-1.el9", "1.0.1-1.el9", -1},
+		{"3.0.7-27.el9", "3.0.7-9.el9", 1},
+		{"1.0-2.el9", "1.0-a.el9", 1},
+	}
+	for _, tc := range rpmCases {
+		got := vulnCompareEcosystemVersion("Rocky Linux:9", tc.a, tc.b)
+		if got != tc.want {
+			t.Errorf("rpmCompareVersion(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		rev := vulnCompareEcosystemVersion("Rocky Linux:9", tc.b, tc.a)
+		if rev != -tc.want {
+			t.Errorf("rpmCompareVersion(%q, %q) antisymmetry = %d, want %d", tc.b, tc.a, rev, -tc.want)
+		}
+	}
+
+	// firstFixedInAffected MUST evaluate ECOSYSTEM ranges and NOT return downgrade fixes (fixed <= pkgVersion).
+	var debAff osvAffected
+	debAff.Package.Name = "apache2"
+	debAff.Package.Ecosystem = "Debian:12"
+	debAff.Ranges = []struct {
+		Type   string `json:"type"`
+		Events []struct {
+			Introduced   string `json:"introduced,omitempty"`
+			Fixed        string `json:"fixed,omitempty"`
+			LastAffected string `json:"last_affected,omitempty"`
+		} `json:"events"`
+	}{
+		{
+			Type: "ECOSYSTEM",
+			Events: []struct {
+				Introduced   string `json:"introduced,omitempty"`
+				Fixed        string `json:"fixed,omitempty"`
+				LastAffected string `json:"last_affected,omitempty"`
+			}{
+				{Introduced: "0"},
+				{Fixed: "2.4.57-1+deb12u5"},
+			},
+		},
+	}
+	if fix := firstFixedInAffected(debAff, "2.4.57-1+deb12u1"); fix != "2.4.57-1+deb12u5" {
+		t.Fatalf("expected upgrade fix 2.4.57-1+deb12u5, got %q", fix)
+	}
+	if fix := firstFixedInAffected(debAff, "2.4.57-1+deb12u5"); fix != "" {
+		t.Fatalf("expected no fix when pkgVersion == fixed, got %q", fix)
+	}
+	if fix := firstFixedInAffected(debAff, "2.4.57-1+deb12u8"); fix != "" {
+		t.Fatalf("expected no downgrade fix when pkgVersion > fixed, got %q", fix)
+	}
+
+	// Tilde backport version is older than non-tilde fixed version.
+	var tildeAff osvAffected
+	tildeAff.Package.Ecosystem = "Ubuntu:22.04:LTS"
+	tildeAff.Ranges = []struct {
+		Type   string `json:"type"`
+		Events []struct {
+			Introduced   string `json:"introduced,omitempty"`
+			Fixed        string `json:"fixed,omitempty"`
+			LastAffected string `json:"last_affected,omitempty"`
+		} `json:"events"`
+	}{
+		{
+			Type: "ECOSYSTEM",
+			Events: []struct {
+				Introduced   string `json:"introduced,omitempty"`
+				Fixed        string `json:"fixed,omitempty"`
+				LastAffected string `json:"last_affected,omitempty"`
+			}{
+				{Introduced: "0"},
+				{Fixed: "3.0.13-0ubuntu3.1"},
+			},
+		},
+	}
+	if fix := firstFixedInAffected(tildeAff, "3.0.13-0ubuntu3.1~22.04.1"); fix != "3.0.13-0ubuntu3.1" {
+		t.Fatalf("expected tilde backport < fixed to return upgrade 3.0.13-0ubuntu3.1, got %q", fix)
+	}
+
+	// RPM epoch range: pkg 1:3.0.7-27.el9 must NOT get downgrade 0:3.0.7-28.el9, MUST get 1:3.0.7-28.el9.
+	var rpmAff osvAffected
+	rpmAff.Package.Name = "openssl"
+	rpmAff.Package.Ecosystem = "Red Hat"
+	rpmAff.Ranges = []struct {
+		Type   string `json:"type"`
+		Events []struct {
+			Introduced   string `json:"introduced,omitempty"`
+			Fixed        string `json:"fixed,omitempty"`
+			LastAffected string `json:"last_affected,omitempty"`
+		} `json:"events"`
+	}{
+		{
+			Type: "ECOSYSTEM",
+			Events: []struct {
+				Introduced   string `json:"introduced,omitempty"`
+				Fixed        string `json:"fixed,omitempty"`
+				LastAffected string `json:"last_affected,omitempty"`
+			}{
+				{Introduced: "0"},
+				{Fixed: "0:3.0.7-28.el9"},
+			},
+		},
+	}
+	if fix := firstFixedInAffected(rpmAff, "1:3.0.7-27.el9"); fix != "" {
+		t.Fatalf("expected RPM epoch 1 NOT to accept epoch 0 downgrade fix, got %q", fix)
+	}
+	rpmAff.Ranges[0].Events[1].Fixed = "1:3.0.7-28.el9"
+	if fix := firstFixedInAffected(rpmAff, "1:3.0.7-27.el9"); fix != "1:3.0.7-28.el9" {
+		t.Fatalf("expected RPM epoch 1 upgrade fix 1:3.0.7-28.el9, got %q", fix)
+	}
+
+	// Ubuntu Pro / ESM: +esm package matches Ubuntu:Pro:20.04:LTS and status.json detection works.
+	var proVuln osvVuln
+	if err := json.Unmarshal([]byte(`{
+		"id": "UBUNTU-CVE-2025-7777",
+		"affected": [
+			{"package": {"name": "tzdata", "ecosystem": "Ubuntu:Pro:16.04:LTS"}, "ranges": [{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2024a-0ubuntu0.16.04+esm9"}]}]},
+			{"package": {"name": "tzdata", "ecosystem": "Ubuntu:Pro:20.04:LTS"}, "ranges": [{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2024a-0ubuntu0.20.04.1+esm5"}]}]}
+		]
+	}`), &proVuln); err != nil {
+		t.Fatal(err)
+	}
+	if fix := extractOSVPatchVersion(proVuln, PackageRef{Name: "tzdata", Version: "2024a-0ubuntu0.20.04.1+esm1", Ecosystem: "Ubuntu:20.04:LTS"}); fix != "2024a-0ubuntu0.20.04.1+esm5" {
+		t.Fatalf("expected +esm pkg to match Ubuntu:Pro:20.04:LTS fix, got %q", fix)
+	}
+	if fix := extractOSVPatchVersion(proVuln, PackageRef{Name: "tzdata", Version: "2024a-0ubuntu0.20.04.1+esm6", Ecosystem: "Ubuntu:20.04:LTS"}); fix != "" {
+		t.Fatalf("expected +esm6 already patched NOT to get +esm5 downgrade, got %q", fix)
+	}
+	if fix := extractOSVPatchVersion(proVuln, PackageRef{Name: "tzdata", Version: "2023c-0ubuntu0.20.04.1", Ecosystem: "Ubuntu:20.04:LTS"}); fix != "" {
+		t.Fatalf("expected non-ESM Ubuntu 20.04 NOT to match Ubuntu:Pro:20.04:LTS, got %q", fix)
+	}
+
+	uaStatus := filepath.Join(t.TempDir(), "status.json")
+	_ = os.WriteFile(uaStatus, []byte(`{"attached":true,"services":[{"name":"esm-infra","status":"enabled"}]}`), 0o644)
+	if !vulnDetectUbuntuPro(uaStatus) {
+		t.Fatalf("expected vulnDetectUbuntuPro=true for attached status.json")
+	}
+	_ = os.WriteFile(uaStatus, []byte(`{"attached":false,"services":[{"name":"esm-infra","status":"disabled"}]}`), 0o644)
+	if vulnDetectUbuntuPro(uaStatus) {
+		t.Fatalf("expected vulnDetectUbuntuPro=false for detached status.json")
+	}
+}
+
+func TestVulnsDPKGHeldSourceCapRPMEpochAndAlpineOriginEdge(t *testing.T) {
+	// 1. DPKG held ("hi") packages included + unique source-package cap prevents s-z truncation!
+	var b strings.Builder
+	b.WriteString("hi\tdocker-ce\t5:24.0.9-1~ubuntu.22.04~jammy\tdocker-ce\t5:24.0.9-1~ubuntu.22.04~jammy\n")
+	b.WriteString("rc\tremoved-pkg\t1.0-1\tremoved-pkg\t1.0-1\n")
+	b.WriteString("iU\tunpacked-pkg\t1.0-1\tunpacked-pkg\t1.0-1\n")
+	// Emit 3500 binary rows mapping to only 700 unique source packages (5 binaries per source),
+	// followed by "zlib" at the very end! Previously capped at 3000 raw binary rows -> zlib dropped.
+	for s := 0; s < 700; s++ {
+		for k := 0; k < 5; k++ {
+			fmt.Fprintf(&b, "ii\taaa-src%04d-bin%d\t1.0-1\taaa-src%04d\t1.0-1\n", s, k, s)
+		}
+	}
+	b.WriteString("ii\tzlib1g\t1:1.2.11.dfsg-2ubuntu9.2\tzlib\t1:1.2.11.dfsg-2ubuntu9.2\n")
+	b.WriteString("ii\tlibssl1.1\t1.1.1f-1ubuntu2.20+esm1\topenssl\t1.1.1f-1ubuntu2.20+esm1\n")
+
+	dpkgByName := make(map[string]PackageRef)
+	parseDPKGQueryOutput([]byte(b.String()), "Ubuntu:22.04:LTS", []core.PortExposure{{ProcessName: "docker-proxy", Public: true}}, func(p PackageRef) {
+		if prev, ok := dpkgByName[p.Name]; ok {
+			p.Exposed = p.Exposed || prev.Exposed
+			p.Service = mergeServiceNames(prev.Service, p.Service)
+		}
+		dpkgByName[p.Name] = p
+	})
+	if p, ok := dpkgByName["docker-ce"]; !ok || !p.Exposed {
+		t.Fatalf("expected held (hi) docker-ce included and marked exposed via docker-proxy, got %+v (ok=%v)", p, ok)
+	}
+	if _, ok := dpkgByName["removed-pkg"]; ok {
+		t.Fatalf("expected rc package excluded")
+	}
+	if _, ok := dpkgByName["unpacked-pkg"]; ok {
+		t.Fatalf("expected iU package excluded")
+	}
+	if _, ok := dpkgByName["zlib"]; !ok {
+		t.Fatalf("expected trailing zlib preserved when counting unique sources (700 < %d), not raw binary rows (3500)", maxInventoryPackages)
+	}
+	if p := dpkgByName["openssl"]; p.Ecosystem != "Ubuntu:Pro:22.04:LTS" {
+		t.Fatalf("expected +esm package promoted to Ubuntu:Pro:22.04:LTS, got %q", p.Ecosystem)
+	}
+
+	// 2. RPM 4-column %{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}
+	rpmOut := strings.Join([]string{
+		"(none)\tgpg-pubkey\t5a6340b3-6229229e\t(none)",
+		"1\topenssl-libs\t3.0.7-27.el9\topenssl-3.0.7-27.el9.src.rpm",
+		"0\tcurl\t7.76.1-29.el9\tcurl-7.76.1-29.el9.src.rpm",
+		"(none)\tnginx\t1.24.0-2.el9\tnginx-1.24.0-2.el9.src.rpm",
+		"32\tbind-libs\t9.16.23-18.el9\tbind-9.16.23-18.el9.src.rpm",
+	}, "\n") + "\n"
+	rpmByName := make(map[string]PackageRef)
+	parseRPMQueryOutput([]byte(rpmOut), "Rocky Linux:9", []core.PortExposure{{ProcessName: "named", Public: true}}, func(p PackageRef) {
+		rpmByName[p.Name] = p
+	})
+	if rpmByName["openssl-libs"].Version != "1:3.0.7-27.el9" {
+		t.Fatalf("expected RPM epoch 1 prepended, got %q", rpmByName["openssl-libs"].Version)
+	}
+	if rpmByName["curl"].Version != "7.76.1-29.el9" || rpmByName["nginx"].Version != "1.24.0-2.el9" {
+		t.Fatalf("expected epoch 0/(none) without prefix, got curl=%q nginx=%q", rpmByName["curl"].Version, rpmByName["nginx"].Version)
+	}
+	if p := rpmByName["bind-libs"]; p.Version != "32:9.16.23-18.el9" || !p.Exposed {
+		t.Fatalf("expected bind-libs epoch 32 and exposed via named->bind alias, got %+v", p)
+	}
+
+	// 3. Alpine /lib/apk/db/installed o: origin parsing + Alpine:Edge normalization
+	edgeCases := []string{
+		"ID=alpine\nVERSION_ID=3.21_alpha20240923\n",
+		"ID=alpine\nVERSION_ID=3.21.0_beta1\n",
+		"ID=alpine\nVERSION_ID=edge\n",
+		"ID=alpine\nPRETTY_NAME=\"Alpine Linux edge\"\n",
+	}
+	for i, content := range edgeCases {
+		p := filepath.Join(t.TempDir(), fmt.Sprintf("os-release-%d", i))
+		_ = os.WriteFile(p, []byte(content), 0o644)
+		if got := detectAlpineEcosystem(p); got != "Alpine:Edge" {
+			t.Fatalf("case %d: detectAlpineEcosystem = %q, want Alpine:Edge", i, got)
+		}
+	}
+
+	apkDB := strings.Join([]string{
+		"P:libssl3",
+		"V:3.1.4-r5",
+		"o:openssl",
+		"",
+		"P:openssh-server",
+		"V:9.7_p1-r4",
+		"o:openssh",
+		"",
+		"P:busybox",
+		"V:1.36.1-r29",
+		"",
+	}, "\n")
+	apkByName := make(map[string]PackageRef)
+	apkParseInstalledDB([]byte(apkDB), "Alpine:v3.20", []core.PortExposure{{ProcessName: "sshd", Public: true}}, nil, func(p PackageRef) {
+		apkByName[p.Name] = p
+	})
+	if _, bad := apkByName["libssl3"]; bad {
+		t.Fatalf("expected Alpine binary libssl3 mapped to origin openssl")
+	}
+	if p, ok := apkByName["openssl"]; !ok || p.Version != "3.1.4-r5" {
+		t.Fatalf("expected Alpine origin openssl@3.1.4-r5, got %+v", apkByName)
+	}
+	if p, ok := apkByName["openssh"]; !ok || !p.Exposed || p.Service != "sshd" {
+		t.Fatalf("expected Alpine origin openssh exposed via openssh-server/sshd, got %+v", p)
+	}
+	if p, ok := apkByName["busybox"]; !ok || p.Version != "1.36.1-r29" {
+		t.Fatalf("expected fallback to P: busybox when o: absent, got %+v", apkByName)
+	}
+}
+
+func TestVulnsGoNormalizationELFDedupMultiCVEKEVAndDaemonExposure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Go stdlib GOEXPERIMENT & rc/beta/two-part normalization
+	goCases := []struct {
+		in   string
+		want string
+	}{
+		{"go1.22.5 X:boringcrypto", "1.22.5"},
+		{"go1.23rc1", "1.23.0-rc.1"},
+		{"go1.23rc1 X:boringcrypto,loopvar", "1.23.0-rc.1"},
+		{"go1.23beta2", "1.23.0-beta.2"},
+		{"go1.23", "1.23.0"},
+		{"go1.22.3", "1.22.3"},
+	}
+	for _, tc := range goCases {
+		refs := extractGoModuleRefs(&debug.BuildInfo{GoVersion: tc.in}, 1.0)
+		if len(refs) != 1 || refs[0].Name != "stdlib" || refs[0].Version != tc.want {
+			t.Errorf("extractGoModuleRefs(%q) = %+v, want stdlib@%s", tc.in, refs, tc.want)
+		}
+	}
+
+	// 2. Go ELF inspection dedup by (PID, exe) + mergeServiceNames + exe owner resolution once per unique exe
+	procRoot := t.TempDir()
+	binDir := t.TempDir()
+	binCaddy := filepath.Join(binDir, "caddy")
+	binCustom := filepath.Join(binDir, "customd")
+	_ = os.WriteFile(binCaddy, []byte("stub"), 0o755)
+	_ = os.WriteFile(binCustom, []byte("stub"), 0o755)
+	for _, pid := range []int{101, 102, 103} {
+		pdir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		_ = os.MkdirAll(pdir, 0o755)
+		target := binCaddy
+		if pid == 103 {
+			target = binCustom
+		}
+		_ = os.Symlink(target, filepath.Join(pdir, "exe"))
+	}
+
+	var goInspectCalls atomic.Int32
+	var ownerCalls atomic.Int32
+	vc := NewVulnsCollector("node-go", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vc.SetProcRoot(procRoot)
+	vc.SetAPKInstalledPath(filepath.Join(t.TempDir(), "no-apk-db"))
+	vc.SetPortsProvider(func() []core.PortExposure {
+		return []core.PortExposure{
+			// PID 101 listens on 3 sockets -> Go ELF MUST be inspected only ONCE!
+			{PID: 101, ProcessName: "caddy-http", Port: 80, Public: true},
+			{PID: 101, ProcessName: "caddy-https", Port: 443, Public: true},
+			{PID: 101, ProcessName: "caddy-admin", Port: 2019, Public: false},
+			// PID 102 is a second PID running same exe, sharing a Go module -> service names merged!
+			{PID: 102, ProcessName: "edge-proxy", Port: 8443, Public: true},
+			// PID 103 listens on 2 ports pointing to binCustom -> exe owner resolved only ONCE!
+			{PID: 103, ProcessName: "customd", Port: 9000, Public: true},
+			{PID: 103, ProcessName: "customd", Port: 9001, Public: true},
+		}
+	})
+	vc.SetGoInspectFunc(func(binPath string) ([]PackageRef, error) {
+		goInspectCalls.Add(1)
+		if strings.Contains(binPath, "/103/") {
+			return nil, fmt.Errorf("not a go binary")
+		}
+		return []PackageRef{
+			{Name: "golang.org/x/net", Version: "v0.19.0", Ecosystem: "Go"},
+		}, nil
+	})
+	vc.SetExeOwnerResolver(func(ctx context.Context, exePath string) []string {
+		ownerCalls.Add(1)
+		if exePath == binCustom {
+			return []string{"custom-server-pkg"}
+		}
+		return nil
+	})
+
+	// Test pkgCollectExposedOwners directly for deduplication per unique exe path.
+	owners := pkgCollectExposedOwners(ctx, procRoot, vc.portsFn(), func(ctx context.Context, exePath string) []string {
+		ownerCalls.Add(1)
+		if exePath == binCustom {
+			return []string{"custom-server-pkg"}
+		}
+		return nil
+	})
+	if ownerCalls.Load() != 2 { // 1 for binCaddy, 1 for binCustom (NOT 5!)
+		t.Fatalf("expected exe owner resolved once per unique exe (2 calls), got %d", ownerCalls.Load())
+	}
+	if svc, ok := pkgLookupOwnerExposure(owners, "custom-server-pkg"); !ok || svc != "customd" {
+		t.Fatalf("expected custom-server-pkg resolved as exposed via customd, got ok=%v svc=%q", ok, svc)
+	}
+
+	// Test CollectInventory Go (PID, exe) dedup & mergeServiceNames (3 unique PIDs: 101, 102, 103).
+	inv := vc.CollectInventory(ctx)
+	if goInspectCalls.Load() != 3 {
+		t.Fatalf("expected Go ELF inspected once per unique (PID, exe) (3 calls), got %d", goInspectCalls.Load())
+	}
+	var foundMod *PackageRef
+	for i := range inv {
+		if inv[i].Name == "golang.org/x/net" {
+			foundMod = &inv[i]
+			break
+		}
+	}
+	if foundMod == nil || !foundMod.Exposed {
+		t.Fatalf("expected golang.org/x/net exposed in inventory, got %+v", foundMod)
+	}
+	for _, wantSvc := range []string{"caddy-http", "caddy-https", "caddy-admin", "edge-proxy"} {
+		if !strings.Contains(foundMod.Service, wantSvc) {
+			t.Errorf("expected merged service names to contain %q, got %q", wantSvc, foundMod.Service)
+		}
+	}
+
+	// 3. Multi-CVE alias selection: preserve existing CVE-* ID & prefer KEV CVE alias!
+	osvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []any{
+				// Existing CVE-* preserved when non-KEV alias exists.
+				map[string]any{"vulns": []any{map[string]any{"id": "CVE-2025-1111", "aliases": []string{"CVE-2025-2222"}, "summary": "preserve"}}},
+				// Multi-CVE GHSA where FIRST alias is KEV and SECOND is non-KEV -> must pick KEV CVE-2025-3333!
+				map[string]any{"vulns": []any{map[string]any{"id": "GHSA-aaaa-bbbb-1111", "aliases": []string{"CVE-2025-3333", "CVE-2025-4444"}, "summary": "kev-first"}}},
+				// Existing non-KEV CVE-* with a KEV alias -> must prefer KEV alias CVE-2025-3333!
+				map[string]any{"vulns": []any{map[string]any{"id": "CVE-2025-5555", "aliases": []string{"CVE-2025-3333", "CVE-2025-6666"}, "summary": "prefer-kev"}}},
+			},
+		})
+	}))
+	defer osvSrv.Close()
+	vcAlias := NewVulnsCollector("n-alias", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	vcAlias.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	aliasFindings, err := vcAlias.QueryOSVBatch(ctx, []PackageRef{
+		{Name: "p1", Version: "1.0", Ecosystem: "Go"},
+		{Name: "p2", Version: "1.0", Ecosystem: "Go"},
+		{Name: "p3", Version: "1.0", Ecosystem: "Go"},
+	}, map[string]struct{}{"CVE-2025-3333": {}})
+	if err != nil || len(aliasFindings) != 3 {
+		t.Fatalf("QueryOSVBatch alias test failed: err=%v findings=%+v", err, aliasFindings)
+	}
+	if aliasFindings[0].CVE != "CVE-2025-1111" || aliasFindings[0].KEV {
+		t.Fatalf("expected existing CVE-2025-1111 preserved (not overwritten by alias), got %+v", aliasFindings[0])
+	}
+	if aliasFindings[1].CVE != "CVE-2025-3333" || !aliasFindings[1].KEV {
+		t.Fatalf("expected KEV alias CVE-2025-3333 preferred over trailing non-KEV alias, got %+v", aliasFindings[1])
+	}
+	if aliasFindings[2].CVE != "CVE-2025-3333" || !aliasFindings[2].KEV {
+		t.Fatalf("expected KEV alias CVE-2025-3333 preferred over non-KEV base CVE, got %+v", aliasFindings[2])
+	}
+
+	// 4. Daemon alias exposure matching + separator boundary anti-false-positive checks!
+	daemonPos := []struct {
+		proc string
+		pkg  string
+	}{
+		{"docker-proxy", "docker-ce"},
+		{"docker-proxy", "docker.io"},
+		{"named", "bind9"},
+		{"master", "postfix"},
+		{"mysqld", "mysql-8.0"},
+		{"mariadbd", "mariadb"},
+		{"java", "openjdk-17"},
+		{"java", "java-17-openjdk"},
+		{"beam.smp", "rabbitmq-server"},
+		{"beam.smp", "erlang"},
+		{"slapd", "openldap"},
+		{"smbd", "samba"},
+		{"varnishd", "varnish"},
+		{"python3", "python3.12"},
+		{"node", "nodejs"},
+	}
+	for _, tc := range daemonPos {
+		if _, ok := correlatePackageExposure(tc.pkg, []core.PortExposure{{ProcessName: tc.proc, Public: true}}); !ok {
+			t.Errorf("expected daemon proc %q to match package %q", tc.proc, tc.pkg)
+		}
+	}
+
+	daemonNeg := []struct {
+		proc string
+		pkg  string
+	}{
+		{"python3", "python3-apt"},
+		{"python3", "python3-certbot"},
+		{"python", "python-babel"},
+		{"node", "node-lodash"},
+		{"node", "nodemon"},
+		{"java", "javascript-common"},
+		{"salt-master", "postfix"},
+		{"renamed", "bind9"},
+		{"master", "master-pdf-editor"},
+		{"named", "named-pipes"},
+	}
+	for _, tc := range daemonNeg {
+		if svc, ok := correlatePackageExposure(tc.pkg, []core.PortExposure{{ProcessName: tc.proc, Public: true}}); ok {
+			t.Errorf("expected proc %q NOT to match unrelated package %q (matched svc=%q)", tc.proc, tc.pkg, svc)
+		}
+	}
+
+	// Shared library anti-false-positive checks: libc.so -> NOT libc-ares*; libssh2.so -> NOT openssh!
+	libcExposed := make(map[string]string)
+	for _, p := range mapSharedLibToPackages("libc.so.6") {
+		libcExposed[p] = "nginx"
+	}
+	if _, ok := matchExposedLibrary("glibc", libcExposed); !ok {
+		t.Errorf("expected libc.so.6 to expose glibc")
+	}
+	if _, ok := matchExposedLibrary("libc-ares2", libcExposed); ok {
+		t.Errorf("expected libc.so.6 NOT to expose unrelated libc-ares2")
+	}
+	if _, ok := matchExposedLibrary("libc-ares2", map[string]string{"libc": "nginx"}); ok {
+		t.Errorf("expected bare libc key NOT to expose unrelated libc-ares2")
+	}
+	ssh2Exposed := make(map[string]string)
+	for _, p := range mapSharedLibToPackages("libssh2.so.1.0.1") {
+		ssh2Exposed[p] = "curl-svc"
+	}
+	if _, ok := matchExposedLibrary("libssh2", ssh2Exposed); !ok {
+		t.Errorf("expected libssh2.so to expose libssh2")
+	}
+	if _, ok := matchExposedLibrary("openssh", ssh2Exposed); ok {
+		t.Errorf("expected libssh2.so NOT to expose unrelated openssh")
+	}
+	if _, ok := matchExposedLibrary("libssh", ssh2Exposed); ok {
+		t.Errorf("expected libssh2.so NOT to expose unrelated libssh")
+	}
+}
+
+func TestVulnsDetailCacheLRUEvictionAndOwnerParsers(t *testing.T) {
+	vc := NewVulnsCollector("node-lru", time.Hour, filepath.Join(t.TempDir(), "vulns-cache.json"))
+	vc.mu.Lock()
+	for i := 0; i < maxVulnCacheEntries+25; i++ {
+		id := fmt.Sprintf("OSV-%05d", i)
+		vc.vulnCache[id] = osvVuln{ID: id, Summary: "s"}
+		vc.vulnTouchLocked(id)
+	}
+	// Touch OSV-00000 so it becomes the most recently used and survives eviction!
+	vc.vulnTouchLocked("OSV-00000")
+	vc.vulnEvictLocked("")
+	gotLen := len(vc.vulnCache)
+	_, hasTouchedOldest := vc.vulnCache["OSV-00000"]
+	_, hasEvicted := vc.vulnCache["OSV-00001"]
+	_, hasNewest := vc.vulnCache[fmt.Sprintf("OSV-%05d", maxVulnCacheEntries+24)]
+	vc.mu.Unlock()
+
+	if gotLen != maxVulnCacheEntries {
+		t.Fatalf("expected cache bounded at %d, got %d", maxVulnCacheEntries, gotLen)
+	}
+	if !hasTouchedOldest {
+		t.Fatalf("expected recently touched OSV-00000 retained by LRU")
+	}
+	if hasEvicted {
+		t.Fatalf("expected oldest untouched OSV-00001 evicted by LRU")
+	}
+	if !hasNewest {
+		t.Fatalf("expected newest entry retained by LRU")
+	}
+
+	// Owner parser verification for dpkg -S, rpm -qf, apk info --who-owns.
+	dpkgOwners := pkgParseDPKGOwnerOutput([]byte("diversion by foo from: /usr/sbin/sshd\nopenssh-server:amd64, openssh-sftp-server: /usr/sbin/sshd\n"))
+	if len(dpkgOwners) != 2 || dpkgOwners[0] != "openssh-server" || dpkgOwners[1] != "openssh-sftp-server" {
+		t.Fatalf("unexpected pkgParseDPKGOwnerOutput: %+v", dpkgOwners)
+	}
+	rpmOwners := pkgParseRPMOwnerOutput([]byte("bind-chroot\tbind-9.16.23-18.el9.src.rpm\n"))
+	if len(rpmOwners) != 2 || rpmOwners[0] != "bind-chroot" || rpmOwners[1] != "bind" {
+		t.Fatalf("unexpected pkgParseRPMOwnerOutput: %+v", rpmOwners)
+	}
+	apkOwners := pkgParseAPKOwnerOutput([]byte("/usr/sbin/nginx is owned by nginx-1.24.0-r15\n"))
+	if len(apkOwners) != 1 || apkOwners[0] != "nginx" {
+		t.Fatalf("unexpected pkgParseAPKOwnerOutput: %+v", apkOwners)
+	}
+}

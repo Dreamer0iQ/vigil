@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -13,14 +15,17 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -36,12 +41,21 @@ const (
 	defaultHealthySessionDuration = 30 * time.Second
 	defaultAckWaitTimeout         = 2 * time.Second
 	defaultWSWriteTimeout         = 10 * time.Second
+	defaultDialTimeout            = 20 * time.Second
+	defaultResponseHeaderTimeout  = 20 * time.Second
+	defaultTLSHandshakeTimeout    = 15 * time.Second
+	defaultWSPingInterval         = 20 * time.Second
+	defaultWSPingTimeout          = 10 * time.Second
+	defaultNodeCommandTimeout     = 60 * time.Second
+	maxNodeCommandTimeout         = 300 * time.Second
 	maxWSMessageBytes             = 2 * 1024 * 1024
+	maxEventPayloadBytes          = 1536 * 1024 // 1.5 MiB cap before signing to stay safely below 2 MiB WS limit
 	maxTelemetryFrameBytes        = 256 * 1024
 	telemetryEnvelopeOverhead     = 2048
 	commandMaxSkew                = 2 * time.Minute
 	maxSeenCommandIDs             = 1024
 	maxConcurrentCommands         = 8
+	maxConcurrentBusyAcks         = 8
 	maxPriorityMaydayQueue        = 256
 	defaultChainFlushInterval     = 250 * time.Millisecond
 )
@@ -50,6 +64,16 @@ type pendingMayday struct {
 	eventType   string
 	payloadJSON string
 	ts          time.Time
+}
+
+type walEntry struct {
+	Kind        string            `json:"kind"` // "event" or "mayday_pending"
+	NodeID      string            `json:"node_id,omitempty"`
+	Event       *core.SignedEvent `json:"event,omitempty"`
+	IsMayday    bool              `json:"is_mayday,omitempty"`
+	EventType   string            `json:"event_type,omitempty"`
+	PayloadJSON string            `json:"payload_json,omitempty"`
+	TS          time.Time         `json:"ts,omitempty"`
 }
 
 func isMaydayEventType(eventType string) bool {
@@ -76,6 +100,8 @@ type ClientConfig struct {
 	TLSCertFP         string
 	TLSCAFile         string
 	TLSCertFPPath     string
+	WALPath           string
+	AllowTOFU         bool
 	AllowInsecureWS   bool
 	Tools             core.ToolRegistry
 	HeartbeatInterval time.Duration
@@ -182,15 +208,17 @@ func (r *eventRing) reset(evs []core.SignedEvent) {
 	}
 }
 
-func (r *eventRing) clearPayloadsUpTo(ackedSeq int64) {
-	for i := 0; i < r.count; i++ {
-		idx := (r.head + i) % r.cap
-		if r.buf[idx].Seq <= ackedSeq {
-			r.buf[idx].PayloadJSON = ""
-		} else {
-			break
-		}
+// evictUpTo removes all events with Seq <= ackedSeq from the ring buffer and clears
+// their slots for GC, preventing payload-blanked ghost entries from being replayed.
+func (r *eventRing) evictUpTo(ackedSeq int64) int {
+	evicted := 0
+	for r.count > 0 && r.buf[r.head].Seq <= ackedSeq {
+		r.buf[r.head] = core.SignedEvent{}
+		r.head = (r.head + 1) % r.cap
+		r.count--
+		evicted++
 	}
+	return evicted
 }
 
 func (r *eventRing) len() int {
@@ -212,10 +240,13 @@ type NodeClient struct {
 	wsURL          string
 	tlsCertFPPath  string
 	chainStatePath string
+	walPath        string
 	systemRoots    *x509.CertPool // nil uses system roots; overridable in tests
 	log            *slog.Logger
 
-	// Lock ordering: eventMu -> mu, eventMu -> writeMu. Never acquire eventMu while holding mu or writeMu.
+	// Lock ordering: eventMu -> mu, eventMu -> writeMu, eventMu -> walMu.
+	// Never acquire eventMu while holding mu, writeMu, or walMu.
+	// Never acquire mu while holding walMu.
 	eventMu sync.Mutex
 
 	mu                     sync.Mutex
@@ -239,16 +270,25 @@ type NodeClient struct {
 	maydaySeqs             map[int64]struct{}
 	offlineDropped         uint64
 	healthySessionDuration time.Duration
+	pingInterval           time.Duration
+	pingTimeout            time.Duration
+	dialTimeout            time.Duration
 	seenCmds               map[string]struct{}
 	seenCmdOrder           []string
 	cmdSem                 chan struct{}
+	busyAckSem             chan struct{}
 	writeMu                sync.Mutex
+
+	walMu       sync.Mutex
+	walDirtyCh  chan struct{}
+	walNeedComp bool
 
 	chainStateMu       sync.Mutex
 	chainWriteMu       sync.Mutex
 	persistedSeq       int64
 	pendingChainSeq    int64
 	pendingChainHash   string
+	forceChainPersist  bool
 	chainFlushInterval time.Duration
 	chainDirtyCh       chan struct{}
 	chainWriteFn       func(path string, data []byte, perm os.FileMode) error
@@ -317,18 +357,24 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 
 	var chainStatePath string
 	var legacyChainStatePath string
+	walPath := strings.TrimSpace(cfg.WALPath)
 	if kp := strings.TrimSpace(cfg.KeyPath); kp != "" {
 		keysDir := filepath.Dir(kp)
 		legacyChainStatePath = filepath.Join(keysDir, "chain_state.json")
 		parentDir := filepath.Dir(keysDir)
-		// Store chain_state.json in <DataDir>/chain_state.json (parent of keys/) so periodic
-		// EventAck flushes stay outside the inotify-watched keys/ directory. Only ascend when
-		// KeyPath lives inside a "keys" directory so flat KeyPath layouts never write outside
-		// their configured directory.
+		// Store chain_state.json & pending_events.jsonl in <DataDir> (parent of keys/) so periodic
+		// flushes stay outside the inotify-watched keys/ directory. Only ascend when KeyPath lives
+		// inside a "keys" directory so flat KeyPath layouts never write outside their configured dir.
 		if filepath.Base(keysDir) == "keys" && parentDir != "" && parentDir != keysDir {
 			chainStatePath = filepath.Join(parentDir, "chain_state.json")
+			if walPath == "" {
+				walPath = filepath.Join(parentDir, "pending_events.jsonl")
+			}
 		} else {
 			chainStatePath = legacyChainStatePath
+			if walPath == "" {
+				walPath = filepath.Join(keysDir, "pending_events.jsonl")
+			}
 		}
 	}
 
@@ -369,6 +415,30 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		}
 	}
 
+	ring := newEventRing(cfg.BufferSize)
+	maydaySeqs := make(map[int64]struct{})
+	var maydayQueue []pendingMayday
+	lastSeq := initSeq
+	lastHash := initHash
+
+	if walPath != "" {
+		loadedEvs, loadedMaydays, loadedMaydaySeqs := loadPendingWAL(walPath, cfg.NodeID, initSeq, cfg.BufferSize, cfg.Logger)
+		if len(loadedEvs) > 0 {
+			ring.reset(loadedEvs)
+			lastEv := loadedEvs[len(loadedEvs)-1]
+			if lastEv.Seq > lastSeq {
+				lastSeq = lastEv.Seq
+				lastHash = lastEv.Hash
+			}
+		}
+		for seq := range loadedMaydaySeqs {
+			maydaySeqs[seq] = struct{}{}
+		}
+		if len(loadedMaydays) > 0 {
+			maydayQueue = loadedMaydays
+		}
+	}
+
 	return &NodeClient{
 		cfg:                    cfg,
 		pubKey:                 pub,
@@ -376,20 +446,27 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		wsURL:                  wsURL,
 		tlsCertFPPath:          tlsFPPath,
 		chainStatePath:         chainStatePath,
+		walPath:                walPath,
 		log:                    cfg.Logger,
 		joinToken:              cfg.JoinToken,
 		tlsCertFP:              tlsCertFP,
-		lastSeq:                initSeq,
+		lastSeq:                lastSeq,
 		ackedSeq:               initSeq,
 		ackedHash:              initHash,
 		ackCh:                  make(chan struct{}),
 		ackWaitTimeout:         defaultAckWaitTimeout,
-		lastHash:               initHash,
-		ring:                   newEventRing(cfg.BufferSize),
-		maydaySeqs:             make(map[int64]struct{}),
+		lastHash:               lastHash,
+		ring:                   ring,
+		maydayQueue:            maydayQueue,
+		maydaySeqs:             maydaySeqs,
 		healthySessionDuration: defaultHealthySessionDuration,
+		pingInterval:           defaultWSPingInterval,
+		pingTimeout:            defaultWSPingTimeout,
+		dialTimeout:            defaultDialTimeout,
 		seenCmds:               make(map[string]struct{}),
 		cmdSem:                 make(chan struct{}, maxConcurrentCommands),
+		busyAckSem:             make(chan struct{}, maxConcurrentBusyAcks),
+		walDirtyCh:             make(chan struct{}, 1),
 		persistedSeq:           initSeq,
 		chainFlushInterval:     defaultChainFlushInterval,
 		chainDirtyCh:           make(chan struct{}, 1),
@@ -397,9 +474,10 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 	}, nil
 }
 
-// Close flushes any pending coalesced chain_state.json update synchronously to disk.
+// Close flushes any pending coalesced chain_state.json and pending_events.jsonl compaction to disk.
 func (c *NodeClient) Close() error {
 	c.flushChainState()
+	c.compactWAL()
 	return nil
 }
 
@@ -501,12 +579,28 @@ func (c *NodeClient) runOnce(ctx context.Context) error {
 	return err
 }
 
-func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observedPeerFP *string) (*websocket.DialOptions, func(), error) {
+func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observedPinFP *string, observedLeafFP *string) (*websocket.DialOptions, func(), error) {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	tr.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
+	tr.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+
 	if !strings.HasPrefix(c.wsURL, "wss://") {
 		if !c.cfg.AllowInsecureWS {
 			return nil, nil, errors.New("refusing insecure plaintext ws:// hub URL; use wss:// or explicitly set hub.allow_insecure_ws: true")
 		}
-		return nil, nil, nil
+		opts := &websocket.DialOptions{
+			HTTPClient: &http.Client{Transport: tr},
+		}
+		return opts, tr.CloseIdleConnections, nil
 	}
 
 	tlsCfg := &tls.Config{
@@ -516,6 +610,11 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 	expectedHost := ""
 	if parsedURL, pErr := url.Parse(c.wsURL); pErr == nil {
 		expectedHost = parsedURL.Hostname()
+	}
+	captureLeaf := func(cs tls.ConnectionState) {
+		if observedLeafFP != nil && len(cs.PeerCertificates) > 0 {
+			*observedLeafFP = CertSHA256FromDER(cs.PeerCertificates[0].Raw)
+		}
 	}
 
 	caFile := strings.TrimSpace(c.cfg.TLSCAFile)
@@ -529,51 +628,65 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 			return nil, nil, fmt.Errorf("no valid CA certificates found in %s", caFile)
 		}
 		tlsCfg.RootCAs = pool
-		if pinnedTLSFP != "" {
-			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, time.Now().UTC())
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("hub presented no TLS certificate")
+			}
+			captureLeaf(cs)
+			if pinnedTLSFP != "" {
+				verifyHost := expectedHost
+				if verifyHost == "" {
+					verifyHost = cs.ServerName
+				}
+				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, verifyHost, time.Now().UTC())
 				if err != nil {
 					return err
 				}
-				*observedPeerFP = matchedFP
-				return nil
+				if observedPinFP != nil {
+					*observedPinFP = matchedFP
+				}
 			}
+			return nil
 		}
 	} else if pinnedTLSFP != "" || allowTOFU {
-		// CA-backed Auto-TLS pinning / initial JoinToken TOFU enrollment:
-		// Certificate identity is enforced via VerifyConnection (CA or leaf SHA-256 pin,
-		// or standard WebPKI verification against system roots without leaf-pinning lockout)
-		// and mutual Ed25519 MsgHelloAck signature before any TOFU pin is persisted.
-		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- verified via VerifyConnection CA/leaf SHA-256 pinning or system roots + Ed25519 MsgHelloAck
+		// Explicit TLS pinning (--tls-fp / persisted hub_tls_fp) OR explicit AllowTOFU opt-in:
+		// NEVER fall back from WebPKI to self-signed TOFU unless AllowTOFU was explicitly opted in.
+		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- verified via VerifyConnection CA/leaf SHA-256 pinning (with hostname + EKU) or explicit AllowTOFU + TLS-bound Ed25519 MsgHelloAck
 		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("hub presented no TLS certificate")
 			}
 			now := time.Now().UTC()
-			if pinnedTLSFP != "" {
-				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, now)
-				if err != nil {
-					return err
-				}
-				*observedPeerFP = matchedFP
-				return nil
-			}
-			// If hub_tls_fp is empty and the presented chain verifies against system roots
-			// (e.g. Let's Encrypt / WebPKI), allow standard WebPKI verification without
-			// persisting a leaf/CA pin that could lock out future renewals.
 			verifyHost := expectedHost
 			if verifyHost == "" {
 				verifyHost = cs.ServerName
 			}
-			if verifyHost != "" && verifyAgainstSystemRoots(cs.PeerCertificates, verifyHost, c.systemRoots, now) {
-				*observedPeerFP = ""
+			captureLeaf(cs)
+			if pinnedTLSFP != "" {
+				matchedFP, err := verifyPinnedChain(cs.PeerCertificates, pinnedTLSFP, verifyHost, now)
+				if err != nil {
+					return err
+				}
+				if observedPinFP != nil {
+					*observedPinFP = matchedFP
+				}
 				return nil
 			}
-			// Self-signed / Hub Auto-TLS TOFU during JoinToken enrollment:
-			// Prefer pinning the Hub Root CA when a valid [leaf, ca] chain is presented so
-			// future 365-day leaf rotations under the same 10-year CA reconnect seamlessly.
+			// Explicit AllowTOFU path: prefer WebPKI verification against system roots without
+			// persisting a pin that could lock out Let's Encrypt renewals.
+			if verifyHost != "" && verifyAgainstSystemRoots(cs.PeerCertificates, verifyHost, c.systemRoots, now) {
+				if observedPinFP != nil {
+					*observedPinFP = ""
+				}
+				return nil
+			}
+			// Explicit AllowTOFU self-signed / Hub Auto-TLS enrollment:
+			// Prefer pinning the Hub Root CA when a valid chain is presented so future 365-day
+			// leaf rotations under the same 10-year CA reconnect seamlessly.
 			if _, ca, ok := verifyPresentedChainCA(cs.PeerCertificates, now); ok {
-				*observedPeerFP = CertSHA256FromDER(ca.Raw)
+				if observedPinFP != nil {
+					*observedPinFP = CertSHA256FromDER(ca.Raw)
+				}
 				return nil
 			}
 			leaf := cs.PeerCertificates[0]
@@ -581,32 +694,33 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 				return fmt.Errorf("hub TLS certificate expired or not yet valid (not_before=%s not_after=%s)",
 					leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
 			}
-			// Fallback for single self-signed leaf certificate; persisted only after Hub
-			// proves Ed25519 key possession in MsgHelloAck.
-			*observedPeerFP = CertSHA256FromDER(leaf.Raw)
+			if observedPinFP != nil {
+				*observedPinFP = CertSHA256FromDER(leaf.Raw)
+			}
 			return nil
 		}
-	} else if c.systemRoots != nil {
-		tlsCfg.RootCAs = c.systemRoots
-	}
-
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = base.Clone()
 	} else {
-		tr = &http.Transport{}
+		// Standard WebPKI verification (fail closed on self-signed / untrusted certs!).
+		// VerifyConnection runs AFTER Go's standard x509 chain & hostname verification succeeds.
+		if c.systemRoots != nil {
+			tlsCfg.RootCAs = c.systemRoots
+		}
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			captureLeaf(cs)
+			return nil
+		}
 	}
-	tr.TLSClientConfig = tlsCfg
 
+	tr.TLSClientConfig = tlsCfg
 	opts := &websocket.DialOptions{
 		HTTPClient: &http.Client{Transport: tr},
 	}
 	return opts, tr.CloseIdleConnections, nil
 }
 
-// verifyPresentedChainCA checks whether peer certs contain a valid [leaf, ca] chain where
+// verifyPresentedChainCA checks whether peer certs contain a valid chain where
 // leaf is within its validity window, ca is a valid CA within its validity window, and leaf's
-// signature cryptographically verifies under ca.
+// signature cryptographically verifies under ca (directly or via intermediates).
 func verifyPresentedChainCA(certs []*x509.Certificate, now time.Time) (leaf, ca *x509.Certificate, ok bool) {
 	if len(certs) < 2 {
 		return nil, nil, false
@@ -615,7 +729,9 @@ func verifyPresentedChainCA(certs []*x509.Certificate, now time.Time) (leaf, ca 
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
 		return nil, nil, false
 	}
-	for _, cand := range certs[1:] {
+	// Prefer a root/CA cert in certs[1:] that verifies the full chain (including multi-hop intermediates).
+	for i := len(certs) - 1; i >= 1; i-- {
+		cand := certs[i]
 		if !cand.IsCA || !cand.BasicConstraintsValid {
 			continue
 		}
@@ -625,21 +741,47 @@ func verifyPresentedChainCA(certs []*x509.Certificate, now time.Time) (leaf, ca 
 		if now.Before(cand.NotBefore) || now.After(cand.NotAfter) {
 			continue
 		}
-		if err := leaf.CheckSignatureFrom(cand); err == nil {
+		roots := x509.NewCertPool()
+		roots.AddCert(cand)
+		inters := x509.NewCertPool()
+		for j := 1; j < len(certs); j++ {
+			if j != i {
+				inters.AddCert(certs[j])
+			}
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			Roots:         roots,
+			Intermediates: inters,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err == nil {
 			return leaf, cand, true
 		}
 	}
 	return nil, nil, false
 }
 
+func leafAllowsServerAuth(leaf *x509.Certificate) bool {
+	if len(leaf.ExtKeyUsage) == 0 {
+		return true
+	}
+	for _, u := range leaf.ExtKeyUsage {
+		if u == x509.ExtKeyUsageServerAuth || u == x509.ExtKeyUsageAny {
+			return true
+		}
+	}
+	return false
+}
+
 // verifyPinnedChain accepts a presented TLS chain if EITHER:
-//  1. A verified [leaf, ca] chain has ca's SHA-256 fingerprint matching pinnedFP
-//     (and leaf is cryptographically signed by ca & within NotBefore/NotAfter), OR
-//  2. The leaf certificate itself matches pinnedFP (backward compatibility for single-cert pins)
-//     and is within NotBefore/NotAfter.
+//  1. Any CA/intermediate certificate in certs[1:] has a SHA-256 fingerprint matching pinnedFP
+//     and leaf cryptographically verifies to that pinned CA (multi-hop supported) with valid
+//     NotBefore/NotAfter, hostname SAN match, and ExtKeyUsageServerAuth, OR
+//  2. The leaf certificate itself matches pinnedFP with valid NotBefore/NotAfter, hostname SAN
+//     match, and ExtKeyUsageServerAuth.
 //
-// Any MITM certificate signed by a rogue CA is rejected.
-func verifyPinnedChain(certs []*x509.Certificate, pinnedFP string, now time.Time) (string, error) {
+// Any MITM certificate signed by a rogue CA or failing hostname/EKU checks is rejected.
+func verifyPinnedChain(certs []*x509.Certificate, pinnedFP, serverName string, now time.Time) (string, error) {
 	if len(certs) == 0 {
 		return "", errors.New("hub presented no TLS certificate")
 	}
@@ -649,15 +791,45 @@ func verifyPinnedChain(certs []*x509.Certificate, pinnedFP string, now time.Time
 			leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
 
-	if _, ca, ok := verifyPresentedChainCA(certs, now); ok {
-		caFP := CertSHA256FromDER(ca.Raw)
-		if subtle.ConstantTimeCompare([]byte(caFP), []byte(pinnedFP)) == 1 {
-			return caFP, nil
+	// 1. Check multi-hop CA/intermediate pin match.
+	for i := 1; i < len(certs); i++ {
+		cand := certs[i]
+		candFP := CertSHA256FromDER(cand.Raw)
+		if subtle.ConstantTimeCompare([]byte(candFP), []byte(pinnedFP)) != 1 {
+			continue
 		}
+		roots := x509.NewCertPool()
+		roots.AddCert(cand)
+		inters := x509.NewCertPool()
+		for j := 1; j < len(certs); j++ {
+			if j != i {
+				inters.AddCert(certs[j])
+			}
+		}
+		opts := x509.VerifyOptions{
+			DNSName:       serverName,
+			Roots:         roots,
+			Intermediates: inters,
+			CurrentTime:   now,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		if _, err := leaf.Verify(opts); err != nil {
+			return "", fmt.Errorf("hub TLS certificate fingerprint mismatch (pinned CA chain verification failed: %w)", err)
+		}
+		return candFP, nil
 	}
 
+	// 2. Check direct leaf certificate pin match (with hostname + EKU ServerAuth enforcement).
 	leafFP := CertSHA256FromDER(leaf.Raw)
 	if subtle.ConstantTimeCompare([]byte(leafFP), []byte(pinnedFP)) == 1 {
+		if !leafAllowsServerAuth(leaf) {
+			return "", errors.New("hub TLS pinned leaf certificate missing ServerAuth extended key usage")
+		}
+		if serverName != "" {
+			if err := leaf.VerifyHostname(serverName); err != nil {
+				return "", fmt.Errorf("hub TLS pinned leaf hostname mismatch for %q: %w", serverName, err)
+			}
+		}
 		return leafFP, nil
 	}
 
@@ -690,11 +862,17 @@ func verifyAgainstSystemRoots(certs []*x509.Certificate, serverName string, root
 func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr error) {
 	c.mu.Lock()
 	pinnedTLSFP := c.tlsCertFP
-	allowTOFU := c.joinToken != ""
+	// Never implicitly fall back from WebPKI to self-signed TOFU unless explicitly opted in.
+	allowTOFU := c.cfg.AllowTOFU && c.joinToken != ""
+	dialTimeout := c.dialTimeout
 	c.mu.Unlock()
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
 
-	var observedTLSFP string
-	dialOpts, cleanupTransport, err := c.buildDialOptions(pinnedTLSFP, allowTOFU, &observedTLSFP)
+	var observedPinFP string
+	var observedLeafFP string
+	dialOpts, cleanupTransport, err := c.buildDialOptions(pinnedTLSFP, allowTOFU, &observedPinFP, &observedLeafFP)
 	if err != nil {
 		return false, fmt.Errorf("configure hub TLS for %s: %w", c.wsURL, err)
 	}
@@ -702,10 +880,20 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		defer cleanupTransport()
 	}
 
-	conn, _, err := websocket.Dial(ctx, c.wsURL, dialOpts)
+	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+	conn, resp, err := websocket.Dial(dialCtx, c.wsURL, dialOpts)
+	dialCancel()
 	if err != nil {
 		return false, fmt.Errorf("dial hub %s: %w", c.wsURL, err)
 	}
+	tlsBinding := ""
+	if resp != nil && resp.TLS != nil {
+		tlsBinding = tlsChannelBinding(resp.TLS)
+	}
+	if tlsBinding == "" {
+		tlsBinding = observedLeafFP
+	}
+	observedLeafFP = tlsBinding
 	conn.SetReadLimit(maxWSMessageBytes)
 	var authAt time.Time
 	defer func() {
@@ -725,7 +913,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		if !authAt.IsZero() && time.Since(authAt) >= threshold {
 			healthy = true
 		}
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		// Always CloseNow on teardown so a blackholed TCP peer cannot stall reconnect for 5s.
+		_ = conn.CloseNow()
 	}()
 
 	// Step 1: Read challenge from hub and verify PinnedHubFP if configured.
@@ -758,7 +947,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		return false, fmt.Errorf("hub fingerprint mismatch: pinned=%s, got=%s", pinnedFP, hubFP)
 	}
 
-	// Step 2: Send signed Hello with fresh client nonce so hub must prove key possession in HelloAck.
+	// Step 2: Send signed Hello binding the active peer TLS leaf cert SHA-256 fingerprint
+	// and a fresh client nonce so the hub must prove Ed25519 + TLS channel possession in HelloAck.
 	clientNonce, err := GenerateToken(32)
 	if err != nil {
 		return false, fmt.Errorf("generate client nonce: %w", err)
@@ -783,7 +973,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		CloudInstanceID: c.cfg.CloudInstanceID,
 		LastSeq:         lastSeq,
 	}
-	sig := SignBytes(c.privKey, canonicalHelloBytes(hello))
+	sig := SignBytes(c.privKey, canonicalHelloBytesWithTLS(hello, observedLeafFP))
 	helloEnv, err := marshalEnvelope(MsgHello, "", c.cfg.NodeID, hello, sig)
 	if err != nil {
 		return false, err
@@ -795,7 +985,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		return false, fmt.Errorf("send hello: %w", err)
 	}
 
-	// Step 3: Read and cryptographically verify hub-signed hello_ack before accepting or mutating state.
+	// Step 3: Read and cryptographically verify hub-signed hello_ack (bound to peer TLS leaf cert)
+	// before accepting or mutating state.
 	ackCtx, ackCancel := context.WithTimeout(ctx, 15*time.Second)
 	var ackEnv Envelope
 	err = wsjson.Read(ackCtx, conn, &ackEnv)
@@ -827,14 +1018,14 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	if ack.HubPubKey != ch.HubPubKey || (ack.HubPubKeyFP != "" && ack.HubPubKeyFP != hubFP) {
 		return false, errors.New("hello_ack hub key mismatch")
 	}
-	if err := VerifyBytes(hubPub, canonicalHelloAckBytes(ack), ackEnv.Signature); err != nil {
+	if err := VerifyBytes(hubPub, canonicalHelloAckBytesWithTLS(ack, observedLeafFP), ackEnv.Signature); err != nil {
 		return false, fmt.Errorf("invalid hello_ack signature from hub: %w", err)
 	}
 
-	// Start a single-slot coalescing background flusher for chain_state.json so EventAck
-	// handling on the WS reader goroutine never blocks on temp+fsync+rename, while still
-	// flushing cleanly on disconnect or shutdown.
-	if c.chainStatePath != "" {
+	// Start a single-slot coalescing background flusher for chain_state.json and WAL compaction
+	// so EventAck handling on the WS reader goroutine never blocks on temp+fsync+rename, while
+	// still flushing cleanly on disconnect or shutdown.
+	if c.chainStatePath != "" || c.walPath != "" {
 		flushCtx, flushCancel := context.WithCancel(context.Background())
 		flushDone := make(chan struct{})
 		go func() {
@@ -845,18 +1036,20 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			flushCancel()
 			<-flushDone
 			c.flushChainState()
+			c.compactWAL()
 		}()
 	}
 
-	// Start the single inbound frame reader before replay so hub-signed MsgEventAck frames
-	// are drained concurrently during large replays without filling TCP buffers.
+	// Bind WS reader and command handlers to a per-session context canceled BEFORE waiting on <-readDone
+	// so saturated commands or stalled reads can NEVER deadlock session teardown / reconnection.
+	sessCtx, sessCancel := context.WithCancel(ctx)
 	readErrCh := make(chan error, 1)
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		for {
 			var env Envelope
-			if rErr := wsjson.Read(ctx, conn, &env); rErr != nil {
+			if rErr := wsjson.Read(sessCtx, conn, &env); rErr != nil {
 				readErrCh <- rErr
 				return
 			}
@@ -864,24 +1057,30 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			case MsgEventAck:
 				c.handleEventAck(hubPub, ch.Nonce, env)
 			case MsgCommand:
+				// Non-blocking cmdSem acquisition: never block the inbound WS reader when all
+				// command slots are saturated; return a signed "busy" CommandAck instead.
 				select {
 				case c.cmdSem <- struct{}{}:
 					go func(e Envelope) {
 						defer func() { <-c.cmdSem }()
-						c.handleCommand(ctx, conn, hubPub, ch.Nonce, e)
+						c.handleCommand(sessCtx, conn, hubPub, ch.Nonce, e)
 					}(env)
-				case <-ctx.Done():
-					readErrCh <- ctx.Err()
-					return
+				default:
+					select {
+					case c.busyAckSem <- struct{}{}:
+						go func(e Envelope) {
+							defer func() { <-c.busyAckSem }()
+							c.sendBusyCommandAck(sessCtx, conn, hubPub, ch.Nonce, e)
+						}(env)
+					default:
+						c.log.Warn("command busy-ack queue saturated; dropping excess command")
+					}
 				}
 			case MsgError:
 				var ep ErrorPayload
 				_ = json.Unmarshal(env.Payload, &ep)
 				c.log.Warn("hub error", "code", ep.Code, "message", ep.Message)
 				if ep.Code == "store_error" {
-					// Proactively close the WS connection on transient Hub DB errors so Run()
-					// immediately reconnects, learns the Hub's true last_seq in MsgHelloAck,
-					// and replays unacked events in exact sequence order without false LOG_TAMPERING.
 					c.mu.Lock()
 					if c.conn == conn {
 						c.conn = nil
@@ -890,7 +1089,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 						c.notifyAckLocked()
 					}
 					c.mu.Unlock()
-					_ = conn.Close(websocket.StatusTryAgainLater, "hub store_error resync")
+					sessCancel()
+					_ = conn.CloseNow()
 					readErrCh <- fmt.Errorf("hub store_error: %s", ep.Message)
 					return
 				}
@@ -898,7 +1098,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		}
 	}()
 	defer func() {
-		_ = conn.Close(websocket.StatusNormalClosure, "")
+		sessCancel()
+		_ = conn.CloseNow()
 		<-readDone
 	}()
 
@@ -911,6 +1112,9 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	var onEnrolled func()
 	var persistSeq int64
 	var persistHash string
+	var forceResetPersist bool
+	var needWALCompact bool
+
 	c.eventMu.Lock()
 	c.mu.Lock()
 	c.hubPubKey = hubPub
@@ -920,10 +1124,10 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		c.cfg.PinnedHubFP = hubFP
 		onPinned = c.cfg.OnHubPinned
 	}
-	// Persist TLS cert TOFU pin ONLY after Hub proved Ed25519 key possession in MsgHelloAck.
-	if c.tlsCertFP == "" && observedTLSFP != "" {
-		c.tlsCertFP = observedTLSFP
-		newlyPinnedTLSFP = observedTLSFP
+	// Persist TLS cert TOFU pin ONLY after Hub proved Ed25519 + TLS channel possession in MsgHelloAck.
+	if c.tlsCertFP == "" && observedPinFP != "" {
+		c.tlsCertFP = observedPinFP
+		newlyPinnedTLSFP = observedPinFP
 		onTLSPinned = c.cfg.OnTLSCertPinned
 	}
 	// Clear single-use join token once enrolled.
@@ -932,23 +1136,37 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		onEnrolled = c.cfg.OnEnrolled
 	}
 	// Sync chain head with Hub's authoritative LastSeq/LastHash.
-	// On the first authenticated handshake of this process, if local events were buffered
-	// before HelloAck arrived while chain_state.json was absent or stale, re-sequence,
-	// re-chain from ack.LastHash, and re-sign them starting at ack.LastSeq+1 so none are
-	// silently dropped or cause false LOG_TAMPERING.
-	if !c.hasSyncedHub {
-		c.rechainPreHandshakeLocked(ack.LastSeq, ack.LastHash)
+	// Handle both fresh/behind chain_state AND Hub DB rollback (ack.LastSeq < c.ackedSeq).
+	baseHash := ack.LastHash
+	if ack.LastSeq == 0 || baseHash == "" {
+		baseHash = GenesisHash
+	}
+	if ack.LastSeq < c.ackedSeq {
+		c.log.Warn("hub chain head behind local acked_seq (possible hub DB rollback); resyncing to hub head",
+			"node_id", c.cfg.NodeID, "hub_seq", ack.LastSeq, "local_acked_seq", c.ackedSeq)
+		c.ackedSeq = ack.LastSeq
+		c.ackedHash = baseHash
+		c.rechainPreHandshakeLocked(ack.LastSeq, baseHash)
 		c.hasSyncedHub = true
+		persistSeq = ack.LastSeq
+		persistHash = baseHash
+		forceResetPersist = true
+		needWALCompact = true
+		c.notifyAckLocked()
+	} else if !c.hasSyncedHub {
+		c.rechainPreHandshakeLocked(ack.LastSeq, baseHash)
+		c.hasSyncedHub = true
+		needWALCompact = true
 	} else if ack.LastSeq > c.lastSeq {
 		c.lastSeq = ack.LastSeq
-		if ack.LastHash != "" {
-			c.lastHash = ack.LastHash
-		}
+		c.lastHash = baseHash
 	}
 	if ack.LastSeq > c.ackedSeq {
 		c.ackedSeq = ack.LastSeq
-		if ack.LastHash != "" {
-			c.ackedHash = ack.LastHash
+		c.ackedHash = baseHash
+		if c.ring.evictUpTo(c.ackedSeq) > 0 {
+			c.pruneMaydaySeqsLocked(c.ackedSeq)
+			needWALCompact = true
 		}
 		persistSeq = c.ackedSeq
 		persistHash = c.ackedHash
@@ -958,11 +1176,16 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	c.mu.Unlock()
 	c.eventMu.Unlock()
 
-	if persistSeq > 0 && persistHash != "" {
+	if forceResetPersist {
+		c.resetChainStatePersist(persistSeq, persistHash)
+	} else if persistSeq > 0 && persistHash != "" {
 		c.scheduleChainStatePersist(persistSeq, persistHash)
 	}
+	if needWALCompact {
+		c.scheduleWALCompact()
+	}
 
-	replayErr := c.replayUnacked(ctx, conn, ch.Nonce, ack.LastSeq, ack.LastHash)
+	replayErr := c.replayUnacked(sessCtx, conn, ch.Nonce, ack.LastSeq, ack.LastHash)
 	if replayErr == nil {
 		authAt = time.Now()
 	}
@@ -989,21 +1212,60 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		return false, replayErr
 	}
 
-	// Step 5: Start periodic heartbeat sender bound to session nonce.
-	hbCtx, hbCancel := context.WithCancel(ctx)
+	// Step 5: Start periodic heartbeat sender and WS Ping liveness monitor bound to sessCtx.
+	hbCtx, hbCancel := context.WithCancel(sessCtx)
 	defer hbCancel()
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
 		c.heartbeatLoop(hbCtx, conn, ch.Nonce)
 	}()
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		c.pingLoop(hbCtx, sessCancel, conn)
+	}()
 	defer func() {
 		hbCancel()
 		<-hbDone
+		<-pingDone
 	}()
 
-	// Step 6: Wait until the inbound reader terminates (disconnect or ctx cancel).
+	// Step 6: Wait until the inbound reader terminates (disconnect, ping failure, or ctx cancel).
 	return false, <-readErrCh
+}
+
+func (c *NodeClient) pingLoop(ctx context.Context, sessCancel context.CancelFunc, conn *websocket.Conn) {
+	c.mu.Lock()
+	interval := c.pingInterval
+	timeout := c.pingTimeout
+	c.mu.Unlock()
+	if interval <= 0 {
+		interval = defaultWSPingInterval
+	}
+	if timeout <= 0 {
+		timeout = defaultWSPingTimeout
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pCtx, pCancel := context.WithTimeout(ctx, timeout)
+			err := conn.Ping(pCtx)
+			pCancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					c.log.Warn("hub websocket ping failed; closing blackholed connection", "url", c.wsURL, "err", err)
+				}
+				sessCancel()
+				_ = conn.CloseNow()
+				return
+			}
+		}
+	}
 }
 
 // replayUnacked drains the priority MAYDAY queue and any buffered unacknowledged events
@@ -1027,8 +1289,12 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 		c.eventMu.Lock()
 		c.mu.Lock()
 
+		promotedNow := false
 		if len(c.maydayQueue) > 0 {
-			_, needAck := c.promoteMaydaysLocked(lastSentSeq, lastSentHash)
+			promoted, needAck := c.promoteMaydaysLocked(lastSentSeq, lastSentHash)
+			if promoted > 0 {
+				promotedNow = true
+			}
 			if needAck {
 				ackCh := c.ackCh
 				waitDur := c.ackWaitTimeout
@@ -1067,11 +1333,18 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 			c.notifyAckLocked()
 			c.mu.Unlock()
 			c.eventMu.Unlock()
+			if promotedNow {
+				c.scheduleWALCompact()
+			}
 			return nil
 		}
 		_, isMaydaySeq := c.maydaySeqs[ev.Seq]
 		c.mu.Unlock()
 		c.eventMu.Unlock()
+
+		if promotedNow {
+			c.scheduleWALCompact()
+		}
 
 		if !hasNext {
 			continue
@@ -1106,8 +1379,16 @@ func (c *NodeClient) enqueueMaydayLocked(eventType, payloadJSON string, ts time.
 	c.maydayQueue = append(c.maydayQueue, pendingMayday{
 		eventType:   eventType,
 		payloadJSON: payloadJSON,
-		ts:          ts,
+		ts:          ts.UTC().Truncate(time.Microsecond),
 	})
+}
+
+func (c *NodeClient) pruneMaydaySeqsLocked(ackedSeq int64) {
+	for seq := range c.maydaySeqs {
+		if seq <= ackedSeq {
+			delete(c.maydaySeqs, seq)
+		}
+	}
 }
 
 // promoteMaydaysLocked places pending priority MAYDAY events at the head of the unsent suffix
@@ -1233,7 +1514,8 @@ func (c *NodeClient) promoteMaydaysLocked(baseSeq int64, baseHash string) (promo
 }
 
 // rechainPreHandshakeLocked reconciles local events buffered before this process's first
-// HelloAck against the hub's authoritative (hubSeq, hubHash). Caller must hold c.eventMu and c.mu.
+// HelloAck (or restored from pending_events.jsonl WAL) against the hub's authoritative
+// (hubSeq, hubHash). Caller must hold c.eventMu and c.mu.
 func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 	baseHash := hubHash
 	if hubSeq == 0 || baseHash == "" {
@@ -1242,17 +1524,36 @@ func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 
 	all := c.ring.all()
 	if len(all) == 0 {
-		if hubSeq > c.lastSeq || (hubSeq == c.lastSeq && hubHash != "" && c.lastHash != hubHash) {
-			c.lastSeq = hubSeq
-			c.lastHash = baseHash
-		}
+		c.lastSeq = hubSeq
+		c.lastHash = baseHash
 		return
 	}
 
+	// If WAL contains events that were already persisted on Hub before crash (matching hubSeq+hubHash),
+	// drop the already-persisted prefix so they are not duplicated.
+	if hubSeq > 0 {
+		for idx, ev := range all {
+			if ev.Seq == hubSeq && (hubHash == "" || ev.Hash == hubHash) {
+				all = all[idx+1:]
+				c.ring.reset(all)
+				c.pruneMaydaySeqsLocked(hubSeq)
+				if len(all) == 0 {
+					c.lastSeq = hubSeq
+					c.lastHash = baseHash
+					return
+				}
+				break
+			}
+		}
+	}
+
 	// If buffered pre-handshake events already start at hubSeq+1 chained off baseHash
-	// (e.g. initialized from up-to-date chain_state.json), keep them as-is.
+	// (e.g. initialized from up-to-date chain_state.json / WAL), keep them as-is.
 	first := all[0]
 	if first.Seq == hubSeq+1 && (first.PrevHash == baseHash || (hubSeq == 0 && first.PrevHash == "")) {
+		last := all[len(all)-1]
+		c.lastSeq = last.Seq
+		c.lastHash = last.Hash
 		return
 	}
 
@@ -1287,6 +1588,202 @@ func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 	c.lastHash = curHash
 }
 
+// loadPendingWAL recovers unacknowledged events and pending priority MAYDAYs from
+// <DataDir>/pending_events.jsonl after a crash or reboot. Malformed/truncated trailing
+// lines are tolerated cleanly without losing prior fsynced records.
+func loadPendingWAL(path, nodeID string, ackedSeq int64, maxEvents int, log *slog.Logger) ([]core.SignedEvent, []pendingMayday, map[int64]struct{}) {
+	f, err := os.Open(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && log != nil {
+			log.Warn("failed to open pending events WAL", "path", path, "err", err)
+		}
+		return nil, nil, nil
+	}
+	defer f.Close()
+
+	evBySeq := make(map[int64]core.SignedEvent)
+	maydaySeqs := make(map[int64]struct{})
+	var maydays []pendingMayday
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), maxWSMessageBytes+64*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var entry walEntry
+		if uErr := json.Unmarshal(line, &entry); uErr != nil {
+			if log != nil {
+				log.Warn("ignoring corrupt/truncated WAL line during recovery", "path", path, "err", uErr)
+			}
+			continue
+		}
+		if entry.NodeID != "" && nodeID != "" && entry.NodeID != nodeID {
+			continue
+		}
+		switch entry.Kind {
+		case "event":
+			if entry.Event == nil || entry.Event.Seq <= ackedSeq {
+				continue
+			}
+			ev := *entry.Event
+			evBySeq[ev.Seq] = ev
+			if entry.IsMayday || isMaydayEventType(ev.EventType) {
+				maydaySeqs[ev.Seq] = struct{}{}
+			}
+		case "mayday_pending":
+			if entry.EventType == "" {
+				continue
+			}
+			if len(maydays) >= maxPriorityMaydayQueue {
+				copy(maydays, maydays[1:])
+				maydays = maydays[:len(maydays)-1]
+			}
+			maydays = append(maydays, pendingMayday{
+				eventType:   entry.EventType,
+				payloadJSON: entry.PayloadJSON,
+				ts:          entry.TS,
+			})
+		}
+	}
+	if sErr := sc.Err(); sErr != nil && log != nil {
+		log.Warn("pending events WAL scan warning", "path", path, "err", sErr)
+	}
+
+	if len(evBySeq) == 0 {
+		return nil, maydays, maydaySeqs
+	}
+	seqs := make([]int64, 0, len(evBySeq))
+	for seq := range evBySeq {
+		seqs = append(seqs, seq)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	if maxEvents > 0 && len(seqs) > maxEvents {
+		seqs = seqs[len(seqs)-maxEvents:]
+	}
+	evs := make([]core.SignedEvent, 0, len(seqs))
+	for _, seq := range seqs {
+		evs = append(evs, evBySeq[seq])
+	}
+	return evs, maydays, maydaySeqs
+}
+
+// appendWALEntry durably appends a single JSONL record to pending_events.jsonl (0600)
+// and fsyncs before returning so unacked events and MAYDAYs survive power loss / OOM.
+// Must NEVER be called while holding c.mu.
+func (c *NodeClient) appendWALEntry(entry walEntry) {
+	if c.walPath == "" {
+		return
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(c.walPath), 0o700); err != nil {
+		c.log.Warn("failed to create WAL dir", "path", c.walPath, "err", err)
+		return
+	}
+	c.notifySelfWrite(c.walPath)
+	f, err := os.OpenFile(c.walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		c.log.Warn("failed to open pending events WAL for append", "path", c.walPath, "err", err)
+		return
+	}
+	_ = os.Chmod(c.walPath, 0o600)
+	_, wErr := f.Write(data)
+	sErr := f.Sync()
+	cErr := f.Close()
+	if wErr != nil || sErr != nil || cErr != nil {
+		c.log.Warn("failed to fsync pending events WAL", "path", c.walPath, "write_err", wErr, "sync_err", sErr, "close_err", cErr)
+	}
+}
+
+func (c *NodeClient) scheduleWALCompact() {
+	if c.walPath == "" {
+		return
+	}
+	c.chainStateMu.Lock()
+	c.walNeedComp = true
+	dirtyCh := c.chainDirtyCh
+	c.chainStateMu.Unlock()
+	if dirtyCh != nil {
+		select {
+		case dirtyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// compactWAL rewrites pending_events.jsonl atomically (0600) containing only remaining
+// unacknowledged events and pending MAYDAYs. Safe to call concurrently from flusher & Close().
+func (c *NodeClient) compactWAL() {
+	if c.walPath == "" {
+		return
+	}
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+
+	c.mu.Lock()
+	ackedSeq := c.ackedSeq
+	ringEvs := c.ring.all()
+	maydays := make([]pendingMayday, len(c.maydayQueue))
+	copy(maydays, c.maydayQueue)
+	maydaySeqs := make(map[int64]struct{}, len(c.maydaySeqs))
+	for seq := range c.maydaySeqs {
+		maydaySeqs[seq] = struct{}{}
+	}
+	c.mu.Unlock()
+
+	c.chainStateMu.Lock()
+	c.walNeedComp = false
+	c.chainStateMu.Unlock()
+
+	var buf bytes.Buffer
+	for i := range ringEvs {
+		ev := ringEvs[i]
+		if ev.Seq <= ackedSeq {
+			continue
+		}
+		_, isM := maydaySeqs[ev.Seq]
+		b, err := json.Marshal(walEntry{
+			Kind:     "event",
+			NodeID:   c.cfg.NodeID,
+			Event:    &ev,
+			IsMayday: isM || isMaydayEventType(ev.EventType),
+		})
+		if err != nil {
+			continue
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	for _, pm := range maydays {
+		b, err := json.Marshal(walEntry{
+			Kind:        "mayday_pending",
+			NodeID:      c.cfg.NodeID,
+			EventType:   pm.eventType,
+			PayloadJSON: pm.payloadJSON,
+			TS:          pm.ts,
+		})
+		if err != nil {
+			continue
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+
+	c.notifySelfWrite(c.walPath)
+	if err := writeFileAtomic(c.walPath, buf.Bytes(), 0o600); err != nil {
+		c.log.Warn("failed to compact pending events WAL", "path", c.walPath, "err", err)
+	}
+}
+
 func loadPersistedChainState(path, nodeID string, log *slog.Logger) (persistedChainState, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -1318,12 +1815,33 @@ func (c *NodeClient) scheduleChainStatePersist(seq int64, hash string) {
 		return
 	}
 	c.chainStateMu.Lock()
-	if seq <= c.persistedSeq || seq <= c.pendingChainSeq {
+	if !c.forceChainPersist && (seq <= c.persistedSeq || seq <= c.pendingChainSeq) {
 		c.chainStateMu.Unlock()
 		return
 	}
 	c.pendingChainSeq = seq
 	c.pendingChainHash = hash
+	dirtyCh := c.chainDirtyCh
+	c.chainStateMu.Unlock()
+
+	if dirtyCh != nil {
+		select {
+		case dirtyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// resetChainStatePersist forces chain_state.json to be rewritten even when seq < persistedSeq
+// (e.g. after detecting a Hub DB rollback where ack.LastSeq < local ackedSeq).
+func (c *NodeClient) resetChainStatePersist(seq int64, hash string) {
+	if c.chainStatePath == "" {
+		return
+	}
+	c.chainStateMu.Lock()
+	c.pendingChainSeq = seq
+	c.pendingChainHash = hash
+	c.forceChainPersist = true
 	dirtyCh := c.chainDirtyCh
 	c.chainStateMu.Unlock()
 
@@ -1356,6 +1874,12 @@ func (c *NodeClient) chainStateFlushLoop(ctx context.Context) {
 		case <-timer.C:
 		}
 		c.flushChainState()
+		c.chainStateMu.Lock()
+		needWAL := c.walNeedComp
+		c.chainStateMu.Unlock()
+		if needWAL {
+			c.compactWAL()
+		}
 	}
 }
 
@@ -1365,8 +1889,8 @@ func (c *NodeClient) notifySelfWrite(path string) {
 	}
 }
 
-// flushChainState writes the latest pending chain_state.json atomically if it advances persistedSeq.
-// Safe to call concurrently from the background flusher and Close()/session teardown.
+// flushChainState writes the latest pending chain_state.json atomically if it advances persistedSeq
+// or if a rollback reset was requested. Safe to call concurrently from flusher and Close().
 func (c *NodeClient) flushChainState() {
 	if c.chainStatePath == "" {
 		return
@@ -1378,10 +1902,11 @@ func (c *NodeClient) flushChainState() {
 	seq := c.pendingChainSeq
 	hash := c.pendingChainHash
 	already := c.persistedSeq
+	forced := c.forceChainPersist
 	writeFn := c.chainWriteFn
 	c.chainStateMu.Unlock()
 
-	if seq <= 0 || strings.TrimSpace(hash) == "" || seq <= already {
+	if !forced && (seq <= 0 || strings.TrimSpace(hash) == "" || seq <= already) {
 		return
 	}
 	if writeFn == nil {
@@ -1401,7 +1926,10 @@ func (c *NodeClient) flushChainState() {
 		return
 	}
 	c.chainStateMu.Lock()
-	if seq > c.persistedSeq {
+	if forced {
+		c.persistedSeq = seq
+		c.forceChainPersist = false
+	} else if seq > c.persistedSeq {
 		c.persistedSeq = seq
 	}
 	c.chainStateMu.Unlock()
@@ -1441,6 +1969,7 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 
 	var persistSeq int64
 	var persistHash string
+	var needWALCompact bool
 	c.mu.Lock()
 	if seq <= c.lastSeq {
 		ev, inRing := c.ring.find(seq)
@@ -1456,7 +1985,10 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 			} else if inRing {
 				c.ackedHash = ev.Hash
 			}
-			c.ring.clearPayloadsUpTo(c.ackedSeq)
+			if c.ring.evictUpTo(c.ackedSeq) > 0 {
+				c.pruneMaydaySeqsLocked(c.ackedSeq)
+				needWALCompact = true
+			}
 			persistSeq = c.ackedSeq
 			persistHash = c.ackedHash
 			c.notifyAckLocked()
@@ -1466,6 +1998,9 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 
 	if persistSeq > 0 && persistHash != "" {
 		c.scheduleChainStatePersist(persistSeq, persistHash)
+	}
+	if needWALCompact {
+		c.scheduleWALCompact()
 	}
 }
 
@@ -1507,6 +2042,7 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, se
 			cancel()
 			if err != nil {
 				c.log.Debug("heartbeat send failed", "err", err)
+				_ = conn.CloseNow()
 				return
 			}
 		}
@@ -1517,7 +2053,18 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, se
 // services/ports snapshot, survival metrics, and vulnerability findings. Large vuln
 // slices are split across bounded frames (<= maxTelemetryFrameBytes) so they never
 // exceed the Hub's 2 MiB WebSocket read limit.
+//
+// Passing vulns == nil indicates no vulnerability scan was included (VulnsComplete=false).
+// Passing a non-nil slice (including an empty []core.VulnFinding{}) marks the final frame
+// VulnsComplete=true so patched hosts with 0 findings cleanly reconcile old open vulns.
 func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) error {
+	return c.SendTelemetryWithVulnComplete(ctx, snap, metrics, vulns, vulns != nil)
+}
+
+// SendTelemetryWithVulnComplete behaves like SendTelemetry while letting callers explicitly
+// signal whether the vulnerability scan completed (vulnsComplete=true) or was partial/degraded
+// (vulnsComplete=false, preventing Hub reconciliation from wiping open findings).
+func (c *NodeClient) SendTelemetryWithVulnComplete(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding, vulnsComplete bool) error {
 	c.mu.Lock()
 	conn := c.conn
 	connected := c.connected
@@ -1558,11 +2105,12 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 
 	if len(vulns) == 0 {
 		return c.sendTelemetryFrame(ctx, conn, sessionNonce, now, TelemetryPayload{
-			NodeID:       c.cfg.NodeID,
-			SessionNonce: sessionNonce,
-			TS:           now,
-			Snapshot:     sCopy,
-			Metrics:      mCopy,
+			NodeID:        c.cfg.NodeID,
+			SessionNonce:  sessionNonce,
+			TS:            now,
+			Snapshot:      sCopy,
+			Metrics:       mCopy,
+			VulnsComplete: vulnsComplete,
 		})
 	}
 
@@ -1632,12 +2180,13 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 	chunkCount := len(chunks)
 	for idx, ch := range chunks {
 		tp := TelemetryPayload{
-			NodeID:       c.cfg.NodeID,
-			SessionNonce: sessionNonce,
-			TS:           now,
-			Snapshot:     sCopy,
-			Metrics:      mCopy,
-			Vulns:        vCopy[ch.start:ch.end],
+			NodeID:        c.cfg.NodeID,
+			SessionNonce:  sessionNonce,
+			TS:            now,
+			Snapshot:      sCopy,
+			Metrics:       mCopy,
+			Vulns:         vCopy[ch.start:ch.end],
+			VulnsComplete: vulnsComplete && idx == chunkCount-1,
 		}
 		if chunkCount > 1 {
 			tp.VulnChunkIndex = idx
@@ -1653,14 +2202,56 @@ func (c *NodeClient) SendTelemetry(ctx context.Context, snap *core.NodeSnapshot,
 }
 
 func (c *NodeClient) sendTelemetryFrame(ctx context.Context, conn *websocket.Conn, sessionNonce string, now time.Time, tp TelemetryPayload) error {
-	sig := SignBytes(c.privKey, canonicalTelemetryBytes(tp))
-	env, err := marshalEnvelope(MsgNodeTelemetry, "", c.cfg.NodeID, tp, sig)
+	rawPayload, err := json.Marshal(tp)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal telemetry payload: %w", err)
 	}
-	env.Nonce = sessionNonce
-	env.TS = now
+	sig := SignBytes(c.privKey, canonicalRawEnvelopeBytes(MsgNodeTelemetry, "", tp.NodeID, tp.SessionNonce, tp.TS, rawPayload))
+	env := marshalRawEnvelope(MsgNodeTelemetry, "", c.cfg.NodeID, sessionNonce, now, rawPayload, sig)
 	return c.writeConn(ctx, conn, env)
+}
+
+func trimValidUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// capEventPayloadJSON ensures an event's JSON payload stays strictly <= maxEventPayloadBytes (1.5 MiB)
+// BEFORE signing so an oversized event can never become a >2 MiB poison pill in the replay ring.
+func capEventPayloadJSON(raw []byte) string {
+	if len(raw) <= maxEventPayloadBytes {
+		return string(raw)
+	}
+	previewBudget := maxEventPayloadBytes - 1024
+	for previewBudget >= 0 {
+		preview := trimValidUTF8Prefix(string(raw), previewBudget)
+		b, err := json.Marshal(map[string]any{
+			"truncated":      true,
+			"original_bytes": len(raw),
+			"preview":        preview,
+		})
+		if err == nil && len(b) <= maxEventPayloadBytes {
+			return string(b)
+		}
+		if previewBudget == 0 {
+			break
+		}
+		previewBudget /= 2
+	}
+	b, _ := json.Marshal(map[string]any{
+		"truncated":      true,
+		"original_bytes": len(raw),
+	})
+	return string(b)
 }
 
 // EnqueueEvent builds, hashes, signs, buffers, and (if connected) immediately transmits
@@ -1672,23 +2263,39 @@ func (c *NodeClient) EnqueueEvent(ctx context.Context, eventType string, payload
 // SendMayday is the immediate high-priority fast-path for tamper alerts (e.g. fanotify /etc/vigil).
 // Urgent MAYDAY alerts are NEVER dropped when the offline ring is flooded with normal signals
 // and NEVER starve behind a slow replay: when offline or mid-replay they are queued in a dedicated
-// priority queue drained BEFORE normal replay events.
+// priority queue (and fsynced to pending_events.jsonl) drained BEFORE normal replay events.
 func (c *NodeClient) SendMayday(ctx context.Context, eventType string, payload any) error {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal event payload: %w", err)
 	}
+	payloadStr := capEventPayloadJSON(payloadBytes)
+	ts := time.Now().UTC().Truncate(time.Microsecond)
 
 	// Non-blocking fast path under mu (respects lock ordering: never acquires eventMu while holding mu).
 	c.mu.Lock()
 	if c.replaying {
-		c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+		c.enqueueMaydayLocked(eventType, payloadStr, ts)
 		c.mu.Unlock()
+		c.appendWALEntry(walEntry{
+			Kind:        "mayday_pending",
+			NodeID:      c.cfg.NodeID,
+			EventType:   eventType,
+			PayloadJSON: payloadStr,
+			TS:          ts,
+		})
 		return nil
 	}
 	if !c.connected || c.conn == nil {
-		c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+		c.enqueueMaydayLocked(eventType, payloadStr, ts)
 		c.mu.Unlock()
+		c.appendWALEntry(walEntry{
+			Kind:        "mayday_pending",
+			NodeID:      c.cfg.NodeID,
+			EventType:   eventType,
+			PayloadJSON: payloadStr,
+			TS:          ts,
+		})
 		return ErrNotConnected
 	}
 	c.mu.Unlock()
@@ -1721,6 +2328,7 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	if err != nil {
 		return nil, fmt.Errorf("marshal event payload: %w", err)
 	}
+	payloadStr := capEventPayloadJSON(payloadBytes)
 	isMayday := msgType == MsgMayday || isMaydayEventType(eventType)
 
 	// Serialize seq assignment, signing, buffering, and live wire write under eventMu
@@ -1738,13 +2346,29 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	c.mu.Lock()
 	if isMayday {
 		if c.replaying {
-			c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+			ts := time.Now().UTC().Truncate(time.Microsecond)
+			c.enqueueMaydayLocked(eventType, payloadStr, ts)
 			c.mu.Unlock()
+			c.appendWALEntry(walEntry{
+				Kind:        "mayday_pending",
+				NodeID:      c.cfg.NodeID,
+				EventType:   eventType,
+				PayloadJSON: payloadStr,
+				TS:          ts,
+			})
 			return nil, nil
 		}
 		if !c.connected || c.conn == nil {
-			c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+			ts := time.Now().UTC().Truncate(time.Microsecond)
+			c.enqueueMaydayLocked(eventType, payloadStr, ts)
 			c.mu.Unlock()
+			c.appendWALEntry(walEntry{
+				Kind:        "mayday_pending",
+				NodeID:      c.cfg.NodeID,
+				EventType:   eventType,
+				PayloadJSON: payloadStr,
+				TS:          ts,
+			})
 			return nil, ErrNotConnected
 		}
 	}
@@ -1752,8 +2376,16 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	for c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
 		if (!c.connected || c.conn == nil) && !c.replaying {
 			if isMayday {
-				c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+				ts := time.Now().UTC().Truncate(time.Microsecond)
+				c.enqueueMaydayLocked(eventType, payloadStr, ts)
 				c.mu.Unlock()
+				c.appendWALEntry(walEntry{
+					Kind:        "mayday_pending",
+					NodeID:      c.cfg.NodeID,
+					EventType:   eventType,
+					PayloadJSON: payloadStr,
+					TS:          ts,
+				})
 				return nil, ErrNotConnected
 			}
 			c.offlineDropped++
@@ -1786,8 +2418,9 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 			if c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
 				if isMayday {
 					// Never drop a MAYDAY when the ring is full of unacked normal events on a
-					// stalled connection: preserve it in the priority queue and force reconnect.
-					c.enqueueMaydayLocked(eventType, string(payloadBytes), time.Now().UTC())
+					// stalled connection: preserve it in the priority queue + WAL and force reconnect.
+					ts := time.Now().UTC().Truncate(time.Microsecond)
+					c.enqueueMaydayLocked(eventType, payloadStr, ts)
 					stalled := c.conn
 					if c.conn == stalled {
 						c.conn = nil
@@ -1796,8 +2429,15 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 						c.notifyAckLocked()
 					}
 					c.mu.Unlock()
+					c.appendWALEntry(walEntry{
+						Kind:        "mayday_pending",
+						NodeID:      c.cfg.NodeID,
+						EventType:   eventType,
+						PayloadJSON: payloadStr,
+						TS:          ts,
+					})
 					if stalled != nil {
-						_ = stalled.Close(websocket.StatusTryAgainLater, "mayday priority resync")
+						_ = stalled.CloseNow()
 					}
 					return nil, ErrNotConnected
 				}
@@ -1824,8 +2464,8 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 		NodeID:      c.cfg.NodeID,
 		EventType:   eventType,
 		PrevHash:    prevHash,
-		PayloadJSON: string(payloadBytes),
-		TS:          time.Now().UTC(),
+		PayloadJSON: payloadStr,
+		TS:          time.Now().UTC().Truncate(time.Microsecond),
 	}
 	if err := SignEvent(c.privKey, &ev); err != nil {
 		c.mu.Unlock()
@@ -1845,6 +2485,16 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 	replaying := c.replaying
 	c.mu.Unlock()
 
+	// Durably persist unacked event to pending_events.jsonl (0600 + fsync) so process crash
+	// or reboot before MsgEventAck never loses signed events or MAYDAYs.
+	evCopy := ev
+	c.appendWALEntry(walEntry{
+		Kind:     "event",
+		NodeID:   c.cfg.NodeID,
+		Event:    &evCopy,
+		IsMayday: isMayday,
+	})
+
 	if replaying || !connected || conn == nil {
 		return &ev, ErrNotConnected
 	}
@@ -1863,11 +2513,11 @@ func (c *NodeClient) emitEvent(ctx context.Context, msgType, eventType string, p
 			c.notifyAckLocked()
 		}
 		c.mu.Unlock()
-		_ = conn.Close(websocket.StatusInternalError, "event write failed")
+		_ = conn.CloseNow()
 		return &ev, err
 	}
 	// Do NOT advance ackedSeq on socket write: only a hub-signed MsgEventAck (or MsgHelloAck)
-	// confirms durable persistence and permits evicting this event from the offline ring.
+	// confirms durable persistence and permits evicting this event from the offline ring & WAL.
 	return &ev, nil
 }
 
@@ -1888,6 +2538,47 @@ func (c *NodeClient) recordSeenCommand(cmdID string) bool {
 	c.seenCmds[cmdID] = struct{}{}
 	c.seenCmdOrder = append(c.seenCmdOrder, cmdID)
 	return true
+}
+
+func (c *NodeClient) verifyCommandEnvelope(hubPub ed25519.PublicKey, req core.CommandRequest, env Envelope) error {
+	rawErr := VerifyBytes(hubPub, canonicalRawEnvelopeBytes(MsgCommand, req.ID, req.NodeID, env.Nonce, env.TS, env.Payload), env.Signature)
+	if rawErr == nil {
+		return nil
+	}
+	if legacyErr := VerifyBytes(hubPub, canonicalCommandBytes(req, env.Nonce, env.TS), env.Signature); legacyErr == nil {
+		return nil
+	}
+	return rawErr
+}
+
+// sendBusyCommandAck validates an authenticated command frame when c.cmdSem is saturated and
+// returns a signed busy CommandResponse without blocking the WS reader goroutine.
+func (c *NodeClient) sendBusyCommandAck(ctx context.Context, conn *websocket.Conn, hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
+	var req core.CommandRequest
+	if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.ID) == "" {
+		return
+	}
+	if req.NodeID != c.cfg.NodeID {
+		return
+	}
+	if sessionNonce != "" && env.Nonce != sessionNonce {
+		return
+	}
+	if env.TS.IsZero() {
+		return
+	}
+	skew := time.Since(env.TS)
+	if skew < -commandMaxSkew || skew > commandMaxSkew {
+		return
+	}
+	if err := c.verifyCommandEnvelope(hubPub, req, env); err != nil {
+		return
+	}
+	c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
+		ID:    req.ID,
+		OK:    false,
+		Error: "node busy: max concurrent commands reached",
+	})
 }
 
 func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hubPub ed25519.PublicKey, sessionNonce string, env Envelope) {
@@ -1936,7 +2627,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		})
 		return
 	}
-	if err := VerifyBytes(hubPub, canonicalCommandBytes(req, env.Nonce, env.TS), env.Signature); err != nil {
+	if err := c.verifyCommandEnvelope(hubPub, req, env); err != nil {
 		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
 			OK:    false,
@@ -1987,12 +2678,17 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		}
 	}
 
-	callCtx := ctx
-	var cancel context.CancelFunc
+	// Enforce a bounded default per-command timeout (60s, max 300s) even when TimeoutSec <= 0
+	// so hung commands can never pin c.cmdSem slots indefinitely.
+	cmdTimeout := defaultNodeCommandTimeout
 	if req.TimeoutSec > 0 {
-		callCtx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
-		defer cancel()
+		cmdTimeout = time.Duration(req.TimeoutSec) * time.Second
+		if cmdTimeout > maxNodeCommandTimeout {
+			cmdTimeout = maxNodeCommandTimeout
+		}
 	}
+	callCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
+	defer cancel()
 
 	result := c.cfg.Tools.Execute(callCtx, core.ToolCall{
 		ID:        req.ID,
@@ -2013,13 +2709,12 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 
 func (c *NodeClient) sendCommandAck(ctx context.Context, conn *websocket.Conn, sessionNonce string, resp core.CommandResponse) {
 	ackTS := time.Now().UTC()
-	sig := SignBytes(c.privKey, canonicalCommandAckBytes(resp, sessionNonce, ackTS))
-	env, err := marshalEnvelope(MsgCommandAck, resp.ID, c.cfg.NodeID, resp, sig)
+	rawPayload, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
-	env.Nonce = sessionNonce
-	env.TS = ackTS
+	sig := SignBytes(c.privKey, canonicalRawEnvelopeBytes(MsgCommandAck, resp.ID, c.cfg.NodeID, sessionNonce, ackTS, rawPayload))
+	env := marshalRawEnvelope(MsgCommandAck, resp.ID, c.cfg.NodeID, sessionNonce, ackTS, rawPayload, sig)
 	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := c.writeConn(wctx, conn, env); err != nil {

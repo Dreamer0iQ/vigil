@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,12 +27,18 @@ const (
 	defaultPollTimeoutSec      = 25
 	defaultDeployDuration      = 30 * time.Minute
 	defaultWorkDuration        = 2 * time.Hour
+	maxDeployWindowDuration    = 24 * time.Hour
 	defaultTrustDays           = 30
 	defaultMuteDuration        = 24 * time.Hour
 	defaultWorkerPoolSize      = 8
 	defaultWorkerQueueSize     = 64
 	defaultPriorityConcurrency = 4
+	defaultActionTimeout       = 90 * time.Second
+	maxMessageAge              = 5 * time.Minute
 	maxTrackedEntries          = 2000
+	maxCloudConfirmEntries     = 512
+	telegramOffsetBaselineKey  = "telegram:last_update_id"
+	shortIDBaselinePrefix      = "telegram:short_id:"
 	installScriptURL           = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
 )
 
@@ -56,6 +65,7 @@ type Callbacks struct {
 	OnCloudLock            func(ctx context.Context, nodeID string) (string, error)
 	OnCloudSnapOff         func(ctx context.Context, nodeID string) (string, error)
 	HasCloudControl        func(nodeID string) bool
+	HasCloudControlCtx     func(ctx context.Context, nodeID string) bool
 	OnGetHubTLSFingerprint func() string
 }
 
@@ -80,6 +90,18 @@ type Options struct {
 	PollTimeout       int
 }
 
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type cloudConfirmEntry struct {
+	verb      string
+	nodeID    string
+	chatID    int64
+	expiresAt time.Time
+}
+
 // Bot implements core.Notifier and an interactive Telegram long-polling bot.
 type Bot struct {
 	cfg            config.TelegramConfig
@@ -100,16 +122,24 @@ type Bot struct {
 	logger         *slog.Logger
 	now            func() time.Time
 	pollTimeout    int
+	actionTimeout  time.Duration
 
-	allowed map[int64]struct{}
+	allowed      map[int64]struct{}
+	allowedUsers map[int64]struct{}
 
-	mu             sync.Mutex
-	msgIDs         map[string]map[int64]int64 // incidentID -> chatID -> messageID
-	msgIDOrder     []string                   // FIFO insertion order for msgIDs eviction
-	shortIDs       map[string]string          // "#<hash>" -> full target ID
-	shortIDOrder   []string                   // FIFO insertion order for shortIDs eviction
-	inFlight       map[string]struct{}        // active callback dedup keys
-	cloudConfirmAt map[string]time.Time       // pending cloud confirm prompt timestamps
+	mu            sync.Mutex
+	msgIDs        map[string]map[int64]int64   // incidentID -> chatID -> messageID
+	msgLoud       map[string]bool              // incidentID -> whether last sent card was already loud (critical/compromise)
+	msgIDOrder    []string                     // FIFO insertion order for msgIDs eviction
+	shortIDs      map[string]string            // "#<hash>" -> full target ID
+	shortIDOrder  []string                     // LRU order for shortIDs eviction (front = oldest, back = newest)
+	inFlight      map[string]struct{}          // active callback dedup keys
+	cloudConfirms map[string]cloudConfirmEntry // single-use random nonce -> pending cloud confirmation
+	notifyLocks   map[string]*keyedMutexEntry  // per-incident serialization for NotifyIncident
+	botID         int64
+	botUsername   string
+	botMeFetched  bool
+	botMeLastTry  time.Time
 }
 
 var _ core.Notifier = (*Bot)(nil)
@@ -141,6 +171,12 @@ func New(opts Options) *Bot {
 	for _, id := range opts.Config.AllowedChatIDs {
 		allowed[id] = struct{}{}
 	}
+	allowedUsers := make(map[int64]struct{}, len(opts.Config.AllowedUserIDs))
+	for _, id := range opts.Config.AllowedUserIDs {
+		if id != 0 {
+			allowedUsers[id] = struct{}{}
+		}
+	}
 
 	return &Bot{
 		cfg:            opts.Config,
@@ -161,10 +197,14 @@ func New(opts Options) *Bot {
 		logger:         logger,
 		now:            nowFn,
 		pollTimeout:    pollTimeout,
+		actionTimeout:  defaultActionTimeout,
 		allowed:        allowed,
+		allowedUsers:   allowedUsers,
 		msgIDs:         make(map[string]map[int64]int64),
+		msgLoud:        make(map[string]bool),
 		shortIDs:       make(map[string]string),
 		inFlight:       make(map[string]struct{}),
+		notifyLocks:    make(map[string]*keyedMutexEntry),
 	}
 }
 
@@ -258,6 +298,14 @@ func (b *Bot) isAllowed(chatID int64) bool {
 	return ok
 }
 
+func (b *Bot) isAllowedUser(userID int64) bool {
+	if len(b.allowedUsers) == 0 || userID == 0 {
+		return false
+	}
+	_, ok := b.allowedUsers[userID]
+	return ok
+}
+
 func (b *Bot) isPrimaryChat(chatID int64) bool {
 	return len(b.cfg.AllowedChatIDs) > 0 && b.cfg.AllowedChatIDs[0] == chatID
 }
@@ -286,8 +334,64 @@ func piercesQuietHours(inc *core.Incident) bool {
 	return inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise
 }
 
+func (b *Bot) lockIncidentNotify(incID string) func() {
+	if incID == "" {
+		return func() {}
+	}
+	b.mu.Lock()
+	if b.notifyLocks == nil {
+		b.notifyLocks = make(map[string]*keyedMutexEntry)
+	}
+	entry, ok := b.notifyLocks[incID]
+	if !ok {
+		entry = &keyedMutexEntry{}
+		b.notifyLocks[incID] = entry
+	}
+	entry.refs++
+	b.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		b.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(b.notifyLocks, incID)
+		}
+		b.mu.Unlock()
+	}
+}
+
+func (b *Bot) persistTGMessageID(ctx context.Context, inc *core.Incident, msgID int64) {
+	if b.store == nil || inc == nil || inc.ID == "" || msgID == 0 {
+		return
+	}
+	if atomicStore, ok := b.store.(core.IncidentAtomicStore); ok {
+		if err := atomicStore.UpdateIncidentTGMessageID(ctx, inc.ID, int(msgID)); err != nil {
+			b.logger.Warn("telegram: persist TGMessageID failed", "incident_id", inc.ID, "err", err)
+		}
+		return
+	}
+	// Fallback when store does not implement IncidentAtomicStore: reload latest row
+	// before saving so concurrent status/severity transitions are not clobbered.
+	if latest, err := b.store.GetIncident(ctx, inc.ID); err == nil && latest != nil {
+		latest.TGMessageID = msgID
+		if saveErr := b.store.SaveIncident(ctx, latest); saveErr != nil {
+			b.logger.Warn("telegram: persist TGMessageID failed", "incident_id", inc.ID, "err", saveErr)
+		}
+		return
+	}
+	cp := *inc
+	cp.TGMessageID = msgID
+	if saveErr := b.store.SaveIncident(ctx, &cp); saveErr != nil {
+		b.logger.Warn("telegram: persist TGMessageID failed", "incident_id", inc.ID, "err", saveErr)
+	}
+}
+
 // NotifyIncident sends or updates (in-place) an incident alert card for all allowed chats.
-// If inc.TGMessageID is non-zero, editMessageText is called instead of sendMessage.
+// If inc.TGMessageID is non-zero, editMessageText is called instead of sendMessage,
+// unless an open incident escalates from lower severity to critical/compromise (which
+// sends a new loud message so operators receive a push notification).
 func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 	if inc == nil {
 		return errors.New("incident is nil")
@@ -296,29 +400,47 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		return nil
 	}
 
-	isNewMessage := inc.TGMessageID == 0
-	if isNewMessage {
-		if inc.Status == core.IncidentStatusMuted || inc.Status == core.IncidentStatusIgnored {
+	unlock := b.lockIncidentNotify(inc.ID)
+	defer unlock()
+
+	hasTracked := b.hasTrackedMessage(inc)
+	isMutedOrIgnored := inc.Status == core.IncidentStatusMuted || inc.Status == core.IncidentStatusIgnored
+	isAnyClosed := isIncidentActionClosed(inc.Status)
+	isLoudNow := piercesQuietHours(inc)
+
+	if !hasTracked {
+		if isMutedOrIgnored {
 			return nil
 		}
-		if b.isQuietHours(b.now()) && !piercesQuietHours(inc) {
+		if b.isQuietHours(b.now()) && !isLoudNow {
 			b.logger.Info("telegram: suppressing non-critical alert during quiet hours", "incident_id", inc.ID)
 			return nil
 		}
 	}
 
-	showCloud := b.callbacks.HasCloudControl == nil || b.callbacks.HasCloudControl(inc.NodeID)
+	wasLoud, knownLoud := b.lookupMessageLoud(inc.ID)
+	escalatedToLoud := hasTracked && !isAnyClosed && isLoudNow && knownLoud && !wasLoud
+
+	effectiveNodeID := resolveDefaultNodeID(inc.NodeID, b.nodeID)
+	showCloud := b.hasCloudControl(ctx, effectiveNodeID)
 	text := FormatIncidentMessageForLang(inc, b.lang)
-	markup := buildIncidentKeyboardWithCloud(inc, b.lang, b.callbackData, showCloud)
+	markup := buildIncidentKeyboardWithOptions(inc, b.lang, b.callbackData, showCloud, b.nodeID)
 
 	var firstErr error
 	var primaryMsgID int64
+	sentOrEdited := false
 	isLowSev := (inc.Severity == core.SeverityInfo || inc.Severity == core.SeverityWarn) && inc.Verdict != core.VerdictCompromise
-	disableNotif := isLowSev || (b.isQuietHours(b.now()) && !piercesQuietHours(inc))
+	disableNotif := isLowSev || (b.isQuietHours(b.now()) && !isLoudNow)
+	if escalatedToLoud || isLoudNow {
+		disableNotif = false
+	}
 
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		targetMsgID := b.lookupMessageID(inc, chatID)
-		if targetMsgID != 0 {
+		if isMutedOrIgnored && targetMsgID == 0 {
+			continue
+		}
+		if targetMsgID != 0 && !escalatedToLoud {
 			_, err := b.client.EditMessageText(ctx, EditMessageTextRequest{
 				ChatID:                chatID,
 				MessageID:             targetMsgID,
@@ -328,6 +450,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 				ReplyMarkup:           markup,
 			})
 			if err == nil || IsNotModified(err) {
+				sentOrEdited = true
 				b.recordMessageID(inc.ID, chatID, targetMsgID)
 				if b.isPrimaryChat(chatID) {
 					primaryMsgID = targetMsgID
@@ -341,7 +464,10 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 				}
 				continue
 			}
-			// Message was deleted on Telegram; fall through to send a fresh card.
+			// Message was deleted or can no longer be edited on Telegram.
+			if isMutedOrIgnored {
+				continue
+			}
 		}
 
 		msg, err := b.client.SendMessage(ctx, SendMessageRequest{
@@ -359,6 +485,7 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 			}
 			continue
 		}
+		sentOrEdited = true
 		if msg != nil && msg.MessageID != 0 {
 			b.recordMessageID(inc.ID, chatID, msg.MessageID)
 			if b.isPrimaryChat(chatID) {
@@ -367,15 +494,27 @@ func (b *Bot) NotifyIncident(ctx context.Context, inc *core.Incident) error {
 		}
 	}
 
+	if sentOrEdited {
+		b.recordMessageLoud(inc.ID, isLoudNow || (knownLoud && wasLoud))
+	}
+
 	if primaryMsgID != 0 && inc.TGMessageID != primaryMsgID {
 		inc.TGMessageID = primaryMsgID
-		if b.store != nil && inc.ID != "" {
-			if err := b.store.SaveIncident(ctx, inc); err != nil {
-				b.logger.Warn("telegram: persist TGMessageID failed", "incident_id", inc.ID, "err", err)
-			}
-		}
+		b.persistTGMessageID(ctx, inc, primaryMsgID)
 	}
 	return firstErr
+}
+
+func (b *Bot) hasTrackedMessage(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if inc.TGMessageID != 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.msgIDs[inc.ID]) > 0
 }
 
 func (b *Bot) lookupMessageID(inc *core.Incident, chatID int64) int64 {
@@ -393,12 +532,40 @@ func (b *Bot) lookupMessageID(inc *core.Incident, chatID int64) int64 {
 	return 0
 }
 
+func (b *Bot) lookupMessageLoud(incID string) (loud bool, known bool) {
+	if incID == "" {
+		return false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.msgLoud == nil {
+		return false, false
+	}
+	v, ok := b.msgLoud[incID]
+	return v, ok
+}
+
+func (b *Bot) recordMessageLoud(incID string, loud bool) {
+	if incID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.msgLoud == nil {
+		b.msgLoud = make(map[string]bool)
+	}
+	b.msgLoud[incID] = loud
+}
+
 func (b *Bot) recordMessageID(incID string, chatID, msgID int64) {
 	if incID == "" || msgID == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.msgIDs == nil {
+		b.msgIDs = make(map[string]map[int64]int64)
+	}
 	if _, ok := b.msgIDs[incID]; !ok {
 		b.msgIDs[incID] = make(map[int64]int64)
 		b.msgIDOrder = append(b.msgIDOrder, incID)
@@ -406,6 +573,7 @@ func (b *Bot) recordMessageID(incID string, chatID, msgID int64) {
 			oldest := b.msgIDOrder[0]
 			b.msgIDOrder = b.msgIDOrder[1:]
 			delete(b.msgIDs, oldest)
+			delete(b.msgLoud, oldest)
 		}
 	}
 	b.msgIDs[incID][chatID] = msgID
@@ -441,10 +609,7 @@ func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary stri
 		return nil
 	}
 	ui := b.ui()
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" {
-		nodeID = b.nodeID
-	}
+	nodeID = resolveDefaultNodeID(nodeID, b.nodeID)
 	if strings.TrimSpace(title) == "" {
 		title = ui.TamperDefaultTitle
 	}
@@ -455,8 +620,8 @@ func (b *Bot) NotifyTamperAlert(ctx context.Context, nodeID, title, summary stri
 		fmt.Fprintf(&sb, "\n\n%s", EscapeHTML(TruncateRunes(summary, 1200)))
 	}
 	var markup *InlineKeyboardMarkup
-	if b.hasCloudControl(nodeID) {
-		markup = buildTamperCloudKeyboardWith(nodeID, b.lang, b.callbackData)
+	if b.hasCloudControl(ctx, nodeID) {
+		markup = buildTamperCloudKeyboardWithNode(nodeID, b.nodeID, b.lang, b.callbackData)
 	}
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
@@ -534,8 +699,81 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 	return firstErr
 }
 
-func (b *Bot) hasCloudControl(nodeID string) bool {
+func (b *Bot) hasCloudControl(ctx context.Context, nodeID string) bool {
+	if b.callbacks.HasCloudControlCtx != nil {
+		cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return b.callbacks.HasCloudControlCtx(cCtx, nodeID)
+	}
 	return b.callbacks.HasCloudControl == nil || b.callbacks.HasCloudControl(nodeID)
+}
+
+func (b *Bot) ensureBotIdentity(ctx context.Context) (int64, string) {
+	b.mu.Lock()
+	if b.botMeFetched {
+		id, username := b.botID, b.botUsername
+		b.mu.Unlock()
+		return id, username
+	}
+	if b.client == nil {
+		b.mu.Unlock()
+		return 0, ""
+	}
+	now := b.now()
+	if !b.botMeLastTry.IsZero() && now.Sub(b.botMeLastTry) < 30*time.Second {
+		id, username := b.botID, b.botUsername
+		b.mu.Unlock()
+		return id, username
+	}
+	b.botMeLastTry = now
+	b.mu.Unlock()
+
+	meCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	me, err := b.client.GetMe(meCtx)
+	if err != nil || me == nil {
+		if err != nil {
+			b.logger.Debug("telegram: getMe failed", "err", err)
+		}
+		b.mu.Lock()
+		id, username := b.botID, b.botUsername
+		b.mu.Unlock()
+		return id, username
+	}
+	username := strings.TrimPrefix(strings.TrimSpace(me.Username), "@")
+	b.mu.Lock()
+	b.botID = me.ID
+	b.botUsername = username
+	b.botMeFetched = true
+	b.mu.Unlock()
+	return me.ID, username
+}
+
+// parseCommandTarget parses a command token (e.g. "/stop" or "/stop@vigil_bot").
+// If a @bot target is present, it verifies via cached getMe that the command targets
+// this bot; commands addressed to another bot (or when own username is unknown) fail closed.
+func (b *Bot) parseCommandTarget(ctx context.Context, rawToken string) (string, bool) {
+	tok := strings.ToLower(strings.TrimSpace(rawToken))
+	if tok == "" || !strings.HasPrefix(tok, "/") {
+		return "", false
+	}
+	idx := strings.IndexByte(tok, '@')
+	if idx < 0 {
+		return tok, true
+	}
+	cmd := tok[:idx]
+	targetBot := strings.TrimSpace(tok[idx+1:])
+	if targetBot == "" {
+		return "", false
+	}
+	_, ownUsername := b.ensureBotIdentity(ctx)
+	if ownUsername == "" {
+		return "", false
+	}
+	if !strings.EqualFold(targetBot, ownUsername) {
+		return "", false
+	}
+	return cmd, true
 }
 
 func (b *Bot) sendTyping(ctx context.Context, chatID int64) {
@@ -621,13 +859,69 @@ func (b *Bot) registerCommands(ctx context.Context) {
 	}
 }
 
+func (b *Bot) loadPersistedOffset(ctx context.Context) int64 {
+	if b.store == nil {
+		return 0
+	}
+	bCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	bl, err := b.store.GetBaseline(bCtx, telegramOffsetBaselineKey)
+	if err != nil || bl == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(bl.ValueJSON)
+	if raw == "" {
+		return 0
+	}
+	if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+		return id + 1
+	}
+	var obj struct {
+		LastUpdateID int64 `json:"last_update_id"`
+	}
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj.LastUpdateID > 0 {
+		return obj.LastUpdateID + 1
+	}
+	return 0
+}
+
+func (b *Bot) persistLastUpdateID(ctx context.Context, updateID int64) {
+	if b.store == nil || updateID <= 0 {
+		return
+	}
+	bCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := b.store.SetBaseline(bCtx, telegramOffsetBaselineKey, strconv.FormatInt(updateID, 10)); err != nil {
+		b.logger.Warn("telegram: persist last_update_id failed", "update_id", updateID, "err", err)
+	}
+}
+
+func (b *Bot) ackOffset(ctx context.Context, offset int64) {
+	if offset <= 0 {
+		return
+	}
+	b.persistLastUpdateID(ctx, offset-1)
+	if b.client == nil {
+		return
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if _, err := b.client.GetUpdates(ackCtx, offset, 0); err != nil {
+		b.logger.Debug("telegram: ack offset failed", "offset", offset, "err", err)
+	}
+}
+
 // Run starts the long-polling loop until ctx is canceled.
 // Slow commands and callbacks execute in a bounded WaitGroup-tracked worker pool
 // so /stop and emergency kill-switch buttons are never blocked.
 func (b *Bot) Run(ctx context.Context) error {
 	b.registerCommands(ctx)
+	b.ensureBotIdentity(ctx)
+
 	workCh := make(chan Update, defaultWorkerQueueSize)
 	prioritySem := make(chan struct{}, defaultPriorityConcurrency)
+	stopSem := make(chan struct{}, defaultPriorityConcurrency)
+	overflowAnsSem := make(chan struct{}, defaultPriorityConcurrency)
 	var wg sync.WaitGroup
 
 	for i := 0; i < defaultWorkerPoolSize; i++ {
@@ -647,12 +941,21 @@ func (b *Bot) Run(ctx context.Context) error {
 			}
 		}()
 	}
+
+	offset := b.loadPersistedOffset(ctx)
+	lastAckedOffset := offset
+
 	defer func() {
+		if offset > 0 {
+			b.persistLastUpdateID(context.Background(), offset-1)
+			if offset > lastAckedOffset {
+				b.ackOffset(context.Background(), offset)
+			}
+		}
 		close(workCh)
 		wg.Wait()
 	}()
 
-	var offset int64
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 
@@ -678,22 +981,52 @@ func (b *Bot) Run(ctx context.Context) error {
 			continue
 		}
 		backoff = time.Second
+		if offset > lastAckedOffset {
+			lastAckedOffset = offset
+		}
 
+		var batchMaxID int64
 		for _, upd := range updates {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
+			}
+			if upd.UpdateID > batchMaxID {
+				batchMaxID = upd.UpdateID
 			}
 			if !b.isUpdateAllowed(upd) {
 				b.logUnauthorizedUpdate(upd)
 				continue
 			}
-			if isStopUpdate(upd) {
-				// Execute kill switch immediately on a dedicated tracked goroutine, never queued behind slow runs.
-				wg.Add(1)
-				go func(u Update) {
-					defer wg.Done()
-					b.HandleUpdate(ctx, u)
-				}(upd)
+			if upd.Message != nil && b.isMessageStale(upd.Message) {
+				b.logger.Warn("telegram: dropped stale message", "update_id", upd.UpdateID, "chat_id", upd.Message.Chat.ID, "date", upd.Message.Date)
+				continue
+			}
+			if b.isDestructiveUpdate(ctx, upd) {
+				ackTarget := upd.UpdateID + 1
+				if ackTarget > lastAckedOffset {
+					b.ackOffset(ctx, ackTarget)
+					lastAckedOffset = ackTarget
+				}
+			}
+			if b.isStopUpdate(ctx, upd) {
+				// Execute kill switch immediately on a bounded tracked goroutine, never queued behind slow runs.
+				select {
+				case stopSem <- struct{}{}:
+					wg.Add(1)
+					go func(u Update) {
+						defer wg.Done()
+						defer func() { <-stopSem }()
+						sCtx, sCancel := context.WithTimeout(ctx, 5*time.Second)
+						defer sCancel()
+						b.HandleUpdate(sCtx, u)
+					}(upd)
+				default:
+					if b.agent != nil {
+						b.agent.SetPaused(true)
+						b.agent.CancelAll()
+					}
+					b.logger.Warn("telegram: /stop concurrency cap reached, paused agent inline", "update_id", upd.UpdateID)
+				}
 				continue
 			}
 			if isEmergencyCallbackUpdate(upd) {
@@ -714,26 +1047,97 @@ func (b *Bot) Run(ctx context.Context) error {
 			default:
 				b.logger.Warn("telegram: worker queue full, dropping update", "update_id", upd.UpdateID)
 				if upd.CallbackQuery != nil {
-					wg.Add(1)
-					go func(cbID string) {
-						defer wg.Done()
-						b.answerCallback(ctx, cbID, b.ui().QueueOverloaded, true)
-					}(upd.CallbackQuery.ID)
+					select {
+					case overflowAnsSem <- struct{}{}:
+						wg.Add(1)
+						go func(cbID string) {
+							defer wg.Done()
+							defer func() { <-overflowAnsSem }()
+							aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
+							defer aCancel()
+							b.answerCallback(aCtx, cbID, b.ui().QueueOverloaded, true)
+						}(upd.CallbackQuery.ID)
+					default:
+						b.logger.Warn("telegram: overflow answerCallback concurrency cap reached", "callback_id", upd.CallbackQuery.ID)
+					}
 				}
 			}
+		}
+		if batchMaxID > 0 {
+			b.persistLastUpdateID(ctx, batchMaxID)
 		}
 	}
 }
 
-func (b *Bot) isUpdateAllowed(upd Update) bool {
-	if upd.CallbackQuery != nil {
-		if upd.CallbackQuery.Message == nil {
+func (b *Bot) isMessageAuthorized(msg *Message, requireFrom bool) bool {
+	if msg == nil {
+		return false
+	}
+	if !b.isAllowed(msg.Chat.ID) {
+		return false
+	}
+	if msg.From != nil && msg.From.IsBot {
+		return false
+	}
+	if msg.Chat.Type == "channel" {
+		return false
+	}
+	if len(b.allowedUsers) > 0 {
+		if msg.From == nil || msg.From.ID == 0 || !b.isAllowedUser(msg.From.ID) {
 			return false
 		}
-		return b.isAllowed(upd.CallbackQuery.Message.Chat.ID)
+		return msg.Chat.Type == "private" || msg.Chat.Type == "group" || msg.Chat.Type == "supergroup"
+	}
+	// When AllowedUserIDs is empty, fail closed to private chats only.
+	if msg.Chat.Type != "private" || msg.Chat.ID <= 0 {
+		return false
+	}
+	if msg.From == nil || msg.From.ID == 0 {
+		return !requireFrom
+	}
+	return msg.From.ID == msg.Chat.ID
+}
+
+func (b *Bot) isCallbackAuthorized(cb *CallbackQuery) bool {
+	if cb == nil || cb.Message == nil {
+		return false
+	}
+	chat := cb.Message.Chat
+	if !b.isAllowed(chat.ID) {
+		return false
+	}
+	if cb.From.IsBot || cb.From.ID == 0 {
+		return false
+	}
+	if chat.Type == "channel" {
+		return false
+	}
+	if len(b.allowedUsers) > 0 {
+		if !b.isAllowedUser(cb.From.ID) {
+			return false
+		}
+		return chat.Type == "private" || chat.Type == "group" || chat.Type == "supergroup"
+	}
+	// When AllowedUserIDs is empty, fail closed to private chats only.
+	if chat.Type != "private" || chat.ID <= 0 {
+		return false
+	}
+	return cb.From.ID == chat.ID
+}
+
+func (b *Bot) isMessageStale(msg *Message) bool {
+	if msg == nil || msg.Date <= 0 {
+		return false
+	}
+	return b.now().Sub(time.Unix(msg.Date, 0)) > maxMessageAge
+}
+
+func (b *Bot) isUpdateAllowed(upd Update) bool {
+	if upd.CallbackQuery != nil {
+		return b.isCallbackAuthorized(upd.CallbackQuery)
 	}
 	if upd.Message != nil {
-		return b.isAllowed(upd.Message.Chat.ID)
+		return b.isMessageAuthorized(upd.Message, true)
 	}
 	return false
 }
@@ -743,16 +1147,58 @@ func (b *Bot) logUnauthorizedUpdate(upd Update) {
 		if upd.CallbackQuery.Message == nil {
 			b.logger.Warn("telegram: dropped callback query without message", "callback_id", upd.CallbackQuery.ID)
 		} else {
-			b.logger.Warn("telegram: dropped unauthorized callback", "chat_id", upd.CallbackQuery.Message.Chat.ID)
+			b.logger.Warn("telegram: dropped unauthorized callback",
+				"chat_id", upd.CallbackQuery.Message.Chat.ID,
+				"chat_type", upd.CallbackQuery.Message.Chat.Type,
+				"from_id", upd.CallbackQuery.From.ID,
+				"is_bot", upd.CallbackQuery.From.IsBot)
 		}
 		return
 	}
 	if upd.Message != nil {
-		b.logger.Warn("telegram: dropped unauthorized message", "chat_id", upd.Message.Chat.ID)
+		var fromID int64
+		var isBot bool
+		if upd.Message.From != nil {
+			fromID = upd.Message.From.ID
+			isBot = upd.Message.From.IsBot
+		}
+		b.logger.Warn("telegram: dropped unauthorized message",
+			"chat_id", upd.Message.Chat.ID,
+			"chat_type", upd.Message.Chat.Type,
+			"from_id", fromID,
+			"is_bot", isBot)
 	}
 }
 
-func isStopUpdate(upd Update) bool {
+func (b *Bot) isDestructiveUpdate(ctx context.Context, upd Update) bool {
+	if upd.CallbackQuery != nil {
+		parts := strings.SplitN(upd.CallbackQuery.Data, ":", 3)
+		if len(parts) == 3 && parts[0] == "act" {
+			switch parts[1] {
+			case "confirm_cloudlock", "confirm_cloudoff", "resolve", "contain", "freeze", "disable", "undo", "notme":
+				return true
+			}
+		}
+		return false
+	}
+	if upd.Message != nil {
+		fields := strings.Fields(strings.TrimSpace(upd.Message.Text))
+		if len(fields) == 0 {
+			return false
+		}
+		cmd, forUs := b.parseCommandTarget(ctx, fields[0])
+		if !forUs {
+			return false
+		}
+		switch cmd {
+		case "/stop", "/undo", "/unban":
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bot) isStopUpdate(ctx context.Context, upd Update) bool {
 	if upd.Message == nil {
 		return false
 	}
@@ -760,11 +1206,8 @@ func isStopUpdate(upd Update) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	cmd := strings.ToLower(fields[0])
-	if idx := strings.IndexByte(cmd, '@'); idx >= 0 {
-		cmd = cmd[:idx]
-	}
-	return cmd == "/stop"
+	cmd, forUs := b.parseCommandTarget(ctx, fields[0])
+	return forUs && cmd == "/stop"
 }
 
 func isEmergencyCallbackUpdate(upd Update) bool {
@@ -776,22 +1219,51 @@ func isEmergencyCallbackUpdate(upd Update) bool {
 		strings.HasPrefix(data, "act:cloudoff:") ||
 		strings.HasPrefix(data, "act:confirm_cloudlock:") ||
 		strings.HasPrefix(data, "act:confirm_cloudoff:") ||
+		strings.HasPrefix(data, "act:cancel_cloud:") ||
+		strings.HasPrefix(data, "act:keep:") ||
+		strings.HasPrefix(data, "act:undo:") ||
 		strings.HasPrefix(data, "act:notme:")
 }
 
-// HandleUpdate processes a single incoming Telegram Update with whitelist enforcement.
+// HandleUpdate processes a single incoming Telegram Update with whitelist enforcement,
+// a per-action deadline, and panic recovery.
 func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
+	timeout := b.actionTimeout
+	if timeout <= 0 {
+		timeout = defaultActionTimeout
+	}
+	actCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	defer func() {
+		if r := recover(); r != nil {
+			b.logger.Error("telegram: panic recovered in update handler",
+				"update_id", upd.UpdateID,
+				"panic", fmt.Sprint(r),
+				"stack", string(debug.Stack()))
+		}
+	}()
+
 	if upd.CallbackQuery != nil {
-		b.handleCallback(ctx, upd.CallbackQuery)
+		b.handleCallback(actCtx, upd.CallbackQuery)
 		return
 	}
 	if upd.Message != nil {
-		b.handleMessage(ctx, upd.Message)
+		b.handleMessage(actCtx, upd.Message)
 	}
 }
 
+func replyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	}
+	return ctx, func() {}
+}
+
 func (b *Bot) answerCallback(ctx context.Context, id, text string, showAlert bool) {
-	if err := b.client.AnswerCallbackQuery(ctx, AnswerCallbackQueryRequest{
+	rCtx, cancel := replyContext(ctx)
+	defer cancel()
+	if err := b.client.AnswerCallbackQuery(rCtx, AnswerCallbackQueryRequest{
 		CallbackQueryID: id,
 		Text:            text,
 		ShowAlert:       showAlert,
@@ -801,7 +1273,9 @@ func (b *Bot) answerCallback(ctx context.Context, id, text string, showAlert boo
 }
 
 func (b *Bot) replyHTML(ctx context.Context, chatID int64, text string) {
-	if _, err := b.client.SendMessage(ctx, SendMessageRequest{
+	rCtx, cancel := replyContext(ctx)
+	defer cancel()
+	if _, err := b.client.SendMessage(rCtx, SendMessageRequest{
 		ChatID:                chatID,
 		Text:                  text,
 		ParseMode:             ParseModeHTML,

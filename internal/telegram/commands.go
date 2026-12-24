@@ -6,36 +6,114 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"vigil/internal/agent"
 	"vigil/internal/core"
 )
 
 func (b *Bot) handleMessage(ctx context.Context, msg *Message) {
-	chatID := msg.Chat.ID
-	if !b.isAllowed(chatID) {
-		b.logger.Warn("telegram: dropped unauthorized message", "chat_id", chatID)
+	if !b.isMessageAuthorized(msg, false) {
+		b.logUnauthorizedUpdate(Update{Message: msg})
 		return
+	}
+	if b.isMessageStale(msg) {
+		b.logger.Warn("telegram: dropped stale message", "chat_id", msg.Chat.ID, "date", msg.Date)
+		return
+	}
+	chatID := msg.Chat.ID
+	var fromID int64
+	if msg.From != nil && msg.From.ID != 0 {
+		fromID = msg.From.ID
+	} else if msg.Chat.Type == "private" && msg.Chat.ID > 0 {
+		fromID = msg.Chat.ID
 	}
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
 		return
 	}
 	if strings.HasPrefix(text, "/") {
-		b.handleCommand(ctx, chatID, text)
+		b.handleCommand(ctx, chatID, fromID, text)
 		return
 	}
-	b.handleAsk(ctx, chatID, text)
+	if msg.Chat.Type != "private" {
+		botID, botUsername := b.ensureBotIdentity(ctx)
+		isReplyToBot := msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil &&
+			((botID != 0 && msg.ReplyToMessage.From.ID == botID) ||
+				(botUsername != "" && strings.EqualFold(msg.ReplyToMessage.From.Username, botUsername)))
+		mentioned, stripped := stripBotMention(text, botUsername)
+		if !isReplyToBot && !mentioned {
+			return
+		}
+		if mentioned {
+			text = strings.TrimSpace(stripped)
+			if text == "" {
+				return
+			}
+		}
+	}
+	b.handleAsk(ctx, chatID, fromID, text)
 }
 
-func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
+func isUsernameChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+func stripBotMention(text, botUsername string) (bool, string) {
+	botUsername = strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
+	if botUsername == "" {
+		return false, text
+	}
+	needle := "@" + botUsername
+	var out strings.Builder
+	matched := false
+	pos := 0
+	for pos < len(text) {
+		rel := strings.IndexByte(text[pos:], '@')
+		if rel < 0 {
+			out.WriteString(text[pos:])
+			break
+		}
+		start := pos + rel
+		end := start + len(needle)
+		if end <= len(text) && strings.EqualFold(text[start:end], needle) {
+			leftOK := start == 0
+			if !leftOK {
+				prevRune, _ := utf8.DecodeLastRuneInString(text[:start])
+				leftOK = !isUsernameChar(prevRune)
+			}
+			rightOK := end == len(text)
+			if !rightOK {
+				nextRune, _ := utf8.DecodeRuneInString(text[end:])
+				rightOK = !isUsernameChar(nextRune)
+			}
+			if leftOK && rightOK {
+				matched = true
+				out.WriteString(text[pos:start])
+				if end < len(text) && (text[end] == ',' || text[end] == ':') {
+					end++
+				}
+				pos = end
+				continue
+			}
+		}
+		out.WriteString(text[pos : start+1])
+		pos = start + 1
+	}
+	if !matched {
+		return false, text
+	}
+	return true, strings.Join(strings.Fields(out.String()), " ")
+}
+
+func (b *Bot) handleCommand(ctx context.Context, chatID, fromID int64, raw string) {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
 		return
 	}
-	cmd := strings.ToLower(fields[0])
-	if idx := strings.IndexByte(cmd, '@'); idx >= 0 {
-		cmd = cmd[:idx]
+	cmd, forUs := b.parseCommandTarget(ctx, fields[0])
+	if !forUs {
+		return
 	}
 	argStr := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
 
@@ -74,7 +152,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, raw string) {
 			b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode(ui.AskArgPlaceholder))
 			return
 		}
-		b.handleAsk(ctx, chatID, argStr)
+		b.handleAsk(ctx, chatID, fromID, argStr)
 	case "/stop":
 		b.cmdStop(ctx, chatID)
 	case "/resume":
@@ -110,6 +188,31 @@ func (b *Bot) cmdScan(ctx context.Context, chatID int64) {
 	b.replyHTML(ctx, chatID, fmt.Sprintf("🔎 <b>%s:</b> %s", EscapeHTML(ui.ScanHeader), EscapeHTML(res)))
 }
 
+func (b *Bot) sendIncidentDirect(ctx context.Context, chatID int64, inc *core.Incident, logAction string) {
+	effectiveNodeID := resolveDefaultNodeID(inc.NodeID, b.nodeID)
+	text := FormatIncidentMessageForLang(inc, b.lang)
+	markup := buildIncidentKeyboardWithOptions(inc, b.lang, b.callbackData, b.hasCloudControl(ctx, effectiveNodeID), b.nodeID)
+	msg, err := b.client.SendMessage(ctx, SendMessageRequest{
+		ChatID:                chatID,
+		Text:                  text,
+		ParseMode:             ParseModeHTML,
+		DisableWebPagePreview: true,
+		ReplyMarkup:           markup,
+	})
+	if err != nil {
+		b.logger.Warn("telegram: send "+logAction+" incident failed", "incident_id", inc.ID, "chat_id", chatID, "err", err)
+		return
+	}
+	if msg != nil && msg.MessageID != 0 {
+		b.recordMessageID(inc.ID, chatID, msg.MessageID)
+		b.recordMessageLoud(inc.ID, piercesQuietHours(inc))
+		if b.isPrimaryChat(chatID) && inc.TGMessageID != msg.MessageID {
+			inc.TGMessageID = msg.MessageID
+			b.persistTGMessageID(ctx, inc, msg.MessageID)
+		}
+	}
+}
+
 func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 	ui := b.ui()
 	if b.agent == nil {
@@ -133,30 +236,7 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntClean))
 		return
 	}
-	text := FormatIncidentMessageForLang(inc, b.lang)
-	markup := buildIncidentKeyboardWithCloud(inc, b.lang, b.callbackData, b.hasCloudControl(inc.NodeID))
-	msg, err := b.client.SendMessage(ctx, SendMessageRequest{
-		ChatID:                chatID,
-		Text:                  text,
-		ParseMode:             ParseModeHTML,
-		DisableWebPagePreview: true,
-		ReplyMarkup:           markup,
-	})
-	if err != nil {
-		b.logger.Warn("telegram: send hunt incident failed", "incident_id", inc.ID, "chat_id", chatID, "err", err)
-		return
-	}
-	if msg != nil && msg.MessageID != 0 {
-		b.recordMessageID(inc.ID, chatID, msg.MessageID)
-		if b.isPrimaryChat(chatID) && inc.TGMessageID != msg.MessageID {
-			inc.TGMessageID = msg.MessageID
-			if b.store != nil && inc.ID != "" {
-				if saveErr := b.store.SaveIncident(ctx, inc); saveErr != nil {
-					b.logger.Warn("telegram: persist hunt TGMessageID failed", "incident_id", inc.ID, "err", saveErr)
-				}
-			}
-		}
-	}
+	b.sendIncidentDirect(ctx, chatID, inc, "hunt")
 }
 
 func (b *Bot) cmdVulns(ctx context.Context, chatID int64) {
@@ -207,11 +287,45 @@ func (b *Bot) cmdDeployWindow(ctx context.Context, chatID int64, mode, durArg st
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowNotWired))
 		return
 	}
+	label := ui.WindowDeployLabel
+	if mode == "work" {
+		label = ui.WindowWorkLabel
+	}
+
+	fields := strings.Fields(strings.TrimSpace(durArg))
+	if len(fields) > 0 {
+		first := strings.ToLower(fields[0])
+		if first == "clear" || first == "off" || first == "stop" {
+			clearMode := "clear"
+			targetNode := ""
+			if len(fields) >= 2 {
+				if candidate := strings.TrimPrefix(strings.TrimSpace(fields[1]), "@"); candidate != "" {
+					clearMode = "clear:" + candidate
+					targetNode = candidate
+				}
+			}
+			if err := b.callbacks.OnDeployWindow(ctx, clearMode, 0); err != nil {
+				b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(err.Error()))
+				return
+			}
+			if targetNode != "" {
+				b.replyHTML(ctx, chatID, fmt.Sprintf(ui.WindowNodeClearedFmt, EscapeHTML(label), FormatCode(targetNode)))
+				return
+			}
+			b.replyHTML(ctx, chatID, fmt.Sprintf(ui.WindowClearedFmt, EscapeHTML(label)))
+			return
+		}
+	}
+
 	dur := fallback
-	if durArg != "" {
-		parsed, err := time.ParseDuration(strings.Fields(durArg)[0])
+	if len(fields) > 0 {
+		parsed, err := time.ParseDuration(fields[0])
 		if err != nil || parsed <= 0 {
 			b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowBadDuration)+FormatCode("/"+mode+" 45m"))
+			return
+		}
+		if parsed > maxDeployWindowDuration {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowMaxDuration)+FormatCode("/"+mode+" 4h"))
 			return
 		}
 		dur = parsed
@@ -219,10 +333,6 @@ func (b *Bot) cmdDeployWindow(ctx context.Context, chatID int64, mode, durArg st
 	if err := b.callbacks.OnDeployWindow(ctx, mode, dur); err != nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(err.Error()))
 		return
-	}
-	label := ui.WindowDeployLabel
-	if mode == "work" {
-		label = ui.WindowWorkLabel
 	}
 	b.replyHTML(ctx, chatID, fmt.Sprintf(ui.WindowActivatedFmt, EscapeHTML(label), FormatCode(dur.String())))
 }
@@ -364,11 +474,7 @@ func (b *Bot) cmdResume(ctx context.Context, chatID int64) {
 		return
 	}
 	b.agent.SetPaused(false)
-	if b.lang == "ru" {
-		b.replyHTML(ctx, chatID, "▶️ <b>Агент возобновлён</b> — триаж и автодействия снова активны.")
-		return
-	}
-	b.replyHTML(ctx, chatID, "▶️ <b>Agent resumed</b> — triage and approved actions are active again.")
+	b.replyHTML(ctx, chatID, ui.ResumeConfirmed)
 }
 
 func (b *Bot) cmdClean(ctx context.Context, chatID int64, targetArg string) {
@@ -385,22 +491,14 @@ func (b *Bot) cmdClean(ctx context.Context, chatID int64, targetArg string) {
 	inc, err := b.agent.AnalyzeDiskHygiene(ctx, targetNode)
 	stopTyping()
 	if err != nil {
-		prefix := "Disk analysis failed: "
-		if b.lang == "ru" {
-			prefix = "Ошибка анализа диска: "
-		}
-		b.replyHTML(ctx, chatID, EscapeHTML(prefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.CleanErrorPrefix)+EscapeHTML(err.Error()))
 		return
 	}
 	if inc == nil {
-		msg := "Disk check completed: no reclaimable caches found."
-		if b.lang == "ru" {
-			msg = "Проверка диска завершена: безопасных кешей для очистки не найдено."
-		}
-		b.replyHTML(ctx, chatID, EscapeHTML(msg))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.CleanEmpty))
 		return
 	}
-	_ = b.NotifyIncident(ctx, inc)
+	b.sendIncidentDirect(ctx, chatID, inc, "clean")
 }
 
 func parseAskTarget(rawPrompt, defaultNode string) (nodeID, question string) {
@@ -424,7 +522,7 @@ func parseAskTarget(rawPrompt, defaultNode string) (nodeID, question string) {
 	return candidate, strings.TrimSpace(trimmed[idx:])
 }
 
-func (b *Bot) handleAsk(ctx context.Context, chatID int64, prompt string) {
+func (b *Bot) handleAsk(ctx context.Context, chatID, fromID int64, prompt string) {
 	ui := b.ui()
 	if b.agent == nil {
 		b.replyHTML(ctx, chatID, EscapeHTML(ui.AgentNotWired))
@@ -436,7 +534,11 @@ func (b *Bot) handleAsk(ctx context.Context, chatID int64, prompt string) {
 		return
 	}
 	stopTyping := b.startTyping(ctx, chatID)
-	askCtx := agent.WithChatScope(ctx, fmt.Sprintf("tg:%d", chatID))
+	scope := fmt.Sprintf("tg:%d", chatID)
+	if fromID != 0 {
+		scope = fmt.Sprintf("tg:%d:%d", chatID, fromID)
+	}
+	askCtx := agent.WithChatScope(ctx, scope)
 	answer, err := b.agent.AskChat(askCtx, targetNode, question)
 	stopTyping()
 	if err != nil {

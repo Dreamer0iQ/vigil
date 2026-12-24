@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +32,19 @@ const (
 	defaultProbeTimeout         = 10 * time.Second
 	pubkeyBaselinePrefix        = "hub:node_pubkey:"
 	maxDeadmanEvidenceCount     = 10
-	maxConcurrentHandshakes     = 64
+	maxConcurrentHandshakes     = 256
+	maxPerIPHandshakes          = 4
+	handshakeReadTimeout        = 5 * time.Second
 	heartbeatMaxSkew            = 2 * time.Minute
 	identityTamperAlertCooldown = 5 * time.Minute
 	maxConcurrentCloseWorkers   = 32
+	defaultPendingBinaryTTL     = 24 * time.Hour
+	maxIPRateTrackers           = 4096
+	maxSpoofTrackers            = 4096
+	maxAsyncAlertQueue          = 256
 )
+
+var reValidNodeID = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
 var (
 	// ErrNodeNotConnected is returned when dispatching a command to an offline/unknown node.
@@ -43,6 +55,8 @@ var (
 	ErrCommandTimeout = errors.New("command timed out")
 	// ErrInvalidToken is returned when a join token is missing, unknown, expired, or already used.
 	ErrInvalidToken = errors.New("invalid or expired join token")
+	// ErrDuplicateCommandID is returned when a caller dispatches a command whose ID is already in flight.
+	ErrDuplicateCommandID = errors.New("duplicate in-flight command id")
 )
 
 // ServerConfig configures a witness Hub Server.
@@ -51,6 +65,7 @@ type ServerConfig struct {
 	Bus               core.EventBus
 	Notifier          core.Notifier
 	HubPrivKey        ed25519.PrivateKey
+	LocalNodeName     string
 	HeartbeatTimeout  time.Duration
 	WatchdogInterval  time.Duration
 	JoinTokenTTL      time.Duration
@@ -76,10 +91,51 @@ type ProbeResult struct {
 }
 
 type joinToken struct {
-	token     string
-	name      string
-	expiresAt time.Time
-	used      bool
+	token      string
+	name       string
+	expiresAt  time.Time
+	used       bool
+	inProgress bool
+}
+
+type tokenBucket struct {
+	mu         sync.Mutex
+	tokens     float64
+	capacity   float64
+	refillRate float64
+	lastRefill time.Time
+}
+
+func newTokenBucket(capacity, refillPerSec float64, now time.Time) *tokenBucket {
+	return &tokenBucket{
+		tokens:     capacity,
+		capacity:   capacity,
+		refillRate: refillPerSec,
+		lastRefill: now,
+	}
+}
+
+func (b *tokenBucket) allow(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if now.After(b.lastRefill) {
+		elapsed := now.Sub(b.lastRefill).Seconds()
+		b.tokens += elapsed * b.refillRate
+		if b.tokens > b.capacity {
+			b.tokens = b.capacity
+		}
+		b.lastRefill = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+type ipRateEntry struct {
+	bucket   *tokenBucket
+	lastSeen time.Time
 }
 
 type nodeSession struct {
@@ -93,18 +149,28 @@ type nodeSession struct {
 	hbMu            sync.Mutex
 	lastHeartbeatTS time.Time
 
+	hbLimiter     *tokenBucket
+	eventLimiter  *tokenBucket
+	maydayLimiter *tokenBucket
+	telemLimiter  *tokenBucket
+
 	readyCh   chan struct{}
 	readyErr  error
 	readyOnce sync.Once
 }
 
 func newNodeSession(id, nonce string, conn *websocket.Conn, readCancel context.CancelFunc) *nodeSession {
+	now := time.Now().UTC()
 	return &nodeSession{
-		id:         id,
-		nonce:      nonce,
-		conn:       conn,
-		readCancel: readCancel,
-		readyCh:    make(chan struct{}),
+		id:            id,
+		nonce:         nonce,
+		conn:          conn,
+		readCancel:    readCancel,
+		hbLimiter:     newTokenBucket(16, 4, now),
+		eventLimiter:  newTokenBucket(300, 100, now),
+		maydayLimiter: newTokenBucket(20, 2, now),
+		telemLimiter:  newTokenBucket(80, 16, now),
+		readyCh:       make(chan struct{}),
 	}
 }
 
@@ -185,10 +251,13 @@ func closeSessionsNow(sessions []*nodeSession) {
 }
 
 type vulnChunkBatch struct {
-	expected int
-	received map[int]struct{}
-	failed   bool
-	ids      []string
+	expected  int
+	received  map[int]struct{}
+	failed    bool
+	idSet     map[string]struct{}
+	ids       []string
+	findings  []core.VulnFinding
+	updatedAt time.Time
 }
 
 type pendingCommand struct {
@@ -206,24 +275,41 @@ type Server struct {
 	log      *slog.Logger
 	mux      *http.ServeMux
 
-	mu                    sync.RWMutex
-	closed                bool
-	startedAt             time.Time
-	tlsFP                 string
-	tokens                map[string]*joinToken
-	nodes                 map[string]core.NodeInfo
-	pinnedKeys            map[string]ed25519.PublicKey
-	conns                 map[string]*nodeSession
-	activeConns           map[*websocket.Conn]struct{}
-	pending               map[string]pendingCommand
-	alertedBinaryMismatch map[string]string
-	identityAlertAt       map[string]time.Time
-	lastHeartbeatDBWrite  map[string]time.Time
-	heartbeatDBInterval   time.Duration
-	vulnChunkBatches      map[string]*vulnChunkBatch
+	mu                     sync.RWMutex
+	closed                 bool
+	startedAt              time.Time
+	tlsFP                  string
+	tlsLeafFP              string
+	allowLoopbackProbe     bool
+	tokens                 map[string]*joinToken
+	nodes                  map[string]core.NodeInfo
+	pinnedKeys             map[string]ed25519.PublicKey
+	conns                  map[string]*nodeSession
+	activeConns            map[*websocket.Conn]struct{}
+	pending                map[string]pendingCommand
+	alertedBinaryMismatch  map[string]string
+	identityAlertAt        map[string]time.Time
+	spoofAlertAt           map[string]time.Time
+	lastHeartbeatDBWrite   map[string]time.Time
+	lastBootIDDBWrite      map[string]time.Time
+	heartbeatDBInterval    time.Duration
+	vulnChunkBatches       map[string]*vulnChunkBatch
+	vulnSyncRunning        map[string]bool
+	vulnSyncPending        map[string]bool
+	vulnSyncFallback       map[string][]core.VulnFinding
+	hbResolveRunning       map[string]bool
+	hbResolvePending       map[string]bool
+	ipHandshakes           map[string]int
+	ipRateLimiters         map[string]*ipRateEntry
+	watchdogCoalesceWindow time.Duration
 
 	nodeLocks    [256]sync.Mutex
 	handshakeSem chan struct{}
+
+	watchdogNotifyCh chan *core.Incident
+	asyncAlertCh     chan func(context.Context)
+	notifyStartOnce  sync.Once
+	notifyCancel     context.CancelFunc
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -270,25 +356,37 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:                   cfg,
-		pubKey:                pub,
-		privKey:               priv,
-		pubKeyFP:              PubKeyFingerprint(pub),
-		log:                   cfg.Logger,
-		mux:                   http.NewServeMux(),
-		tlsFP:                 strings.TrimSpace(cfg.TLSFingerprint),
-		tokens:                make(map[string]*joinToken),
-		nodes:                 make(map[string]core.NodeInfo),
-		pinnedKeys:            make(map[string]ed25519.PublicKey),
-		conns:                 make(map[string]*nodeSession),
-		activeConns:           make(map[*websocket.Conn]struct{}),
-		pending:               make(map[string]pendingCommand),
-		alertedBinaryMismatch: make(map[string]string),
-		identityAlertAt:       make(map[string]time.Time),
-		lastHeartbeatDBWrite:  make(map[string]time.Time),
-		heartbeatDBInterval:   heartbeatDBWriteInterval,
-		vulnChunkBatches:      make(map[string]*vulnChunkBatch),
-		handshakeSem:          make(chan struct{}, maxConcurrentHandshakes),
+		cfg:                    cfg,
+		pubKey:                 pub,
+		privKey:                priv,
+		pubKeyFP:               PubKeyFingerprint(pub),
+		log:                    cfg.Logger,
+		mux:                    http.NewServeMux(),
+		tlsFP:                  strings.TrimSpace(cfg.TLSFingerprint),
+		tokens:                 make(map[string]*joinToken),
+		nodes:                  make(map[string]core.NodeInfo),
+		pinnedKeys:             make(map[string]ed25519.PublicKey),
+		conns:                  make(map[string]*nodeSession),
+		activeConns:            make(map[*websocket.Conn]struct{}),
+		pending:                make(map[string]pendingCommand),
+		alertedBinaryMismatch:  make(map[string]string),
+		identityAlertAt:        make(map[string]time.Time),
+		spoofAlertAt:           make(map[string]time.Time),
+		lastHeartbeatDBWrite:   make(map[string]time.Time),
+		lastBootIDDBWrite:      make(map[string]time.Time),
+		heartbeatDBInterval:    heartbeatDBWriteInterval,
+		vulnChunkBatches:       make(map[string]*vulnChunkBatch),
+		vulnSyncRunning:        make(map[string]bool),
+		vulnSyncPending:        make(map[string]bool),
+		vulnSyncFallback:       make(map[string][]core.VulnFinding),
+		hbResolveRunning:       make(map[string]bool),
+		hbResolvePending:       make(map[string]bool),
+		ipHandshakes:           make(map[string]int),
+		ipRateLimiters:         make(map[string]*ipRateEntry),
+		watchdogCoalesceWindow: defaultWatchdogCoalesceWindow,
+		handshakeSem:           make(chan struct{}, maxConcurrentHandshakes),
+		watchdogNotifyCh:       make(chan *core.Incident, maxWatchdogNotifyQueue),
+		asyncAlertCh:           make(chan func(context.Context), maxAsyncAlertQueue),
 	}
 
 	// Hydrate previously known nodes and pinned public keys from persistent store.
@@ -335,6 +433,14 @@ func (s *Server) SetTLSFingerprint(fp string) {
 	s.mu.Unlock()
 }
 
+// SetTLSLeafFingerprint records an explicit fallback leaf TLS SHA-256 fingerprint
+// for channel binding when ServeTLS is used without an inspectable http.Server.TLSConfig.
+func (s *Server) SetTLSLeafFingerprint(fp string) {
+	s.mu.Lock()
+	s.tlsLeafFP = strings.TrimSpace(fp)
+	s.mu.Unlock()
+}
+
 // TLSFingerprint returns the configured hub TLS certificate SHA-256 fingerprint, if any.
 func (s *Server) TLSFingerprint() string {
 	s.mu.RLock()
@@ -353,8 +459,65 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+func (s *Server) ensureNotifyWorkers() {
+	s.notifyStartOnce.Do(func() {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		nCtx, nCancel := context.WithCancel(context.Background())
+		s.notifyCancel = nCancel
+		s.wg.Add(2)
+		s.mu.Unlock()
+		go func() {
+			defer s.wg.Done()
+			s.watchdogNotifyLoop(nCtx)
+		}()
+		go func() {
+			defer s.wg.Done()
+			s.asyncAlertLoop(nCtx)
+		}()
+	})
+}
+
+func (s *Server) asyncAlertLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case fn := <-s.asyncAlertCh:
+			if fn == nil {
+				continue
+			}
+			aCtx, cancel := context.WithTimeout(ctx, defaultAsyncNotifyTimeout)
+			fn(aCtx)
+			cancel()
+		}
+	}
+}
+
+func (s *Server) enqueueAsyncAlert(fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	s.ensureNotifyWorkers()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return
+	}
+	select {
+	case s.asyncAlertCh <- fn:
+	default:
+		s.log.Warn("hub async alert queue full; dropping alert notification")
+	}
+}
+
 // Start launches the background Dead-Man's heartbeat watchdog goroutine.
 func (s *Server) Start(ctx context.Context) {
+	s.ensureNotifyWorkers()
 	s.startOnce.Do(func() {
 		s.mu.Lock()
 		if s.closed {
@@ -379,6 +542,7 @@ func (s *Server) Close() error {
 		s.mu.Lock()
 		s.closed = true
 		cancel := s.cancel
+		notifyCancel := s.notifyCancel
 		sessions := make([]*nodeSession, 0, len(s.conns))
 		for _, sess := range s.conns {
 			sessions = append(sessions, sess)
@@ -397,6 +561,9 @@ func (s *Server) Close() error {
 
 		if cancel != nil {
 			cancel()
+		}
+		if notifyCancel != nil {
+			notifyCancel()
 		}
 		sessionConns := make(map[*websocket.Conn]struct{}, len(sessions))
 		for _, sess := range sessions {
@@ -443,6 +610,134 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isValidNodeID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	return reValidNodeID.MatchString(id)
+}
+
+func (s *Server) isReservedNodeID(id string) bool {
+	if strings.EqualFold(id, "local") {
+		return true
+	}
+	if local := strings.TrimSpace(s.cfg.LocalNodeName); local != "" && id == local {
+		return true
+	}
+	return false
+}
+
+func extractRemoteIP(remoteAddr string) string {
+	addr := strings.TrimSpace(remoteAddr)
+	if addr == "" {
+		return "unknown"
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(addr, "[]")
+}
+
+func (s *Server) allowHandshakeIPRate(remoteIP string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.ipRateLimiters[remoteIP]
+	if !ok {
+		if len(s.ipRateLimiters) >= maxIPRateTrackers {
+			// Evict stale entries (>5m) or oldest entry to bound map memory.
+			var oldestKey string
+			var oldestTime time.Time
+			for k, e := range s.ipRateLimiters {
+				if now.Sub(e.lastSeen) > 5*time.Minute {
+					delete(s.ipRateLimiters, k)
+					continue
+				}
+				if oldestKey == "" || e.lastSeen.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.lastSeen
+				}
+			}
+			if len(s.ipRateLimiters) >= maxIPRateTrackers && oldestKey != "" {
+				delete(s.ipRateLimiters, oldestKey)
+			}
+		}
+		entry = &ipRateEntry{
+			bucket:   newTokenBucket(30, 10, now),
+			lastSeen: now,
+		}
+		s.ipRateLimiters[remoteIP] = entry
+	}
+	entry.lastSeen = now
+	return entry.bucket.allow(now)
+}
+
+func (s *Server) acquireIPHandshakeSlot(remoteIP string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ipHandshakes[remoteIP] >= maxPerIPHandshakes {
+		return false
+	}
+	s.ipHandshakes[remoteIP]++
+	return true
+}
+
+func (s *Server) releaseIPHandshakeSlot(remoteIP string) {
+	s.mu.Lock()
+	if n := s.ipHandshakes[remoteIP]; n <= 1 {
+		delete(s.ipHandshakes, remoteIP)
+	} else {
+		s.ipHandshakes[remoteIP] = n - 1
+	}
+	s.mu.Unlock()
+}
+
+func tlsChannelBinding(cs *tls.ConnectionState) string {
+	if cs == nil {
+		return ""
+	}
+	ekm, err := cs.ExportKeyingMaterial("EXPORTER-vigil-hub-channel-v1", nil, 32)
+	if err != nil || len(ekm) == 0 {
+		return ""
+	}
+	return "ekm:" + fmt.Sprintf("%x", ekm)
+}
+
+func (s *Server) serverTLSChannelBinding(r *http.Request) string {
+	if r == nil || r.TLS == nil {
+		return ""
+	}
+	if binding := tlsChannelBinding(r.TLS); binding != "" {
+		return binding
+	}
+	if httpSrv, ok := r.Context().Value(http.ServerContextKey).(*http.Server); ok && httpSrv != nil && httpSrv.TLSConfig != nil {
+		tc := httpSrv.TLSConfig
+		if tc.GetCertificate != nil {
+			if cert, err := tc.GetCertificate(&tls.ClientHelloInfo{ServerName: r.TLS.ServerName}); err == nil && cert != nil && len(cert.Certificate) > 0 {
+				return CertSHA256FromDER(cert.Certificate[0])
+			}
+		}
+		if len(tc.Certificates) > 0 {
+			if r.TLS.ServerName != "" && len(tc.Certificates) > 1 {
+				for i := range tc.Certificates {
+					if len(tc.Certificates[i].Certificate) == 0 {
+						continue
+					}
+					if leaf, err := x509.ParseCertificate(tc.Certificates[i].Certificate[0]); err == nil && leaf.VerifyHostname(r.TLS.ServerName) == nil {
+						return CertSHA256FromDER(tc.Certificates[i].Certificate[0])
+					}
+				}
+			}
+			if len(tc.Certificates[0].Certificate) > 0 {
+				return CertSHA256FromDER(tc.Certificates[0].Certificate[0])
+			}
+		}
+	}
+	s.mu.RLock()
+	fp := s.tlsLeafFP
+	s.mu.RUnlock()
+	return fp
+}
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
@@ -453,6 +748,26 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
+
+	// Enforce per-IP pre-auth rate limit and concurrency limit BEFORE global handshakeSem
+	// so a single attacker IP cannot starve legitimate fleet nodes.
+	remoteIP := extractRemoteIP(r.RemoteAddr)
+	if !s.allowHandshakeIPRate(remoteIP, time.Now().UTC()) {
+		http.Error(w, "handshake rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	if !s.acquireIPHandshakeSlot(remoteIP) {
+		http.Error(w, "too many concurrent handshakes from IP", http.StatusTooManyRequests)
+		return
+	}
+	ipSlotReleased := false
+	releaseIPSlot := func() {
+		if !ipSlotReleased {
+			ipSlotReleased = true
+			s.releaseIPHandshakeSlot(remoteIP)
+		}
+	}
+	defer releaseIPSlot()
 
 	// Bound concurrent unauthenticated handshakes to mitigate DoS.
 	ctx := r.Context()
@@ -472,6 +787,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if !handshakeReleased {
 			handshakeReleased = true
 			<-s.handshakeSem
+			releaseIPSlot()
 		}
 	}
 	defer releaseHandshake()
@@ -501,6 +817,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	sessID, _ := GenerateToken(8)
+	tlsLeafFP := s.serverTLSChannelBinding(r)
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	defer wsCancel()
@@ -519,15 +836,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	chWriteCtx, chWriteCancel := context.WithTimeout(wsCtx, 5*time.Second)
+	chWriteCtx, chWriteCancel := context.WithTimeout(wsCtx, handshakeReadTimeout)
 	err = sess.send(chWriteCtx, chEnv)
 	chWriteCancel()
 	if err != nil {
 		return
 	}
 
-	// Step 2: Receive and verify Hello handshake.
-	hctx, hcancel := context.WithTimeout(wsCtx, 15*time.Second)
+	// Step 2: Receive and verify Hello handshake with tightened 5s pre-auth read timeout.
+	hctx, hcancel := context.WithTimeout(wsCtx, handshakeReadTimeout)
 	var helloEnv Envelope
 	err = wsjson.Read(hctx, conn, &helloEnv)
 	hcancel()
@@ -555,16 +872,24 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if nodeID == "" {
 		nodeID = strings.TrimSpace(hello.NodeName)
 	}
-	if nodeID == "" {
-		s.sendError(wsCtx, sess, "bad_node_id", "node_id is required")
+	if !isValidNodeID(nodeID) {
+		s.sendError(wsCtx, sess, "bad_node_id", "node_id must match ^[a-zA-Z0-9._-]{1,64}$")
+		return
+	}
+	if s.isReservedNodeID(nodeID) {
+		s.sendError(wsCtx, sess, "reserved_node_id", "node_id conflicts with reserved hub local identity")
 		return
 	}
 
-	// Verify signature against presented key first (proof of key possession).
-	sigErr := VerifyBytes(presentedPub, canonicalHelloBytes(hello), helloEnv.Signature)
+	// Verify signature against presented key (binding active TLS leaf cert SHA-256 fingerprint).
+	sigErr := VerifyBytes(presentedPub, canonicalHelloBytesWithTLS(hello, tlsLeafFP), helloEnv.Signature)
 
 	// Step 3: Identity pinning & join-token enrollment.
-	node, targetStatus, errCode, errMsg := s.authenticateOrEnroll(wsCtx, nodeID, hello, presentedPub, sigErr, r.RemoteAddr)
+	node, targetStatus, errCode, errMsg, postRelease := s.authenticateOrEnroll(wsCtx, nodeID, hello, presentedPub, sigErr, r.RemoteAddr, remoteIP)
+	releaseHandshake()
+	if postRelease != nil {
+		postRelease()
+	}
 	if errCode != "" {
 		s.sendError(wsCtx, sess, errCode, errMsg)
 		return
@@ -572,7 +897,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	sess.nodeID = nodeID
 	sess.pubKey = presentedPub
-	releaseHandshake()
 
 	// Register live session (closing any superseded connection for the same node)
 	// BEFORE writing MsgHelloAck so a fast NodeClient flipping Connected()==true
@@ -586,6 +910,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	old := s.conns[nodeID]
 	s.conns[nodeID] = sess
 	delete(s.lastHeartbeatDBWrite, nodeID)
+	delete(s.lastBootIDDBWrite, nodeID)
 	delete(s.vulnChunkBatches, nodeID)
 	s.mu.Unlock()
 	if old != nil && old.id != sess.id {
@@ -604,7 +929,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		LastSeq:     node.LastSeq,
 		LastHash:    node.LastHash,
 	}
-	ackSig := SignBytes(s.privKey, canonicalHelloAckBytes(ackPayload))
+	ackSig := SignBytes(s.privKey, canonicalHelloAckBytesWithTLS(ackPayload, tlsLeafFP))
 	ackEnv, err := marshalEnvelope(MsgHelloAck, "", nodeID, ackPayload, ackSig)
 	if err != nil {
 		sess.markReady(err)
@@ -642,23 +967,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		lock.Unlock()
 	}
 	if !resolvedHeartbeatTimeout && s.cfg.Store != nil && node.Status == core.NodeStatusOnline {
-		s.mu.Lock()
-		closed := s.closed
-		if !closed {
-			s.wg.Add(1)
-		}
-		s.mu.Unlock()
-		if !closed {
-			go func(id string) {
-				defer s.wg.Done()
-				rCtx, rCancel := context.WithTimeout(context.WithoutCancel(wsCtx), defaultIngestDBTimeout)
-				defer rCancel()
-				lock := s.getNodeLock(id)
-				lock.Lock()
-				s.resolveHeartbeatTimeoutIncident(rCtx, id)
-				lock.Unlock()
-			}(nodeID)
-		}
+		s.scheduleHeartbeatTimeoutResolve(nodeID)
 	}
 
 	s.publishBus(core.BusEvent{
@@ -704,6 +1013,44 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) scheduleHeartbeatTimeoutResolve(nodeID string) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.hbResolvePending[nodeID] = true
+	if s.hbResolveRunning[nodeID] {
+		s.mu.Unlock()
+		return
+	}
+	s.hbResolveRunning[nodeID] = true
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func(id string) {
+		defer s.wg.Done()
+		for {
+			s.mu.Lock()
+			if s.closed || !s.hbResolvePending[id] {
+				delete(s.hbResolvePending, id)
+				delete(s.hbResolveRunning, id)
+				s.mu.Unlock()
+				return
+			}
+			s.hbResolvePending[id] = false
+			s.mu.Unlock()
+
+			rCtx, rCancel := context.WithTimeout(context.Background(), defaultIngestDBTimeout)
+			lock := s.getNodeLock(id)
+			lock.Lock()
+			s.resolveHeartbeatTimeoutIncident(rCtx, id)
+			lock.Unlock()
+			rCancel()
+		}
+	}(nodeID)
+}
+
 func (s *Server) authenticateOrEnroll(
 	ctx context.Context,
 	nodeID string,
@@ -711,62 +1058,100 @@ func (s *Server) authenticateOrEnroll(
 	presentedPub ed25519.PublicKey,
 	sigErr error,
 	remoteAddr string,
-) (core.NodeInfo, string, string, string) {
+	remoteIP string,
+) (core.NodeInfo, string, string, string, func()) {
 	now := time.Now().UTC()
 	fp := PubKeyFingerprint(presentedPub)
 
 	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 	defer dbCancel()
 
+	// Fast-path unauthenticated spoof rejection BEFORE acquiring nodeLocks:
+	// Check existing pinned identity without blocking the legitimate node's lock!
+	pinnedPub, pinErr := s.getPinnedKey(dbCtx, nodeID)
+	if pinErr != nil {
+		s.log.Error("failed to verify pinned node identity", "node_id", nodeID, "err", pinErr)
+		return core.NodeInfo{}, "", "store_error", "failed to verify node identity", nil
+	}
+
+	if pinnedPub != nil && (!bytes.Equal(pinnedPub, presentedPub) || sigErr != nil) {
+		node := s.getOrLoadNode(dbCtx, nodeID)
+		reason := fmt.Sprintf("node %s presented mismatched Ed25519 key (pinned=%s, got=%s)", nodeID, node.PubKeyFP, fp)
+		if sigErr != nil {
+			reason = fmt.Sprintf("node %s failed challenge signature verification: %v", nodeID, sigErr)
+		}
+		s.log.Warn("rejected unauthenticated node identity spoof attempt",
+			"node_id", nodeID, "pinned_fp", node.PubKeyFP, "got_fp", fp, "remote_addr", remoteAddr, "reason", reason)
+
+		// Never acquire nodeLocks, never taint node.Status, never write DB incidents per spoof packet
+		// (rate-limit per IP/node), and NEVER invoke OnTamper on unauthenticated spoof attempts.
+		// Perform the rate-limited incident record + async notification AFTER handshakeSem is released.
+		shouldRecord := s.shouldRecordSpoofAlert(remoteIP, nodeID, now)
+		var postRelease func()
+		if shouldRecord {
+			evidence := map[string]any{
+				"node_id":     node.ID,
+				"pubkey_fp":   node.PubKeyFP,
+				"got_fp":      fp,
+				"remote_addr": remoteAddr,
+				"reason":      reason,
+			}
+			postRelease = func() {
+				incCtx, incCancel := context.WithTimeout(context.Background(), defaultIngestDBTimeout)
+				createdInc := s.saveHubIncidentLocked(incCtx, node,
+					"NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason,
+					core.SeverityWarn, core.VerdictAttack, core.ActionNone, "low",
+					evidence,
+				)
+				incCancel()
+				if createdInc != nil {
+					s.publishBus(core.BusEvent{
+						Type:       "incident_created",
+						NodeID:     createdInc.NodeID,
+						IncidentID: createdInc.ID,
+						Payload:    *createdInc,
+						TS:         createdInc.CreatedAt,
+					})
+					if s.cfg.Notifier != nil {
+						incCopy := createdInc
+						s.enqueueAsyncAlert(func(nCtx context.Context) {
+							if err := s.cfg.Notifier.NotifyIncident(nCtx, incCopy); err != nil {
+								s.log.Warn("notifier failed for spoof audit incident", "incident_id", incCopy.ID, "err", err)
+							}
+						})
+					}
+				}
+			}
+		}
+		return node, "", "node_identity_tampered", reason, postRelease
+	}
+
 	lock := s.getNodeLock(nodeID)
 	lock.Lock()
 
-	// Check existing pinned identity FIRST so a join token can never overwrite a pinned node.
-	// Fail CLOSED on store errors so transient DB failures never fall through to enrollment.
-	pinnedPub, pinErr := s.getPinnedKey(dbCtx, nodeID)
+	// Re-check pinned identity under nodeLock so concurrent enrollment races fail closed.
+	pinnedPub, pinErr = s.getPinnedKey(dbCtx, nodeID)
 	if pinErr != nil {
 		lock.Unlock()
 		s.log.Error("failed to verify pinned node identity", "node_id", nodeID, "err", pinErr)
-		return core.NodeInfo{}, "", "store_error", "failed to verify node identity"
+		return core.NodeInfo{}, "", "store_error", "failed to verify node identity", nil
 	}
 
 	if pinnedPub != nil {
 		node := s.getOrLoadNode(dbCtx, nodeID)
 		if !bytes.Equal(pinnedPub, presentedPub) || sigErr != nil {
+			lock.Unlock()
 			reason := fmt.Sprintf("node %s presented mismatched Ed25519 key (pinned=%s, got=%s)", nodeID, node.PubKeyFP, fp)
 			if sigErr != nil {
 				reason = fmt.Sprintf("node %s failed challenge signature verification: %v", nodeID, sigErr)
 			}
-			s.log.Warn("rejected unauthenticated node identity spoof attempt",
-				"node_id", nodeID, "pinned_fp", node.PubKeyFP, "got_fp", fp, "remote_addr", remoteAddr, "reason", reason)
-
-			notify := s.shouldAlertIdentityTamper(nodeID, now)
-			// Never taint node.Status to NodeStatusTampered on an unauthenticated /ws handshake
-			// (whether the legitimate node is online or offline) so unauthenticated internet
-			// callers cannot DoS-taint enrolled nodes. Emit a warning audit alert with ActionNone.
-			createdInc := s.saveHubIncidentLocked(dbCtx, node,
-				"NODE_IDENTITY_SPOOF_ATTEMPT", "node_identity_spoof:"+node.ID, reason,
-				core.SeverityWarn, core.VerdictAttack, core.ActionNone, "low",
-				map[string]any{
-					"node_id":     node.ID,
-					"pubkey_fp":   node.PubKeyFP,
-					"got_fp":      fp,
-					"remote_addr": remoteAddr,
-					"reason":      reason,
-				},
-			)
-			lock.Unlock()
-
-			s.dispatchCriticalIncident(ctx, createdInc)
-			if notify && s.cfg.OnTamper != nil {
-				s.cfg.OnTamper(ctx, node, reason)
-			}
-			return node, "", "node_identity_tampered", reason
+			return node, "", "node_identity_tampered", reason, nil
 		}
 
-		// Valid reconnect with pinned key. Check binary SHA256 drift (including empty omission).
+		// Valid reconnect with pinned key. Check binary SHA256 drift (including empty omission
+		// and PendingBinarySHA256 rolling-upgrade promotion).
 		prevStatus := node.Status
-		binaryMismatch, binaryTamperReason, notifyBinaryTamper := s.checkBinarySHA256(dbCtx, &node, hello.BinarySHA256)
+		binaryMismatch, binaryTamperReason, notifyBinaryTamper := s.checkBinarySHA256Mode(dbCtx, &node, hello.BinarySHA256, true)
 		targetStatus := node.Status
 		if !binaryMismatch && targetStatus == core.NodeStatusOnline && prevStatus != core.NodeStatusOnline {
 			// Defer transitioning node.Status to online until MsgHelloAck is sent and s.conns is published.
@@ -779,8 +1164,9 @@ func (s *Server) authenticateOrEnroll(
 		if hello.UptimeSec > 0 {
 			node.UptimeSec = hello.UptimeSec
 		}
-		if hello.NodeName != "" {
-			node.Name = hello.NodeName
+		// Keep node.Name Hub-owned after enrollment (never overwrite from hello.NodeName).
+		if node.Name == "" {
+			node.Name = nodeID
 		}
 		// Never trust or store node self-reported CloudProvider/CloudInstanceID (confused-deputy prevention).
 		// Preserve any Hub-operator-assigned values (refreshing from Store if updated out-of-band).
@@ -817,39 +1203,54 @@ func (s *Server) authenticateOrEnroll(
 		}
 		lock.Unlock()
 
-		s.dispatchCriticalIncident(ctx, createdInc)
-		if notifyBinaryTamper && s.cfg.OnTamper != nil {
-			s.cfg.OnTamper(ctx, node, binaryTamperReason)
+		var postRelease func()
+		if createdInc != nil || (notifyBinaryTamper && s.cfg.OnTamper != nil) {
+			incCopy := createdInc
+			nodeCopy := node
+			reasonCopy := binaryTamperReason
+			fireTamper := notifyBinaryTamper && s.cfg.OnTamper != nil
+			postRelease = func() {
+				s.dispatchCriticalIncident(ctx, incCopy)
+				if fireTamper {
+					s.cfg.OnTamper(ctx, nodeCopy, reasonCopy)
+				}
+			}
 		}
 		if binaryMismatch {
 			// Quarantine binary-tampered nodes: reject and close the session instead of admitting into s.conns.
-			return node, "", "binary_tampered", binaryTamperReason
+			return node, "", "binary_tampered", binaryTamperReason, postRelease
 		}
 		if targetStatus == core.NodeStatusTampered {
 			// Quarantine nodes still in tampered state (e.g. unresolved log_tampering or
 			// node_identity_tampered) even if the binary hash matches.
-			return node, "", "node_tampered", fmt.Sprintf("node %s is quarantined in tampered state", nodeID)
+			return node, "", "node_tampered", fmt.Sprintf("node %s is quarantined in tampered state", nodeID), postRelease
 		}
-		return node, targetStatus, "", ""
+		return node, targetStatus, "", "", postRelease
 	}
 
 	defer lock.Unlock()
 
 	// New node: must present a valid, unexpired, single-use join token and valid signature.
 	if hello.JoinToken == "" {
-		return core.NodeInfo{}, "", "unknown_node", "node is not enrolled and no join token was provided"
+		return core.NodeInfo{}, "", "unknown_node", "node is not enrolled and no join token was provided", nil
 	}
 	if sigErr != nil {
-		return core.NodeInfo{}, "", "bad_signature", fmt.Sprintf("challenge signature verification failed: %v", sigErr)
+		return core.NodeInfo{}, "", "bad_signature", fmt.Sprintf("challenge signature verification failed: %v", sigErr), nil
 	}
-	tokName, ok := s.consumeJoinToken(hello.JoinToken, nodeID, strings.TrimSpace(hello.NodeName), now)
-	if !ok {
-		return core.NodeInfo{}, "", "invalid_token", ErrInvalidToken.Error()
+	binSHA := strings.ToLower(strings.TrimSpace(hello.BinarySHA256))
+	if binSHA != "" && !isValidSHA256Hex(binSHA) {
+		return core.NodeInfo{}, "", "bad_binary_sha256", "binary_sha256 must be a 64-character hex SHA-256 digest", nil
 	}
 
-	name := strings.TrimSpace(hello.NodeName)
+	// Reserve join token without permanently consuming it until persistent DB writes succeed.
+	tokName, ok := s.reserveJoinToken(hello.JoinToken, nodeID, now)
+	if !ok {
+		return core.NodeInfo{}, "", "invalid_token", ErrInvalidToken.Error(), nil
+	}
+
+	name := tokName
 	if name == "" {
-		name = tokName
+		name = strings.TrimSpace(hello.NodeName)
 	}
 	if name == "" {
 		name = nodeID
@@ -868,13 +1269,30 @@ func (s *Server) authenticateOrEnroll(
 		PubKeyFP:      fp,
 		Status:        core.NodeStatusOffline,
 		LastHeartbeat: now,
-		BinarySHA256:  strings.ToLower(strings.TrimSpace(hello.BinarySHA256)),
+		BinarySHA256:  binSHA,
 		RemoteAddr:    remoteAddr,
 		BootID:        hello.BootID,
 		UptimeSec:     hello.UptimeSec,
 		UpdatedAt:     now,
 	}
 
+	// Persist pinned public key and node record BEFORE committing RAM state or consuming token.
+	// Fail CLOSED on store errors so enrollment never succeeds in RAM-only mode.
+	if s.cfg.Store != nil {
+		if err := s.cfg.Store.SetBaseline(dbCtx, pubkeyBaselinePrefix+nodeID, EncodePublicKey(presentedPub)); err != nil {
+			s.releaseJoinToken(hello.JoinToken)
+			s.log.Error("failed to persist pinned node pubkey; aborting enrollment", "node_id", nodeID, "err", err)
+			return core.NodeInfo{}, "", "store_error", "failed to persist node identity", nil
+		}
+		if err := s.cfg.Store.UpsertNode(dbCtx, &node); err != nil {
+			_ = s.cfg.Store.DeleteBaseline(dbCtx, pubkeyBaselinePrefix+nodeID)
+			s.releaseJoinToken(hello.JoinToken)
+			s.log.Error("failed to persist enrolled node; aborting enrollment", "node_id", nodeID, "err", err)
+			return core.NodeInfo{}, "", "store_error", "failed to persist enrolled node", nil
+		}
+	}
+
+	s.commitJoinToken(hello.JoinToken)
 	s.mu.Lock()
 	s.pinnedKeys[nodeID] = append(ed25519.PublicKey(nil), presentedPub...)
 	s.nodes[nodeID] = node
@@ -882,37 +1300,87 @@ func (s *Server) authenticateOrEnroll(
 	delete(s.identityAlertAt, nodeID)
 	s.mu.Unlock()
 
-	if s.cfg.Store != nil {
-		if err := s.cfg.Store.SetBaseline(dbCtx, pubkeyBaselinePrefix+nodeID, EncodePublicKey(presentedPub)); err != nil {
-			s.log.Error("failed to persist pinned node pubkey", "node_id", nodeID, "err", err)
-		}
-		if err := s.cfg.Store.UpsertNode(dbCtx, &node); err != nil {
-			s.log.Error("failed to persist enrolled node", "node_id", nodeID, "err", err)
-		}
-	}
-	return node, core.NodeStatusOnline, "", ""
+	return node, core.NodeStatusOnline, "", "", nil
 }
 
-// checkBinarySHA256 compares reportedSHA against node.BinarySHA256 while holding the node lock.
-// Before flagging a mismatch, it refreshes BinarySHA256 from the persistent store so out-of-band
-// CLI re-pins are picked up cleanly. An empty reportedSHA when a hash is pinned is treated as tamper.
+// checkBinarySHA256 compares reportedSHA against node.BinarySHA256 (and PendingBinarySHA256)
+// in Hello-handshake mode.
 func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, reportedSHA string) (mismatch bool, reason string, notify bool) {
+	return s.checkBinarySHA256Mode(ctx, node, reportedSHA, true)
+}
+
+// checkBinarySHA256Mode compares reportedSHA against node.BinarySHA256 and PendingBinarySHA256
+// while holding the node lock. Before flagging a mismatch, it refreshes BinarySHA256 and
+// PendingBinarySHA256/PendingBinaryUntil from the persistent store so out-of-band CLI re-pins
+// are picked up cleanly.
+//
+// During a rolling upgrade window (PendingBinarySHA256 set and unexpired):
+//   - Either current BinarySHA256 or PendingBinarySHA256 is accepted without tamper alerts.
+//   - On the first MsgHello (isHello == true) presenting PendingBinarySHA256, it is promoted
+//     to BinarySHA256 and PendingBinarySHA256/PendingBinaryUntil are cleared.
+//   - Auto-pinning an empty BinarySHA256 is permitted ONLY on MsgHello (never on MsgHeartbeat).
+func (s *Server) checkBinarySHA256Mode(ctx context.Context, node *core.NodeInfo, reportedSHA string, isHello bool) (mismatch bool, reason string, notify bool) {
+	now := time.Now().UTC()
 	reported := strings.ToLower(strings.TrimSpace(reportedSHA))
 	pinned := strings.ToLower(strings.TrimSpace(node.BinarySHA256))
+	pending := strings.ToLower(strings.TrimSpace(node.PendingBinarySHA256))
 
-	if pinned != "" && reported != pinned {
+	pendingValid := func(p string, until *time.Time) bool {
+		if p == "" {
+			return false
+		}
+		if until != nil && now.After(*until) {
+			return false
+		}
+		return true
+	}
+
+	hasValidPending := pendingValid(pending, node.PendingBinaryUntil)
+	if pending != "" && !hasValidPending {
+		// Pending upgrade window expired.
+		node.PendingBinarySHA256 = ""
+		node.PendingBinaryUntil = nil
+		pending = ""
+	}
+
+	matchesPinnedOrPending := func() bool {
+		if pinned == "" {
+			return true
+		}
+		if reported == pinned {
+			return true
+		}
+		if hasValidPending && reported == pending {
+			return true
+		}
+		return false
+	}
+
+	if !matchesPinnedOrPending() {
 		if s.cfg.Store != nil {
 			if stored, err := s.cfg.Store.GetNode(ctx, node.ID); err == nil && stored != nil {
 				storedSHA := strings.ToLower(strings.TrimSpace(stored.BinarySHA256))
+				storedPending := strings.ToLower(strings.TrimSpace(stored.PendingBinarySHA256))
 				if storedSHA != pinned {
 					node.BinarySHA256 = storedSHA
 					pinned = storedSHA
+				}
+				if storedPending != pending || (stored.PendingBinaryUntil != nil && (node.PendingBinaryUntil == nil || !stored.PendingBinaryUntil.Equal(*node.PendingBinaryUntil))) {
+					node.PendingBinarySHA256 = storedPending
+					node.PendingBinaryUntil = stored.PendingBinaryUntil
+					pending = storedPending
+					hasValidPending = pendingValid(pending, node.PendingBinaryUntil)
+					if pending != "" && !hasValidPending {
+						node.PendingBinarySHA256 = ""
+						node.PendingBinaryUntil = nil
+						pending = ""
+					}
 				}
 			}
 		}
 	}
 
-	if pinned != "" && reported != pinned {
+	if !matchesPinnedOrPending() {
 		gotDisplay := reported
 		if gotDisplay == "" {
 			gotDisplay = "<empty>"
@@ -923,12 +1391,24 @@ func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, rep
 		return true, reason, notify
 	}
 
-	if pinned == "" && reported != "" {
+	// Promote PendingBinarySHA256 on first MsgHello presenting the pending digest.
+	if isHello && hasValidPending && reported == pending {
+		node.BinarySHA256 = pending
+		node.PendingBinarySHA256 = ""
+		node.PendingBinaryUntil = nil
+		pinned = pending
+	}
+
+	// Auto-pin when BinarySHA256 is empty ONLY on MsgHello (never on MsgHeartbeat).
+	if isHello && pinned == "" && reported != "" && isValidSHA256Hex(reported) {
 		node.BinarySHA256 = reported
 	}
+
 	s.clearBinaryMismatchAlert(node.ID)
 	if node.Status == core.NodeStatusOffline || node.Status == core.NodeStatusTampered {
-		hasNonBin, hasBin, err := s.openTamperIncidents(ctx, node.ID)
+		// Never let muted or ignored tamper incidents lift NodeStatusTampered.
+		checkMutedOrIgnored := node.Status == core.NodeStatusTampered
+		hasNonBin, hasBin, _, err := s.inspectTamperIncidents(ctx, node.ID, checkMutedOrIgnored)
 		if err != nil {
 			s.log.Warn("refusing to transition node to online due to incident lookup error",
 				"node_id", node.ID, "status", node.Status, "err", err)
@@ -942,12 +1422,16 @@ func (s *Server) checkBinarySHA256(ctx context.Context, node *core.NodeInfo, rep
 }
 
 // RePinNode authorizes a planned binary upgrade for nodeID while keeping its
-// pinned Ed25519 identity intact. When newBinarySHA256 is non-empty, it must be
-// a 64-character hex SHA-256 digest and is pinned immediately; when empty, it
-// clears BinarySHA256 so the next authenticated handshake or heartbeat pins the
-// running binary. It resolves open/resolving binary_sha256 incidents, clears the
-// binary-mismatch alert tracker, and restores tampered status to online/offline
-// only when no non-binary tamper incidents (log_tampering / node_identity_tampered) remain active.
+// pinned Ed25519 identity intact.
+//
+//   - For a healthy (non-tampered) node that already has a pinned BinarySHA256 and receives a
+//     distinct non-empty newBinarySHA256, Hub stages a time-bounded PendingBinarySHA256 (24h TTL)
+//     so the running binary keeps heartbeating cleanly until restarted, and promotes to
+//     BinarySHA256 on the upgraded node's first MsgHello (zero-alert rolling upgrade).
+//   - For a quarantined/tampered node, a node with an empty pin, or an explicit clear
+//     (newBinarySHA256 == ""), Hub updates BinarySHA256 directly and clears any pending pin.
+//   - Active binary_sha256 incidents are resolved; tampered status is restored only when no
+//     unresolved (including muted/ignored) non-binary tamper incidents remain.
 func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) (core.NodeInfo, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
@@ -984,32 +1468,33 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 		s.refreshCloudBindingFromStore(dbCtx, &node)
 	}
 
-	// Query only active statuses (open, resolving) to avoid scanning all historical closed incidents:
-	// resolve active binary_sha256 incidents and check for remaining non-binary tamper incidents (fail-closed on DB error).
 	hasNonBin := false
 	var listErr error
 	if s.cfg.Store != nil {
-		binFP := "binary_sha256:" + nodeID
-		logFP := "log_tampering:" + nodeID
-		idFP := "node_identity_tampered:" + nodeID
-		var incs []core.Incident
-		incs, listErr = s.listActiveNodeIncidents(dbCtx, nodeID)
+		var binIncIDs []string
+		hasNonBin, _, binIncIDs, listErr = s.inspectTamperIncidents(dbCtx, nodeID, true)
 		if listErr == nil {
-			for _, inc := range incs {
-				switch inc.Fingerprint {
-				case binFP:
-					if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, inc.ID, core.IncidentStatusResolved); uErr != nil {
-						s.log.Warn("failed to resolve binary_sha256 incident on re-pin", "node_id", nodeID, "incident_id", inc.ID, "err", uErr)
-					}
-				case logFP, idFP:
-					hasNonBin = true
+			for _, incID := range binIncIDs {
+				if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, incID, core.IncidentStatusResolved); uErr != nil {
+					s.log.Warn("failed to resolve binary_sha256 incident on re-pin", "node_id", nodeID, "incident_id", incID, "err", uErr)
 				}
 			}
 		}
 	}
 
 	now := time.Now().UTC()
-	node.BinarySHA256 = newBinarySHA256
+	curPinned := strings.ToLower(strings.TrimSpace(node.BinarySHA256))
+	if node.Status != core.NodeStatusTampered && curPinned != "" && newBinarySHA256 != "" && newBinarySHA256 != curPinned {
+		// Stage zero-alert rolling upgrade: accept both old and new hashes until first MsgHello with new hash.
+		until := now.Add(defaultPendingBinaryTTL)
+		node.PendingBinarySHA256 = newBinarySHA256
+		node.PendingBinaryUntil = &until
+	} else {
+		node.BinarySHA256 = newBinarySHA256
+		node.PendingBinarySHA256 = ""
+		node.PendingBinaryUntil = nil
+	}
+
 	if node.Status == core.NodeStatusTampered {
 		if listErr != nil {
 			s.log.Warn("refusing to clear tampered status on re-pin due to incident lookup error",
@@ -1041,10 +1526,11 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 		Type:   "node_repinned",
 		NodeID: nodeID,
 		Payload: map[string]any{
-			"node_id":       nodeID,
-			"name":          node.Name,
-			"binary_sha256": node.BinarySHA256,
-			"status":        node.Status,
+			"node_id":               nodeID,
+			"name":                  node.Name,
+			"binary_sha256":         node.BinarySHA256,
+			"pending_binary_sha256": node.PendingBinarySHA256,
+			"status":                node.Status,
 		},
 		TS: now,
 	})
@@ -1052,8 +1538,29 @@ func (s *Server) RePinNode(ctx context.Context, nodeID, newBinarySHA256 string) 
 	return node, nil
 }
 
+// RePinAll authorizes a planned binary upgrade across all known nodes in the fleet.
+// Returns all successfully updated nodes and any joined per-node errors.
+func (s *Server) RePinAll(ctx context.Context, newBinarySHA256 string) ([]core.NodeInfo, error) {
+	newBinarySHA256 = strings.ToLower(strings.TrimSpace(newBinarySHA256))
+	if newBinarySHA256 != "" && !isValidSHA256Hex(newBinarySHA256) {
+		return nil, fmt.Errorf("invalid binary_sha256: expected 64-character hex string")
+	}
+	nodes := s.ListNodes()
+	updated := make([]core.NodeInfo, 0, len(nodes))
+	var errs []error
+	for _, n := range nodes {
+		res, err := s.RePinNode(ctx, n.ID, newBinarySHA256)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("node %s: %w", n.ID, err))
+			continue
+		}
+		updated = append(updated, res)
+	}
+	return updated, errors.Join(errs...)
+}
+
 // listActiveNodeIncidents returns only open and resolving incidents for nodeID so
-// reconnect/re-pin paths never scan unbounded historical closed/resolved rows.
+// fallback paths never scan unbounded historical closed/resolved rows.
 func (s *Server) listActiveNodeIncidents(ctx context.Context, nodeID string) ([]core.Incident, error) {
 	if s.cfg.Store == nil {
 		return nil, nil
@@ -1078,37 +1585,79 @@ func (s *Server) listActiveNodeIncidents(ctx context.Context, nodeID string) ([]
 	return append(openIncs, resolvingIncs...), nil
 }
 
-// openTamperIncidents inspects a node's active (open/resolving) incidents to detect
-// any non-binary tamper (log_tampering / node_identity_tampered) and binary_sha256 tamper incidents.
-func (s *Server) openTamperIncidents(ctx context.Context, nodeID string) (hasNonBinary bool, hasBinary bool, err error) {
+// inspectTamperIncidents inspects a node's tamper incidents using core.IncidentAtomicStore.ListActiveTamperIncidents
+// when available (falling back to filtered active ListIncidents). When includeMutedOrIgnored is true,
+// muted and ignored tamper incidents are also treated as blocking recovery from NodeStatusTampered.
+func (s *Server) inspectTamperIncidents(ctx context.Context, nodeID string, includeMutedOrIgnored bool) (hasNonBinary bool, hasBinary bool, binIncIDs []string, err error) {
 	if s.cfg.Store == nil {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	logFP := "log_tampering:" + nodeID
 	idFP := "node_identity_tampered:" + nodeID
 	binFP := "binary_sha256:" + nodeID
+	fps := []string{logFP, idFP, binFP}
 
-	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
-		incs, listErr := s.cfg.Store.ListIncidents(ctx, core.IncidentFilter{
-			NodeID: nodeID,
-			Status: status,
-		})
-		if listErr != nil {
-			return false, false, listErr
-		}
-		for _, inc := range incs {
-			switch inc.Fingerprint {
-			case logFP, idFP:
-				hasNonBinary = true
-			case binFP:
-				hasBinary = true
-			}
-			if hasNonBinary && hasBinary {
-				return true, true, nil
+	var incs []core.Incident
+	if atomicStore, ok := s.cfg.Store.(core.IncidentAtomicStore); ok {
+		incs, err = atomicStore.ListActiveTamperIncidents(ctx, nodeID, fps)
+	} else {
+		incs, err = s.listActiveNodeIncidents(ctx, nodeID)
+	}
+	if err != nil {
+		return false, false, nil, err
+	}
+
+	seenBin := make(map[string]struct{})
+	for _, inc := range incs {
+		switch inc.Fingerprint {
+		case logFP, idFP:
+			hasNonBinary = true
+		case binFP:
+			hasBinary = true
+			if inc.ID != "" {
+				if _, dup := seenBin[inc.ID]; !dup {
+					seenBin[inc.ID] = struct{}{}
+					binIncIDs = append(binIncIDs, inc.ID)
+				}
 			}
 		}
 	}
-	return hasNonBinary, hasBinary, nil
+
+	if includeMutedOrIgnored {
+		for _, fp := range fps {
+			if (fp == logFP || fp == idFP) && hasNonBinary {
+				continue
+			}
+			if fp == binFP && hasBinary {
+				continue
+			}
+			latest, gErr := s.cfg.Store.GetIncidentByFingerprint(ctx, nodeID, fp)
+			if gErr != nil {
+				if errors.Is(gErr, core.ErrNotFound) {
+					continue
+				}
+				return false, false, nil, gErr
+			}
+			if latest == nil {
+				continue
+			}
+			switch latest.Status {
+			case core.IncidentStatusOpen, core.IncidentStatusResolving, core.IncidentStatusMuted, core.IncidentStatusIgnored:
+				if fp == logFP || fp == idFP {
+					hasNonBinary = true
+				} else if fp == binFP {
+					hasBinary = true
+					if latest.ID != "" {
+						if _, dup := seenBin[latest.ID]; !dup {
+							seenBin[latest.ID] = struct{}{}
+							binIncIDs = append(binIncIDs, latest.ID)
+						}
+					}
+				}
+			}
+		}
+	}
+	return hasNonBinary, hasBinary, binIncIDs, nil
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -1150,20 +1699,77 @@ func (s *Server) shouldAlertIdentityTamper(nodeID string, now time.Time) bool {
 	return true
 }
 
-func (s *Server) consumeJoinToken(token, nodeID, nodeName string, now time.Time) (string, bool) {
+// shouldRecordSpoofAlert rate-limits unauthenticated spoof DB writes and audit notifications
+// per (remoteIP, nodeID) and per nodeID so spoof floods cannot amplify DB writes or alerts.
+func (s *Server) shouldRecordSpoofAlert(remoteIP, nodeID string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if prev, ok := s.identityAlertAt[nodeID]; ok && now.Sub(prev) < identityTamperAlertCooldown {
+		return false
+	}
+	ipKey := remoteIP + "\x00" + nodeID
+	if prev, ok := s.spoofAlertAt[ipKey]; ok && now.Sub(prev) < identityTamperAlertCooldown {
+		return false
+	}
+	if len(s.spoofAlertAt) >= maxSpoofTrackers {
+		for k, ts := range s.spoofAlertAt {
+			if now.Sub(ts) >= identityTamperAlertCooldown {
+				delete(s.spoofAlertAt, k)
+			}
+		}
+		if len(s.spoofAlertAt) >= maxSpoofTrackers {
+			// Hard cap: clear oldest entry.
+			var oldestKey string
+			var oldestTS time.Time
+			for k, ts := range s.spoofAlertAt {
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey != "" {
+				delete(s.spoofAlertAt, oldestKey)
+			}
+		}
+	}
+	s.identityAlertAt[nodeID] = now
+	s.spoofAlertAt[ipKey] = now
+	return true
+}
+
+// reserveJoinToken validates and marks a join token in-progress without consuming it yet.
+// When jt.name is non-empty, nodeID MUST match jt.name strictly.
+func (s *Server) reserveJoinToken(token, nodeID string, now time.Time) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jt, ok := s.tokens[token]
-	if !ok || jt.used || now.After(jt.expiresAt) {
+	if !ok || jt.used || jt.inProgress || now.After(jt.expiresAt) {
 		return "", false
 	}
-	if jt.name != "" && jt.name != nodeID && (nodeName == "" || jt.name != nodeName) {
+	if jt.name != "" && jt.name != nodeID {
 		return "", false
 	}
-	jt.used = true
-	name := jt.name
-	delete(s.tokens, token)
-	return name, true
+	jt.inProgress = true
+	return jt.name, true
+}
+
+func (s *Server) releaseJoinToken(token string) {
+	s.mu.Lock()
+	if jt, ok := s.tokens[token]; ok && !jt.used {
+		jt.inProgress = false
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) commitJoinToken(token string) {
+	s.mu.Lock()
+	if jt, ok := s.tokens[token]; ok {
+		jt.used = true
+		jt.inProgress = false
+		delete(s.tokens, token)
+	}
+	s.mu.Unlock()
 }
 
 // evictSession immediately removes a live session for nodeID from s.conns and
@@ -1240,7 +1846,7 @@ func (s *Server) saveCriticalIncidentLocked(ctx context.Context, node core.NodeI
 }
 
 // saveHubIncidentLocked deduplicates or persists a hub incident with explicit severity/action
-// while holding nodeLocks. Performs NO external I/O.
+// using atomic UpsertSignalIncident. Performs NO external I/O.
 func (s *Server) saveHubIncidentLocked(
 	ctx context.Context,
 	node core.NodeInfo,
@@ -1253,20 +1859,6 @@ func (s *Server) saveHubIncidentLocked(
 ) *core.Incident {
 	now := time.Now().UTC()
 	evBytes, _ := json.Marshal(evidence)
-
-	if s.cfg.Store != nil && fingerprint != "" {
-		if existing, err := s.cfg.Store.GetIncidentByFingerprint(ctx, node.ID, fingerprint); err == nil && existing != nil {
-			if existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving {
-				existing.Summary = summary
-				existing.Evidence = string(evBytes)
-				existing.UpdatedAt = now
-				if err := s.cfg.Store.SaveIncident(ctx, existing); err != nil {
-					s.log.Error("failed to update hub incident", "title", title, "node_id", node.ID, "incident_id", existing.ID, "err", err)
-				}
-				return nil
-			}
-		}
-	}
 
 	idRand, _ := GenerateToken(8)
 	inc := &core.Incident{
@@ -1288,8 +1880,16 @@ func (s *Server) saveHubIncidentLocked(
 	}
 
 	if s.cfg.Store != nil {
-		if err := s.cfg.Store.SaveIncident(ctx, inc); err != nil {
-			s.log.Error("failed to save hub incident", "title", title, "node_id", node.ID, "err", err)
+		saved, isNew, err := s.cfg.Store.UpsertSignalIncident(ctx, inc)
+		if err != nil {
+			s.log.Error("failed to upsert hub incident", "title", title, "node_id", node.ID, "err", err)
+			return inc
+		}
+		if !isNew {
+			return nil
+		}
+		if saved != nil {
+			return saved
 		}
 	}
 	return inc
@@ -1351,6 +1951,7 @@ func (s *Server) unregisterSession(nodeID string, sess *nodeSession) {
 		delete(s.conns, nodeID)
 		delete(s.vulnChunkBatches, nodeID)
 		delete(s.lastHeartbeatDBWrite, nodeID)
+		delete(s.lastBootIDDBWrite, nodeID)
 	}
 	for id, p := range s.pending {
 		if p.nodeID == nodeID && p.sessID == sess.id {

@@ -616,28 +616,51 @@ func TestHubRoutingEngineRemoteAITriageHuntAssessChatAndVerifiedResolve(t *testi
 }
 
 func TestCloudForNodeNeverBypassesHetznerSharedFirewallScoping(t *testing.T) {
-	var getFWCalls, setRulesCalls, createFWCalls atomic.Int32
+	var getFWCalls, detachFWCalls, setRulesCalls, createFWCalls atomic.Int32
 	hetznerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/servers/99999":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"server": map[string]any{
+					"id": 99999,
+					"public_net": map[string]any{
+						"firewalls": []map[string]any{
+							{"id": 77, "status": "applied"},
+						},
+					},
+					"private_net": []any{},
+				},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/firewalls/77":
 			getFWCalls.Add(1)
 			// Firewall is shared across two servers (hub 11111 + edge 99999).
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"firewall": map[string]any{
-					"id": 77,
+					"id":   77,
+					"name": "shared-prod-fw",
 					"apply_to": []map[string]any{
 						{"type": "server", "server": map[string]any{"id": 11111}},
 						{"type": "server", "server": map[string]any{"id": 99999}},
 					},
 				},
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/firewalls/77/actions/remove_from_resources":
+			detachFWCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"actions": []map[string]any{{"id": 2001, "status": "success"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/firewalls":
+			_ = json.NewEncoder(w).Encode(map[string]any{"firewalls": []any{}})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/actions/set_rules"):
 			setRulesCalls.Add(1)
 			http.Error(w, "must not wipe shared firewall", http.StatusInternalServerError)
 		case r.Method == http.MethodPost && r.URL.Path == "/firewalls":
 			createFWCalls.Add(1)
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"firewall": map[string]any{"id": 88}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"firewall": map[string]any{"id": 88},
+				"actions":  []map[string]any{{"id": 2002, "status": "success"}},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -657,7 +680,8 @@ func TestCloudForNodeNeverBypassesHetznerSharedFirewallScoping(t *testing.T) {
 	a := &App{cfg: cfg}
 
 	// Remote node reports its CloudInstanceID="99999".
-	// cloudForNode MUST NOT copy 99999 into cfg.InstanceID (which would bypass isFirewallScopedToServer).
+	// cloudForNode MUST clear Hub FirewallID & InstanceID, detach shared FW 77 ONLY from 99999,
+	// never wipe shared FW 77 via set_rules, and apply a dedicated vigil-lock-99999 firewall.
 	remoteNode := core.NodeInfo{
 		ID:              "edge-1",
 		Name:            "edge-1",
@@ -670,6 +694,9 @@ func TestCloudForNodeNeverBypassesHetznerSharedFirewallScoping(t *testing.T) {
 	}
 	if getFWCalls.Load() != 1 {
 		t.Fatalf("expected Hetzner GET /firewalls/77 scoping check, got %d", getFWCalls.Load())
+	}
+	if detachFWCalls.Load() != 1 {
+		t.Fatalf("expected shared firewall 77 detached from server 99999, got %d", detachFWCalls.Load())
 	}
 	if setRulesCalls.Load() != 0 {
 		t.Fatalf("shared firewall MUST NOT be wiped via set_rules; got %d calls", setRulesCalls.Load())

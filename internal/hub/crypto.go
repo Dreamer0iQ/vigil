@@ -219,11 +219,12 @@ func DecodePublicKey(s string) (ed25519.PublicKey, error) {
 
 // ComputeEventHash computes the canonical SHA256 hex digest for a hash-chain event.
 // Fields are length-prefixed to prevent delimiter collisions across arbitrary payloads.
+// Timestamps are truncated to UTC microsecond precision to survive PostgreSQL TIMESTAMPTZ round-trips.
 func ComputeEventHash(prevHash string, seq uint64, nodeID, eventType, payloadJSON string, ts time.Time) string {
 	if prevHash == "" {
 		prevHash = GenesisHash
 	}
-	tsStr := ts.UTC().Format(time.RFC3339Nano)
+	tsStr := ts.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	h := sha256.New()
 	fmt.Fprintf(h, "%d:%s|%d|%d:%s|%d:%s|%d:%s|%d:%s",
 		len(prevHash), prevHash,
@@ -236,8 +237,8 @@ func ComputeEventHash(prevHash string, seq uint64, nodeID, eventType, payloadJSO
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// SignEvent normalizes ev.TS (UTC) and ev.PrevHash (genesis default when seq == 1),
-// computes ev.Hash, and populates ev.Signature using priv.
+// SignEvent normalizes ev.TS (UTC, truncated to microsecond precision) and ev.PrevHash
+// (genesis default when seq == 1), computes ev.Hash, and populates ev.Signature using priv.
 func SignEvent(priv ed25519.PrivateKey, ev *core.SignedEvent) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return fmt.Errorf("invalid ed25519 private key length: %d", len(priv))
@@ -246,9 +247,9 @@ func SignEvent(priv ed25519.PrivateKey, ev *core.SignedEvent) error {
 		return fmt.Errorf("event seq must be >= 1, got %d", ev.Seq)
 	}
 	if ev.TS.IsZero() {
-		ev.TS = time.Now().UTC()
+		ev.TS = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		ev.TS = ev.TS.UTC()
+		ev.TS = ev.TS.UTC().Truncate(time.Microsecond)
 	}
 	if ev.PrevHash == "" && ev.Seq == 1 {
 		ev.PrevHash = GenesisHash
@@ -314,6 +315,50 @@ func VerifyChain(events []core.SignedEvent) (int, error) {
 		}
 	}
 	return len(events), nil
+}
+
+// VerifySignedChain validates an event chain's sequential ordering, hash linkage,
+// every event's Ed25519 signature under pub, and (when requireGenesis is true)
+// that the chain begins at seq == 1 anchored to GenesisHash.
+func VerifySignedChain(pub ed25519.PublicKey, events []core.SignedEvent, requireGenesis bool) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("invalid ed25519 public key length: %d", len(pub))
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	for i, ev := range events {
+		if ev.Seq < 1 {
+			return fmt.Errorf("invalid seq %d at index %d", ev.Seq, i)
+		}
+		if i == 0 {
+			if requireGenesis {
+				if ev.Seq != 1 {
+					return fmt.Errorf("chain must start at genesis seq 1, got seq %d", ev.Seq)
+				}
+				if ev.PrevHash != GenesisHash {
+					return fmt.Errorf("genesis event seq 1 has invalid prev_hash %q (want %s)", ev.PrevHash, GenesisHash)
+				}
+			} else if ev.Seq == 1 && ev.PrevHash != "" && ev.PrevHash != GenesisHash {
+				return fmt.Errorf("genesis event seq 1 has invalid prev_hash %q", ev.PrevHash)
+			}
+		} else {
+			prev := events[i-1]
+			if ev.NodeID != prev.NodeID {
+				return fmt.Errorf("node_id mismatch at index %d: got %q, want %q", i, ev.NodeID, prev.NodeID)
+			}
+			if ev.Seq != prev.Seq+1 {
+				return fmt.Errorf("seq gap/out-of-order at index %d: got %d, want %d", i, ev.Seq, prev.Seq+1)
+			}
+			if ev.PrevHash != prev.Hash {
+				return fmt.Errorf("broken prev_hash at seq %d: got %s, want %s", ev.Seq, ev.PrevHash, prev.Hash)
+			}
+		}
+		if err := VerifyEventSignature(pub, ev); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SignBytes signs arbitrary bytes with priv and returns a base64-encoded Ed25519 signature.

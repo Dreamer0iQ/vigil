@@ -24,6 +24,7 @@ import (
 type countingIncidentStore struct {
 	*store.MemoryStore
 	listIncidentsCalls atomic.Int64
+	tamperQueryCalls   atomic.Int64
 	mu                 sync.Mutex
 	seenStatuses       []string
 }
@@ -34,6 +35,11 @@ func (s *countingIncidentStore) ListIncidents(ctx context.Context, filter core.I
 	s.seenStatuses = append(s.seenStatuses, filter.Status)
 	s.mu.Unlock()
 	return s.MemoryStore.ListIncidents(ctx, filter)
+}
+
+func (s *countingIncidentStore) ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]core.Incident, error) {
+	s.tamperQueryCalls.Add(1)
+	return s.MemoryStore.ListActiveTamperIncidents(ctx, nodeID, fingerprints)
 }
 
 type stubToolRegistry struct{}
@@ -259,7 +265,7 @@ func TestCheckBinarySHA256SingleQueryAndNonBlockingServerClose(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// 1. checkBinarySHA256 must query ONLY active statuses (open & resolving), never unbounded Status="".
+	// 1. checkBinarySHA256 must use targeted ListActiveTamperIncidents (never unbounded ListIncidents scans).
 	sha := strings.Repeat("e", 64)
 	node := core.NodeInfo{
 		ID:           "single-query-node",
@@ -268,6 +274,7 @@ func TestCheckBinarySHA256SingleQueryAndNonBlockingServerClose(t *testing.T) {
 		BinarySHA256: sha,
 	}
 	st.listIncidentsCalls.Store(0)
+	st.tamperQueryCalls.Store(0)
 	st.mu.Lock()
 	st.seenStatuses = nil
 	st.mu.Unlock()
@@ -275,14 +282,11 @@ func TestCheckBinarySHA256SingleQueryAndNonBlockingServerClose(t *testing.T) {
 	if mismatch || node.Status != core.NodeStatusOnline {
 		t.Fatalf("unexpected checkBinarySHA256 result: mismatch=%v status=%q", mismatch, node.Status)
 	}
-	if calls := st.listIncidentsCalls.Load(); calls != 2 {
-		t.Fatalf("checkBinarySHA256 ran %d ListIncidents queries, want 2 (open + resolving)", calls)
+	if calls := st.tamperQueryCalls.Load(); calls != 1 {
+		t.Fatalf("checkBinarySHA256 ran %d ListActiveTamperIncidents queries, want 1", calls)
 	}
-	st.mu.Lock()
-	gotStatuses := append([]string(nil), st.seenStatuses...)
-	st.mu.Unlock()
-	if len(gotStatuses) != 2 || gotStatuses[0] != core.IncidentStatusOpen || gotStatuses[1] != core.IncidentStatusResolving {
-		t.Fatalf("checkBinarySHA256 queried statuses %v, want [open resolving]", gotStatuses)
+	if calls := st.listIncidentsCalls.Load(); calls != 0 {
+		t.Fatalf("checkBinarySHA256 ran %d unbounded ListIncidents queries, want 0", calls)
 	}
 
 	// 2. Server.Close must be non-blocking via CloseNow even when a pre-auth WS client stalls mid-handshake.

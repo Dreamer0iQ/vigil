@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -29,37 +30,15 @@ const (
 )
 
 var (
-	errWebhookBlockedIP = errors.New("alert webhook target IP blocked by egress SSRF guard")
-
-	blockedWebhookPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local & AWS/GCP/Azure IMDS
-		netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
-		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
-		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
-		netip.MustParsePrefix("192.0.0.192/32"),     // Oracle Cloud IMDS
-		netip.MustParsePrefix("64:ff9b::/96"),       // IPv4/IPv6 NAT64 translation
-		netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 NAT64 local-use translation
-		netip.MustParsePrefix("0.0.0.0/8"),          // IPv4 "this network" / unspecified
+	errWebhookBlockedIP = netguard.ErrBlockedIP
+	webhookNetguardOpts = netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
 	}
 )
 
 func isBlockedWebhookIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap().WithZone("")
-	if addr.IsUnspecified() {
-		return true
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return true
-	}
-	for _, pfx := range blockedWebhookPrefixes {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return netguard.IsBlockedIP(addr, webhookNetguardOpts)
 }
 
 func newSafeWebhookHTTPClient() *http.Client {
@@ -74,9 +53,7 @@ func newSafeWebhookHTTPClient() *http.Client {
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return safeWebhookDialContext(ctx, dialer, network, addr)
-		},
+		DialContext:           netguard.DialContext(webhookNetguardOpts, dialer),
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
@@ -88,39 +65,7 @@ func newSafeWebhookHTTPClient() *http.Client {
 }
 
 func safeWebhookDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-		if isBlockedWebhookIP(ip) {
-			return nil, fmt.Errorf("%w: %s", errWebhookBlockedIP, ip)
-		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("alert webhook: no IPs resolved for %q", host)
-	}
-	// Reject if ANY resolved address falls in a blocked cloud-metadata/link-local range,
-	// and dial the validated literal IP directly to prevent DNS rebinding.
-	for _, ip := range addrs {
-		if isBlockedWebhookIP(ip) {
-			return nil, fmt.Errorf("%w: %s (%s)", errWebhookBlockedIP, ip, host)
-		}
-	}
-	var lastErr error
-	for _, ip := range addrs {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-		lastErr = dialErr
-	}
-	return nil, lastErr
+	return netguard.DialContext(webhookNetguardOpts, dialer)(ctx, network, addr)
 }
 
 // AlertWebhookPayload is the JSON body delivered by AlertWebhookNotifier.
@@ -160,7 +105,7 @@ func NewAlertWebhookNotifier(webhookURL, secret string) *AlertWebhookNotifier {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-		slog.Warn("ignoring invalid alert_webhook_url (expected http:// or https://)", "url", raw)
+		slog.Warn("ignoring invalid alert_webhook_url (expected http:// or https://)", "url", netguard.SanitizeURL(raw))
 		return nil
 	}
 	return &AlertWebhookNotifier{
@@ -324,7 +269,7 @@ func (n *AlertWebhookNotifier) send(ctx context.Context, payload AlertWebhookPay
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
 		if err != nil {
-			return fmt.Errorf("alert webhook request: %w", err)
+			return fmt.Errorf("alert webhook request: %w", netguard.SanitizeURLError(err))
 		}
 		ts := strconv.FormatInt(nowFn().UTC().Unix(), 10)
 		req.Header.Set("Content-Type", "application/json")
@@ -341,8 +286,9 @@ func (n *AlertWebhookNotifier) send(ctx context.Context, payload AlertWebhookPay
 
 		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = fmt.Errorf("alert webhook %s: %w", payload.Event, err)
-			if errors.Is(err, errWebhookBlockedIP) || ctx.Err() != nil {
+			cleanErr := netguard.SanitizeURLError(err)
+			lastErr = fmt.Errorf("alert webhook %s: %w", payload.Event, cleanErr)
+			if errors.Is(cleanErr, netguard.ErrBlockedIP) || ctx.Err() != nil {
 				return lastErr
 			}
 			continue

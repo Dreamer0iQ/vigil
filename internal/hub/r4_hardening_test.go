@@ -57,6 +57,16 @@ func (s *transientFailStore) ListIncidents(ctx context.Context, filter core.Inci
 	return s.MemoryStore.ListIncidents(ctx, filter)
 }
 
+func (s *transientFailStore) ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]core.Incident, error) {
+	s.mu.Lock()
+	err := s.failListIncErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.MemoryStore.ListActiveTamperIncidents(ctx, nodeID, fingerprints)
+}
+
 func (s *transientFailStore) Ping(_ context.Context) error {
 	s.mu.Lock()
 	s.pingCalls++

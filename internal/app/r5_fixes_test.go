@@ -385,6 +385,17 @@ func TestDeadmanNotifyStoreForwardsCountOpenVulnsBySeverity(t *testing.T) {
 func TestRemoteSaveEvidenceMirrorsToHubStore(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewMemoryStore()
+	if err := st.SaveIncident(ctx, &core.Incident{
+		ID:        "inc-forensic-1",
+		NodeID:    "edge-42",
+		Title:     "Suspicious process",
+		Severity:  core.SeverityHigh,
+		Status:    core.IncidentStatusOpen,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveIncident: %v", err)
+	}
 	baseReg := tools.NewRegistry(tools.Deps{NodeID: "hub-node", DataDir: t.TempDir()})
 
 	disp := &stubRemoteDispatcher{

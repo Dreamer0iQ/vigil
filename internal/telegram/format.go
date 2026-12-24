@@ -92,10 +92,20 @@ func BuildIncidentKeyboardForLang(inc *core.Incident, lang string) *InlineKeyboa
 }
 
 func buildIncidentKeyboardWith(inc *core.Incident, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
-	return buildIncidentKeyboardWithCloud(inc, lang, cbFn, true)
+	return buildIncidentKeyboardWithOptions(inc, lang, cbFn, true, "")
 }
 
-func buildIncidentKeyboardWithCloud(inc *core.Incident, lang string, cbFn func(verb, arg string) string, showCloud bool) *InlineKeyboardMarkup {
+func resolveDefaultNodeID(nodeID, defaultNodeID string) string {
+	if n := strings.TrimSpace(nodeID); n != "" {
+		return n
+	}
+	if n := strings.TrimSpace(defaultNodeID); n != "" {
+		return n
+	}
+	return "local"
+}
+
+func buildIncidentKeyboardWithOptions(inc *core.Incident, lang string, cbFn func(verb, arg string) string, showCloud bool, defaultNodeID string) *InlineKeyboardMarkup {
 	if inc == nil {
 		return nil
 	}
@@ -142,10 +152,7 @@ func buildIncidentKeyboardWithCloud(inc *core.Incident, lang string, cbFn func(v
 		if showCloud && (inc.Verdict == core.VerdictCompromise ||
 			inc.RecommendedAction == core.ActionCloudKill ||
 			inc.Severity == core.SeverityCritical) {
-			nodeID := inc.NodeID
-			if nodeID == "" {
-				nodeID = "local"
-			}
+			nodeID := resolveDefaultNodeID(inc.NodeID, defaultNodeID)
 			rows = append(rows, []InlineKeyboardButton{
 				{Text: ui.BtnCloudLock, CallbackData: cbFn("cloudlock", nodeID)},
 				{Text: ui.BtnSnapOff, CallbackData: cbFn("cloudoff", nodeID)},
@@ -196,14 +203,12 @@ func BuildTamperCloudKeyboard(nodeID string) *InlineKeyboardMarkup {
 
 // BuildTamperCloudKeyboardForLang creates localized out-of-band cloud kill-switch buttons.
 func BuildTamperCloudKeyboardForLang(nodeID, lang string) *InlineKeyboardMarkup {
-	return buildTamperCloudKeyboardWith(nodeID, lang, callbackData)
+	return buildTamperCloudKeyboardWithNode(nodeID, "", lang, callbackData)
 }
 
-func buildTamperCloudKeyboardWith(nodeID, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+func buildTamperCloudKeyboardWithNode(nodeID, defaultNodeID, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	ui := uiForLang(lang)
-	if strings.TrimSpace(nodeID) == "" {
-		nodeID = "local"
-	}
+	nodeID = resolveDefaultNodeID(nodeID, defaultNodeID)
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{

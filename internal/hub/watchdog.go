@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,91 +13,27 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
-var blockedEgressPrefixes = []struct {
-	prefix netip.Prefix
-	reason string
-}{
-	{netip.MustParsePrefix("169.254.0.0/16"), "link-local / cloud metadata"},
-	{netip.MustParsePrefix("fe80::/10"), "IPv6 link-local"},
-	{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 metadata"},
-	{netip.MustParsePrefix("100.100.100.200/32"), "Alibaba Cloud metadata"},
-	{netip.MustParsePrefix("192.0.0.192/32"), "Oracle Cloud metadata"},
-	{netip.MustParsePrefix("64:ff9b::/96"), "IPv4/IPv6 NAT64 translation"},
-	{netip.MustParsePrefix("64:ff9b:1::/48"), "RFC 8215 NAT64 local-use translation"},
-	{netip.MustParsePrefix("0.0.0.0/8"), "unspecified / this-network"},
+const (
+	defaultWatchdogCoalesceWindow = 2 * time.Second
+	massOutageSummaryThreshold    = 3
+	maxWatchdogNotifyQueue        = 256
+	defaultAsyncNotifyTimeout     = 15 * time.Second
+)
+
+var watchdogEgressOpts = netguard.Options{
+	AllowLoopback: false,
+	AllowPrivate:  true,
 }
 
 func isBlockedEgressIP(addr netip.Addr) (string, bool) {
-	if !addr.IsValid() {
-		return "invalid IP", true
-	}
-	addr = addr.Unmap().WithZone("")
-	if addr.IsUnspecified() {
-		return "unspecified address", true
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return "link-local address", true
-	}
-	for _, b := range blockedEgressPrefixes {
-		if b.prefix.Contains(addr) {
-			return b.reason, true
-		}
-	}
-	return "", false
+	return netguard.BlockReason(addr, watchdogEgressOpts)
 }
 
 func safeEgressDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if base == nil {
-		base = &net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
-	}
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("egress dial invalid address %q: %w", address, err)
-		}
-		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
-			if reason, blocked := isBlockedEgressIP(ip); blocked {
-				return nil, fmt.Errorf("egress SSRF blocked for %s (%s)", ip.Unmap(), reason)
-			}
-			return base.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("egress dial: no IP addresses resolved for %q", host)
-		}
-		validIPs := make([]netip.Addr, 0, len(ips))
-		for _, ipAddr := range ips {
-			addr, ok := netip.AddrFromSlice(ipAddr.IP)
-			if !ok {
-				continue
-			}
-			addr = addr.Unmap()
-			if reason, blocked := isBlockedEgressIP(addr); blocked {
-				return nil, fmt.Errorf("egress SSRF blocked for %s -> %s (%s)", host, addr, reason)
-			}
-			validIPs = append(validIPs, addr)
-		}
-		if len(validIPs) == 0 {
-			return nil, fmt.Errorf("egress dial: no usable IP addresses resolved for %q", host)
-		}
-		var lastErr error
-		for _, ip := range validIPs {
-			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
+	return netguard.DialContext(watchdogEgressOpts, base)
 }
 
 func (s *Server) watchdogLoop(ctx context.Context) {
@@ -114,6 +51,8 @@ func (s *Server) watchdogLoop(ctx context.Context) {
 
 // CheckHeartbeats inspects all online (and active tampered) nodes and marks any that exceeded HeartbeatTimeout
 // as offline while emitting a SeverityCritical alert with the last 10 preserved event_chain entries.
+// Outbound notifications are dispatched asynchronously via a bounded coalescing worker so slow
+// notifiers (e.g. Telegram 429 retries) never stall offline detection or closeSessionsNow.
 func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 	s.mu.RLock()
 	startedAt := s.startedAt
@@ -122,8 +61,13 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		return
 	}
 
+	s.pruneExpiredVulnBatches(now)
+
 	nodes := s.ListNodes()
 	var staleSessions []*nodeSession
+	var busEvents []core.BusEvent
+	var offlineIncidents []*core.Incident
+
 	for _, snap := range nodes {
 		lock := s.getNodeLock(snap.ID)
 		lock.Lock()
@@ -193,9 +137,17 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		if stale != nil {
 			staleSessions = append(staleSessions, stale)
 		}
-
-		s.dispatchCriticalIncident(ctx, createdInc)
-		s.publishBus(core.BusEvent{
+		if createdInc != nil {
+			busEvents = append(busEvents, core.BusEvent{
+				Type:       "incident_created",
+				NodeID:     createdInc.NodeID,
+				IncidentID: createdInc.ID,
+				Payload:    *createdInc,
+				TS:         createdInc.CreatedAt,
+			})
+			offlineIncidents = append(offlineIncidents, createdInc)
+		}
+		busEvents = append(busEvents, core.BusEvent{
 			Type:   "node_offline",
 			NodeID: node.ID,
 			Payload: map[string]any{
@@ -206,7 +158,155 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 			TS: now,
 		})
 	}
+
+	// Immediately tear down all stale WebSocket sessions and emit internal bus events
+	// without waiting for outbound Telegram/webhook delivery.
 	closeSessionsNow(staleSessions)
+	for _, ev := range busEvents {
+		s.publishBus(ev)
+	}
+	for _, inc := range offlineIncidents {
+		s.enqueueWatchdogIncident(inc)
+	}
+}
+
+func (s *Server) enqueueWatchdogIncident(inc *core.Incident) {
+	if inc == nil || s.cfg.Notifier == nil {
+		return
+	}
+	s.ensureNotifyWorkers()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return
+	}
+	select {
+	case s.watchdogNotifyCh <- inc:
+	default:
+		s.log.Warn("watchdog notification queue full; dropping offline alert", "node_id", inc.NodeID, "incident_id", inc.ID)
+	}
+}
+
+func (s *Server) watchdogNotifyLoop(ctx context.Context) {
+	for {
+		var first *core.Incident
+		select {
+		case <-ctx.Done():
+			return
+		case inc := <-s.watchdogNotifyCh:
+			if inc == nil {
+				continue
+			}
+			first = inc
+		}
+
+		batch := []*core.Incident{first}
+		s.mu.RLock()
+		window := s.watchdogCoalesceWindow
+		s.mu.RUnlock()
+		if window <= 0 {
+			window = defaultWatchdogCoalesceWindow
+		}
+
+		timer := time.NewTimer(window)
+	collect:
+		for len(batch) < maxWatchdogNotifyQueue {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case inc := <-s.watchdogNotifyCh:
+				if inc != nil {
+					batch = append(batch, inc)
+				}
+			case <-timer.C:
+				break collect
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+
+		if s.cfg.Notifier == nil {
+			continue
+		}
+		if len(batch) >= massOutageSummaryThreshold {
+			summaryInc := buildMassOutageIncident(batch)
+			nCtx, cancel := context.WithTimeout(ctx, defaultAsyncNotifyTimeout)
+			if err := s.cfg.Notifier.NotifyIncident(nCtx, summaryInc); err != nil {
+				s.log.Warn("notifier failed for coalesced mass-outage alert", "nodes", len(batch), "err", err)
+			}
+			cancel()
+			continue
+		}
+		for _, inc := range batch {
+			if ctx.Err() != nil {
+				return
+			}
+			nCtx, cancel := context.WithTimeout(ctx, defaultAsyncNotifyTimeout)
+			if err := s.cfg.Notifier.NotifyIncident(nCtx, inc); err != nil {
+				s.log.Warn("notifier failed for watchdog incident", "incident_id", inc.ID, "node_id", inc.NodeID, "err", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func buildMassOutageIncident(batch []*core.Incident) *core.Incident {
+	now := time.Now().UTC()
+	verdict := core.VerdictOutage
+	recAction := core.ActionManual
+	nodeIDs := make([]string, 0, len(batch))
+	seen := make(map[string]struct{}, len(batch))
+	for _, inc := range batch {
+		if inc == nil {
+			continue
+		}
+		if inc.Verdict == core.VerdictCompromise {
+			verdict = core.VerdictCompromise
+			recAction = core.ActionCloudKill
+		}
+		if _, dup := seen[inc.NodeID]; !dup {
+			seen[inc.NodeID] = struct{}{}
+			nodeIDs = append(nodeIDs, inc.NodeID)
+		}
+	}
+	shown := nodeIDs
+	more := 0
+	if len(shown) > 20 {
+		more = len(shown) - 20
+		shown = shown[:20]
+	}
+	summary := fmt.Sprintf("Mass node outage: %d nodes lost heartbeat simultaneously (%s)", len(nodeIDs), strings.Join(shown, ", "))
+	if more > 0 {
+		summary += fmt.Sprintf(" ... and %d more", more)
+	}
+	evBytes, _ := json.Marshal(map[string]any{
+		"offline_count": len(nodeIDs),
+		"node_ids":      nodeIDs,
+	})
+	idRand, _ := GenerateToken(8)
+	return &core.Incident{
+		ID:                "inc-mass-" + idRand,
+		NodeID:            "fleet",
+		Source:            "hub",
+		Title:             fmt.Sprintf("NODE_HEARTBEAT_TIMEOUT: %d nodes offline", len(nodeIDs)),
+		Severity:          core.SeverityCritical,
+		Verdict:           verdict,
+		Summary:           summary,
+		Evidence:          string(evBytes),
+		CanResolve:        false,
+		RecommendedAction: recAction,
+		RiskLevel:         "high",
+		Status:            core.IncidentStatusOpen,
+		Fingerprint:       fmt.Sprintf("heartbeat_timeout_mass:%d", now.Unix()),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
 }
 
 // ProbeNodeExternal checks HTTP/HTTPS or TCP availability directly from the hub,
@@ -227,7 +327,13 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout)
 	defer cancel()
 
-	dialFn := safeEgressDialContext(&net.Dialer{Timeout: s.cfg.ProbeTimeout})
+	opts := watchdogEgressOpts
+	s.mu.RLock()
+	if s.allowLoopbackProbe {
+		opts.AllowLoopback = true
+	}
+	s.mu.RUnlock()
+	dialFn := netguard.DialContext(opts, &net.Dialer{Timeout: s.cfg.ProbeTimeout})
 
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
 		res.Scheme = "http"

@@ -2,10 +2,12 @@ package collector
 
 import (
 	"bytes"
+	"compress/bzip2"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,15 +66,28 @@ func TestCanaryWatchPathsIncludeEd25519KeyDirAndVigilSubdirs(t *testing.T) {
 	ic.defaultKeyDir = defaultKeysDir
 	ic.SetKeyPath(customKeyFile)
 
+	if err := os.WriteFile(filepath.Join(vigilDir, "README.txt"), []byte("benign notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	resolved := ic.resolveCanaryWatchPaths()
-	for _, want := range []string{canaryFile, vigilDir, vigilKeysSub, vigilTLSSub, defaultKeysDir, customKeyDir} {
+	for _, want := range []string{
+		canaryFile,
+		vigilDir,
+		filepath.Join(vigilDir, "config.yaml"),
+		vigilKeysSub,
+		vigilTLSSub,
+		defaultKeysDir,
+		filepath.Join(defaultKeysDir, "node.key"),
+		customKeyDir,
+		customKeyFile,
+	} {
 		if !slices.Contains(resolved, want) {
 			t.Errorf("expected resolved watch paths to include %q, got %v", want, resolved)
 		}
 	}
-	// Regular config.yaml file inside vigilDir should not be redundantly added as a subdir watch.
-	if slices.Contains(resolved, filepath.Join(vigilDir, "config.yaml")) {
-		t.Errorf("did not expect regular file config.yaml to be listed separately in %v", resolved)
+	// Non-sensitive regular files inside vigilDir should not be redundantly added as direct watches.
+	if slices.Contains(resolved, filepath.Join(vigilDir, "README.txt")) {
+		t.Errorf("did not expect non-sensitive file README.txt to be listed separately in %v", resolved)
 	}
 
 	// 3. CheckCanaryEvent must classify /var/lib/vigil/keys/*, /etc/vigil/keys/*, and custom KeyPath as MAYDAY.
@@ -151,9 +166,10 @@ func TestStartCanaryWatcherDetectsEd25519KeyAccess(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- ic.StartCanaryWatcher(ctx)
+		done <- ic.StartCanaryWatcher(ctx, ready)
 	}()
 	defer func() {
 		cancel()
@@ -163,7 +179,7 @@ func TestStartCanaryWatcherDetectsEd25519KeyAccess(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(150 * time.Millisecond)
+	<-ready
 
 	// Trigger access from an external child process so both fanotify (root) and inotify (non-root) fire.
 	if err := exec.Command("cat", nodeKey).Run(); err != nil {
@@ -605,19 +621,42 @@ func TestAuditLogIntegrityValidatesBz2Decompression(t *testing.T) {
 		}
 	}
 
-	// Genuine compressed .1.bz2 archive decompressing to ~11 KiB MUST be accepted.
+	// Genuine compressed .1.bz2 archive decompressing to the exact rotated log content MUST be accepted,
+	// while a genuine bz2 archive containing DIFFERENT content MUST be rejected by prefix continuity!
+	realBz2Bytes := decodeBase64Fixture(t, fixtureRealBz2B64)
+	realBz2Plain, err := io.ReadAll(bzip2.NewReader(bytes.NewReader(realBz2Bytes)))
+	if err != nil || len(realBz2Plain) == 0 {
+		t.Fatalf("failed to decompress fixtureRealBz2B64: %v", err)
+	}
+
+	// Mismatched content bz2 decoy (initialLog != realBz2Plain) -> MUST alert CRITICAL!
 	if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_ = ic.AuditLogIntegrity(ctx)
-	if err := os.WriteFile(sibling, decodeBase64Fixture(t, fixtureRealBz2B64), 0o644); err != nil {
+	if err := os.WriteFile(sibling, realBz2Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if fsMismatch := ic.AuditLogIntegrity(ctx); len(fsMismatch) != 1 || fsMismatch[0].Kind != "truncated" {
+		t.Fatalf("expected CRITICAL truncated when .1.bz2 content mismatches log prefix, got %+v", fsMismatch)
+	}
+
+	// Matching content bz2 rotated archive -> MUST be accepted!
+	if err := os.WriteFile(logPath, realBz2Plain, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = ic.AuditLogIntegrity(ctx)
+	if err := os.WriteFile(sibling, realBz2Bytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Truncate(logPath, 0); err != nil {
 		t.Fatal(err)
 	}
 	if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-		t.Fatalf("expected 0 findings for genuine .1.bz2 rotated archive, got %+v", fsOK)
+		t.Fatalf("expected 0 findings for genuine matching .1.bz2 rotated archive, got %+v", fsOK)
 	}
 }
 
@@ -779,9 +818,10 @@ func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- ic.StartCanaryWatcher(ctx)
+		done <- ic.StartCanaryWatcher(ctx, ready)
 	}()
 	defer func() {
 		cancel()
@@ -791,7 +831,7 @@ func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(150 * time.Millisecond)
+	<-ready
 
 	waitForMayday := func(wantPath string) {
 		t.Helper()
@@ -852,25 +892,43 @@ func TestInotifyIgnoresBenignConfigAtomicTempRenameWhileDetectingKeyDeletion(t *
 	ic.defaultTLSDir = tlsDir
 
 	// 1. Auxiliary inotify watch mask (fanotify active -> metadataOnly=true) MUST cover
-	//    deletions, renames/swaps, attribute changes, and watch-target evictions
-	//    (IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB).
-	wantAuxMask := uint32(syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
+	//    creations (new subdirs/files), deletions, renames/swaps, attribute changes, and evictions.
+	wantAuxMask := uint32(syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
 		syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO | syscall.IN_ATTRIB)
 	if got := inotifyWatchMask(true); got != wantAuxMask {
 		t.Fatalf("inotifyWatchMask(true) = 0x%x, want 0x%x", got, wantAuxMask)
 	}
 
-	// 2. Unit filter verification: benign config/cert temp files are ignored, while *.key and keys/* NEVER are.
+	// 2. Unit filter verification: WITHOUT active SuppressSelfWrite, config/cert temp files MUST ALERT;
+	// WITH active SuppressSelfWrite, config/cert temp files are ignored while *.key and keys/* NEVER are.
 	now := time.Now()
+	if ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, "config.yaml.tmp"), syscall.IN_DELETE, true, now) {
+		t.Fatalf("expected config.yaml.tmp WITHOUT SuppressSelfWrite to ALERT")
+	}
+	if ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, ".vigil-config-12345.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY, false, now) {
+		t.Fatalf("expected .vigil-config-*.tmp WITHOUT SuppressSelfWrite to ALERT")
+	}
+	if ic.shouldIgnoreInotifyEvent(filepath.Join(tlsDir, "tls.crt.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY|syscall.IN_DELETE, false, now) {
+		t.Fatalf("expected tls.crt.tmp WITHOUT SuppressSelfWrite to ALERT")
+	}
+
+	ic.SuppressSelfWrite(configPath, 2*time.Second)
+	ic.SuppressSelfWrite(tlsCert, 2*time.Second)
 	if !ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, "config.yaml.tmp"), syscall.IN_DELETE, true, now) {
-		t.Fatalf("expected config.yaml.tmp cleanup to be ignored")
+		t.Fatalf("expected config.yaml.tmp cleanup WITH active SuppressSelfWrite to be ignored")
 	}
 	if !ic.shouldIgnoreInotifyEvent(filepath.Join(vigilDir, ".vigil-config-12345.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY, false, now) {
-		t.Fatalf("expected .vigil-config-*.tmp write to be ignored")
+		t.Fatalf("expected .vigil-config-*.tmp write WITH active SuppressSelfWrite to be ignored")
 	}
 	if !ic.shouldIgnoreInotifyEvent(filepath.Join(tlsDir, "tls.crt.tmp"), syscall.IN_CREATE|syscall.IN_MODIFY|syscall.IN_DELETE, false, now) {
-		t.Fatalf("expected tls.crt.tmp write/cleanup to be ignored")
+		t.Fatalf("expected tls.crt.tmp write/cleanup WITH active SuppressSelfWrite to be ignored")
 	}
+
+	// Clear suppression for must-alert checks below.
+	ic.mu.Lock()
+	ic.selfWriteUntil = make(map[string]time.Time)
+	ic.mu.Unlock()
+
 	for _, mustAlert := range []struct {
 		path string
 		mask uint32
@@ -908,12 +966,13 @@ func TestInotifyIgnoresBenignConfigAtomicTempRenameWhileDetectingKeyDeletion(t *
 	})
 
 	ctxAux, cancelAux := context.WithCancel(context.Background())
+	readyAux := make(chan struct{})
 	doneAux := make(chan error, 1)
 	go func() {
-		doneAux <- ic.runInotifyWatcher(ctxAux, []string{vigilDir, keysDir, tlsDir}, true)
+		doneAux <- ic.runInotifyWatcher(ctxAux, []string{vigilDir, keysDir, tlsDir}, true, readyAux)
 	}()
 
-	time.Sleep(120 * time.Millisecond)
+	<-readyAux
 
 	// Simulate vigil's own SuppressSelfWrite-guarded atomic config.Save(): create .tmp, write,
 	// rename over config.yaml, chmod, plus orphaned temp unlink.
@@ -992,16 +1051,17 @@ func TestInotifyIgnoresBenignConfigAtomicTempRenameWhileDetectingKeyDeletion(t *
 	wg.Wait()
 
 	ctxFB, cancelFB := context.WithCancel(context.Background())
+	readyFB := make(chan struct{})
 	doneFB := make(chan error, 1)
 	go func() {
-		doneFB <- ic.runInotifyWatcher(ctxFB, []string{vigilDir, keysDir, tlsDir}, false)
+		doneFB <- ic.runInotifyWatcher(ctxFB, []string{vigilDir, keysDir, tlsDir}, false, readyFB)
 	}()
 	defer func() {
 		cancelFB()
 		<-doneFB
 	}()
 
-	time.Sleep(120 * time.Millisecond)
+	<-readyFB
 
 	cfgTmp2 := filepath.Join(vigilDir, ".vigil-config-777.tmp")
 	if err := os.WriteFile(cfgTmp2, []byte("role: hub\nrev: 2\n"), 0o600); err != nil {
@@ -1073,7 +1133,7 @@ func TestAuxInotifyDetectsKeyMoveOutConfigOverwriteAndChmod(t *testing.T) {
 	ic.defaultTLSDir = tlsDir
 
 	// Verify mask and filter policy before starting the live watcher.
-	wantMask := uint32(syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
+	wantMask := uint32(syscall.IN_CREATE | syscall.IN_DELETE | syscall.IN_DELETE_SELF | syscall.IN_MOVE_SELF |
 		syscall.IN_MOVED_FROM | syscall.IN_MOVED_TO | syscall.IN_ATTRIB)
 	if got := inotifyWatchMask(true); got != wantMask {
 		t.Fatalf("inotifyWatchMask(true) = 0x%x, want 0x%x", got, wantMask)
@@ -1109,9 +1169,10 @@ func TestAuxInotifyDetectsKeyMoveOutConfigOverwriteAndChmod(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- ic.runInotifyWatcher(ctx, []string{vigilDir, keysDir, tlsDir}, true)
+		done <- ic.runInotifyWatcher(ctx, []string{vigilDir, keysDir, tlsDir}, true, ready)
 	}()
 	defer func() {
 		cancel()
@@ -1121,7 +1182,7 @@ func TestAuxInotifyDetectsKeyMoveOutConfigOverwriteAndChmod(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(120 * time.Millisecond)
+	<-ready
 
 	waitForMayday := func(label, wantPath string) {
 		t.Helper()

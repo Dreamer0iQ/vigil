@@ -684,12 +684,13 @@ func TestStartCanaryWatcherTriggersAndCancelsCleanly(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- ic.StartCanaryWatcher(ctx)
+		done <- ic.StartCanaryWatcher(ctx, ready)
 	}()
 
-	time.Sleep(120 * time.Millisecond)
+	<-ready
 	if _, err := os.ReadFile(canary); err != nil {
 		cancel()
 		t.Fatal(err)

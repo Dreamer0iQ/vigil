@@ -260,6 +260,7 @@ func TestHandleNodeTelemetryReconcilesVulnsAcrossChunksAsync(t *testing.T) {
 			Vulns:          []core.VulnFinding{v},
 			VulnChunkIndex: idx,
 			VulnChunkCount: count,
+			VulnsComplete:  idx == count-1,
 		}
 		sig := SignBytes(priv, canonicalTelemetryBytes(tp))
 		env, err := marshalEnvelope(MsgNodeTelemetry, "", "chunk-node", tp, sig)
@@ -273,8 +274,8 @@ func TestHandleNodeTelemetryReconcilesVulnsAcrossChunksAsync(t *testing.T) {
 		}
 	}
 
-	sendChunk(0, 2, core.VulnFinding{ID: "chunk-node:CVE-1:openssl@3.0", NodeID: "chunk-node", CVE: "CVE-1", Pkg: "openssl", CVSS: 9.8, Status: core.VulnStatusOpen})
-	sendChunk(1, 2, core.VulnFinding{ID: "chunk-node:CVE-2:nginx@1.18", NodeID: "chunk-node", CVE: "CVE-2", Pkg: "nginx", CVSS: 7.5, Status: core.VulnStatusOpen})
+	sendChunk(0, 2, core.VulnFinding{ID: "chunk-node:CVE-1:openssl@3.0", NodeID: "chunk-node", CVE: "CVE-1", Pkg: "openssl", Version: "3.0", CVSS: 9.8, Status: core.VulnStatusOpen})
+	sendChunk(1, 2, core.VulnFinding{ID: "chunk-node:CVE-2:nginx@1.18", NodeID: "chunk-node", CVE: "CVE-2", Pkg: "nginx", Version: "1.18", CVSS: 7.5, Status: core.VulnStatusOpen})
 
 	select {
 	case <-syncStarted:
@@ -318,22 +319,20 @@ func TestEventRingClearPayloadsUpToAndTelemetryFrameLimit(t *testing.T) {
 	r.push(core.SignedEvent{Seq: 2, Hash: "h2", PayloadJSON: `{"a":2}`})
 	r.push(core.SignedEvent{Seq: 3, Hash: "h3", PayloadJSON: `{"a":3}`})
 
-	r.clearPayloadsUpTo(2)
+	evicted := r.evictUpTo(2)
+	if evicted != 2 || r.len() != 1 {
+		t.Fatalf("evictUpTo(2) = %d, len=%d; want 2 evicted and 1 remaining", evicted, r.len())
+	}
 
-	ev1, ok1 := r.find(1)
-	ev2, ok2 := r.find(2)
+	if _, ok1 := r.find(1); ok1 {
+		t.Fatalf("expected acked seq 1 evicted from ring")
+	}
+	if _, ok2 := r.find(2); ok2 {
+		t.Fatalf("expected acked seq 2 evicted from ring")
+	}
 	ev3, ok3 := r.find(3)
-	if !ok1 || !ok2 || !ok3 {
-		t.Fatalf("expected all events findable after clearPayloadsUpTo")
-	}
-	if ev1.PayloadJSON != "" || ev1.Hash != "h1" {
-		t.Fatalf("seq 1 = %+v, want empty PayloadJSON with Hash preserved", ev1)
-	}
-	if ev2.PayloadJSON != "" || ev2.Hash != "h2" {
-		t.Fatalf("seq 2 = %+v, want empty PayloadJSON with Hash preserved", ev2)
-	}
-	if ev3.PayloadJSON != `{"a":3}` {
-		t.Fatalf("unacked seq 3 PayloadJSON = %q, want intact", ev3.PayloadJSON)
+	if !ok3 || ev3.PayloadJSON != `{"a":3}` || ev3.Hash != "h3" {
+		t.Fatalf("unacked seq 3 = (%+v, %v), want intact", ev3, ok3)
 	}
 }
 
@@ -350,6 +349,16 @@ func (f *failFirstBatchStore) UpsertVulnsBatch(ctx context.Context, vulns []core
 	return f.MemoryStore.UpsertVulnsBatch(ctx, vulns)
 }
 
+func (f *failFirstBatchStore) SyncNodeVulns(ctx context.Context, nodeID string, findings []core.VulnFinding, complete bool) (int64, error) {
+	if f.failCalls.Add(-1) >= 0 {
+		return 0, context.DeadlineExceeded
+	}
+	if complete {
+		f.reconcileCalls.Add(1)
+	}
+	return f.MemoryStore.SyncNodeVulns(ctx, nodeID, findings, complete)
+}
+
 func (f *failFirstBatchStore) ReconcileNodeVulns(ctx context.Context, nodeID string, activeIDs []string) (int64, error) {
 	f.reconcileCalls.Add(1)
 	return f.MemoryStore.ReconcileNodeVulns(ctx, nodeID, activeIDs)
@@ -363,12 +372,12 @@ func TestHandleNodeTelemetrySkipsReconcileOnPartialChunkFailure(t *testing.T) {
 	defer st.Close()
 	now := time.Now().UTC()
 	if err := st.MemoryStore.UpsertVulnsBatch(ctx, []core.VulnFinding{
-		{ID: "pnode:CVE-0:openssl@3.0", NodeID: "pnode", CVE: "CVE-0", Pkg: "openssl", CVSS: 9.8, Status: core.VulnStatusOpen, DetectedAt: now, UpdatedAt: now},
-		{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", CVSS: 7.5, Status: core.VulnStatusOpen, DetectedAt: now, UpdatedAt: now},
+		{ID: "pnode:CVE-0:openssl@3.0", NodeID: "pnode", CVE: "CVE-0", Pkg: "openssl", Version: "3.0", CVSS: 9.8, Status: core.VulnStatusOpen, DetectedAt: now, UpdatedAt: now},
+		{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", Version: "1.18", CVSS: 7.5, Status: core.VulnStatusOpen, DetectedAt: now, UpdatedAt: now},
 	}); err != nil {
 		t.Fatalf("seed vulns: %v", err)
 	}
-	// Fail chunk 0's UpsertVulnsBatch; chunk 1 will succeed.
+	// Fail chunk 0's persistence; chunk 1 will succeed.
 	st.failCalls.Store(1)
 
 	syncedCh := make(chan struct{}, 2)
@@ -403,6 +412,7 @@ func TestHandleNodeTelemetrySkipsReconcileOnPartialChunkFailure(t *testing.T) {
 			Vulns:          []core.VulnFinding{v},
 			VulnChunkIndex: idx,
 			VulnChunkCount: count,
+			VulnsComplete:  idx == count-1,
 		}
 		sig := SignBytes(priv, canonicalTelemetryBytes(tp))
 		env, err := marshalEnvelope(MsgNodeTelemetry, "", "pnode", tp, sig)
@@ -417,8 +427,8 @@ func TestHandleNodeTelemetrySkipsReconcileOnPartialChunkFailure(t *testing.T) {
 	}
 
 	// Case 1: Chunk 0 fails DB upsert, chunk 1 succeeds -> must NOT reconcile (CVE-0 must stay open).
-	sendChunk(0, 2, core.VulnFinding{ID: "pnode:CVE-0:openssl@3.0", NodeID: "pnode", CVE: "CVE-0", Pkg: "openssl", CVSS: 9.8, Status: core.VulnStatusOpen})
-	sendChunk(1, 2, core.VulnFinding{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", CVSS: 7.5, Status: core.VulnStatusOpen})
+	sendChunk(0, 2, core.VulnFinding{ID: "pnode:CVE-0:openssl@3.0", NodeID: "pnode", CVE: "CVE-0", Pkg: "openssl", Version: "3.0", CVSS: 9.8, Status: core.VulnStatusOpen})
+	sendChunk(1, 2, core.VulnFinding{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", Version: "1.18", CVSS: 7.5, Status: core.VulnStatusOpen})
 	select {
 	case <-syncedCh:
 	case <-time.After(3 * time.Second):
@@ -426,7 +436,7 @@ func TestHandleNodeTelemetrySkipsReconcileOnPartialChunkFailure(t *testing.T) {
 	}
 
 	// Case 2: Missing chunk 0 (only final chunk 1/2 arrives) -> must NOT reconcile.
-	sendChunk(1, 2, core.VulnFinding{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", CVSS: 7.5, Status: core.VulnStatusOpen})
+	sendChunk(1, 2, core.VulnFinding{ID: "pnode:CVE-1:nginx@1.18", NodeID: "pnode", CVE: "CVE-1", Pkg: "nginx", Version: "1.18", CVSS: 7.5, Status: core.VulnStatusOpen})
 	select {
 	case <-syncedCh:
 	case <-time.After(3 * time.Second):
@@ -434,7 +444,7 @@ func TestHandleNodeTelemetrySkipsReconcileOnPartialChunkFailure(t *testing.T) {
 	}
 
 	if got := st.reconcileCalls.Load(); got != 0 {
-		t.Fatalf("expected 0 ReconcileNodeVulns calls on failed/incomplete multi-chunk batches, got %d", got)
+		t.Fatalf("expected 0 reconcile calls on failed/incomplete multi-chunk batches, got %d", got)
 	}
 	if v, _ := st.GetVuln(ctx, "pnode:CVE-0:openssl@3.0"); v.Status != core.VulnStatusOpen {
 		t.Fatalf("CVE-0 from failed chunk was wiped to %q, want open", v.Status)

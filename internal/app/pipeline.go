@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -28,12 +29,19 @@ const (
 	defaultTriageWorkers                  = 2
 	defaultTriageBufSize                  = 32
 	defaultTier0Workers                   = 4
+	defaultEmergencyWorkers               = 16
 	defaultForceImmediateReTriageCooldown = 30 * time.Minute
 	defaultSurvivalReTriageCooldown       = 24 * time.Hour
 	defaultVulnAssessMinInterval          = 6 * time.Hour
 	defaultVulnAssessFailBackoff          = 15 * time.Minute
 	maxTriageHistoryEntries               = 4096
+	defaultPerIPDDOSLLMNodeLimit          = 3
+	defaultPerIPDDOSLLMGlobalLimit        = 6
+	defaultPerIPDDOSLLMWindow             = 10 * time.Minute
+	maxPerIPDDOSRateNodes                 = 1024
 )
+
+var reOOMTitle = regexp.MustCompile(`(?i)\boom\b`)
 
 type vulnReconciler interface {
 	ReconcileNodeVulns(ctx context.Context, nodeID string, activeIDs []string) (int64, error)
@@ -45,6 +53,10 @@ type incidentLifecycleStore interface {
 
 type vulnGenerationProvider interface {
 	Generation() uint64
+}
+
+type vulnScanCompletenessProvider interface {
+	LastScanComplete() bool
 }
 
 func severityLevel(s core.Severity) int {
@@ -63,8 +75,8 @@ func severityLevel(s core.Severity) int {
 }
 
 // ShouldSuppressInDeployPhase reports whether a signal should be muted while
-// inside a deploy/settling window. Critical, compromise, canary, and tamper
-// signals are never suppressed.
+// inside a deploy/settling window. Critical, compromise, canary, tamper, and
+// persistence signals are never suppressed.
 func ShouldSuppressInDeployPhase(phase core.DeployPhase, sig core.Signal) bool {
 	if phase == core.DeployNormal {
 		return false
@@ -75,7 +87,7 @@ func ShouldSuppressInDeployPhase(phase core.DeployPhase, sig core.Signal) bool {
 	src := strings.ToLower(sig.Source)
 	fp := strings.ToLower(sig.Fingerprint)
 	title := strings.ToLower(sig.Title)
-	for _, needle := range []string{"canary", "tamper", "compromise", "log_truncat", "identity"} {
+	for _, needle := range []string{"canary", "tamper", "compromise", "log_truncat", "log_integrity", "identity", "persistence"} {
 		if strings.Contains(src, needle) || strings.Contains(fp, needle) || strings.Contains(title, needle) {
 			return false
 		}
@@ -83,8 +95,25 @@ func ShouldSuppressInDeployPhase(phase core.DeployPhase, sig core.Signal) bool {
 	return true
 }
 
-// triagePool bounds concurrent AI incident triage, deduplicates in-flight fingerprints,
-// and applies a cooldown to repeated (!isNew) ForceImmediate re-triage requests.
+func triageIncidentKey(inc *core.Incident) string {
+	if inc == nil || inc.Fingerprint == "" {
+		return ""
+	}
+	return inc.NodeID + "\x00" + inc.Fingerprint
+}
+
+type enqueueResult int
+
+const (
+	enqueueAccepted enqueueResult = iota
+	enqueueDeduped
+	enqueueQueueFull
+)
+
+// triagePool bounds concurrent AI incident triage, deduplicates in-flight
+// (nodeID, fingerprint) keys, applies per-node cooldowns with hard oldest-first
+// eviction at maxTriageHistoryEntries, rate-limits per-IP ddos_logs LLM spend,
+// and provides a dedicated bounded emergency lane for Critical/ForceImmediate alerts.
 type triagePool struct {
 	workers                  int
 	ch                       chan *core.Incident
@@ -92,12 +121,20 @@ type triagePool struct {
 	inFlight                 map[string]struct{}
 	tier0InFlight            map[string]struct{}
 	tier0Sem                 chan struct{}
+	emergencyInFlight        map[string]struct{}
+	emergencySem             chan struct{}
 	lastTriaged              map[string]time.Time
 	reTriageCooldown         time.Duration
 	survivalReTriageCooldown time.Duration
+	ddosLLMLimit             int
+	ddosLLMGlobalLimit       int
+	ddosLLMWindow            time.Duration
+	ddosLLMByNode            map[string][]time.Time
+	ddosLLMGlobal            []time.Time
 	now                      func() time.Time
 	wg                       sync.WaitGroup
 	tier0WG                  sync.WaitGroup
+	emergencyWG              sync.WaitGroup
 }
 
 func newTriagePool(workers, bufSize int) *triagePool {
@@ -113,9 +150,15 @@ func newTriagePool(workers, bufSize int) *triagePool {
 		inFlight:                 make(map[string]struct{}),
 		tier0InFlight:            make(map[string]struct{}),
 		tier0Sem:                 make(chan struct{}, defaultTier0Workers),
+		emergencyInFlight:        make(map[string]struct{}),
+		emergencySem:             make(chan struct{}, defaultEmergencyWorkers),
 		lastTriaged:              make(map[string]time.Time),
 		reTriageCooldown:         defaultForceImmediateReTriageCooldown,
 		survivalReTriageCooldown: defaultSurvivalReTriageCooldown,
+		ddosLLMLimit:             defaultPerIPDDOSLLMNodeLimit,
+		ddosLLMGlobalLimit:       defaultPerIPDDOSLLMGlobalLimit,
+		ddosLLMWindow:            defaultPerIPDDOSLLMWindow,
+		ddosLLMByNode:            make(map[string][]time.Time),
 		now:                      func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -125,6 +168,120 @@ func (p *triagePool) cooldownForIncident(inc *core.Incident) time.Duration {
 		return p.survivalReTriageCooldown
 	}
 	return p.reTriageCooldown
+}
+
+func (p *triagePool) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now().UTC()
+}
+
+// evictTriageHistoryLocked removes expired entries first and, if still at or above
+// maxTriageHistoryEntries, evicts oldest entries first so memory stays strictly bounded.
+func (p *triagePool) evictTriageHistoryLocked(now time.Time, maxCD time.Duration) {
+	if len(p.lastTriaged) < maxTriageHistoryEntries {
+		return
+	}
+	for k, ts := range p.lastTriaged {
+		if maxCD <= 0 || now.Sub(ts) >= maxCD {
+			delete(p.lastTriaged, k)
+		}
+	}
+	if len(p.lastTriaged) < maxTriageHistoryEntries {
+		return
+	}
+	type histEntry struct {
+		key string
+		ts  time.Time
+	}
+	entries := make([]histEntry, 0, len(p.lastTriaged))
+	for k, ts := range p.lastTriaged {
+		entries = append(entries, histEntry{key: k, ts: ts})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ts.Before(entries[j].ts)
+	})
+	// Evict oldest entries down to strictly below cap (clearing a small headroom batch
+	// of up to 64 entries so sustained floods don't re-sort on every single insertion).
+	excess := len(entries) - (maxTriageHistoryEntries - 1)
+	if excess < 64 && len(entries) > 64 {
+		excess = 64
+	}
+	if excess > len(entries) {
+		excess = len(entries)
+	}
+	for i := 0; i < excess; i++ {
+		delete(p.lastTriaged, entries[i].key)
+	}
+}
+
+func pruneTimestamps(list []time.Time, cutoff time.Time) []time.Time {
+	dst := list[:0]
+	for _, ts := range list {
+		if !ts.Before(cutoff) {
+			dst = append(dst, ts)
+		}
+	}
+	return dst
+}
+
+// allowPerIPDDOSLLM enforces a bounded sliding-window rate limit on LLM triage for
+// high-cardinality per-IP ddos_logs signals so rotating-IP scans cannot exhaust DailyBudgetUSD.
+func (p *triagePool) allowPerIPDDOSLLM(nodeID string) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	nodeLimit := p.ddosLLMLimit
+	if nodeLimit <= 0 {
+		nodeLimit = defaultPerIPDDOSLLMNodeLimit
+	}
+	globalLimit := p.ddosLLMGlobalLimit
+	if globalLimit <= 0 {
+		globalLimit = defaultPerIPDDOSLLMGlobalLimit
+	}
+	win := p.ddosLLMWindow
+	if win <= 0 {
+		win = defaultPerIPDDOSLLMWindow
+	}
+	now := p.nowTime()
+	cutoff := now.Add(-win)
+
+	p.ddosLLMGlobal = pruneTimestamps(p.ddosLLMGlobal, cutoff)
+	if len(p.ddosLLMGlobal) >= globalLimit {
+		return false
+	}
+
+	if p.ddosLLMByNode == nil {
+		p.ddosLLMByNode = make(map[string][]time.Time)
+	}
+	if len(p.ddosLLMByNode) >= maxPerIPDDOSRateNodes {
+		for k, v := range p.ddosLLMByNode {
+			pruned := pruneTimestamps(v, cutoff)
+			if len(pruned) == 0 {
+				delete(p.ddosLLMByNode, k)
+			} else {
+				p.ddosLLMByNode[k] = pruned
+			}
+		}
+		if len(p.ddosLLMByNode) >= maxPerIPDDOSRateNodes {
+			if _, exists := p.ddosLLMByNode[nodeID]; !exists {
+				return false
+			}
+		}
+	}
+
+	nodeHist := pruneTimestamps(p.ddosLLMByNode[nodeID], cutoff)
+	if len(nodeHist) >= nodeLimit {
+		p.ddosLLMByNode[nodeID] = nodeHist
+		return false
+	}
+	p.ddosLLMByNode[nodeID] = append(nodeHist, now)
+	p.ddosLLMGlobal = append(p.ddosLLMGlobal, now)
+	return true
 }
 
 func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.Incident)) {
@@ -141,9 +298,9 @@ func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.I
 						return
 					}
 					fn(ctx, inc)
-					if inc.Fingerprint != "" {
+					if key := triageIncidentKey(inc); key != "" {
 						p.mu.Lock()
-						delete(p.inFlight, inc.Fingerprint)
+						delete(p.inFlight, key)
 						p.mu.Unlock()
 					}
 				}
@@ -157,60 +314,62 @@ func (p *triagePool) enqueue(inc *core.Incident) bool {
 }
 
 func (p *triagePool) enqueueWithCooldown(inc *core.Incident, isNew bool) bool {
+	return p.enqueueWithCooldownResult(inc, isNew) == enqueueAccepted
+}
+
+func (p *triagePool) enqueueWithCooldownResult(inc *core.Incident, isNew bool) enqueueResult {
 	if inc == nil {
-		return false
+		return enqueueDeduped
 	}
+	key := triageIncidentKey(inc)
 	var prevTS time.Time
 	var hadPrev bool
-	if inc.Fingerprint != "" {
-		now := p.now()
+	if key != "" {
+		now := p.nowTime()
 		cd := p.cooldownForIncident(inc)
 		maxCD := p.reTriageCooldown
 		if p.survivalReTriageCooldown > maxCD {
 			maxCD = p.survivalReTriageCooldown
 		}
 		p.mu.Lock()
+		if p.inFlight == nil {
+			p.inFlight = make(map[string]struct{})
+		}
 		if p.lastTriaged == nil {
 			p.lastTriaged = make(map[string]time.Time)
 		}
-		if _, busy := p.inFlight[inc.Fingerprint]; busy {
+		if _, busy := p.inFlight[key]; busy {
 			p.mu.Unlock()
-			return false
+			return enqueueDeduped
 		}
 		if !isNew && cd > 0 {
-			if prev, ok := p.lastTriaged[inc.Fingerprint]; ok && now.Sub(prev) < cd {
+			if prev, ok := p.lastTriaged[key]; ok && now.Sub(prev) < cd {
 				p.mu.Unlock()
-				return false
+				return enqueueDeduped
 			}
 		}
-		if len(p.lastTriaged) >= maxTriageHistoryEntries {
-			for k, ts := range p.lastTriaged {
-				if maxCD <= 0 || now.Sub(ts) >= maxCD {
-					delete(p.lastTriaged, k)
-				}
-			}
-		}
-		prevTS, hadPrev = p.lastTriaged[inc.Fingerprint]
-		p.inFlight[inc.Fingerprint] = struct{}{}
-		p.lastTriaged[inc.Fingerprint] = now
+		p.evictTriageHistoryLocked(now, maxCD)
+		prevTS, hadPrev = p.lastTriaged[key]
+		p.inFlight[key] = struct{}{}
+		p.lastTriaged[key] = now
 		p.mu.Unlock()
 	}
 	select {
 	case p.ch <- inc:
-		return true
+		return enqueueAccepted
 	default:
-		if inc.Fingerprint != "" {
+		if key != "" {
 			p.mu.Lock()
-			delete(p.inFlight, inc.Fingerprint)
+			delete(p.inFlight, key)
 			if hadPrev {
-				p.lastTriaged[inc.Fingerprint] = prevTS
+				p.lastTriaged[key] = prevTS
 			} else {
-				delete(p.lastTriaged, inc.Fingerprint)
+				delete(p.lastTriaged, key)
 			}
 			p.mu.Unlock()
 		}
 		slog.Warn("triage queue full; dropping incident triage", "incident", inc.ID, "source", inc.Source)
-		return false
+		return enqueueQueueFull
 	}
 }
 
@@ -220,6 +379,7 @@ func (p *triagePool) dispatchTier0(inc *core.Incident, fn func(*core.Incident)) 
 	if inc == nil || fn == nil {
 		return false
 	}
+	key := triageIncidentKey(inc)
 	p.mu.Lock()
 	if p.tier0Sem == nil {
 		p.tier0Sem = make(chan struct{}, defaultTier0Workers)
@@ -227,12 +387,12 @@ func (p *triagePool) dispatchTier0(inc *core.Incident, fn func(*core.Incident)) 
 	if p.tier0InFlight == nil {
 		p.tier0InFlight = make(map[string]struct{})
 	}
-	if inc.Fingerprint != "" {
-		if _, busy := p.tier0InFlight[inc.Fingerprint]; busy {
+	if key != "" {
+		if _, busy := p.tier0InFlight[key]; busy {
 			p.mu.Unlock()
 			return false
 		}
-		p.tier0InFlight[inc.Fingerprint] = struct{}{}
+		p.tier0InFlight[key] = struct{}{}
 	}
 	sem := p.tier0Sem
 	p.mu.Unlock()
@@ -240,9 +400,9 @@ func (p *triagePool) dispatchTier0(inc *core.Incident, fn func(*core.Incident)) 
 	select {
 	case sem <- struct{}{}:
 	default:
-		if inc.Fingerprint != "" {
+		if key != "" {
 			p.mu.Lock()
-			delete(p.tier0InFlight, inc.Fingerprint)
+			delete(p.tier0InFlight, key)
 			p.mu.Unlock()
 		}
 		slog.Warn("tier-0 triage workers saturated; dropping async deterministic triage", "incident", inc.ID, "source", inc.Source)
@@ -255,9 +415,63 @@ func (p *triagePool) dispatchTier0(inc *core.Incident, fn func(*core.Incident)) 
 		defer p.tier0WG.Done()
 		defer func() { <-sem }()
 		defer func() {
-			if cp.Fingerprint != "" {
+			if key != "" {
 				p.mu.Lock()
-				delete(p.tier0InFlight, cp.Fingerprint)
+				delete(p.tier0InFlight, key)
+				p.mu.Unlock()
+			}
+		}()
+		fn(&cp)
+	}()
+	return true
+}
+
+// dispatchEmergency runs Critical / ForceImmediate alerts (MAYDAY, canary, tamper, OOM)
+// in a dedicated bounded emergency lane when the normal triage queue is saturated so
+// flooding low-priority traffic can never blind critical alerts.
+func (p *triagePool) dispatchEmergency(inc *core.Incident, fn func(*core.Incident)) bool {
+	if inc == nil || fn == nil {
+		return false
+	}
+	key := triageIncidentKey(inc)
+	p.mu.Lock()
+	if p.emergencySem == nil {
+		p.emergencySem = make(chan struct{}, defaultEmergencyWorkers)
+	}
+	if p.emergencyInFlight == nil {
+		p.emergencyInFlight = make(map[string]struct{})
+	}
+	if key != "" {
+		if _, busy := p.emergencyInFlight[key]; busy {
+			p.mu.Unlock()
+			return false
+		}
+		p.emergencyInFlight[key] = struct{}{}
+	}
+	sem := p.emergencySem
+	p.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+	default:
+		if key != "" {
+			p.mu.Lock()
+			delete(p.emergencyInFlight, key)
+			p.mu.Unlock()
+		}
+		slog.Warn("emergency triage lane saturated; dropping overflow emergency triage", "incident", inc.ID, "source", inc.Source)
+		return false
+	}
+
+	cp := *inc
+	p.emergencyWG.Add(1)
+	go func() {
+		defer p.emergencyWG.Done()
+		defer func() { <-sem }()
+		defer func() {
+			if key != "" {
+				p.mu.Lock()
+				delete(p.emergencyInFlight, key)
 				p.mu.Unlock()
 			}
 		}()
@@ -269,6 +483,7 @@ func (p *triagePool) dispatchTier0(inc *core.Incident, fn func(*core.Incident)) 
 func (p *triagePool) wait() {
 	p.wg.Wait()
 	p.tier0WG.Wait()
+	p.emergencyWG.Wait()
 }
 
 func (a *App) activeEngine() core.AgentEngine {
@@ -320,6 +535,16 @@ func (a *App) hasLLMKey() bool {
 	return configured
 }
 
+func saveIncidentTriage(ctx context.Context, st core.Store, inc *core.Incident) error {
+	if st == nil || inc == nil {
+		return nil
+	}
+	if atomicStore, ok := st.(core.IncidentAtomicStore); ok {
+		return atomicStore.SaveTriageResult(ctx, *inc)
+	}
+	return st.SaveIncident(ctx, inc)
+}
+
 func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	timeout := a.triageTimeout
 	if timeout <= 0 {
@@ -342,17 +567,26 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 					runDeterministic = true
 				}
 			}
-		} else if err != nil && !errors.Is(err, agent.ErrPaused) {
-			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		} else if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
 				slog.Debug("agent triage canceled during shutdown", "incident", inc.ID, "err", err)
+				return
+			}
+			if errors.Is(err, agent.ErrPaused) {
+				slog.Info("agent paused; falling back to tier-0 deterministic triage", "incident", inc.ID)
 			} else {
 				slog.Warn("agent triage failed; falling back to tier-0 deterministic triage", "incident", inc.ID, "err", err)
-				if inc != nil {
-					runDeterministic = true
-				}
+			}
+			if inc != nil {
+				runDeterministic = true
 			}
 		}
-	} else if !a.hasLLMKey() && inc != nil {
+	} else if inc != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		// Cover no-LLM-key, nil engine, AND eng.IsPaused() so incidents never stay
+		// untriaged with inc.Verdict == "" in a notification loop.
 		runDeterministic = true
 	}
 
@@ -360,7 +594,7 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 		applyDeterministicTriage(inc)
 		if a.sub != nil && a.sub.Store != nil {
 			sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			if err := a.sub.Store.SaveIncident(sCtx, inc); err != nil {
+			if err := saveIncidentTriage(sCtx, a.sub.Store, inc); err != nil {
 				slog.Warn("save tier-0 triaged incident failed", "incident", inc.ID, "err", err)
 			}
 			sCancel()
@@ -401,25 +635,81 @@ func isDDOSPathTraversalWithoutSuccess(inc *core.Incident) bool {
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &obj); err == nil {
 		if raw, ok := obj["success_hits"]; ok {
-			switch v := raw.(type) {
-			case float64:
-				if v > 0 {
-					return false
-				}
-			case int:
-				if v > 0 {
-					return false
-				}
+			if numericJSONFloat(raw) > 0 {
+				return false
 			}
 		}
 	}
 	return inc.Severity == core.SeverityWarn || inc.Severity == core.SeverityInfo
 }
 
+func numericJSONFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case uint64:
+		return float64(n)
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f
+		}
+	}
+	return 0
+}
+
+// hasOOMIndicator detects real OOM incidents via structured oom_kills_recent > 0,
+// OOM fingerprints, or explicit OOM title phrasing rather than naive substring
+// matching on JSON evidence (which always contains "oom_kills_recent": 0).
+func hasOOMIndicator(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if strings.HasSuffix(fpLower, ":oom") || strings.Contains(fpLower, ":oom:") {
+		return true
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &obj); err == nil && obj != nil {
+		if raw, ok := obj["oom_kills_recent"]; ok {
+			if numericJSONFloat(raw) > 0 {
+				return true
+			}
+		}
+		if b, ok := obj["oom"].(bool); ok && b {
+			return true
+		}
+	}
+	titleLower := strings.ToLower(inc.Title)
+	return strings.Contains(titleLower, "out of memory") ||
+		strings.Contains(titleLower, "oom-killer") ||
+		strings.Contains(titleLower, "oom killer") ||
+		strings.Contains(titleLower, "oom_kill") ||
+		reOOMTitle.MatchString(inc.Title)
+}
+
+func isPerIPDDOSSignal(sig core.Signal) bool {
+	if !strings.EqualFold(strings.TrimSpace(sig.Source), "ddos_logs") {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
+	for _, pfx := range []string{"id_enum:", "http_brute:", "ssh_brute:", "path_traversal:"} {
+		if strings.HasPrefix(fp, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 // applyDeterministicTriage populates Verdict, Severity, RecommendedAction, CanResolve,
 // RiskLevel, and Summary when operating in pure Tier-0 mode (no LLM provider configured)
-// or when LLM triage fails due to provider errors or budget exhaustion, so Telegram
-// renders actionable Resolve/Contain buttons and Tier-0 handlers can execute.
+// or when LLM triage is paused or fails due to provider errors or budget exhaustion,
+// so Telegram renders actionable Resolve/Contain buttons and Tier-0 handlers can execute.
 func applyDeterministicTriage(inc *core.Incident) {
 	if inc == nil {
 		return
@@ -441,7 +731,7 @@ func applyDeterministicTriage(inc *core.Incident) {
 				inc.Severity = core.SeverityHigh
 			}
 			inc.Verdict = core.VerdictAttack
-		case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed") || strings.Contains(lower, "restarting") || strings.HasPrefix(fpLower, "service_down:"):
+		case hasOOMIndicator(inc) || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed") || strings.Contains(lower, "restarting") || strings.HasPrefix(fpLower, "service_down:"):
 			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 				inc.Severity = core.SeverityHigh
 			}
@@ -575,17 +865,19 @@ func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 }
 
 // ingestSignal persists signals as incidents and dispatches eligible items to the bounded triage pool.
-func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDeploy bool) {
+// Returns true when the signal was accepted/handled and false when suppressed in Deploy Quiet Mode
+// or failed to persist so Manager.SetSignalHandlerWithResult avoids suppressing unaccepted signals.
+func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDeploy bool) bool {
 	if checkLocalDeploy {
 		if ShouldSuppressInDeployPhase(a.deployPhaseForNode(sig.NodeID), sig) {
-			return
+			return false
 		}
 	} else {
 		if ShouldSuppressInDeployPhase(a.remoteWorkPhase(sig.NodeID), sig) {
-			return
+			return false
 		}
 		if isSignalTrusted(sCtx, a.sub.Store, sig) {
-			return
+			return true
 		}
 	}
 	if sig.Source == "vulns" {
@@ -593,10 +885,9 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		if a.sub.Store != nil && a.sub.Vulns != nil && (sig.NodeID == "" || sig.NodeID == a.localNodeName()) {
 			localNode := firstNonEmpty(sig.NodeID, a.localNodeName())
 			findings := a.sub.Vulns.LatestVulns()
-			if err := upsertVulns(sCtx, a.sub.Store, findings); err != nil {
-				slog.Warn("upsert vulns failed", "count", len(findings), "err", err)
-			} else if err := reconcileNodeVulns(sCtx, a.sub.Store, localNode, findings); err != nil {
-				slog.Warn("reconcile local vulns failed", "node", localNode, "err", err)
+			complete := a.sub.Vulns.LastScanComplete()
+			if err := syncLocalNodeVulns(sCtx, a.sub.Store, localNode, findings, complete); err != nil {
+				slog.Warn("sync local vulns failed", "node", localNode, "count", len(findings), "complete", complete, "err", err)
 			}
 			handledByAssess = a.maybeAssessVulns(sCtx, localNode, findings)
 		} else if sig.NodeID != "" && sig.NodeID != a.localNodeName() && a.sub.Store != nil {
@@ -604,10 +895,10 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 				handledByAssess = a.maybeAssessVulns(sCtx, sig.NodeID, findings)
 			}
 		}
-		// Never fall through to generic TriageIncident for source=="vulns" when an LLM
-		// provider is configured (even if paused, medium-only, pre-sync, or in failure backoff).
+		// Never fall through to generic TriageIncident for source=="vulns" when AssessVulns
+		// handled it or when an LLM provider is configured.
 		if handledByAssess || a.hasLLMKey() {
-			return
+			return true
 		}
 	}
 
@@ -623,7 +914,7 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		}
 		slog.Debug("info signal observed (not persisted as open incident)",
 			"node", sig.NodeID, "source", sig.Source, "fingerprint", sig.Fingerprint, "title", sig.Title)
-		return
+		return true
 	}
 
 	var prevSeverity core.Severity
@@ -636,14 +927,23 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 
 	inc, isNew := upsertSignalIncident(sCtx, a.sub.Store, a.sub.Redactor, sig)
 	if inc == nil {
-		return
+		return false
 	}
 	escalated := !isNew && prevSeverity != "" && severityLevel(inc.Severity) > severityLevel(prevSeverity)
 	needsRetry := !isNew && inc.Verdict == ""
 	shouldTriage := isNew || sig.ForceImmediate || escalated || needsRetry
 	isDDOSWarn := sig.Source == "ddos_logs" && inc.Severity == core.SeverityWarn
+	routeToTier0 := isDDOSWarn
+	if !routeToTier0 && shouldTriage && isPerIPDDOSSignal(sig) {
+		fpLower := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
+		if strings.HasPrefix(fpLower, "id_enum:") {
+			routeToTier0 = true
+		} else if a.triage != nil && !a.triage.allowPerIPDDOSLLM(inc.NodeID) {
+			routeToTier0 = true
+		}
+	}
 
-	if !(isDDOSWarn && shouldTriage) && a.sub.Bus != nil {
+	if !(routeToTier0 && shouldTriage) && a.sub.Bus != nil {
 		a.sub.Bus.Publish(core.BusEvent{
 			Type:       "incident_updated",
 			NodeID:     inc.NodeID,
@@ -653,9 +953,9 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		})
 	}
 	if !shouldTriage {
-		return
+		return true
 	}
-	if isDDOSWarn {
+	if routeToTier0 {
 		tier0Ctx := context.WithoutCancel(sCtx)
 		if a.triage != nil {
 			a.triage.dispatchTier0(inc, func(cp *core.Incident) {
@@ -664,9 +964,26 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		} else {
 			a.triageDeterministic(tier0Ctx, inc)
 		}
-		return
+		return true
 	}
-	a.triage.enqueueWithCooldown(inc, isNew || escalated)
+
+	if a.triage == nil {
+		a.triageDeterministic(context.WithoutCancel(sCtx), inc)
+		return true
+	}
+	res := a.triage.enqueueWithCooldownResult(inc, isNew || escalated)
+	// Priority fast-path: if the normal triage queue is flooded/full, NEVER drop
+	// Critical or ForceImmediate signals (MAYDAY, canary, tamper, OOM) — immediately
+	// run deterministic triage + persist + notify in the dedicated bounded emergency lane.
+	if res == enqueueQueueFull && (sig.ForceImmediate || sig.Severity == core.SeverityCritical || inc.Severity == core.SeverityCritical) {
+		emergCtx := context.WithoutCancel(sCtx)
+		slog.Warn("triage queue full for critical/immediate incident; dispatching on emergency fast-path",
+			"incident", inc.ID, "node", inc.NodeID, "source", inc.Source, "severity", inc.Severity)
+		a.triage.dispatchEmergency(inc, func(cp *core.Incident) {
+			a.triageDeterministic(emergCtx, cp)
+		})
+	}
+	return true
 }
 
 func (a *App) triageDeterministic(ctx context.Context, inc *core.Incident) {
@@ -676,7 +993,7 @@ func (a *App) triageDeterministic(ctx context.Context, inc *core.Incident) {
 	applyDeterministicTriage(inc)
 	if a.sub != nil && a.sub.Store != nil {
 		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if err := a.sub.Store.SaveIncident(sCtx, inc); err != nil {
+		if err := saveIncidentTriage(sCtx, a.sub.Store, inc); err != nil {
 			slog.Warn("save tier-0 triaged incident failed", "incident", inc.ID, "err", err)
 		}
 		sCancel()
@@ -704,6 +1021,24 @@ func upsertVulns(ctx context.Context, st core.Store, findings []core.VulnFinding
 	return st.UpsertVulnsBatch(ctx, findings)
 }
 
+func syncLocalNodeVulns(ctx context.Context, st core.Store, nodeID string, findings []core.VulnFinding, complete bool) error {
+	if st == nil {
+		return nil
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if syncStore, ok := st.(core.VulnSyncStore); ok && nodeID != "" {
+		_, err := syncStore.SyncNodeVulns(ctx, nodeID, findings, complete)
+		return err
+	}
+	if err := upsertVulns(ctx, st, findings); err != nil {
+		return err
+	}
+	if complete {
+		return reconcileNodeVulns(ctx, st, nodeID, findings)
+	}
+	return nil
+}
+
 func reconcileNodeVulns(ctx context.Context, st core.Store, nodeID string, findings []core.VulnFinding) error {
 	if st == nil || strings.TrimSpace(nodeID) == "" || len(findings) == 0 {
 		return nil
@@ -729,9 +1064,11 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 	if st == nil {
 		return nil, false
 	}
+	// Always stamp incidents.created_at / updated_at with Hub clock and clamp
+	// any future remote sig.TS so compromised nodes cannot poison time windows.
 	now := time.Now().UTC()
-	if !sig.TS.IsZero() {
-		now = sig.TS.UTC()
+	if !sig.TS.IsZero() && sig.TS.UTC().After(now) {
+		sig.TS = now
 	}
 
 	rawBytes, _ := json.MarshalIndent(sig.RawData, "", "  ")
@@ -767,7 +1104,7 @@ func upsertSignalIncident(ctx context.Context, st core.Store, red *policy.Redact
 
 // signedEventBus wraps the shared UI EventBus for hub.Server so remote signal
 // signed_events are routed to a dedicated buffered channel without ever blocking
-// hub WS read loops when PostgreSQL slows down (honoring core.EventBus contract).
+// hub WS read loops when storage slows down (honoring core.EventBus contract).
 type signedEventBus struct {
 	core.EventBus
 	ch      chan core.SignedEvent
@@ -787,7 +1124,7 @@ func (b *signedEventBus) Dropped() uint64 {
 
 func (b *signedEventBus) Publish(ev core.BusEvent) {
 	if ev.Type == "signed_event" && b.ch != nil {
-		if sev, ok := extractSignedEvent(ev.Payload); ok && isRemoteSignalEvent(sev) {
+		if sev, ok := extractSignedEvent(ev.Payload); ok && isRoutableRemoteEvent(sev) {
 			select {
 			case b.ch <- sev:
 			default:
@@ -801,6 +1138,20 @@ func (b *signedEventBus) Publish(ev core.BusEvent) {
 	}
 	if b.EventBus != nil {
 		b.EventBus.Publish(ev)
+	}
+}
+
+func extractBusIncident(payload any) (core.Incident, bool) {
+	switch p := payload.(type) {
+	case core.Incident:
+		return p, true
+	case *core.Incident:
+		if p == nil {
+			return core.Incident{}, false
+		}
+		return *p, true
+	default:
+		return core.Incident{}, false
 	}
 }
 
@@ -826,6 +1177,10 @@ func isRemoteSignalEvent(ev core.SignedEvent) bool {
 	return strings.HasPrefix(ev.EventType, "signal:")
 }
 
+func isRoutableRemoteEvent(ev core.SignedEvent) bool {
+	return isRemoteSignalEvent(ev) || ev.EventType == "owner_ssh_login"
+}
+
 func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
 	if !isRemoteSignalEvent(ev) {
 		return
@@ -842,8 +1197,12 @@ func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(co
 	if sig.Severity == "" {
 		sig.Severity = core.SeverityWarn
 	}
+	now := time.Now().UTC()
 	if sig.TS.IsZero() {
 		sig.TS = ev.TS
+	}
+	if sig.TS.UTC().After(now) {
+		sig.TS = now
 	}
 	if sig.Title == "" {
 		sig.Title = fmt.Sprintf("Remote event %s (seq=%d)", ev.EventType, ev.Seq)
@@ -851,8 +1210,49 @@ func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(co
 	ingest(ctx, sig, false)
 }
 
-func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
-	if ch == nil {
+func (a *App) handleSignedEvent(ctx context.Context, ev core.SignedEvent) {
+	if ev.EventType == "owner_ssh_login" {
+		var payload struct {
+			IP          string `json:"ip"`
+			User        string `json:"user"`
+			Fingerprint string `json:"fingerprint"`
+			Line        string `json:"line"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+			slog.Debug("unmarshal remote owner_ssh_login failed", "node", ev.NodeID, "seq", ev.Seq, "err", err)
+			return
+		}
+		user := strings.TrimSpace(payload.User)
+		fp := strings.TrimSpace(payload.Fingerprint)
+		if user == "" || fp == "" {
+			parsedUser, parsedFP := parseOwnerSSHLine(payload.Line)
+			if user == "" {
+				user = parsedUser
+			}
+			if fp == "" {
+				fp = parsedFP
+			}
+		}
+		ip := strings.TrimSpace(payload.IP)
+		if ip == "" {
+			return
+		}
+		if a.lazyNotif != nil {
+			nCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if err := a.lazyNotif.notifyOwnerSSHLogin(nCtx, ev.NodeID, user, ip, fp); err != nil {
+				slog.Warn("telegram remote owner SSH notify failed", "node", ev.NodeID, "err", err)
+			}
+			cancel()
+		}
+		return
+	}
+	processSignedEvent(ctx, ev, func(c context.Context, s core.Signal, check bool) {
+		a.ingestSignal(c, s, check)
+	})
+}
+
+func signedEventQueueLoopWithHandler(ctx context.Context, ch <-chan core.SignedEvent, handle func(context.Context, core.SignedEvent)) {
+	if ch == nil || handle == nil {
 		return
 	}
 	for {
@@ -863,9 +1263,15 @@ func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, inges
 			if !ok {
 				return
 			}
-			processSignedEvent(ctx, ev, ingest)
+			handle(ctx, ev)
 		}
 	}
+}
+
+func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
+	signedEventQueueLoopWithHandler(ctx, ch, func(c context.Context, ev core.SignedEvent) {
+		processSignedEvent(c, ev, ingest)
+	})
 }
 
 func persistMetricsLoop(ctx context.Context, col *collector.SurvivalCollector, st core.Store) {
@@ -913,6 +1319,12 @@ type telemetrySender interface {
 	SendTelemetry(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding) error
 }
 
+// telemetryVulnCompleteSender is an optional extension implemented by *hub.NodeClient
+// allowing explicit propagation of VulnsCollector.LastScanComplete() to the Hub.
+type telemetryVulnCompleteSender interface {
+	SendTelemetryWithVulnComplete(ctx context.Context, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, vulns []core.VulnFinding, vulnsComplete bool) error
+}
+
 // qualifyingVulnsForAssess filters open vulnerability findings that warrant AI assessment
 // (CISA KEV, high/critical CVSS >= 7.0, or network-exposed services).
 func qualifyingVulnsForAssess(findings []core.VulnFinding) []core.VulnFinding {
@@ -945,22 +1357,139 @@ func vulnAssessKey(f core.VulnFinding) string {
 	return fmt.Sprintf("%s|%s|%t|%t|%s", f.CVE, f.Pkg, f.KEV, f.Exposed, vulnCVSSBucket(f.CVSS))
 }
 
+func buildDeterministicVulnIncident(nodeID string, vulns []core.VulnFinding, reason string) *core.Incident {
+	now := time.Now().UTC()
+	hasKEV := false
+	hasCritExposed := false
+	pkgSet := make(map[string]struct{})
+	cveSet := make(map[string]struct{})
+	svcSet := make(map[string]struct{})
+	for _, v := range vulns {
+		if v.KEV {
+			hasKEV = true
+		}
+		if v.Exposed && v.CVSS >= 9.0 {
+			hasCritExposed = true
+		}
+		if pkg := strings.ToLower(strings.TrimSpace(v.Pkg)); pkg != "" {
+			pkgSet[pkg] = struct{}{}
+		}
+		if cve := strings.ToUpper(strings.TrimSpace(v.CVE)); cve != "" {
+			cveSet[cve] = struct{}{}
+		}
+		if svc := strings.TrimSpace(v.Service); svc != "" {
+			svcSet[svc] = struct{}{}
+		}
+	}
+	sortedKeys := func(m map[string]struct{}) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	sev := core.SeverityHigh
+	risk := "medium"
+	recAction := core.ActionManual
+	if hasKEV || hasCritExposed {
+		sev = core.SeverityCritical
+		risk = "high"
+		if len(svcSet) > 0 {
+			recAction = core.ActionDisableService
+		}
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "LLM unavailable"
+	}
+	evidence := mustMarshalJSON(map[string]any{
+		"total_findings": len(vulns),
+		"packages":       sortedKeys(pkgSet),
+		"cves":           sortedKeys(cveSet),
+		"services":       sortedKeys(svcSet),
+	})
+	return &core.Incident{
+		ID:                newIncidentID(),
+		NodeID:            nodeID,
+		Source:            "vuln_scan",
+		Title:             fmt.Sprintf("Vulnerability Assessment (%d findings)", len(vulns)),
+		Severity:          sev,
+		Verdict:           core.VerdictVulnRisk,
+		Summary:           fmt.Sprintf("[tier-0 fallback: %s] %d vulnerability findings require review (kev=%v, exposed_critical=%v).", reason, len(vulns), hasKEV, hasCritExposed),
+		Evidence:          evidence,
+		CanResolve:        false,
+		RecommendedAction: recAction,
+		RiskLevel:         risk,
+		Status:            core.IncidentStatusOpen,
+		Fingerprint:       "vuln:" + nodeID + ":assessment",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+}
+
+func (a *App) persistAndNotifyDeterministicVulnFallback(ctx context.Context, nodeID string, vulns []core.VulnFinding, reason string) *core.Incident {
+	inc := buildDeterministicVulnIncident(nodeID, vulns, reason)
+	if a.sub != nil && a.sub.Store != nil {
+		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		existingActive := false
+		if existing, err := a.sub.Store.GetIncidentByFingerprint(sCtx, nodeID, inc.Fingerprint); err == nil && existing != nil &&
+			(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
+			inc.ID = existing.ID
+			inc.CreatedAt = existing.CreatedAt
+			inc.TGMessageID = existing.TGMessageID
+			existingActive = true
+		}
+		var saveErr error
+		if existingActive {
+			saveErr = saveIncidentTriage(sCtx, a.sub.Store, inc)
+		} else {
+			saveErr = a.sub.Store.SaveIncident(sCtx, inc)
+		}
+		if saveErr != nil {
+			slog.Warn("save tier-0 vuln assessment fallback failed", "node", nodeID, "incident", inc.ID, "err", saveErr)
+		}
+		if resolver, ok := a.sub.Store.(incidentLifecycleStore); ok {
+			_, _ = resolver.ResolveIncidentsByFingerprint(sCtx, nodeID, "vuln:"+nodeID+":summary:")
+		}
+		sCancel()
+	}
+	if a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         inc.UpdatedAt,
+		})
+	}
+	if a.notifierFn != nil {
+		nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer nCancel()
+		a.notifierFn(nCtx, inc)
+	}
+	return inc
+}
+
 // maybeAssessVulns dispatches an asynchronous AssessVulns run when findings include
-// new high/critical/KEV/exposed vulnerabilities (or CVSS tier upgrades) and an LLM provider
-// is configured. Already-assessed subsets are suppressed, per-node concurrent runs are serialized
-// via inFlight, failures enforce a 15m backoff before retry, and non-urgent new findings respect
-// a minimum interval (default 6h) while new KEV or CVSS>=9.0 findings bypass the cooldown immediately.
-// Daily budget exhaustion is NOT pre-skipped so AssessVulns can execute its
-// KEV/reachability-aware deterministic fallback instead of falling back to generic triage.
-// It returns true when AssessVulns handled (or already assessed/deferred) the finding set.
+// new high/critical/KEV/exposed vulnerabilities (or CVSS tier upgrades). When the LLM
+// engine is paused, unconfigured, or fails (HTTP 429/500/400/timeout), it runs a
+// KEV/reachability-aware deterministic fallback, persists, and notifies so Critical KEVs
+// are never silently swallowed. Already-assessed subsets are suppressed, per-node runs
+// are serialized via inFlight, failures enforce a 15m backoff before LLM retry, and
+// non-urgent new findings respect a minimum interval (default 6h) while new KEV or
+// CVSS>=9.0 findings bypass the cooldown immediately.
 func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []core.VulnFinding) bool {
 	qualifying := qualifyingVulnsForAssess(findings)
 	if len(qualifying) == 0 {
 		return false
 	}
 	eng := a.activeEngine()
-	if eng == nil || eng.IsPaused() || !a.hasLLMKey() {
-		return false
+	useDeterministicOnly := eng == nil || eng.IsPaused() || !a.hasLLMKey()
+	fallbackReason := "LLM unconfigured"
+	if eng != nil && eng.IsPaused() {
+		fallbackReason = "agent paused"
 	}
 
 	if nodeID == "" {
@@ -994,7 +1523,7 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 			a.vulnAssessMu.Unlock()
 			return true
 		}
-		if !st.failedUntil.IsZero() && now.Before(st.failedUntil) {
+		if !useDeterministicOnly && !st.failedUntil.IsZero() && now.Before(st.failedUntil) {
 			a.vulnAssessMu.Unlock()
 			return true
 		}
@@ -1056,26 +1585,56 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 	a.vulnAssessWG.Add(1)
 	go func() {
 		defer a.vulnAssessWG.Done()
+		if useDeterministicOnly {
+			a.persistAndNotifyDeterministicVulnFallback(ctx, nodeID, copied, fallbackReason)
+			a.vulnAssessMu.Lock()
+			if cur := a.vulnAssessState[nodeID]; cur != nil {
+				cur.inFlight = false
+			}
+			a.vulnAssessMu.Unlock()
+			return
+		}
+
 		aCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 		defer cancel()
 		inc, err := eng.AssessVulns(aCtx, nodeID, copied)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
 				slog.Debug("vuln assessment canceled during shutdown", "node", nodeID, "count", len(copied), "err", err)
-			} else if !errors.Is(err, agent.ErrPaused) {
-				slog.Warn("vuln assessment failed", "node", nodeID, "count", len(copied), "err", err)
+				a.vulnAssessMu.Lock()
+				if cur := a.vulnAssessState[nodeID]; cur != nil {
+					cur.inFlight = false
+					if prevSeen != nil {
+						cur.seenKeys = prevSeen
+					} else {
+						cur.seenKeys = make(map[string]struct{})
+					}
+					cur.lastAssessed = prevLast
+				}
+				a.vulnAssessMu.Unlock()
+				return
 			}
-			// Restore prior state on failure and enforce backoff so timeouts/429s do not retry storm.
+			if errors.Is(err, agent.ErrPaused) {
+				slog.Info("vuln assessment paused; running tier-0 deterministic fallback", "node", nodeID, "count", len(copied))
+			} else {
+				slog.Warn("vuln assessment failed; running tier-0 deterministic fallback", "node", nodeID, "count", len(copied), "err", err)
+			}
+			// Persist and notify deterministic fallback immediately so Critical KEVs
+			// are never silently swallowed during LLM 429/500/400/timeout or pause.
+			a.persistAndNotifyDeterministicVulnFallback(ctx, nodeID, copied, err.Error())
+
+			// Restore prior state on transient failure and enforce backoff so timeouts/429s
+			// retry LLM assessment after backoff without causing a retry storm.
 			a.vulnAssessMu.Lock()
 			if cur := a.vulnAssessState[nodeID]; cur != nil {
 				cur.inFlight = false
-				if prevSeen != nil {
-					cur.seenKeys = prevSeen
-				} else {
-					cur.seenKeys = make(map[string]struct{})
-				}
-				cur.lastAssessed = prevLast
-				if !errors.Is(err, agent.ErrPaused) && !errors.Is(err, context.Canceled) {
+				if !errors.Is(err, agent.ErrPaused) {
+					if prevSeen != nil {
+						cur.seenKeys = prevSeen
+					} else {
+						cur.seenKeys = make(map[string]struct{})
+					}
+					cur.lastAssessed = prevLast
 					cur.failedUntil = nowFn().Add(failBackoff)
 				}
 			}
@@ -1169,6 +1728,7 @@ const (
 	telemetryVulnsRefreshInterval = 30 * time.Minute
 	telemetrySendTimeout          = 10 * time.Second
 	telemetryVulnsSendTimeout     = 30 * time.Second
+	emptyCompleteVulnDigest       = "empty-complete"
 )
 
 func vulnFindingsDigest(vulns []core.VulnFinding) string {
@@ -1211,6 +1771,28 @@ func (t *vulnSyncTracker) selectVulns(vulns []core.VulnFinding, now time.Time) (
 	return nil, digest
 }
 
+func (t *vulnSyncTracker) selectVulnsWithComplete(vulns []core.VulnFinding, complete bool, now time.Time) (send []core.VulnFinding, shouldSend bool, digest string) {
+	if len(vulns) == 0 {
+		if !complete {
+			return nil, false, ""
+		}
+		digest = emptyCompleteVulnDigest
+		if digest != t.lastDigest || now.Sub(t.lastSentAt) >= telemetryVulnsRefreshInterval {
+			return []core.VulnFinding{}, true, digest
+		}
+		return nil, false, digest
+	}
+	suffix := "|partial"
+	if complete {
+		suffix = "|complete"
+	}
+	digest = vulnFindingsDigest(vulns) + suffix
+	if digest != t.lastDigest || now.Sub(t.lastSentAt) >= telemetryVulnsRefreshInterval {
+		return vulns, true, digest
+	}
+	return nil, false, digest
+}
+
 func (t *vulnSyncTracker) markSent(digest string, now time.Time) {
 	if digest == "" {
 		return
@@ -1231,6 +1813,9 @@ func (t *vulnSyncTracker) markSentGeneration(digest string, gen uint64, now time
 // survival metrics, and vulnerability findings to the Hub. Unchanged vulnerability
 // lists are skipped between 30-minute refresh windows (using VulnsCollector.Generation()
 // to avoid copying/hashing large finding slices every tick); failures automatically retry.
+// Complete 0-finding scans are explicitly transmitted with vulnsComplete=true so the Hub
+// reconciles previously open vulnerabilities to fixed, while partial/failed OSV scans send
+// vulnsComplete=false so open vulnerabilities are preserved.
 func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySender, sub *Subsystems, initialDelay, interval time.Duration) {
 	if sender == nil || sub == nil {
 		return
@@ -1264,38 +1849,54 @@ func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySende
 			}
 		}
 		var (
-			sendVulns []core.VulnFinding
-			digest    string
-			vulnGen   uint64
-			hasGen    bool
+			sendVulns       []core.VulnFinding
+			shouldSendVulns bool
+			vulnsComplete   bool
+			digest          string
+			vulnGen         uint64
+			hasGen          bool
 		)
 		if sub.Vulns != nil {
+			if cp, ok := any(sub.Vulns).(vulnScanCompletenessProvider); ok {
+				vulnsComplete = cp.LastScanComplete()
+			}
 			if gp, ok := any(sub.Vulns).(vulnGenerationProvider); ok {
 				vulnGen = gp.Generation()
 				hasGen = true
 				if !tracker.shouldSkipGeneration(vulnGen, now) {
-					sendVulns, digest = tracker.selectVulns(sub.Vulns.LatestVulns(), now)
+					sendVulns, shouldSendVulns, digest = tracker.selectVulnsWithComplete(sub.Vulns.LatestVulns(), vulnsComplete, now)
 				}
 			} else {
-				sendVulns, digest = tracker.selectVulns(sub.Vulns.LatestVulns(), now)
+				sendVulns, shouldSendVulns, digest = tracker.selectVulnsWithComplete(sub.Vulns.LatestVulns(), vulnsComplete, now)
 			}
 		}
 
 		timeout := telemetrySendTimeout
-		if len(sendVulns) > 0 {
+		if shouldSendVulns && len(sendVulns) > 0 {
 			timeout = telemetryVulnsSendTimeout
 		}
 		tCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		if err := sender.SendTelemetry(tCtx, snap, metrics, sendVulns); err != nil {
-			if errors.Is(err, hub.ErrNotConnected) || errors.Is(err, context.Canceled) {
+
+		var sendErr error
+		if cs, ok := sender.(telemetryVulnCompleteSender); ok {
+			if shouldSendVulns {
+				sendErr = cs.SendTelemetryWithVulnComplete(tCtx, snap, metrics, sendVulns, vulnsComplete)
+			} else {
+				sendErr = cs.SendTelemetryWithVulnComplete(tCtx, snap, metrics, nil, false)
+			}
+		} else {
+			sendErr = sender.SendTelemetry(tCtx, snap, metrics, sendVulns)
+		}
+		if sendErr != nil {
+			if errors.Is(sendErr, hub.ErrNotConnected) || errors.Is(sendErr, context.Canceled) {
 				slog.Debug("node telemetry push deferred (hub disconnected)", "node", nodeID)
 			} else {
-				slog.Warn("node telemetry push failed", "node", nodeID, "err", err)
+				slog.Warn("node telemetry push failed", "node", nodeID, "err", sendErr)
 			}
 			return
 		}
-		if len(sendVulns) > 0 {
+		if shouldSendVulns {
 			if hasGen {
 				tracker.markSentGeneration(digest, vulnGen, now)
 			} else {

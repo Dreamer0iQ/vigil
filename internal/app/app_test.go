@@ -504,7 +504,7 @@ func TestConfigUpdateSerializationAndSaveBeforeRouter(t *testing.T) {
 	cfg.Provider.Preset = "openrouter"
 	cfg.Provider.Model = "initial-model"
 	cfg.Cloud.Provider = "hetzner"
-	cfg.Cloud.InstanceID = "inst-1"
+	cfg.Cloud.InstanceID = "12345"
 
 	st := store.NewMemoryStore()
 	router := llm.NewRouter(cfg.Provider, st)

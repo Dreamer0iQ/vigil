@@ -25,7 +25,7 @@ func TestForceImmediateReTriageCooldownPreventsSpendLoop(t *testing.T) {
 		select {
 		case got := <-p.ch:
 			p.mu.Lock()
-			delete(p.inFlight, got.Fingerprint)
+			delete(p.inFlight, triageIncidentKey(got))
 			p.mu.Unlock()
 		default:
 			t.Fatal("expected incident in triage channel")

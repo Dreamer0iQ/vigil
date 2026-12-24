@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,11 +26,14 @@ import (
 )
 
 const (
-	tcpStateEstablished  = "01"
-	tcpStateSynRecv      = "03"
-	tcpStateListen       = "0A"
-	defaultProbeCacheTTL = 1 * time.Hour
-	maxProbeCacheEntries = 512
+	tcpStateEstablished    = "01"
+	tcpStateSynRecv        = "03"
+	udpStateUnconn         = "07"
+	tcpStateListen         = "0A"
+	defaultProbeCacheTTL   = 1 * time.Hour
+	defaultProbeBudget     = 10 * time.Second
+	maxProbeCacheEntries   = 512
+	maxHTTPStatusReadBytes = 8192
 )
 
 type probeCacheKey struct {
@@ -50,7 +54,7 @@ type probeCacheEntry struct {
 	probedAt     time.Time
 }
 
-// TCPConn represents a parsed row from /proc/net/tcp or /proc/net/tcp6.
+// TCPConn represents a parsed row from /proc/net/tcp, /proc/net/tcp6, /proc/net/udp, or /proc/net/udp6.
 type TCPConn struct {
 	Proto      string `json:"proto"`
 	LocalAddr  string `json:"local_addr"`
@@ -75,7 +79,10 @@ type ExposureCollector struct {
 	enableActiveScan bool
 	latestPorts      []core.PortExposure
 	probeCacheTTL    time.Duration
+	probeBudget      time.Duration
 	probeCache       map[probeCacheKey]probeCacheEntry
+	portBaselineInit bool
+	knownPublicPorts map[string]struct{}
 	nowFn            func() time.Time
 }
 
@@ -95,7 +102,9 @@ func NewExposureCollector(nodeID string, interval time.Duration) *ExposureCollec
 		fanOutThreshold:  20,
 		enableActiveScan: true,
 		probeCacheTTL:    defaultProbeCacheTTL,
+		probeBudget:      defaultProbeBudget,
 		probeCache:       make(map[probeCacheKey]probeCacheEntry),
+		knownPublicPorts: make(map[string]struct{}),
 		nowFn:            time.Now,
 	}
 }
@@ -136,16 +145,32 @@ func (c *ExposureCollector) Name() string { return "exposure" }
 // Interval returns the polling interval.
 func (c *ExposureCollector) Interval() time.Duration { return c.interval }
 
+func expClonePortExposures(in []core.PortExposure) []core.PortExposure {
+	out := make([]core.PortExposure, len(in))
+	for i, pe := range in {
+		if len(pe.Warnings) > 0 {
+			pe.Warnings = append([]string(nil), pe.Warnings...)
+		}
+		out[i] = pe
+	}
+	return out
+}
+
+func (c *ExposureCollector) expPublishLatestPorts(ports []core.PortExposure) {
+	snap := expClonePortExposures(ports)
+	c.mu.Lock()
+	c.latestPorts = snap
+	c.mu.Unlock()
+}
+
 // LatestPorts returns the most recent listening port inventory.
 func (c *ExposureCollector) LatestPorts() []core.PortExposure {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := make([]core.PortExposure, len(c.latestPorts))
-	copy(out, c.latestPorts)
-	return out
+	return expClonePortExposures(c.latestPorts)
 }
 
-// Collect inspects listening sockets, maps PIDs/binaries, checks proxy fan-out,
+// Collect inspects listening TCP/UDP sockets, maps PIDs/binaries, checks proxy fan-out,
 // runs bounded self-red-team & open-proxy probes (cached per listener/PID/exe), and audits post-deploy configs.
 func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	c.mu.RLock()
@@ -155,10 +180,14 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	threshold := c.fanOutThreshold
 	activeScan := c.enableActiveScan
 	cacheTTL := c.probeCacheTTL
+	probeBudget := c.probeBudget
 	nowFn := c.nowFn
 	c.mu.RUnlock()
 	if cacheTTL <= 0 {
 		cacheTTL = defaultProbeCacheTTL
+	}
+	if probeBudget <= 0 {
+		probeBudget = defaultProbeBudget
 	}
 	if nowFn == nil {
 		nowFn = time.Now
@@ -166,11 +195,26 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 
 	inodeToPID := BuildInodePIDMap(procRoot)
 	var allConns []TCPConn
-	for _, spec := range []struct{ file, proto string }{
-		{"net/tcp", "tcp"},
-		{"net/tcp6", "tcp6"},
+	for _, spec := range []struct {
+		file  string
+		proto string
+		isUDP bool
+	}{
+		{"net/tcp", "tcp", false},
+		{"net/tcp6", "tcp6", false},
+		{"net/udp", "udp", true},
+		{"net/udp6", "udp6", true},
 	} {
-		conns, err := ParseProcNetTCP(filepath.Join(procRoot, spec.file), spec.proto)
+		var (
+			conns []TCPConn
+			err   error
+		)
+		fullPath := filepath.Join(procRoot, spec.file)
+		if spec.isUDP {
+			conns, err = ParseProcNetUDP(fullPath, spec.proto)
+		} else {
+			conns, err = ParseProcNetTCP(fullPath, spec.proto)
+		}
 		if err != nil {
 			continue
 		}
@@ -180,16 +224,29 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		allConns = append(allConns, conns...)
 	}
 
+	ephemLow, ephemHigh := expReadEphemeralPortRange(procRoot)
 	fanOut := DetectProxyFanOut(allConns, threshold)
 	var ports []core.PortExposure
+	var portExes []string
 	var signals []core.Signal
 	seenListen := make(map[string]struct{})
 	now := nowFn().UTC()
 	selfPID := os.Getpid()
 
+	// Pass 1: discover all listening TCP and bound non-ephemeral UDP sockets and map owning PIDs.
 	for _, conn := range allConns {
-		if conn.State != tcpStateListen {
-			continue
+		isUDP := conn.Proto == "udp" || conn.Proto == "udp6"
+		if isUDP {
+			if conn.State != udpStateUnconn || conn.LocalPort <= 0 || conn.RemotePort != 0 || !expIsUnspecifiedAddr(conn.RemoteAddr) {
+				continue
+			}
+			if expIsUDPEphemeralPort(conn.LocalPort, ephemLow, ephemHigh) {
+				continue
+			}
+		} else {
+			if conn.State != tcpStateListen {
+				continue
+			}
 		}
 		key := fmt.Sprintf("%s:%s:%d", conn.Proto, conn.LocalAddr, conn.LocalPort)
 		if _, ok := seenListen[key]; ok {
@@ -207,26 +264,86 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		var exe string
 		if conn.PID > 0 {
 			pe.ProcessName, pe.CWD, pe.User, exe, pe.BinaryAgeDays = inspectPIDBasic(procRoot, conn.PID)
-			if fo := fanOut[conn.PID]; fo > 0 {
-				pe.ProxyFanOut = fo
-				if fo >= threshold {
-					pe.IsProxy = true
-					pe.Warnings = append(pe.Warnings, fmt.Sprintf("proxy fan-out: %d distinct outbound external IPs", fo))
+			if !isUDP {
+				if fo := fanOut[conn.PID]; fo > 0 {
+					pe.ProxyFanOut = fo
+					if fo >= threshold {
+						pe.IsProxy = true
+						pe.Warnings = append(pe.Warnings, fmt.Sprintf("proxy fan-out: %d distinct outbound external IPs", fo))
+					}
 				}
 			}
 		}
+		ports = append(ports, pe)
+		portExes = append(portExes, exe)
+	}
 
-		// Bounded read-only active probes on loopback/listening port, cached per (localAddr, port, pid, exe).
-		// Never active-probe vigil's own sockets (avoids self-inflicted TLS handshake error storms on hub :8445).
+	// Publish discovered port inventory IMMEDIATELY before slow active probes and static audits
+	// so concurrent VulnsCollector startup scans never observe an empty LatestPorts() slice.
+	c.expPublishLatestPorts(ports)
+
+	// New public listening-port drift detection: baseline on first Collect, alert on brand-new public ports afterward.
+	c.mu.Lock()
+	if c.knownPublicPorts == nil {
+		c.knownPublicPorts = make(map[string]struct{})
+	}
+	if !c.portBaselineInit {
+		for _, pe := range ports {
+			if pe.Public && pe.Port > 0 {
+				pKey := fmt.Sprintf("%s:%d", expNormalizeProtoFamily(pe.Proto), pe.Port)
+				c.knownPublicPorts[pKey] = struct{}{}
+			}
+		}
+		c.portBaselineInit = true
+	} else {
+		for _, pe := range ports {
+			if !pe.Public || pe.Port <= 0 {
+				continue
+			}
+			protoFam := expNormalizeProtoFamily(pe.Proto)
+			pKey := fmt.Sprintf("%s:%d", protoFam, pe.Port)
+			if _, known := c.knownPublicPorts[pKey]; !known {
+				c.knownPublicPorts[pKey] = struct{}{}
+				signals = append(signals, core.Signal{
+					Source:      "exposure",
+					NodeID:      c.nodeID,
+					Fingerprint: fmt.Sprintf("open_port:%s:%s:%d", c.nodeID, protoFam, pe.Port),
+					Title:       fmt.Sprintf("New public listening port opened: %s %s:%d (%s, PID %d)", pe.Proto, pe.LocalAddr, pe.Port, pe.ProcessName, pe.PID),
+					Severity:    core.SeverityHigh,
+					RawData: map[string]any{
+						"proto":      pe.Proto,
+						"local_addr": pe.LocalAddr,
+						"port":       pe.Port,
+						"pid":        pe.PID,
+						"process":    pe.ProcessName,
+					},
+					TS: now,
+				})
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	// Pass 2: bounded read-only active TCP probes on loopback/listening ports within a 10s total budget.
+	probeCtx, cancelProbes := context.WithTimeout(ctx, probeBudget)
+	defer cancelProbes()
+
+	fanOutSignaledPIDs := make(map[int]bool)
+	for i := range ports {
+		pe := &ports[i]
+		exe := portExes[i]
+		isUDP := pe.Proto == "udp" || pe.Proto == "udp6"
+
+		// Never active-probe UDP sockets or vigil's own sockets (avoids self-inflicted TLS handshake error storms on hub :8445).
 		var httpFindings []string
 		var redisUnauth, dockerUnauth bool
 		isSelfListener := pe.PID > 0 && pe.PID == selfPID
-		if activeScan && !isSelfListener && pe.Port > 0 && pe.Port != 22 {
-			targetHost := probeTargetHost(conn.LocalAddr, conn.Proto)
-			// Only probe non-high ephemeral or public/known ports quickly within context.
+		if !isUDP && activeScan && !isSelfListener && pe.Port > 0 && pe.Port != 22 {
+			targetHost := probeTargetHost(pe.LocalAddr, pe.Proto)
+			// Only probe non-high ephemeral or public/known ports quickly within context budget.
 			if pe.Public || isInterestingLocalPort(pe.Port) {
 				cacheKey := probeCacheKey{
-					localAddr: conn.LocalAddr,
+					localAddr: pe.LocalAddr,
 					port:      pe.Port,
 					pid:       pe.PID,
 					exe:       exe,
@@ -235,43 +352,49 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				entry, hit := c.probeCache[cacheKey]
 				c.mu.RUnlock()
 				if !hit || now.Sub(entry.probedAt) >= cacheTTL || now.Before(entry.probedAt) {
-					entry = probeCacheEntry{probedAt: now}
-					entry.openProxy, entry.loopbackSSRF, entry.authGated, entry.proxyDetail = checkOpenProxyDetailed(ctx, targetHost, pe.Port)
-					if pe.Port == 6379 {
-						entry.redisUnauth = probeRedisUnauth(ctx, targetHost, pe.Port)
-					}
-					if pe.Port == 2375 || pe.Port == 2376 {
-						entry.dockerUnauth = probeDockerUnauth(ctx, targetHost, pe.Port)
-					}
-					if pe.Public && !entry.openProxy && !entry.authGated && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
-						entry.httpFindings = ProbeHTTPExposure(ctx, targetHost, pe.Port)
-					}
-					c.mu.Lock()
-					if c.probeCache == nil {
-						c.probeCache = make(map[probeCacheKey]probeCacheEntry)
-					}
-					if len(c.probeCache) >= maxProbeCacheEntries {
-						for k, v := range c.probeCache {
-							if now.Sub(v.probedAt) >= cacheTTL {
-								delete(c.probeCache, k)
-							}
+					if probeCtx.Err() == nil {
+						entry = probeCacheEntry{probedAt: now}
+						entry.openProxy, entry.loopbackSSRF, entry.authGated, entry.proxyDetail = checkOpenProxyDetailed(probeCtx, targetHost, pe.Port)
+						if probeCtx.Err() == nil && pe.Port == 6379 {
+							entry.redisUnauth = probeRedisUnauth(probeCtx, targetHost, pe.Port)
 						}
-						for len(c.probeCache) >= maxProbeCacheEntries {
-							var oldestKey probeCacheKey
-							var oldestTS time.Time
-							first := true
-							for k, v := range c.probeCache {
-								if first || v.probedAt.Before(oldestTS) {
-									oldestKey = k
-									oldestTS = v.probedAt
-									first = false
+						if probeCtx.Err() == nil && (pe.Port == 2375 || pe.Port == 2376) {
+							entry.dockerUnauth = probeDockerUnauth(probeCtx, targetHost, pe.Port)
+						}
+						if probeCtx.Err() == nil && pe.Public && !entry.openProxy && !entry.authGated && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
+							entry.httpFindings = ProbeHTTPExposure(probeCtx, targetHost, pe.Port)
+						}
+						if probeCtx.Err() == nil {
+							c.mu.Lock()
+							if c.probeCache == nil {
+								c.probeCache = make(map[probeCacheKey]probeCacheEntry)
+							}
+							if len(c.probeCache) >= maxProbeCacheEntries {
+								for k, v := range c.probeCache {
+									if now.Sub(v.probedAt) >= cacheTTL {
+										delete(c.probeCache, k)
+									}
+								}
+								for len(c.probeCache) >= maxProbeCacheEntries {
+									var oldestKey probeCacheKey
+									var oldestTS time.Time
+									first := true
+									for k, v := range c.probeCache {
+										if first || v.probedAt.Before(oldestTS) {
+											oldestKey = k
+											oldestTS = v.probedAt
+											first = false
+										}
+									}
+									delete(c.probeCache, oldestKey)
 								}
 							}
-							delete(c.probeCache, oldestKey)
+							c.probeCache[cacheKey] = entry
+							c.mu.Unlock()
 						}
+					} else {
+						entry = probeCacheEntry{}
 					}
-					c.probeCache[cacheKey] = entry
-					c.mu.Unlock()
 				}
 
 				if entry.openProxy {
@@ -299,6 +422,9 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 
 		if pe.OpenProxy || pe.LoopbackSSRF {
+			if pe.PID > 0 {
+				fanOutSignaledPIDs[pe.PID] = true
+			}
 			sev := core.SeverityHigh
 			if pe.LoopbackSSRF || pe.Public {
 				sev = core.SeverityCritical
@@ -317,11 +443,14 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 					"process":       pe.ProcessName,
 					"open_proxy":    pe.OpenProxy,
 					"loopback_ssrf": pe.LoopbackSSRF,
-					"warnings":      pe.Warnings,
+					"warnings":      append([]string(nil), pe.Warnings...),
 				},
 				TS: now,
 			})
 		} else if pe.ProxyFanOut >= threshold {
+			if pe.PID > 0 {
+				fanOutSignaledPIDs[pe.PID] = true
+			}
 			signals = append(signals, core.Signal{
 				Source:      "exposure",
 				NodeID:      c.nodeID,
@@ -396,8 +525,38 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				TS: now,
 			})
 		}
+	}
 
-		ports = append(ports, pe)
+	// Pass 3: evaluate proxy fan-out across ALL PIDs independently of LISTEN sockets
+	// (catches outbound-only reverse tunnels/proxies such as chisel/frp/ssh -R and multi-worker proxies).
+	if len(fanOut) > 0 {
+		pids := make([]int, 0, len(fanOut))
+		for pid := range fanOut {
+			pids = append(pids, pid)
+		}
+		sort.Ints(pids)
+		for _, pid := range pids {
+			fo := fanOut[pid]
+			if fo < threshold || fanOutSignaledPIDs[pid] {
+				continue
+			}
+			procName, _, _, _, _ := inspectPIDBasic(procRoot, pid)
+			signals = append(signals, core.Signal{
+				Source:      "exposure",
+				NodeID:      c.nodeID,
+				Fingerprint: fmt.Sprintf("proxy_fanout:%s:%d:0", c.nodeID, pid),
+				Title:       fmt.Sprintf("Proxy fan-out detected: PID %d (%s) connected to %d external IPs", pid, procName, fo),
+				Severity:    core.SeverityHigh,
+				RawData: map[string]any{
+					"pid":           pid,
+					"process":       procName,
+					"port":          0,
+					"fan_out":       fo,
+					"outbound_only": true,
+				},
+				TS: now,
+			})
+		}
 	}
 
 	// Post-deploy static audit (systemd + nginx/caddy).
@@ -418,8 +577,10 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		})
 	}
 
+	// Update latestPorts with any probe enrichments and expire stale probeCache entries.
+	enrichedSnap := expClonePortExposures(ports)
 	c.mu.Lock()
-	c.latestPorts = ports
+	c.latestPorts = enrichedSnap
 	for k, v := range c.probeCache {
 		if now.Sub(v.probedAt) >= cacheTTL {
 			delete(c.probeCache, k)
@@ -439,10 +600,10 @@ type AuditFinding struct {
 }
 
 var (
-	reNginxRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:/|/root)\s*;`)
+	reNginxRoot      = regexp.MustCompile(`(?m)^[^#\n]*?(?:^|[;{\s])(?:root|alias)\s+(?:(?:"(?:/|/root/?|/etc/?)")|(?:'(?:/|/root/?|/etc/?)')|(?:/|/root/?|/etc/?))\s*;`)
 	reNginxAutoindex = regexp.MustCompile(`(?mi)^\s*autoindex\s+on\s*;`)
-	reNginxAlias     = regexp.MustCompile(`(?m)^\s*location\s+([^\s{]+)\s*\{[^}]*\balias\s+([^\s;]+)\s*;`)
-	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:\*\s+)?(?:/|/root)\s*$`)
+	reNginxAlias     = regexp.MustCompile(`(?m)^\s*location\s+(?:(?:\^~|~\*|~|=)\s+)?['"]?([^\s{'"]+)['"]?\s*\{[^}]*\balias\s+['"]?([^\s;'"]+)['"]?\s*;`)
+	reCaddyRoot      = regexp.MustCompile(`(?m)^\s*root\s+(?:\*\s+)?(?:(?:"(?:/|/root/?|/etc/?)")|(?:'(?:/|/root/?|/etc/?)')|(?:/|/root/?|/etc/?))\s*$`)
 )
 
 func readDirInRoot(root *os.Root, rel string) ([]os.DirEntry, error) {
@@ -622,7 +783,44 @@ func isStockSystemdUnit(path string) bool {
 	return false
 }
 
-// AuditSystemdUnit flags User=root/0 (for non-stock units) and WorkingDirectory=/ or /root.
+func expIsSuspiciousExecPath(token string) bool {
+	tok := strings.TrimSpace(token)
+	tok = strings.TrimLeft(tok, "-@+!:")
+	tok = strings.Trim(tok, `"'`)
+	if tok == "" {
+		return false
+	}
+	for _, pref := range []string{"/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:"} {
+		if strings.HasPrefix(tok, pref) {
+			return true
+		}
+	}
+	return tok == "/tmp" || tok == "/dev/shm" || tok == "/var/tmp" || tok == "/run/shm"
+}
+
+func expExecLineHasSuspiciousPath(val string) bool {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return false
+	}
+	for _, tok := range strings.Fields(val) {
+		if expIsSuspiciousExecPath(tok) {
+			return true
+		}
+		// Handle key=value or shell -c "/tmp/..." quoted segments.
+		for _, sub := range strings.FieldsFunc(tok, func(r rune) bool {
+			return r == '=' || r == ';' || r == '|' || r == '&' || r == '\'' || r == '"'
+		}) {
+			if expIsSuspiciousExecPath(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AuditSystemdUnit flags User=root/0 (for non-stock units), risky WorkingDirectory,
+// and high-risk ExecStart/Environment persistence patterns.
 func AuditSystemdUnit(path, content string) []AuditFinding {
 	var out []AuditFinding
 	isStock := isStockSystemdUnit(path)
@@ -646,26 +844,58 @@ func AuditSystemdUnit(path, content string) []AuditFinding {
 				Severity: core.SeverityInfo,
 			})
 		}
-		if strings.EqualFold(key, "WorkingDirectory") && (val == "/" || val == "/root" || val == "/root/" || strings.HasPrefix(val, "/root/")) {
+		if strings.EqualFold(key, "WorkingDirectory") {
+			cleanWD := strings.Trim(val, `"'`)
+			if expIsSuspiciousExecPath(cleanWD) {
+				out = append(out, AuditFinding{
+					Rule:     "systemd_bad_workdir",
+					File:     path,
+					Detail:   fmt.Sprintf("service uses high-risk %s=%s in %s", key, cleanWD, filepath.Base(path)),
+					Severity: core.SeverityHigh,
+				})
+			} else if cleanWD == "/" || cleanWD == "/root" || cleanWD == "/root/" || strings.HasPrefix(cleanWD, "/root/") {
+				out = append(out, AuditFinding{
+					Rule:     "systemd_bad_workdir",
+					File:     path,
+					Detail:   fmt.Sprintf("service uses %s=%s in %s", key, cleanWD, filepath.Base(path)),
+					Severity: core.SeverityInfo,
+				})
+			}
+		}
+		if strings.EqualFold(key, "ExecStart") ||
+			strings.EqualFold(key, "ExecStartPre") ||
+			strings.EqualFold(key, "ExecStartPost") ||
+			strings.EqualFold(key, "ExecReload") ||
+			strings.EqualFold(key, "ExecStop") {
+			if expExecLineHasSuspiciousPath(val) {
+				out = append(out, AuditFinding{
+					Rule:     "systemd_suspicious_exec",
+					File:     path,
+					Detail:   fmt.Sprintf("service executes from temporary/shm path (%s) in %s", key, filepath.Base(path)),
+					Severity: core.SeverityHigh,
+				})
+			}
+		}
+		if strings.EqualFold(key, "Environment") && strings.Contains(strings.ToUpper(val), "LD_PRELOAD=") {
 			out = append(out, AuditFinding{
-				Rule:     "systemd_bad_workdir",
+				Rule:     "systemd_suspicious_env",
 				File:     path,
-				Detail:   fmt.Sprintf("service uses %s=%s in %s", key, val, filepath.Base(path)),
-				Severity: core.SeverityInfo,
+				Detail:   "service sets LD_PRELOAD in " + filepath.Base(path),
+				Severity: core.SeverityHigh,
 			})
 		}
 	}
 	return out
 }
 
-// AuditWebConfig flags nginx/caddy root /, root /root, autoindex on, and alias traversal bugs.
+// AuditWebConfig flags nginx/caddy root /, /root, /etc, autoindex on, and alias traversal bugs.
 func AuditWebConfig(path, content string) []AuditFinding {
 	var out []AuditFinding
 	if reNginxRoot.MatchString(content) || reCaddyRoot.MatchString(content) {
 		out = append(out, AuditFinding{
 			Rule:     "web_root_filesystem",
 			File:     path,
-			Detail:   "web server exposes / or /root in " + filepath.Base(path),
+			Detail:   "web server exposes /, /root, or /etc in " + filepath.Base(path),
 			Severity: core.SeverityCritical,
 		})
 	}
@@ -717,14 +947,44 @@ func checkOpenProxyDetailed(ctx context.Context, host string, port int) (openPro
 	return false, false, false, ""
 }
 
+func expConnDeadline(ctx context.Context, d time.Duration) time.Time {
+	dl := time.Now().Add(d)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		return ctxDL
+	}
+	return dl
+}
+
+func expParseHTTPStatusCode(statusLine string) (proto string, code int, ok bool) {
+	statusLine = strings.TrimSpace(statusLine)
+	if !strings.HasPrefix(statusLine, "HTTP/1.") {
+		return "", 0, false
+	}
+	fields := strings.Fields(statusLine)
+	if len(fields) < 2 || len(fields[1]) != 3 {
+		return "", 0, false
+	}
+	if fields[0] != "HTTP/1.0" && fields[0] != "HTTP/1.1" {
+		return "", 0, false
+	}
+	c, err := strconv.Atoi(fields[1])
+	if err != nil || c < 100 || c > 599 {
+		return "", 0, false
+	}
+	return fields[0], c, true
+}
+
 func probeSOCKS5Detailed(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, authGated bool, detail string) {
+	if ctx.Err() != nil {
+		return false, false, false, ""
+	}
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false, false, false, ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(600 * time.Millisecond))
+	_ = conn.SetDeadline(expConnDeadline(ctx, 600*time.Millisecond))
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		return false, false, false, ""
 	}
@@ -769,13 +1029,16 @@ func probeSOCKS5Detailed(ctx context.Context, addr string) (openProxy bool, loop
 }
 
 func probeSOCKS4(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
+	if ctx.Err() != nil {
+		return false, false, ""
+	}
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false, false, ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	_ = conn.SetDeadline(expConnDeadline(ctx, 400*time.Millisecond))
 	// CONNECT 127.0.0.1:1, empty userid
 	req := []byte{0x04, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00}
 	if _, err := conn.Write(req); err != nil {
@@ -805,59 +1068,71 @@ func probeHTTPConnect(ctx context.Context, addr string) (openProxy bool, loopbac
 }
 
 func probeHTTPConnectDetailed(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, authGated bool, detail string) {
+	if ctx.Err() != nil {
+		return false, false, false, ""
+	}
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false, false, false, ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = conn.SetDeadline(expConnDeadline(ctx, 500*time.Millisecond))
 	req := "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return false, false, false, ""
 	}
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReader(io.LimitReader(conn, maxHTTPStatusReadBytes))
 	statusLine, err := reader.ReadString('\n')
 	if err != nil {
 		return false, false, false, ""
 	}
-	statusLine = strings.TrimSpace(statusLine)
-	if strings.HasPrefix(statusLine, "HTTP/1.") {
-		if strings.Contains(statusLine, " 407 ") || strings.HasSuffix(statusLine, " 407") ||
-			strings.Contains(statusLine, " 401 ") || strings.HasSuffix(statusLine, " 401") {
-			return false, false, true, ""
-		}
-		if strings.Contains(statusLine, " 200 ") || strings.HasSuffix(statusLine, " 200") {
-			return true, true, false, "HTTP CONNECT allowed loopback target (" + statusLine + ")"
-		}
-		// 502/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
-		// Verify baseline GET / does not also return 502/504 (normal reverse proxy with down upstream).
-		if strings.Contains(statusLine, " 502 ") || strings.Contains(statusLine, " 504 ") {
-			if baseStatus := probeHTTPGetStatus(ctx, addr); strings.Contains(baseStatus, " 502 ") || strings.Contains(baseStatus, " 504 ") {
+	_, code, ok := expParseHTTPStatusCode(statusLine)
+	if !ok {
+		return false, false, false, ""
+	}
+	if code == http.StatusProxyAuthRequired || code == http.StatusUnauthorized {
+		return false, false, true, ""
+	}
+	if code == http.StatusOK {
+		return true, true, false, "HTTP CONNECT allowed loopback target (HTTP 200)"
+	}
+	// 502/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
+	// Verify baseline GET / does not also return 502/504 (normal reverse proxy with down upstream).
+	if code == http.StatusBadGateway || code == http.StatusGatewayTimeout {
+		if baseStatus := probeHTTPGetStatus(ctx, addr); baseStatus != "" {
+			if _, baseCode, ok := expParseHTTPStatusCode(baseStatus); ok && (baseCode == http.StatusBadGateway || baseCode == http.StatusGatewayTimeout) {
 				return false, false, false, ""
 			}
-			return true, true, false, "HTTP CONNECT attempted loopback dial (" + statusLine + ")"
 		}
+		return true, true, false, fmt.Sprintf("HTTP CONNECT attempted loopback dial (HTTP %d)", code)
 	}
 	return false, false, false, ""
 }
 
 func probeHTTPGetStatus(ctx context.Context, addr string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = conn.SetDeadline(expConnDeadline(ctx, 500*time.Millisecond))
 	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")); err != nil {
 		return ""
 	}
-	statusLine, err := bufio.NewReader(conn).ReadString('\n')
+	statusLine, err := bufio.NewReader(io.LimitReader(conn, maxHTTPStatusReadBytes)).ReadString('\n')
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(statusLine)
+	proto, code, ok := expParseHTTPStatusCode(statusLine)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%s %d", proto, code)
 }
 
 func isKnownTLSPort(port int) bool {
@@ -874,13 +1149,16 @@ func isKnownTLSPort(port int) bool {
 // SMTP, POP3, SSH, MySQL) before invoking http.Client, avoiding "Unsolicited response
 // received on idle HTTP channel" log noise from net/http.Transport.
 func hasUnsolicitedNonHTTPBanner(ctx context.Context, host string, port int) (nonHTTP bool, unreachable bool) {
+	if ctx.Err() != nil {
+		return false, true
+	}
 	d := net.Dialer{Timeout: 300 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false, true
 	}
 	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_ = conn.SetReadDeadline(expConnDeadline(ctx, 150*time.Millisecond))
 	buf := make([]byte, 64)
 	n, rerr := conn.Read(buf)
 	if n > 0 {
@@ -1069,13 +1347,16 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 }
 
 func probeRedisUnauth(ctx context.Context, host string, port int) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	_ = conn.SetDeadline(expConnDeadline(ctx, 400*time.Millisecond))
 	if _, err := conn.Write([]byte("PING\r\n")); err != nil {
 		return false
 	}
@@ -1138,11 +1419,26 @@ func probeDockerUnauth(ctx context.Context, host string, port int) bool {
 	return unauth
 }
 
-// DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED sockets,
+func expIsExternalRemoteIP(addrStr string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(addrStr))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsPrivate() || addr.IsMulticast() || cgnatPrefix.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+// DetectProxyFanOut counts distinct outbound external IPs per PID for ESTABLISHED TCP sockets,
 // excluding inbound client connections accepted on any host listening port (including multi-worker servers).
 func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
 	allListenPorts := make(map[int]struct{})
 	for _, c := range conns {
+		if c.Proto == "udp" || c.Proto == "udp6" {
+			continue
+		}
 		if c.State != tcpStateListen || c.LocalPort <= 0 {
 			continue
 		}
@@ -1151,10 +1447,13 @@ func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
 
 	byPID := make(map[int]map[string]struct{})
 	for _, c := range conns {
+		if c.Proto == "udp" || c.Proto == "udp6" {
+			continue
+		}
 		if c.PID <= 0 || c.State != tcpStateEstablished {
 			continue
 		}
-		if !isPublicBind(c.RemoteAddr) {
+		if !expIsExternalRemoteIP(c.RemoteAddr) {
 			continue
 		}
 		// Skip inbound visitor connections hitting a listening port on this host
@@ -1176,7 +1475,7 @@ func DetectProxyFanOut(conns []TCPConn, threshold int) map[int]int {
 	return out
 }
 
-// ParseProcNetTCP parses /proc/net/tcp or /proc/net/tcp6 rows.
+// ParseProcNetTCP parses /proc/net/tcp, /proc/net/tcp6, /proc/net/udp, or /proc/net/udp6 rows.
 func ParseProcNetTCP(path, proto string) ([]TCPConn, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1208,6 +1507,60 @@ func ParseProcNetTCP(path, proto string) ([]TCPConn, error) {
 		})
 	}
 	return out, nil
+}
+
+// ParseProcNetUDP parses /proc/net/udp or /proc/net/udp6 rows.
+func ParseProcNetUDP(path, proto string) ([]TCPConn, error) {
+	return ParseProcNetTCP(path, proto)
+}
+
+func expReadEphemeralPortRange(procRoot string) (int, int) {
+	const (
+		defaultLow  = 32768
+		defaultHigh = 60999
+	)
+	data, err := os.ReadFile(filepath.Join(procRoot, "sys/net/ipv4/ip_local_port_range"))
+	if err != nil {
+		return defaultLow, defaultHigh
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return defaultLow, defaultHigh
+	}
+	low, err1 := strconv.Atoi(fields[0])
+	high, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil || low <= 0 || high < low || high > 65535 {
+		return defaultLow, defaultHigh
+	}
+	return low, high
+}
+
+func expIsUDPEphemeralPort(port, ephemLow, ephemHigh int) bool {
+	// Well-known UDP daemon ports that commonly reside in Linux's default ephemeral range.
+	switch port {
+	case 41641, 51820: // Tailscale, WireGuard
+		return false
+	}
+	return port >= ephemLow && port <= ephemHigh
+}
+
+func expIsUnspecifiedAddr(addrStr string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(addrStr))
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsUnspecified()
+}
+
+func expNormalizeProtoFamily(proto string) string {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "tcp", "tcp6":
+		return "tcp"
+	case "udp", "udp6":
+		return "udp"
+	default:
+		return strings.ToLower(strings.TrimSpace(proto))
+	}
 }
 
 func parseHexAddrPort(s string) (string, int) {
@@ -1302,6 +1655,80 @@ func isDockerBoilerplateChain(chainName string) bool {
 		up == "DOCKER-CT"
 }
 
+var (
+	expDockerRFC1918Prefix = netip.MustParsePrefix("172.16.0.0/12")
+	expReDockerIface       = regexp.MustCompile(`"(?:docker\d+|br-[0-9a-fA-F]+)"`)
+)
+
+func expExtractRuleIPs(line string) (addrs []netip.Addr, prefixes []netip.Prefix) {
+	tokens := strings.FieldsFunc(line, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == ';' || r == '{' || r == '}' || r == '"' || r == '\''
+	})
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(tok); err == nil {
+			prefixes = append(prefixes, pfx)
+			continue
+		}
+		if ap, err := netip.ParseAddrPort(tok); err == nil {
+			addrs = append(addrs, ap.Addr().Unmap())
+			continue
+		}
+		if addr, err := netip.ParseAddr(tok); err == nil {
+			addrs = append(addrs, addr.Unmap())
+			continue
+		}
+		if host, _, err := net.SplitHostPort(tok); err == nil {
+			if addr, aerr := netip.ParseAddr(host); aerr == nil {
+				addrs = append(addrs, addr.Unmap())
+			}
+		}
+	}
+	return addrs, prefixes
+}
+
+func expRuleHasPublicIP(addrs []netip.Addr, prefixes []netip.Prefix) bool {
+	for _, a := range addrs {
+		if !a.IsUnspecified() && isPublicBind(a.String()) {
+			return true
+		}
+	}
+	for _, p := range prefixes {
+		a := p.Addr().Unmap()
+		if a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsPrivate() || cgnatPrefix.Contains(a) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func expRuleHasRFC1918DockerRange(addrs []netip.Addr, prefixes []netip.Prefix) bool {
+	for _, a := range addrs {
+		if a.Is4() && expDockerRFC1918Prefix.Contains(a) {
+			return true
+		}
+	}
+	for _, p := range prefixes {
+		a := p.Addr().Unmap()
+		if a.Is4() && expDockerRFC1918Prefix.Contains(a) && p.Bits() >= 12 {
+			return true
+		}
+	}
+	return false
+}
+
+func expRuleHasToken(fields []string, target string) bool {
+	for _, f := range fields {
+		if strings.EqualFold(f, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func isDockerNATRuleLine(trimmed string) bool {
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return true
@@ -1309,20 +1736,35 @@ func isDockerNATRuleLine(trimmed string) bool {
 	if strings.HasPrefix(trimmed, "type ") && strings.Contains(trimmed, " hook ") {
 		return true
 	}
-	lower := strings.ToLower(trimmed)
-	return strings.Contains(lower, "docker") ||
-		strings.Contains(lower, "br-") ||
-		strings.Contains(lower, "masquerade") ||
-		strings.Contains(lower, "dnat") ||
-		strings.Contains(lower, "172.17.") ||
-		strings.Contains(lower, "172.18.") ||
-		strings.Contains(lower, "172.19.") ||
-		strings.Contains(lower, "172.2")
+	addrs, prefixes := expExtractRuleIPs(trimmed)
+	// Never hide rules referencing public IPs/CIDRs (e.g., 172.2.x.x or external attacker IPs).
+	if expRuleHasPublicIP(addrs, prefixes) {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	// Direct DNAT/SNAT/redirect rules in PREROUTING/POSTROUTING/OUTPUT are NOT Docker boilerplate
+	// (Docker places container DNAT rules inside chain DOCKER).
+	if expRuleHasToken(fields, "dnat") || expRuleHasToken(fields, "snat") || expRuleHasToken(fields, "redirect") {
+		return false
+	}
+	// Genuine jumps to Docker boilerplate chains (excluding DOCKER-USER).
+	for i := 0; i+1 < len(fields); i++ {
+		if (strings.EqualFold(fields[i], "jump") || strings.EqualFold(fields[i], "goto")) && isDockerBoilerplateChain(fields[i+1]) {
+			return true
+		}
+	}
+	hasDockerIface := expReDockerIface.MatchString(trimmed)
+	hasDockerCIDR := expRuleHasRFC1918DockerRange(addrs, prefixes)
+	if expRuleHasToken(fields, "masquerade") {
+		// Only summarize genuine Docker bridge or RFC1918 172.16.0.0/12 masquerade rules.
+		return hasDockerIface || hasDockerCIDR
+	}
+	return hasDockerIface
 }
 
 // summarizeNftRuleset compacts verbose Docker-managed NAT/bridge boilerplate chains in
 // `nft list ruleset` output while keeping all host INPUT/OUTPUT/FORWARD/DOCKER-USER/vigil
-// firewall chains verbatim.
+// firewall chains and non-Docker NAT/DNAT rules verbatim.
 func summarizeNftRuleset(raw string) string {
 	trimmedRaw := strings.TrimSpace(raw)
 	if trimmedRaw == "" {
@@ -1345,6 +1787,7 @@ func summarizeNftRuleset(raw string) string {
 		ruleCount := 0
 		hookLine := ""
 		allDockerNAT := currentTable == "nat"
+		dockerChainSafe := isDockerBoilerplateChain(chainName)
 		for i, cl := range chainLines {
 			if i == 0 || i == len(chainLines)-1 {
 				continue
@@ -1361,8 +1804,15 @@ func summarizeNftRuleset(raw string) string {
 			if allDockerNAT && !isDockerNATRuleLine(t) {
 				allDockerNAT = false
 			}
+			if dockerChainSafe {
+				addrs, prefixes := expExtractRuleIPs(t)
+				fields := strings.Fields(t)
+				if (expRuleHasToken(fields, "dnat") || expRuleHasToken(fields, "snat") || expRuleHasToken(fields, "masquerade")) && expRuleHasPublicIP(addrs, prefixes) {
+					dockerChainSafe = false
+				}
+			}
 		}
-		shouldCollapse := (isDockerBoilerplateChain(chainName) && ruleCount > 0) ||
+		shouldCollapse := (dockerChainSafe && ruleCount > 0) ||
 			(allDockerNAT && ruleCount >= 3 && (strings.EqualFold(chainName, "PREROUTING") || strings.EqualFold(chainName, "POSTROUTING") || strings.EqualFold(chainName, "OUTPUT")))
 		if shouldCollapse {
 			if hookLine != "" {
