@@ -2,24 +2,90 @@ package collector
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"vigil/internal/core"
 )
 
+const (
+	defaultPersistentHeartbeat = 6 * time.Hour
+	defaultUrgentCooldown      = 2 * time.Minute
+)
+
+type seenSignal struct {
+	ts       time.Time
+	severity core.Severity
+	state    string
+}
+
+func severityRank(s core.Severity) int {
+	switch core.Severity(strings.ToLower(strings.TrimSpace(string(s)))) {
+	case core.SeverityInfo:
+		return 1
+	case core.SeverityWarn:
+		return 2
+	case core.SeverityHigh:
+		return 3
+	case core.SeverityCritical:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func signalStateKey(sig core.Signal) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(strings.TrimSpace(string(sig.Severity))))
+	if sig.RawData != nil {
+		for _, k := range []string{"status", "state", "sub_state"} {
+			if v, ok := sig.RawData[k]; ok {
+				b.WriteByte('|')
+				b.WriteString(k)
+				b.WriteByte('=')
+				b.WriteString(fmt.Sprint(v))
+			}
+		}
+		if sh, ok := sig.RawData["success_hits"].(int); ok && sh > 0 {
+			b.WriteString("|success=1")
+		}
+	}
+	return b.String()
+}
+
+func isUrgentForceImmediateSignal(sig core.Signal) bool {
+	if !sig.ForceImmediate {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
+	if strings.HasPrefix(fp, "mayday:") || strings.HasPrefix(fp, "canary:") ||
+		strings.HasPrefix(fp, "log_integrity:") || strings.HasPrefix(fp, "syn_flood:") ||
+		strings.HasPrefix(fp, "path_traversal:") {
+		return true
+	}
+	if sig.RawData != nil {
+		if m, ok := sig.RawData["mayday"].(bool); ok && m {
+			return true
+		}
+	}
+	return false
+}
+
 // Manager runs registered collectors on their polling intervals, filters out
 // trusted signals via Store.IsTrusted, deduplicates by fingerprint, and emits
 // signals to EventBus and an optional callback.
 type Manager struct {
-	mu          sync.RWMutex
-	store       core.Store
-	bus         core.EventBus
-	collectors  []core.Collector
-	onSignal    func(ctx context.Context, sig core.Signal)
-	dedupWindow time.Duration
-	lastSeen    map[string]time.Time
-	nowFn       func() time.Time
+	mu                  sync.RWMutex
+	store               core.Store
+	bus                 core.EventBus
+	collectors          []core.Collector
+	onSignal            func(ctx context.Context, sig core.Signal)
+	dedupWindow         time.Duration
+	persistentHeartbeat time.Duration
+	lastSeen            map[string]seenSignal
+	nowFn               func() time.Time
 }
 
 // NewManager initializes a collector Manager.
@@ -27,12 +93,17 @@ func NewManager(store core.Store, bus core.EventBus, dedupWindow time.Duration) 
 	if dedupWindow <= 0 {
 		dedupWindow = 10 * time.Minute
 	}
+	heartbeat := defaultPersistentHeartbeat
+	if dedupWindow > heartbeat {
+		heartbeat = dedupWindow
+	}
 	return &Manager{
-		store:       store,
-		bus:         bus,
-		dedupWindow: dedupWindow,
-		lastSeen:    make(map[string]time.Time),
-		nowFn:       time.Now,
+		store:               store,
+		bus:                 bus,
+		dedupWindow:         dedupWindow,
+		persistentHeartbeat: heartbeat,
+		lastSeen:            make(map[string]seenSignal),
+		nowFn:               time.Now,
 	}
 }
 
@@ -137,22 +208,32 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 		}
 	}
 
-	// Deduplicate by fingerprint within dedupWindow (or a bounded 2m cooldown for ForceImmediate
-	// so persistent critical states do not storm triage/alerts every 10-30s).
+	// Deduplicate by fingerprint:
+	// - New fingerprints and severity escalations (info < warn < high < critical) or state
+	//   transitions bypass dedup immediately.
+	// - Explicit urgent ForceImmediate security events (mayday/canary/tamper/syn_flood/2xx traversal)
+	//   use a bounded 2m cooldown.
+	// - Unchanged persistent fingerprints (same severity & state, e.g. survival/services/intrusion/exposure)
+	//   rate-limit re-emission to a 6h heartbeat to avoid flooding append-only event_chain.
 	now := m.nowFn()
 	if sig.Fingerprint != "" {
-		window := m.dedupWindow
-		if sig.ForceImmediate && window > 2*time.Minute {
-			window = 2 * time.Minute
-		}
+		stateKey := signalStateKey(sig)
 		m.mu.Lock()
+		heartbeat := m.persistentHeartbeat
+		if heartbeat <= 0 {
+			heartbeat = defaultPersistentHeartbeat
+		}
+		maxTTL := heartbeat
+		if m.dedupWindow > maxTTL {
+			maxTTL = m.dedupWindow
+		}
 		if len(m.lastSeen) > 1024 {
-			for k, ts := range m.lastSeen {
-				if now.Sub(ts) >= m.dedupWindow {
+			for k, entry := range m.lastSeen {
+				if now.Sub(entry.ts) >= maxTTL {
 					delete(m.lastSeen, k)
 				}
 			}
-			// Hard bound in case a burst of unique fingerprints arrives inside dedupWindow.
+			// Hard bound in case a burst of unique fingerprints arrives inside the window.
 			if len(m.lastSeen) > 16384 {
 				for k := range m.lastSeen {
 					delete(m.lastSeen, k)
@@ -162,11 +243,28 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 				}
 			}
 		}
-		if last, ok := m.lastSeen[sig.Fingerprint]; ok && now.Sub(last) < window {
-			m.mu.Unlock()
-			return false
+		if prev, ok := m.lastSeen[sig.Fingerprint]; ok {
+			escalated := severityRank(sig.Severity) > severityRank(prev.severity)
+			stateChanged := stateKey != prev.state
+			if !escalated && !stateChanged {
+				window := heartbeat
+				if isUrgentForceImmediateSignal(sig) {
+					window = m.dedupWindow
+					if window > defaultUrgentCooldown {
+						window = defaultUrgentCooldown
+					}
+				}
+				if now.Sub(prev.ts) < window {
+					m.mu.Unlock()
+					return false
+				}
+			}
 		}
-		m.lastSeen[sig.Fingerprint] = now
+		m.lastSeen[sig.Fingerprint] = seenSignal{
+			ts:       now,
+			severity: sig.Severity,
+			state:    stateKey,
+		}
 		m.mu.Unlock()
 	}
 

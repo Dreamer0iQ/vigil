@@ -700,7 +700,7 @@ func TestReadOnlyToolsCoverage(t *testing.T) {
 
 	// inspect_process on current PID.
 	ipRes := reg.Execute(ctx, core.ToolCall{ID: "ip1", Name: "inspect_process", Arguments: fmt.Sprintf(`{"pid":%d}`, os.Getpid())}, false)
-	if ipRes.IsError || !strings.Contains(ipRes.Content, `"is_protected": true`) {
+	if ipRes.IsError || (!strings.Contains(ipRes.Content, `"is_protected":true`) && !strings.Contains(ipRes.Content, `"is_protected": true`)) {
 		t.Fatalf("inspect_process(self) unexpected: %+v", ipRes)
 	}
 	if bad := reg.Execute(ctx, core.ToolCall{ID: "ip2", Name: "inspect_process", Arguments: `{"pid":0}`}, false); !bad.IsError {
@@ -747,7 +747,7 @@ func TestReadOnlyToolsCoverage(t *testing.T) {
 		Name:      "check_proxy",
 		Arguments: fmt.Sprintf(`{"host":"127.0.0.1","port":%s}`, portStr),
 	}, false)
-	if cpRes.IsError || !strings.Contains(cpRes.Content, `"open_proxy": false`) {
+	if cpRes.IsError || (!strings.Contains(cpRes.Content, `"open_proxy":false`) && !strings.Contains(cpRes.Content, `"open_proxy": false`)) {
 		t.Fatalf("check_proxy failed: %+v", cpRes)
 	}
 

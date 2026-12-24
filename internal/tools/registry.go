@@ -361,7 +361,7 @@ func (f *funcTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 }
 
 func mustJSON(v any) string {
-	b, err := json.MarshalIndent(v, "", "  ")
+	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Sprintf("{\"error\":%q}", err.Error())
 	}

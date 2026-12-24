@@ -742,7 +742,7 @@ func TestOSVDebianUrgencyWithdrawnSemverBranchesAndGoReplace(t *testing.T) {
 				map[string]any{
 					"vulns": []any{
 						map[string]any{
-							"id":      "GO-2025-1111",
+							"id":      "GO-2025-2222",
 							"summary": "Go stdlib multi-branch",
 							"affected": []any{
 								map[string]any{

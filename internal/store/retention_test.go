@@ -52,14 +52,14 @@ func TestParsePoolConfigTuning(t *testing.T) {
 }
 
 func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T) {
-	if latestSchemaVersion != 7 || LatestSchemaVersion() != 7 {
-		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 7", latestSchemaVersion, LatestSchemaVersion())
+	if latestSchemaVersion != 8 || LatestSchemaVersion() != 8 {
+		t.Fatalf("latestSchemaVersion = %d (LatestSchemaVersion=%d), want 8", latestSchemaVersion, LatestSchemaVersion())
 	}
 	if migrationDisableTimeoutSQL != "SET LOCAL statement_timeout = '0'" {
 		t.Fatalf("migrationDisableTimeoutSQL = %q, want SET LOCAL statement_timeout = '0'", migrationDisableTimeoutSQL)
 	}
-	var foundV3, foundV4, foundV5, foundV6, foundV7 bool
-	var joinedV3, joinedV4, joinedV5, joinedV6, joinedV7 string
+	var foundV3, foundV4, foundV5, foundV6, foundV7, foundV8 bool
+	var joinedV3, joinedV4, joinedV5, joinedV6, joinedV7, joinedV8 string
 	for _, m := range schemaMigrations {
 		switch m.version {
 		case 3:
@@ -77,6 +77,9 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 		case 7:
 			foundV7 = true
 			joinedV7 = strings.Join(m.stmts, "\n")
+		case 8:
+			foundV8 = true
+			joinedV8 = strings.Join(m.stmts, "\n")
 		}
 	}
 	if !foundV3 {
@@ -117,6 +120,20 @@ func TestMigrationV3IncludesTruncateTriggerSnapshotTableAndIndexes(t *testing.T)
 	}
 	if !foundV7 {
 		t.Fatal("migration v7 missing from schemaMigrations")
+	}
+	if !foundV8 {
+		t.Fatal("migration v8 missing from schemaMigrations")
+	}
+	for _, needle := range []string{
+		"idx_vulns_status_updated",
+		"DELETE FROM vulns",
+		"cvss = 0 AND NOT kev AND summary = ''",
+		"vuln:%:summary:%",
+		"heartbeat_timeout:",
+	} {
+		if !strings.Contains(joinedV8, needle) {
+			t.Errorf("migration v8 missing %q", needle)
+		}
 	}
 	if !strings.Contains(joinedV7, "DROP INDEX IF EXISTS idx_metrics_node_ts") {
 		t.Errorf("migration v7 missing DROP INDEX IF EXISTS idx_metrics_node_ts: %s", joinedV7)

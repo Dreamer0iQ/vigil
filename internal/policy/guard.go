@@ -114,6 +114,100 @@ var (
 		"containerd":              {},
 		"containerd.service":      {},
 	}
+
+	// Well-known CDN / reverse-proxy edge CIDR ranges (Cloudflare, Fastly, AWS CloudFront)
+	// that must never be host-firewall-blocked by automated containment.
+	knownCDNPrefixes = []netip.Prefix{
+		// Cloudflare IPv4
+		netip.MustParsePrefix("173.245.48.0/20"),
+		netip.MustParsePrefix("103.21.244.0/22"),
+		netip.MustParsePrefix("103.22.200.0/22"),
+		netip.MustParsePrefix("103.31.4.0/22"),
+		netip.MustParsePrefix("141.101.64.0/18"),
+		netip.MustParsePrefix("108.162.192.0/18"),
+		netip.MustParsePrefix("190.93.240.0/20"),
+		netip.MustParsePrefix("188.114.96.0/20"),
+		netip.MustParsePrefix("197.234.240.0/22"),
+		netip.MustParsePrefix("198.41.128.0/17"),
+		netip.MustParsePrefix("162.158.0.0/15"),
+		netip.MustParsePrefix("104.16.0.0/13"),
+		netip.MustParsePrefix("104.24.0.0/14"),
+		netip.MustParsePrefix("172.64.0.0/13"),
+		netip.MustParsePrefix("131.0.72.0/22"),
+		// Cloudflare IPv6
+		netip.MustParsePrefix("2400:cb00::/32"),
+		netip.MustParsePrefix("2606:4700::/32"),
+		netip.MustParsePrefix("2803:f800::/32"),
+		netip.MustParsePrefix("2405:b500::/32"),
+		netip.MustParsePrefix("2405:8100::/32"),
+		netip.MustParsePrefix("2a06:98c0::/29"),
+		netip.MustParsePrefix("2c0f:f248::/32"),
+		// Fastly IPv4
+		netip.MustParsePrefix("23.235.32.0/20"),
+		netip.MustParsePrefix("43.249.72.0/22"),
+		netip.MustParsePrefix("103.244.50.0/24"),
+		netip.MustParsePrefix("103.245.222.0/23"),
+		netip.MustParsePrefix("103.245.224.0/24"),
+		netip.MustParsePrefix("104.156.80.0/20"),
+		netip.MustParsePrefix("140.248.64.0/18"),
+		netip.MustParsePrefix("140.248.128.0/17"),
+		netip.MustParsePrefix("146.75.0.0/17"),
+		netip.MustParsePrefix("151.101.0.0/16"),
+		netip.MustParsePrefix("157.52.64.0/18"),
+		netip.MustParsePrefix("167.82.0.0/17"),
+		netip.MustParsePrefix("167.82.128.0/20"),
+		netip.MustParsePrefix("167.82.160.0/20"),
+		netip.MustParsePrefix("167.82.224.0/20"),
+		netip.MustParsePrefix("172.111.64.0/18"),
+		netip.MustParsePrefix("185.31.16.0/22"),
+		netip.MustParsePrefix("199.27.72.0/21"),
+		netip.MustParsePrefix("199.232.0.0/16"),
+		// Fastly IPv6
+		netip.MustParsePrefix("2a04:4e40::/32"),
+		netip.MustParsePrefix("2a04:4e42::/32"),
+		// AWS CloudFront IPv4
+		netip.MustParsePrefix("13.32.0.0/15"),
+		netip.MustParsePrefix("13.35.0.0/16"),
+		netip.MustParsePrefix("13.224.0.0/14"),
+		netip.MustParsePrefix("13.249.0.0/16"),
+		netip.MustParsePrefix("18.64.0.0/14"),
+		netip.MustParsePrefix("18.154.0.0/15"),
+		netip.MustParsePrefix("18.160.0.0/15"),
+		netip.MustParsePrefix("18.164.0.0/15"),
+		netip.MustParsePrefix("18.172.0.0/15"),
+		netip.MustParsePrefix("18.238.0.0/15"),
+		netip.MustParsePrefix("18.244.0.0/15"),
+		netip.MustParsePrefix("52.84.0.0/15"),
+		netip.MustParsePrefix("54.182.0.0/16"),
+		netip.MustParsePrefix("54.192.0.0/16"),
+		netip.MustParsePrefix("54.230.0.0/16"),
+		netip.MustParsePrefix("54.239.128.0/18"),
+		netip.MustParsePrefix("64.252.64.0/18"),
+		netip.MustParsePrefix("64.252.128.0/18"),
+		netip.MustParsePrefix("65.8.0.0/16"),
+		netip.MustParsePrefix("65.9.0.0/17"),
+		netip.MustParsePrefix("70.132.0.0/18"),
+		netip.MustParsePrefix("99.84.0.0/16"),
+		netip.MustParsePrefix("99.86.0.0/16"),
+		netip.MustParsePrefix("108.138.0.0/15"),
+		netip.MustParsePrefix("108.156.0.0/14"),
+		netip.MustParsePrefix("116.129.226.0/24"),
+		netip.MustParsePrefix("130.176.0.0/16"),
+		netip.MustParsePrefix("143.204.0.0/16"),
+		netip.MustParsePrefix("144.220.0.0/16"),
+		netip.MustParsePrefix("204.246.164.0/22"),
+		netip.MustParsePrefix("204.246.168.0/22"),
+		netip.MustParsePrefix("204.246.174.0/23"),
+		netip.MustParsePrefix("204.246.176.0/20"),
+		netip.MustParsePrefix("205.251.192.0/19"),
+		netip.MustParsePrefix("205.251.249.0/24"),
+		netip.MustParsePrefix("205.251.250.0/23"),
+		netip.MustParsePrefix("205.251.252.0/23"),
+		netip.MustParsePrefix("205.251.254.0/24"),
+		netip.MustParsePrefix("216.137.32.0/19"),
+		// AWS CloudFront IPv6
+		netip.MustParsePrefix("2600:9000::/28"),
+	}
 )
 
 type whitelistEntry struct {
@@ -404,6 +498,104 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	return false
 }
 
+// IsKnownCDNIP reports whether ip (or CIDR prefix) falls within well-known CDN /
+// reverse-proxy edge ranges (Cloudflare, Fastly, AWS CloudFront).
+func IsKnownCDNIP(ip string) bool {
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		return false
+	}
+	trimmed = strings.Trim(trimmed, "[]")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		addr = addr.Unmap().WithZone("")
+		for _, pfx := range knownCDNPrefixes {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+		for _, cdnPfx := range knownCDNPrefixes {
+			if cdnPfx.Overlaps(pfx) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsTrustedProxyIP reports whether ip matches any configured cfg.Web.TrustedProxies
+// entry (single IP or CIDR prefix).
+func (g *Guard) IsTrustedProxyIP(ip string) bool {
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		return false
+	}
+	trimmed = strings.Trim(trimmed, "[]")
+	addr, addrErr := netip.ParseAddr(trimmed)
+	var pfx netip.Prefix
+	var pfxErr error
+	if addrErr == nil {
+		addr = addr.Unmap().WithZone("")
+	} else {
+		pfx, pfxErr = netip.ParsePrefix(trimmed)
+		if pfxErr != nil {
+			return false
+		}
+	}
+
+	g.mu.RLock()
+	var entries []string
+	if g.cfg != nil && len(g.cfg.Web.TrustedProxies) > 0 {
+		entries = append([]string(nil), g.cfg.Web.TrustedProxies...)
+	}
+	g.mu.RUnlock()
+
+	for _, raw := range entries {
+		raw = strings.Trim(strings.TrimSpace(raw), "[]")
+		if raw == "" {
+			continue
+		}
+		if tp, err := netip.ParsePrefix(raw); err == nil {
+			if addrErr == nil && tp.Contains(addr) {
+				return true
+			}
+			if addrErr != nil && tp.Overlaps(pfx) {
+				return true
+			}
+			continue
+		}
+		if ta, err := netip.ParseAddr(raw); err == nil {
+			ta = ta.Unmap().WithZone("")
+			if addrErr == nil && ta == addr {
+				return true
+			}
+			if addrErr != nil && pfx.Contains(ta) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *Guard) checkBlockIPTarget(ip string) error {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil
+	}
+	if g.IsOwnerIP(ip) {
+		return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, ip)
+	}
+	if IsKnownCDNIP(ip) {
+		return fmt.Errorf("%w: refusing to ban CDN edge IP %q (configure real-IP headers / block at CDN WAF instead)", ErrAntiLockout, ip)
+	}
+	if g.IsTrustedProxyIP(ip) {
+		return fmt.Errorf("%w: refusing to ban trusted reverse-proxy IP %q", ErrAntiLockout, ip)
+	}
+	return nil
+}
+
 // CheckAction enforces anti-lockout invariants and rejects raw-shell or destructive commands.
 func (g *Guard) CheckAction(action, target string, params map[string]any) error {
 	act := strings.ToLower(strings.TrimSpace(action))
@@ -432,14 +624,13 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 
 	switch act {
 	case "block_ip", "firewall_block", "ban_ip", "crowdsec_ban":
-		if g.IsOwnerIP(tgt) {
-			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		if err := g.checkBlockIPTarget(tgt); err != nil {
+			return err
 		}
-		if ipVal, ok := params["ip"].(string); ok && g.IsOwnerIP(ipVal) {
-			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, ipVal)
-		}
-		if subAct, ok := params["op"].(string); ok && strings.EqualFold(subAct, "block_ip") && g.IsOwnerIP(tgt) {
-			return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+		if ipVal, ok := params["ip"].(string); ok {
+			if err := g.checkBlockIPTarget(ipVal); err != nil {
+				return err
+			}
 		}
 
 	case "close_port", "firewall_close_port":
@@ -454,11 +645,13 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
 		}
 		if op == "block_ip" {
-			if g.IsOwnerIP(tgt) {
-				return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, tgt)
+			if err := g.checkBlockIPTarget(tgt); err != nil {
+				return err
 			}
-			if ipVal := strings.TrimSpace(stringParam(params, "ip")); ipVal != "" && g.IsOwnerIP(ipVal) {
-				return fmt.Errorf("%w: refusing to ban protected/owner IP %q", ErrAntiLockout, ipVal)
+			if ipVal := strings.TrimSpace(stringParam(params, "ip")); ipVal != "" {
+				if err := g.checkBlockIPTarget(ipVal); err != nil {
+					return err
+				}
 			}
 		}
 		if op == "close_port" {

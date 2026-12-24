@@ -63,6 +63,7 @@ type VulnsCollector struct {
 	portsFn       func() []core.PortExposure
 	inventoryFn   func(ctx context.Context) []PackageRef
 	latest        []core.VulnFinding
+	generation    uint64
 	kevSet        map[string]struct{}
 	vulnCache     map[string]osvVuln
 }
@@ -136,6 +137,14 @@ func (c *VulnsCollector) Name() string { return "vulns" }
 // Interval returns the polling interval.
 func (c *VulnsCollector) Interval() time.Duration { return c.interval }
 
+// Generation returns a monotonically increasing counter incremented whenever
+// the latest vulnerability findings slice is updated.
+func (c *VulnsCollector) Generation() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.generation
+}
+
 // LatestVulns returns the latest matched vulnerability findings.
 func (c *VulnsCollector) LatestVulns() []core.VulnFinding {
 	c.mu.RLock()
@@ -176,17 +185,25 @@ func (c *VulnsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 		if cached := c.loadCache(); len(cached) > 0 {
 			c.mu.Lock()
 			c.latest = cached
+			c.generation++
+			c.vulnCache = make(map[string]osvVuln)
 			c.mu.Unlock()
 			return nil, nil
 		}
+		c.mu.Lock()
+		c.vulnCache = make(map[string]osvVuln)
+		c.mu.Unlock()
 		return nil, err
 	}
 
 	c.mu.Lock()
 	c.latest = findings
+	c.generation++
 	if len(kevSet) > 0 {
 		c.kevSet = kevSet
 	}
+	// Release detailed OSV advisory cache after each 6h scan to keep steady-state RSS low.
+	c.vulnCache = make(map[string]osvVuln)
 	c.mu.Unlock()
 
 	c.saveCache(findings)
@@ -1114,6 +1131,10 @@ type osvAffected struct {
 			BinaryName    string `json:"binary_name"`
 			BinaryVersion string `json:"binary_version"`
 		} `json:"binaries"`
+		Imports []struct {
+			Path string   `json:"path"`
+			GOOS []string `json:"goos"`
+		} `json:"imports"`
 	} `json:"ecosystem_specific"`
 	DatabaseSpecific struct {
 		UbuntuPriority string `json:"ubuntu_priority"`
@@ -2202,6 +2223,9 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 				if strings.TrimSpace(v.Withdrawn) != "" {
 					continue
 				}
+				if isNonLinuxOnlyGoAdvisory(v, p) {
+					continue
+				}
 				cve := normalizeCVEID(v.ID)
 				if cve == "" {
 					cve = v.ID
@@ -2268,7 +2292,237 @@ func (c *VulnsCollector) QueryOSVBatch(ctx context.Context, pkgs []PackageRef, k
 			}
 		}
 	}
-	return findings, nil
+	return filterAndDeduplicateVulns(findings), nil
+}
+
+// isNonLinuxOnlyGoAdvisory reports whether a Go OSV advisory applies strictly to
+// non-Linux platforms (e.g. GOOS=windows or darwin only) and should be skipped on Linux hosts.
+func isNonLinuxOnlyGoAdvisory(v osvVuln, pkg PackageRef) bool {
+	if !strings.EqualFold(strings.TrimSpace(pkg.Ecosystem), "Go") {
+		return false
+	}
+	pkgName := strings.ToLower(strings.TrimSpace(pkg.Name))
+	var matched []osvAffected
+	for _, aff := range v.Affected {
+		if strings.EqualFold(strings.TrimSpace(aff.Package.Name), pkgName) {
+			matched = append(matched, aff)
+		}
+	}
+	if len(matched) == 0 {
+		matched = v.Affected
+	}
+	totalImports := 0
+	allNonLinux := true
+	for _, aff := range matched {
+		for _, imp := range aff.EcosystemSpecific.Imports {
+			totalImports++
+			if len(imp.GOOS) == 0 {
+				// Empty GOOS means OS-independent (applies to Linux too).
+				allNonLinux = false
+				break
+			}
+			for _, osName := range imp.GOOS {
+				if strings.EqualFold(strings.TrimSpace(osName), "linux") {
+					allNonLinux = false
+					break
+				}
+			}
+			if !allNonLinux {
+				break
+			}
+		}
+		if !allNonLinux {
+			break
+		}
+	}
+	if totalImports > 0 {
+		return allNonLinux
+	}
+	// Textual fallback for summaries explicitly scoped to Windows only.
+	lower := strings.ToLower(v.Summary + " " + v.Details)
+	if (strings.Contains(lower, "windows-only") || strings.Contains(lower, "windows only") ||
+		strings.Contains(lower, "only affects windows") || strings.Contains(lower, "on windows")) &&
+		!strings.Contains(lower, "linux") && !strings.Contains(lower, "unix") && !strings.Contains(lower, "posix") {
+		return true
+	}
+	return false
+}
+
+func isDistroUmbrellaAdvisory(cve string) bool {
+	up := strings.ToUpper(strings.TrimSpace(cve))
+	return strings.HasPrefix(up, "USN-") ||
+		strings.HasPrefix(up, "DSA-") ||
+		strings.HasPrefix(up, "DLA-") ||
+		strings.HasPrefix(up, "ELA-")
+}
+
+func mergeServiceNames(a, b string) string {
+	var out []string
+	seen := make(map[string]struct{})
+	addList := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			key := strings.ToLower(p)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	addList(a)
+	addList(b)
+	return strings.Join(out, ",")
+}
+
+// comparePkgVersion compares package versions so older/lower versions sort first (-1).
+// Uses semver comparison when both versions parse as semver, falling back to natural
+// segment-by-segment numeric/lexicographic comparison (handling dpkg versions like
+// 2.35-0ubuntu3.11 vs 2.35-0ubuntu3.18).
+func comparePkgVersion(a, b string) int {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	if cmp, ok := compareSemver(a, b); ok {
+		return cmp
+	}
+	// Strip optional dpkg epoch ("1:2.3.4") and compare epochs numerically first.
+	splitEpoch := func(v string) (int, string) {
+		if idx := strings.IndexByte(v, ':'); idx > 0 {
+			if ep, err := strconv.Atoi(v[:idx]); err == nil {
+				return ep, v[idx+1:]
+			}
+		}
+		return 0, v
+	}
+	epA, restA := splitEpoch(a)
+	epB, restB := splitEpoch(b)
+	if epA != epB {
+		if epA < epB {
+			return -1
+		}
+		return 1
+	}
+	// Natural digit-run vs non-digit-run comparison.
+	ia, ib := 0, 0
+	for ia < len(restA) && ib < len(restB) {
+		da := restA[ia] >= '0' && restA[ia] <= '9'
+		db := restB[ib] >= '0' && restB[ib] <= '9'
+		if da && db {
+			ja := ia
+			for ja < len(restA) && restA[ja] >= '0' && restA[ja] <= '9' {
+				ja++
+			}
+			jb := ib
+			for jb < len(restB) && restB[jb] >= '0' && restB[jb] <= '9' {
+				jb++
+			}
+			na, errA := strconv.ParseUint(restA[ia:ja], 10, 64)
+			nb, errB := strconv.ParseUint(restB[ib:jb], 10, 64)
+			if errA == nil && errB == nil && na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			if restA[ia:ja] != restB[ib:jb] {
+				if restA[ia:ja] < restB[ib:jb] {
+					return -1
+				}
+				return 1
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if restA[ia] != restB[ib] {
+			if restA[ia] < restB[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	switch {
+	case len(restA)-ia < len(restB)-ib:
+		return -1
+	case len(restA)-ia > len(restB)-ib:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// filterAndDeduplicateVulns drops redundant zero-CVSS non-KEV distro umbrella advisories
+// (USN-*/DSA-*) when individual CVE-* rows exist for the same (pkg, ecosystem), and
+// deduplicates findings per (nodeID, cve, pkg) keeping the oldest/worst version while
+// preserving merged service/binary attribution.
+func filterAndDeduplicateVulns(findings []core.VulnFinding) []core.VulnFinding {
+	if len(findings) == 0 {
+		return findings
+	}
+	hasIndividualCVE := make(map[string]bool)
+	for _, f := range findings {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(f.CVE)), "CVE-") {
+			k := strings.ToLower(strings.TrimSpace(f.Ecosystem)) + "|" + strings.ToLower(strings.TrimSpace(f.Pkg))
+			hasIndividualCVE[k] = true
+		}
+	}
+
+	type dedupKey struct {
+		nodeID string
+		cve    string
+		pkg    string
+	}
+	idxByKey := make(map[dedupKey]int, len(findings))
+	out := make([]core.VulnFinding, 0, len(findings))
+
+	for _, f := range findings {
+		if isDistroUmbrellaAdvisory(f.CVE) && f.CVSS <= 0 && !f.KEV {
+			k := strings.ToLower(strings.TrimSpace(f.Ecosystem)) + "|" + strings.ToLower(strings.TrimSpace(f.Pkg))
+			if hasIndividualCVE[k] {
+				continue
+			}
+		}
+
+		dk := dedupKey{
+			nodeID: f.NodeID,
+			cve:    strings.ToUpper(strings.TrimSpace(f.CVE)),
+			pkg:    strings.ToLower(strings.TrimSpace(f.Pkg)),
+		}
+		if idx, dup := idxByKey[dk]; dup {
+			cur := &out[idx]
+			if comparePkgVersion(f.Version, cur.Version) < 0 {
+				cur.Version = f.Version
+				cur.ID = fmt.Sprintf("%s:%s:%s@%s", cur.NodeID, cur.CVE, cur.Pkg, cur.Version)
+				if f.PatchAvailable && f.PatchVersion != "" {
+					cur.PatchAvailable = true
+					cur.PatchVersion = f.PatchVersion
+				}
+			} else if f.PatchAvailable && !cur.PatchAvailable {
+				cur.PatchAvailable = true
+				cur.PatchVersion = f.PatchVersion
+			}
+			cur.KEV = cur.KEV || f.KEV
+			cur.Exposed = cur.Exposed || f.Exposed
+			if f.CVSS > cur.CVSS {
+				cur.CVSS = f.CVSS
+			}
+			if cur.Summary == "" && f.Summary != "" {
+				cur.Summary = f.Summary
+			}
+			cur.Service = mergeServiceNames(cur.Service, f.Service)
+			continue
+		}
+		idxByKey[dk] = len(out)
+		out = append(out, f)
+	}
+	return out
 }
 
 // CheckPackagePatch inspects whether apt/apk/dnf/yum has an upgrade candidate for pkgName.

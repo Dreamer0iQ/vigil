@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"math"
 	"net"
@@ -248,6 +249,10 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
 	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
 	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
+	intrusion.SetDataDir(cfg.DataDir)
+	if strings.TrimSpace(cfgPath) != "" {
+		intrusion.SetConfigDir(filepath.Dir(cfgPath))
+	}
 	keyPaths := []string{
 		filepath.Join(cfg.DataDir, "keys"),
 		filepath.Join(cfg.DataDir, "tls"),
@@ -263,6 +268,9 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		intrusion.SetBaselineStore(st)
 	} else if cfg.Role == core.RoleNode {
 		fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
+		fbs.SetOnSelfWrite(func(p string) {
+			intrusion.SuppressSelfWrite(p, 3*time.Second)
+		})
 		intrusion.SetBaselineStore(fbs)
 	}
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
@@ -359,6 +367,7 @@ type App struct {
 	vulnAssessMu          sync.Mutex
 	vulnAssessState       map[string]*vulnAssessNodeState
 	vulnAssessMinInterval time.Duration
+	vulnAssessFailBackoff time.Duration
 	vulnAssessNow         func() time.Time
 	vulnAssessWG          sync.WaitGroup
 }
@@ -366,6 +375,8 @@ type App struct {
 type vulnAssessNodeState struct {
 	seenKeys     map[string]struct{}
 	lastAssessed time.Time
+	inFlight     bool
+	failedUntil  time.Time
 }
 
 func (a *App) intrusionCollector() *collector.IntrusionCollector {
@@ -649,6 +660,31 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	return runBrainWithSubsystems(ctx, cfg, cfgPath, enableHub, sub)
 }
 
+type httpServerLogWriter struct {
+	logger *slog.Logger
+}
+
+func (w httpServerLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	if msg == "" {
+		return len(p), nil
+	}
+	l := w.logger
+	if l == nil {
+		l = slog.Default()
+	}
+	if strings.Contains(msg, "http: TLS handshake error") {
+		l.Debug("http server tls handshake error", "msg", msg)
+	} else {
+		l.Warn("http server error", "msg", msg)
+	}
+	return len(p), nil
+}
+
+func newHTTPServerErrorLogger(logger *slog.Logger) *log.Logger {
+	return log.New(httpServerLogWriter{logger: logger}, "", 0)
+}
+
 func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server, string, error) {
 	webAddr := strings.TrimSpace(cfg.Web.Listen)
 	if webAddr == "" {
@@ -658,6 +694,7 @@ func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server,
 		Addr:              webAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	webTLSCert := strings.TrimSpace(cfg.Web.TLSCertPath)
 	webTLSKey := strings.TrimSpace(cfg.Web.TLSKeyPath)

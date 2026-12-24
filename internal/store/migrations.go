@@ -8,7 +8,7 @@ import (
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion     int   = 7
+	latestSchemaVersion     int   = 8
 	// migrationDisableTimeoutSQL disables the pool's 15s statement_timeout for the
 	// current migration transaction so DDL and index creation never abort mid-flight.
 	migrationDisableTimeoutSQL = `SET LOCAL statement_timeout = '0'`
@@ -285,6 +285,48 @@ var schemaMigrations = []schemaMigration{
 		stmts: []string{
 			// Drop redundant v1 index superseded by v6 idx_metrics_node_ts_id (node_id, ts DESC, id DESC).
 			`DROP INDEX IF EXISTS idx_metrics_node_ts`,
+		},
+	},
+	{
+		version: 8,
+		stmts: []string{
+			// Back fixed-vuln retention pruning with an index on vulns(status, updated_at).
+			`CREATE INDEX IF NOT EXISTS idx_vulns_status_updated ON vulns (status, updated_at)`,
+
+			// Clean legacy pre-v0.3.0 unenriched zombie stubs that lack CVSS, KEV, and summary.
+			`DELETE FROM vulns
+			WHERE status = 'open' AND cvss = 0 AND NOT kev AND summary = ''`,
+
+			// Resolve superseded legacy vuln:%:summary:% open incidents when a newer assessment exists per node.
+			`UPDATE incidents
+			SET status = 'resolved', updated_at = NOW()
+			WHERE id IN (
+				SELECT id FROM (
+					SELECT id,
+						ROW_NUMBER() OVER (
+							PARTITION BY node_id
+							ORDER BY
+								(CASE WHEN fingerprint = 'vuln:' || node_id || ':assessment' THEN 0 ELSE 1 END) ASC,
+								(CASE WHEN source = 'vuln_scan' THEN 0 ELSE 1 END) ASC,
+								updated_at DESC,
+								created_at DESC,
+								id DESC
+						) AS rn
+					FROM incidents
+					WHERE status IN ('open', 'resolving')
+					  AND (fingerprint LIKE 'vuln:%:summary:%' OR fingerprint = 'vuln:' || node_id || ':assessment')
+				) ranked
+				WHERE ranked.rn > 1
+			)`,
+
+			// Resolve stale open NODE_HEARTBEAT_TIMEOUT incidents for nodes already back online.
+			`UPDATE incidents i
+			SET status = 'resolved', updated_at = NOW()
+			FROM nodes n
+			WHERE i.node_id = n.id
+			  AND n.status = 'online'
+			  AND i.status IN ('open', 'resolving')
+			  AND i.fingerprint = 'heartbeat_timeout:' || n.id`,
 		},
 	},
 }

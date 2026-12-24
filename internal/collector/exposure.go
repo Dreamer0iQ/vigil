@@ -28,7 +28,7 @@ const (
 	tcpStateEstablished  = "01"
 	tcpStateSynRecv      = "03"
 	tcpStateListen       = "0A"
-	defaultProbeCacheTTL = 15 * time.Minute
+	defaultProbeCacheTTL = 1 * time.Hour
 	maxProbeCacheEntries = 512
 )
 
@@ -42,6 +42,7 @@ type probeCacheKey struct {
 type probeCacheEntry struct {
 	openProxy    bool
 	loopbackSSRF bool
+	authGated    bool
 	proxyDetail  string
 	redisUnauth  bool
 	dockerUnauth bool
@@ -184,6 +185,7 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	var signals []core.Signal
 	seenListen := make(map[string]struct{})
 	now := nowFn().UTC()
+	selfPID := os.Getpid()
 
 	for _, conn := range allConns {
 		if conn.State != tcpStateListen {
@@ -215,9 +217,11 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 
 		// Bounded read-only active probes on loopback/listening port, cached per (localAddr, port, pid, exe).
+		// Never active-probe vigil's own sockets (avoids self-inflicted TLS handshake error storms on hub :8445).
 		var httpFindings []string
 		var redisUnauth, dockerUnauth bool
-		if activeScan && pe.Port > 0 && pe.Port != 22 {
+		isSelfListener := pe.PID > 0 && pe.PID == selfPID
+		if activeScan && !isSelfListener && pe.Port > 0 && pe.Port != 22 {
 			targetHost := probeTargetHost(conn.LocalAddr, conn.Proto)
 			// Only probe non-high ephemeral or public/known ports quickly within context.
 			if pe.Public || isInterestingLocalPort(pe.Port) {
@@ -232,14 +236,14 @@ func (c *ExposureCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 				c.mu.RUnlock()
 				if !hit || now.Sub(entry.probedAt) >= cacheTTL || now.Before(entry.probedAt) {
 					entry = probeCacheEntry{probedAt: now}
-					entry.openProxy, entry.loopbackSSRF, entry.proxyDetail = CheckOpenProxy(ctx, targetHost, pe.Port)
+					entry.openProxy, entry.loopbackSSRF, entry.authGated, entry.proxyDetail = checkOpenProxyDetailed(ctx, targetHost, pe.Port)
 					if pe.Port == 6379 {
 						entry.redisUnauth = probeRedisUnauth(ctx, targetHost, pe.Port)
 					}
 					if pe.Port == 2375 || pe.Port == 2376 {
 						entry.dockerUnauth = probeDockerUnauth(ctx, targetHost, pe.Port)
 					}
-					if pe.Public && !entry.openProxy && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
+					if pe.Public && !entry.openProxy && !entry.authGated && pe.Port != 6379 && pe.Port != 2375 && pe.Port != 2376 {
 						entry.httpFindings = ProbeHTTPExposure(ctx, targetHost, pe.Port)
 					}
 					c.mu.Lock()
@@ -690,65 +694,77 @@ func AuditWebConfig(path, content string) []AuditFinding {
 // CheckOpenProxy probes host:port for unauthenticated SOCKS5, SOCKS4, and HTTP CONNECT proxying,
 // and checks whether each proxy allows loopback-SSRF dialing.
 func CheckOpenProxy(ctx context.Context, host string, port int) (openProxy bool, loopbackSSRF bool, detail string) {
+	openProxy, loopbackSSRF, _, detail = checkOpenProxyDetailed(ctx, host, port)
+	return openProxy, loopbackSSRF, detail
+}
+
+func checkOpenProxyDetailed(ctx context.Context, host string, port int) (openProxy bool, loopbackSSRF bool, authGated bool, detail string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 
 	// 1. SOCKS5 no-auth handshake + CONNECT 127.0.0.1:1 SSRF check.
-	if ok, ssrf, msg := probeSOCKS5(ctx, addr); ok {
-		return true, ssrf, msg
+	if ok, ssrf, gated, msg := probeSOCKS5Detailed(ctx, addr); ok || gated {
+		return ok, ssrf, gated, msg
 	}
 	// 2. SOCKS4 probe against 127.0.0.1:1.
 	if ok, ssrf, msg := probeSOCKS4(ctx, addr); ok {
-		return true, ssrf, msg
+		return true, ssrf, false, msg
 	}
 	// 3. HTTP CONNECT probe against a dummy loopback target (tests open HTTP proxy + loopback-SSRF).
-	httpOpen, ssrf, msg := probeHTTPConnect(ctx, addr)
-	if httpOpen || ssrf {
-		return httpOpen, ssrf, msg
+	httpOpen, ssrf, gated, msg := probeHTTPConnectDetailed(ctx, addr)
+	if httpOpen || ssrf || gated {
+		return httpOpen, ssrf, gated, msg
 	}
-	return false, false, ""
+	return false, false, false, ""
 }
 
-func probeSOCKS5(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
+func probeSOCKS5Detailed(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, authGated bool, detail string) {
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(600 * time.Millisecond))
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
 	greet := make([]byte, 2)
 	if _, err := io.ReadFull(conn, greet); err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
-	if greet[0] != 0x05 || greet[1] != 0x00 {
-		return false, false, ""
+	if greet[0] != 0x05 {
+		return false, false, false, ""
+	}
+	if greet[1] != 0x00 {
+		// Valid SOCKS5 server rejected no-auth (e.g. 0x02 user/pass or 0xFF no acceptable method).
+		if greet[1] == 0x02 || greet[1] == 0xff {
+			return false, false, true, ""
+		}
+		return false, false, false, ""
 	}
 	// Test loopback-SSRF via CONNECT 127.0.0.1:1 (closed port).
 	connectReq := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x01}
 	if _, err := conn.Write(connectReq); err != nil {
-		return true, false, "SOCKS5 no-auth accepted"
+		return true, false, false, "SOCKS5 no-auth accepted"
 	}
 	respHdr := make([]byte, 4)
 	if _, err := io.ReadFull(conn, respHdr); err != nil {
-		return true, false, "SOCKS5 no-auth accepted"
+		return true, false, false, "SOCKS5 no-auth accepted"
 	}
 	if respHdr[0] != 0x05 {
-		return true, false, "SOCKS5 no-auth accepted"
+		return true, false, false, "SOCKS5 no-auth accepted"
 	}
 	// REP 0x00 = succeeded, 0x05 = connection refused (dialed loopback!).
 	// REP 0x02 = connection not allowed by ruleset (policy-blocked).
 	switch respHdr[1] {
 	case 0x00:
-		return true, true, "SOCKS5 no-auth accepted and allowed CONNECT 127.0.0.1:1"
+		return true, true, false, "SOCKS5 no-auth accepted and allowed CONNECT 127.0.0.1:1"
 	case 0x05:
-		return true, true, "SOCKS5 no-auth accepted and attempted loopback dial (connection refused)"
+		return true, true, false, "SOCKS5 no-auth accepted and attempted loopback dial (connection refused)"
 	case 0x02:
-		return true, false, "SOCKS5 no-auth accepted (loopback blocked by ruleset)"
+		return true, false, false, "SOCKS5 no-auth accepted (loopback blocked by ruleset)"
 	default:
-		return true, false, fmt.Sprintf("SOCKS5 no-auth accepted (rep=0x%02x)", respHdr[1])
+		return true, false, false, fmt.Sprintf("SOCKS5 no-auth accepted (rep=0x%02x)", respHdr[1])
 	}
 }
 
@@ -784,35 +800,46 @@ func probeSOCKS4(ctx context.Context, addr string) (openProxy bool, loopbackSSRF
 }
 
 func probeHTTPConnect(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, detail string) {
+	openProxy, loopbackSSRF, _, detail = probeHTTPConnectDetailed(ctx, addr)
+	return openProxy, loopbackSSRF, detail
+}
+
+func probeHTTPConnectDetailed(ctx context.Context, addr string) (openProxy bool, loopbackSSRF bool, authGated bool, detail string) {
 	d := net.Dialer{Timeout: 400 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 	req := "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
 	reader := bufio.NewReader(conn)
 	statusLine, err := reader.ReadString('\n')
 	if err != nil {
-		return false, false, ""
+		return false, false, false, ""
 	}
 	statusLine = strings.TrimSpace(statusLine)
-	if strings.HasPrefix(statusLine, "HTTP/1.") && (strings.Contains(statusLine, " 200 ") || strings.HasSuffix(statusLine, " 200")) {
-		return true, true, "HTTP CONNECT allowed loopback target (" + statusLine + ")"
-	}
-	// 502/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
-	// Verify baseline GET / does not also return 502/504 (normal reverse proxy with down upstream).
-	if strings.HasPrefix(statusLine, "HTTP/1.") && (strings.Contains(statusLine, " 502 ") || strings.Contains(statusLine, " 504 ")) {
-		if baseStatus := probeHTTPGetStatus(ctx, addr); strings.Contains(baseStatus, " 502 ") || strings.Contains(baseStatus, " 504 ") {
-			return false, false, ""
+	if strings.HasPrefix(statusLine, "HTTP/1.") {
+		if strings.Contains(statusLine, " 407 ") || strings.HasSuffix(statusLine, " 407") ||
+			strings.Contains(statusLine, " 401 ") || strings.HasSuffix(statusLine, " 401") {
+			return false, false, true, ""
 		}
-		return true, true, "HTTP CONNECT attempted loopback dial (" + statusLine + ")"
+		if strings.Contains(statusLine, " 200 ") || strings.HasSuffix(statusLine, " 200") {
+			return true, true, false, "HTTP CONNECT allowed loopback target (" + statusLine + ")"
+		}
+		// 502/504 from an HTTP proxy means it accepted CONNECT and attempted to dial loopback.
+		// Verify baseline GET / does not also return 502/504 (normal reverse proxy with down upstream).
+		if strings.Contains(statusLine, " 502 ") || strings.Contains(statusLine, " 504 ") {
+			if baseStatus := probeHTTPGetStatus(ctx, addr); strings.Contains(baseStatus, " 502 ") || strings.Contains(baseStatus, " 504 ") {
+				return false, false, false, ""
+			}
+			return true, true, false, "HTTP CONNECT attempted loopback dial (" + statusLine + ")"
+		}
 	}
-	return false, false, ""
+	return false, false, false, ""
 }
 
 func probeHTTPGetStatus(ctx context.Context, addr string) string {
@@ -835,11 +862,41 @@ func probeHTTPGetStatus(ctx context.Context, addr string) string {
 
 func isKnownTLSPort(port int) bool {
 	switch port {
-	case 443, 8443, 4443, 9443:
+	case 443, 8443, 8445, 4443, 9443:
 		return true
 	default:
 		return false
 	}
+}
+
+// hasUnsolicitedNonHTTPBanner performs a brief 150ms read-only peek on a freshly dialed
+// TCP socket to detect non-HTTP banner-on-connect protocols (e.g. custom TCP services,
+// SMTP, POP3, SSH, MySQL) before invoking http.Client, avoiding "Unsolicited response
+// received on idle HTTP channel" log noise from net/http.Transport.
+func hasUnsolicitedNonHTTPBanner(ctx context.Context, host string, port int) (nonHTTP bool, unreachable bool) {
+	d := net.Dialer{Timeout: 300 * time.Millisecond}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return false, true
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	buf := make([]byte, 64)
+	n, rerr := conn.Read(buf)
+	if n > 0 {
+		prefix := strings.ToUpper(strings.TrimSpace(string(buf[:n])))
+		if !strings.HasPrefix(prefix, "HTTP/") {
+			return true, false
+		}
+		return false, false
+	}
+	if rerr != nil {
+		var netErr net.Error
+		if errors.As(rerr, &netErr) && netErr.Timeout() {
+			return false, false
+		}
+	}
+	return false, false
 }
 
 func isHTTPSMismatchBody(body string) bool {
@@ -865,6 +922,8 @@ func isLikelyTLSTransportError(err error) bool {
 	return true
 }
 
+const selfProbeUserAgent = "vigil-self-probe"
+
 func probeHTTPExposureWithScheme(ctx context.Context, client *http.Client, scheme, host string, port int) (findings []string, firstStatus int, firstErr error) {
 	base := scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
 	protoLabel := strings.ToUpper(scheme)
@@ -875,6 +934,7 @@ func probeHTTPExposureWithScheme(ctx context.Context, client *http.Client, schem
 		if err != nil {
 			continue
 		}
+		req.Header.Set("User-Agent", selfProbeUserAgent)
 		resp, err := client.Do(req)
 		if err != nil {
 			if i == 0 {
@@ -939,6 +999,7 @@ func probeHTTPExposureWithScheme(ctx context.Context, client *http.Client, schem
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
 	if err == nil {
 		const evilOrigin = "https://vigil-cors-check.invalid"
+		req.Header.Set("User-Agent", selfProbeUserAgent)
 		req.Header.Set("Origin", evilOrigin)
 		if resp, err := client.Do(req); err == nil {
 			acao := resp.Header.Get("Access-Control-Allow-Origin")
@@ -958,9 +1019,15 @@ func probeHTTPExposureWithScheme(ctx context.Context, client *http.Client, schem
 
 // ProbeHTTPExposure executes bounded read-only HTTP/HTTPS checks for exposed secrets,
 // debug/admin endpoints, directory listings, and CORS reflection.
-// Known TLS ports (443, 8443, 4443, 9443) are probed over HTTPS first, and plain HTTP
+// Known TLS ports (443, 8443, 8445, 4443, 9443) are probed over HTTPS first, and plain HTTP
 // probes that hit HTTP 400 or a TLS transport error automatically retry over HTTPS.
 func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
+	if !isKnownTLSPort(port) {
+		if nonHTTP, unreachable := hasUnsolicitedNonHTTPBanner(ctx, host, port); nonHTTP || unreachable {
+			return nil
+		}
+	}
+
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
@@ -1222,6 +1289,161 @@ func inspectPIDBasic(procRoot string, pid int) (name, cwd, uid, exe string, ageD
 	return name, cwd, uid, exe, ageDays
 }
 
+func isDockerBoilerplateChain(chainName string) bool {
+	up := strings.ToUpper(strings.TrimSpace(chainName))
+	if up == "DOCKER-USER" {
+		return false // operator-managed firewall rules live in DOCKER-USER
+	}
+	return up == "DOCKER" ||
+		strings.HasPrefix(up, "DOCKER-ISOLATION") ||
+		up == "DOCKER-FORWARD" ||
+		up == "DOCKER-INTERNAL" ||
+		up == "DOCKER-BRIDGE" ||
+		up == "DOCKER-CT"
+}
+
+func isDockerNATRuleLine(trimmed string) bool {
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "type ") && strings.Contains(trimmed, " hook ") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "docker") ||
+		strings.Contains(lower, "br-") ||
+		strings.Contains(lower, "masquerade") ||
+		strings.Contains(lower, "dnat") ||
+		strings.Contains(lower, "172.17.") ||
+		strings.Contains(lower, "172.18.") ||
+		strings.Contains(lower, "172.19.") ||
+		strings.Contains(lower, "172.2")
+}
+
+// summarizeNftRuleset compacts verbose Docker-managed NAT/bridge boilerplate chains in
+// `nft list ruleset` output while keeping all host INPUT/OUTPUT/FORWARD/DOCKER-USER/vigil
+// firewall chains verbatim.
+func summarizeNftRuleset(raw string) string {
+	trimmedRaw := strings.TrimSpace(raw)
+	if trimmedRaw == "" {
+		return ""
+	}
+	lines := strings.Split(trimmedRaw, "\n")
+	out := make([]string, 0, len(lines))
+
+	currentTable := ""
+	inChain := false
+	chainName := ""
+	chainIndent := ""
+	chainDepth := 0
+	var chainLines []string
+
+	flushChain := func() {
+		if len(chainLines) == 0 {
+			return
+		}
+		ruleCount := 0
+		hookLine := ""
+		allDockerNAT := currentTable == "nat"
+		for i, cl := range chainLines {
+			if i == 0 || i == len(chainLines)-1 {
+				continue
+			}
+			t := strings.TrimSpace(cl)
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if strings.HasPrefix(t, "type ") && strings.Contains(t, " hook ") {
+				hookLine = t
+				continue
+			}
+			ruleCount++
+			if allDockerNAT && !isDockerNATRuleLine(t) {
+				allDockerNAT = false
+			}
+		}
+		shouldCollapse := (isDockerBoilerplateChain(chainName) && ruleCount > 0) ||
+			(allDockerNAT && ruleCount >= 3 && (strings.EqualFold(chainName, "PREROUTING") || strings.EqualFold(chainName, "POSTROUTING") || strings.EqualFold(chainName, "OUTPUT")))
+		if shouldCollapse {
+			if hookLine != "" {
+				out = append(out, fmt.Sprintf("%schain %s { %s; /* %d Docker NAT/bridge rules omitted */ }", chainIndent, chainName, hookLine, ruleCount))
+			} else {
+				out = append(out, fmt.Sprintf("%schain %s { /* %d Docker NAT/bridge rules omitted */ }", chainIndent, chainName, ruleCount))
+			}
+		} else {
+			out = append(out, chainLines...)
+		}
+		chainLines = nil
+		inChain = false
+		chainName = ""
+		chainDepth = 0
+	}
+
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if !inChain {
+			if strings.HasPrefix(t, "table ") && strings.HasSuffix(t, "{") {
+				fields := strings.Fields(t)
+				if len(fields) >= 3 {
+					currentTable = strings.ToLower(fields[2])
+				}
+				out = append(out, line)
+				continue
+			}
+			if strings.HasPrefix(t, "chain ") && strings.HasSuffix(t, "{") {
+				fields := strings.Fields(t)
+				if len(fields) >= 2 {
+					inChain = true
+					chainName = fields[1]
+					chainIndent = line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+					chainDepth = strings.Count(line, "{") - strings.Count(line, "}")
+					chainLines = []string{line}
+					if chainDepth <= 0 {
+						flushChain()
+					}
+					continue
+				}
+			}
+			if t == "}" {
+				currentTable = ""
+			}
+			out = append(out, line)
+			continue
+		}
+		chainLines = append(chainLines, line)
+		chainDepth += strings.Count(line, "{") - strings.Count(line, "}")
+		if chainDepth <= 0 {
+			flushChain()
+		}
+	}
+	if inChain {
+		out = append(out, chainLines...)
+	}
+	return strings.Join(out, "\n")
+}
+
+func summarizeIptablesRules(raw string) string {
+	trimmedRaw := strings.TrimSpace(raw)
+	if trimmedRaw == "" {
+		return ""
+	}
+	lines := strings.Split(trimmedRaw, "\n")
+	out := make([]string, 0, len(lines))
+	dockerOmitted := 0
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[0] == "-A" || fields[0] == "-N") && isDockerBoilerplateChain(fields[1]) {
+			dockerOmitted++
+			continue
+		}
+		out = append(out, line)
+	}
+	if dockerOmitted > 0 {
+		out = append(out, fmt.Sprintf("# (%d Docker bridge/isolation rules omitted)", dockerOmitted))
+	}
+	return strings.Join(out, "\n")
+}
+
 // GetFirewallStatus reads ufw, nft, or iptables state gracefully.
 func GetFirewallStatus(ctx context.Context) string {
 	var sections []string
@@ -1232,13 +1454,13 @@ func GetFirewallStatus(ctx context.Context) string {
 	}
 	if _, err := exec.LookPath("nft"); err == nil {
 		if out, err := exec.CommandContext(ctx, "nft", "list", "ruleset").CombinedOutput(); err == nil {
-			sections = append(sections, "=== nftables ===\n"+strings.TrimSpace(string(out)))
+			sections = append(sections, "=== nftables ===\n"+summarizeNftRuleset(string(out)))
 		}
 	}
 	if len(sections) == 0 {
 		if _, err := exec.LookPath("iptables"); err == nil {
 			if out, err := exec.CommandContext(ctx, "iptables", "-S").CombinedOutput(); err == nil {
-				sections = append(sections, "=== iptables ===\n"+strings.TrimSpace(string(out)))
+				sections = append(sections, "=== iptables ===\n"+summarizeIptablesRules(string(out)))
 			}
 		}
 	}

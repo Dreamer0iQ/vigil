@@ -584,12 +584,24 @@ func systemdMemoryMaxForRole(role core.Role) string {
 	}
 }
 
+func systemdGoMemLimitForRole(role core.Role) string {
+	switch role {
+	case core.RoleNode:
+		return "128MiB"
+	case core.RoleHub, core.RoleSolo:
+		return "384MiB"
+	default:
+		return "384MiB"
+	}
+}
+
 func renderSystemdUnit(binPath, cfgPath string, role core.Role) string {
 	rwPaths := mergeUnique(
 		[]string{"/var/lib/vigil", "/etc/vigil", "-/etc/ufw", "-/etc/nftables.conf"},
 		[]string{filepath.Dir(cfgPath)},
 	)
 	memMax := systemdMemoryMaxForRole(role)
+	goMemLimit := systemdGoMemLimitForRole(role)
 	return fmt.Sprintf(`[Unit]
 Description=vigil autonomous Linux security and survival sentinel
 After=network-online.target
@@ -601,6 +613,7 @@ ExecStart=%s start --config %s
 Restart=always
 RestartSec=5
 MemoryMax=%s
+Environment=GOMEMLIMIT=%s
 CPUQuota=15%%
 OOMScoreAdjust=-500
 NoNewPrivileges=false
@@ -612,7 +625,7 @@ LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
-`, binPath, cfgPath, memMax, strings.Join(rwPaths, " "))
+`, binPath, cfgPath, memMax, goMemLimit, strings.Join(rwPaths, " "))
 }
 
 func detectAuthorizedKeysFiles() []string {

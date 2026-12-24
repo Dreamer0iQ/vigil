@@ -3,8 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -1004,6 +1002,10 @@ func parseSanitizedEvidence(content string) SanitizedEvidence {
 }
 
 func normalizeVerdictResult(vr VerdictResult, normDefaultSev core.Severity) VerdictResult {
+	return normalizeVerdictResultForSource(vr, normDefaultSev, "")
+}
+
+func normalizeVerdictResultForSource(vr VerdictResult, normDefaultSev core.Severity, source string) VerdictResult {
 	if sev, ok := normalizeSeverity(vr.Severity); ok {
 		vr.Severity = sev
 	} else {
@@ -1026,6 +1028,18 @@ func normalizeVerdictResult(vr VerdictResult, normDefaultSev core.Severity) Verd
 	}
 	vr.Summary = strings.TrimSpace(vr.Summary)
 	vr.ProposedPlan = strings.TrimSpace(vr.ProposedPlan)
+	return enforceVerdictActionInvariants(source, vr)
+}
+
+func enforceVerdictActionInvariants(source string, vr VerdictResult) VerdictResult {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if vr.Verdict == core.VerdictBenignNoise && src != "disk_hygiene" {
+		vr.RecommendedAction = core.ActionNone
+		vr.CanResolve = false
+	}
+	if vr.RecommendedAction == core.ActionNone || vr.RecommendedAction == core.ActionManual {
+		vr.CanResolve = false
+	}
 	return vr
 }
 
@@ -1047,6 +1061,10 @@ func parseVerdictStrict(content string, defaultSev core.Severity) (VerdictResult
 }
 
 func recoverTruncatedVerdictJSON(content string, defaultSev core.Severity) (VerdictResult, bool) {
+	return recoverTruncatedVerdictJSONForSource(content, defaultSev, "")
+}
+
+func recoverTruncatedVerdictJSONForSource(content string, defaultSev core.Severity, source string) (VerdictResult, bool) {
 	normDefaultSev, ok := normalizeSeverity(defaultSev)
 	if !ok {
 		normDefaultSev = defaultSev
@@ -1123,7 +1141,7 @@ func recoverTruncatedVerdictJSON(content string, defaultSev core.Severity) (Verd
 				repaired += `"}`
 				var vr VerdictResult
 				if err := json.Unmarshal([]byte(repaired), &vr); err == nil && isValidVerdictCandidate(&vr) {
-					vr = normalizeVerdictResult(vr, normDefaultSev)
+					vr = normalizeVerdictResultForSource(vr, normDefaultSev, source)
 					if vr.ProposedPlan != "" {
 						if !strings.HasSuffix(vr.ProposedPlan, "...[truncated]") {
 							vr.ProposedPlan += " ...[truncated]"
@@ -1142,7 +1160,7 @@ func recoverTruncatedVerdictJSON(content string, defaultSev core.Severity) (Verd
 				repaired := slice[:lastTopComma] + "}"
 				var vr VerdictResult
 				if err := json.Unmarshal([]byte(repaired), &vr); err == nil && isValidVerdictCandidate(&vr) {
-					return normalizeVerdictResult(vr, normDefaultSev), true
+					return normalizeVerdictResultForSource(vr, normDefaultSev, source), true
 				}
 			}
 		}
@@ -1151,22 +1169,27 @@ func recoverTruncatedVerdictJSON(content string, defaultSev core.Severity) (Verd
 }
 
 func parseVerdict(content string, defaultSev core.Severity) VerdictResult {
-	if vr, ok := parseVerdictStrict(content, defaultSev); ok {
-		return vr
+	return parseVerdictForSource(content, defaultSev, "")
+}
+
+func parseVerdictForSource(content string, defaultSev core.Severity, source string) VerdictResult {
+	normDefaultSev, ok := normalizeSeverity(defaultSev)
+	if !ok {
+		normDefaultSev = defaultSev
 	}
-	if vr, ok := recoverTruncatedVerdictJSON(content, defaultSev); ok {
-		return vr
+	if vr, found := extractJSONObject(content, isValidVerdictCandidate); found {
+		return normalizeVerdictResultForSource(vr, normDefaultSev, source)
 	}
-	if sev, ok := normalizeSeverity(defaultSev); ok {
-		defaultSev = sev
+	if vr, ok := recoverTruncatedVerdictJSONForSource(content, normDefaultSev, source); ok {
+		return vr
 	}
 	return VerdictResult{
-		Severity:          defaultSev,
+		Severity:          normDefaultSev,
 		Verdict:           core.VerdictMisconfig,
 		Summary:           truncateString(strings.TrimSpace(content), 2048),
 		CanResolve:        false,
 		RecommendedAction: core.ActionManual,
-		RiskLevel:         riskFromSeverity(defaultSev),
+		RiskLevel:         riskFromSeverity(normDefaultSev),
 	}
 }
 
@@ -1404,37 +1427,344 @@ func sortedIntKeys(m map[int]struct{}) []int {
 	return out
 }
 
-// vulnAssessFingerprint returns a deterministic incident fingerprint derived from
-// (nodeID, sorted unique CVE/package identifiers) so Hub restarts deduplicate
-// open vulnerability assessments instead of creating duplicate open incidents.
-func vulnAssessFingerprint(nodeID string, vulns []core.VulnFinding) string {
-	node := strings.TrimSpace(nodeID)
-	seen := make(map[string]struct{}, len(vulns))
-	keys := make([]string, 0, len(vulns))
-	for _, v := range vulns {
-		cve := strings.ToUpper(strings.TrimSpace(v.CVE))
-		pkg := strings.ToLower(strings.TrimSpace(v.Pkg))
-		if cve == "" && pkg == "" {
-			continue
-		}
-		k := cve + "|" + pkg
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+// vulnAssessFingerprint returns a single stable per-node incident fingerprint so
+// vulnerability re-assessments update the active assessment in place instead of spawning
+// duplicate open incidents whenever a CVE is added or removed.
+func vulnAssessFingerprint(nodeID string, _ []core.VulnFinding) string {
+	return fmt.Sprintf("vuln:%s:assessment", strings.TrimSpace(nodeID))
+}
 
-	h := sha256.New()
-	_, _ = h.Write([]byte(node))
-	_, _ = h.Write([]byte{'\n'})
-	for _, k := range keys {
-		_, _ = h.Write([]byte(k))
-		_, _ = h.Write([]byte{'\n'})
+var (
+	reSafeSurvivalMount = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,64}$`)
+	reSafeVulnToken     = regexp.MustCompile(`^[A-Za-z0-9._:+~/@-]{1,96}$`)
+)
+
+// buildDeterministicSurvivalSanitized constructs SanitizedEvidence directly without an LLM
+// sanitize pass when a survival incident contains strictly numeric/typed collector fields.
+// Returns (_, false) if any unexpected/free-text field is present so tainted input falls back
+// to the LLM sanitizer.
+func buildDeterministicSurvivalSanitized(inc *core.Incident) (SanitizedEvidence, bool) {
+	if inc == nil || !strings.EqualFold(strings.TrimSpace(inc.Source), "survival") {
+		return SanitizedEvidence{}, false
 	}
-	sum := h.Sum(nil)
-	return fmt.Sprintf("vuln:%s:summary:%s", node, hex.EncodeToString(sum[:8]))
+	raw := strings.TrimSpace(inc.Evidence)
+	if raw == "" {
+		return SanitizedEvidence{}, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || len(obj) == 0 {
+		return SanitizedEvidence{}, false
+	}
+	diskMount := "/"
+	status := ""
+	for k, v := range obj {
+		switch val := v.(type) {
+		case float64, bool, nil:
+			// Safe numeric/boolean collector metric.
+		case string:
+			switch k {
+			case "status":
+				ls := strings.ToLower(strings.TrimSpace(val))
+				if ls != "ok" && ls != "pressure" && ls != "critical" {
+					return SanitizedEvidence{}, false
+				}
+				status = ls
+			case "disk_mount":
+				clean := filepath.Clean(strings.TrimSpace(val))
+				if !reSafeSurvivalMount.MatchString(clean) || strings.Contains(clean, "..") {
+					return SanitizedEvidence{}, false
+				}
+				diskMount = clean
+			default:
+				// Any unexpected string field in survival evidence must go through LLM sanitizer.
+				return SanitizedEvidence{}, false
+			}
+		case []any:
+			if k != "safe_cache_targets" {
+				return SanitizedEvidence{}, false
+			}
+			for _, item := range val {
+				s, ok := item.(string)
+				if !ok || len(s) > 160 || strings.ContainsAny(s, "\r\n<>") {
+					return SanitizedEvidence{}, false
+				}
+			}
+		default:
+			return SanitizedEvidence{}, false
+		}
+	}
+
+	num := func(k string) (float64, bool) {
+		f, ok := obj[k].(float64)
+		return f, ok
+	}
+	var parts []string
+	if status != "" {
+		parts = append(parts, fmt.Sprintf("Host %s survival status=%s", strings.TrimSpace(inc.NodeID), status))
+	} else {
+		parts = append(parts, fmt.Sprintf("Host %s survival alert", strings.TrimSpace(inc.NodeID)))
+	}
+	if diskPct, ok := num("disk_pct"); ok {
+		if freeB, okF := num("disk_free_bytes"); okF {
+			parts = append(parts, fmt.Sprintf("disk %s=%.1f%% (%.1f MiB free)", diskMount, diskPct, freeB/(1024*1024)))
+		} else {
+			parts = append(parts, fmt.Sprintf("disk %s=%.1f%%", diskMount, diskPct))
+		}
+	}
+	if eta, ok := num("disk_eta_full_days"); ok && eta > 0 {
+		parts = append(parts, fmt.Sprintf("disk_eta=%.1fd", eta))
+	}
+	if memAvail, ok := num("mem_avail_bytes"); ok {
+		parts = append(parts, fmt.Sprintf("mem_avail=%.1f MiB", memAvail/(1024*1024)))
+	}
+	if cpu, ok := num("cpu_pct"); ok {
+		parts = append(parts, fmt.Sprintf("cpu=%.1f%%", cpu))
+	}
+	if iow, ok := num("iowait_pct"); ok && iow >= 5 {
+		parts = append(parts, fmt.Sprintf("iowait=%.1f%%", iow))
+	}
+	if steal, ok := num("steal_pct"); ok && steal >= 5 {
+		parts = append(parts, fmt.Sprintf("steal=%.1f%%", steal))
+	}
+	if load1, ok := num("load1"); ok {
+		if nproc, okN := num("nproc"); okN && nproc > 0 {
+			parts = append(parts, fmt.Sprintf("load1=%.2f/%dcpu", load1, int(nproc)))
+		} else {
+			parts = append(parts, fmt.Sprintf("load1=%.2f", load1))
+		}
+	}
+	if psiIO, ok := num("psi_io_10"); ok && psiIO >= 5 {
+		parts = append(parts, fmt.Sprintf("psi_io10=%.1f", psiIO))
+	}
+	if oom, ok := num("oom_kills_recent"); ok && oom > 0 {
+		parts = append(parts, fmt.Sprintf("oom_kills=%d", int(oom)))
+	}
+
+	var entities []string
+	if n := strings.TrimSpace(inc.NodeID); n != "" {
+		entities = append(entities, n)
+	}
+	return SanitizedEvidence{
+		Summary:          strings.Join(parts, "; ") + ".",
+		ObservedEntities: entities,
+		ObservedPaths:    []string{diskMount},
+		SuspectedKind:    "host_resource_pressure",
+	}, true
+}
+
+func safeVulnDigestToken(s string) string {
+	t := strings.TrimSpace(s)
+	if t == "" || !reSafeVulnToken.MatchString(t) {
+		return ""
+	}
+	return t
+}
+
+type proseFreeVulnGroup struct {
+	Pkg            string   `json:"pkg"`
+	Version        string   `json:"version,omitempty"`
+	Ecosystem      string   `json:"ecosystem,omitempty"`
+	Service        string   `json:"service,omitempty"`
+	Exposed        bool     `json:"exposed,omitempty"`
+	KEV            bool     `json:"kev,omitempty"`
+	MaxCVSS        float64  `json:"max_cvss,omitempty"`
+	PatchAvailable bool     `json:"patch_available,omitempty"`
+	PatchVersion   string   `json:"patch_version,omitempty"`
+	CVECount       int      `json:"cve_count"`
+	CVEs           []string `json:"cves"`
+}
+
+type proseFreeVulnDigest struct {
+	NodeID        string               `json:"node_id"`
+	TotalFindings int                  `json:"total_findings"`
+	TotalPackages int                  `json:"total_packages"`
+	Included      int                  `json:"included"`
+	Omitted       int                  `json:"omitted,omitempty"`
+	Packages      []proseFreeVulnGroup `json:"packages"`
+}
+
+// buildProseFreeVulnDigest constructs a compact, strictly token-validated, package-grouped
+// JSON digest omitting all untrusted free-text OSV advisory summaries. Passing this directly
+// to PhaseVuln avoids an expensive uncached Pass-1 sanitize LLM call while preventing prompt
+// injection via advisory prose.
+func buildProseFreeVulnDigest(nodeID string, vulns []core.VulnFinding, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 10 * 1024
+	}
+	sorted := make([]core.VulnFinding, len(vulns))
+	copy(sorted, vulns)
+	sort.Slice(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		ta, tb := vulnPriorityTier(a), vulnPriorityTier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		if a.Exposed != b.Exposed {
+			return a.Exposed
+		}
+		aSvc := strings.TrimSpace(a.Service) != ""
+		bSvc := strings.TrimSpace(b.Service) != ""
+		if aSvc != bSvc {
+			return aSvc
+		}
+		if a.CVSS != b.CVSS {
+			return a.CVSS > b.CVSS
+		}
+		if a.CVE != b.CVE {
+			return a.CVE < b.CVE
+		}
+		if a.Pkg != b.Pkg {
+			return a.Pkg < b.Pkg
+		}
+		return a.Version < b.Version
+	})
+
+	type accEntry struct {
+		grp      proseFreeVulnGroup
+		seenCVEs map[string]struct{}
+		seenSvcs map[string]struct{}
+		svcs     []string
+	}
+	groups := make([]*accEntry, 0)
+	byKey := make(map[string]*accEntry)
+	const maxCVEsPerGroup = 10
+
+	for _, v := range sorted {
+		pkg := safeVulnDigestToken(v.Pkg)
+		if pkg == "" {
+			continue
+		}
+		ver := safeVulnDigestToken(v.Version)
+		eco := safeVulnDigestToken(v.Ecosystem)
+		key := strings.ToLower(eco + "|" + pkg + "|" + ver)
+		acc, ok := byKey[key]
+		if !ok {
+			acc = &accEntry{
+				grp: proseFreeVulnGroup{
+					Pkg:       pkg,
+					Version:   ver,
+					Ecosystem: eco,
+					CVEs:      make([]string, 0, 4),
+				},
+				seenCVEs: make(map[string]struct{}),
+				seenSvcs: make(map[string]struct{}),
+			}
+			byKey[key] = acc
+			groups = append(groups, acc)
+		}
+		if v.Exposed {
+			acc.grp.Exposed = true
+		}
+		if v.KEV {
+			acc.grp.KEV = true
+		}
+		if v.CVSS > acc.grp.MaxCVSS {
+			acc.grp.MaxCVSS = v.CVSS
+		}
+		if v.PatchAvailable {
+			acc.grp.PatchAvailable = true
+		}
+		if acc.grp.PatchVersion == "" {
+			if pv := safeVulnDigestToken(v.PatchVersion); pv != "" {
+				acc.grp.PatchVersion = pv
+			}
+		}
+		if svc := safeVulnDigestToken(v.Service); svc != "" {
+			ls := strings.ToLower(svc)
+			if _, dup := acc.seenSvcs[ls]; !dup {
+				acc.seenSvcs[ls] = struct{}{}
+				acc.svcs = append(acc.svcs, svc)
+			}
+		}
+		if cve := safeVulnDigestToken(v.CVE); cve != "" {
+			uc := strings.ToUpper(cve)
+			if _, dup := acc.seenCVEs[uc]; !dup {
+				acc.seenCVEs[uc] = struct{}{}
+				acc.grp.CVECount++
+				if len(acc.grp.CVEs) < maxCVEsPerGroup {
+					label := cve
+					if v.CVSS > 0 && v.KEV {
+						label = fmt.Sprintf("%s(%.1f,KEV)", cve, v.CVSS)
+					} else if v.CVSS > 0 {
+						label = fmt.Sprintf("%s(%.1f)", cve, v.CVSS)
+					} else if v.KEV {
+						label = cve + "(KEV)"
+					}
+					acc.grp.CVEs = append(acc.grp.CVEs, label)
+				}
+			}
+		}
+	}
+
+	outGroups := make([]proseFreeVulnGroup, 0, len(groups))
+	for _, acc := range groups {
+		if len(acc.svcs) > 0 {
+			sort.Strings(acc.svcs)
+			acc.grp.Service = strings.Join(acc.svcs, ",")
+		}
+		outGroups = append(outGroups, acc.grp)
+	}
+
+	const envelopeHeadroom = 160
+	budget := maxBytes - envelopeHeadroom
+	if budget < 0 {
+		budget = 0
+	}
+	packed := make([]proseFreeVulnGroup, 0, len(outGroups))
+	used := 2
+	for _, g := range outGroups {
+		raw, err := json.Marshal(g)
+		if err != nil {
+			continue
+		}
+		sep := 0
+		if len(packed) > 0 {
+			sep = 1
+		}
+		if len(packed) > 0 && used+sep+len(raw) > budget {
+			break
+		}
+		packed = append(packed, g)
+		used += sep + len(raw)
+	}
+
+	digest := proseFreeVulnDigest{
+		NodeID:        safeVulnDigestToken(nodeID),
+		TotalFindings: len(vulns),
+		TotalPackages: len(outGroups),
+		Included:      len(packed),
+		Omitted:       len(outGroups) - len(packed),
+		Packages:      packed,
+	}
+	b, _ := json.Marshal(digest)
+	return string(b)
+}
+
+// mergeSafeCacheTargetsIntoEvidence merges collector-observed safe_cache_targets from
+// inspect_disk_usage into an existing JSON evidence object (such as survival metrics) so
+// ExecuteResolve can authorize clean_cache against collector-verified targets.
+func mergeSafeCacheTargetsIntoEvidence(existingEvidence string, acc *collectorEvidenceAccumulator) string {
+	if acc == nil {
+		return existingEvidence
+	}
+	acc.mu.Lock()
+	if len(acc.cacheTargets) == 0 {
+		acc.mu.Unlock()
+		return existingEvidence
+	}
+	targets := sortedMapKeys(acc.cacheTargets)
+	acc.mu.Unlock()
+
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(existingEvidence)), &obj); err != nil || obj == nil {
+		return acc.EncodeJSON("survival")
+	}
+	obj["safe_cache_targets"] = targets
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return existingEvidence
+	}
+	return string(b)
 }
 
 type compactVulnItem struct {
@@ -1780,11 +2110,23 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 
 	switch toolName {
 	case "net_connections":
-		var rows []struct {
+		type netConnRow struct {
 			LocalPort  int    `json:"local_port"`
 			RemoteAddr string `json:"remote_addr"`
 			PID        int    `json:"pid"`
 		}
+		var env struct {
+			Connections []netConnRow `json:"connections"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil && env.Connections != nil {
+			for _, r := range env.Connections {
+				a.addIP(r.RemoteAddr)
+				a.addPort(r.LocalPort)
+				a.addPID(r.PID)
+			}
+			return
+		}
+		var rows []netConnRow
 		if err := json.Unmarshal([]byte(trimmed), &rows); err == nil {
 			for _, r := range rows {
 				a.addIP(r.RemoteAddr)

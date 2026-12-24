@@ -20,8 +20,12 @@ import (
 const (
 	diskScanMaxEntries       = 3000
 	diskScanTimeout          = 2 * time.Second
+	openFDScanTimeout        = 1500 * time.Millisecond
+	dockerDFTimeout          = 2500 * time.Millisecond
+	protectedScanTimeout     = 2 * time.Second
 	openFDMaxEntries         = 4000
 	minCacheCandidateBytes   = 1 << 20 // 1 MiB
+	minProtectedDirBytes     = 10 << 20
 	defaultJournalKeepMB     = 50
 	minJournalKeepMB         = 20
 	maxJournalKeepMB         = 500
@@ -52,8 +56,20 @@ var (
 	// Overridable in tests.
 	diskHygieneFSRoot = ""
 	statfsFn          = syscall.Statfs
-	readOpenFDsFn     = func() (map[string]struct{}, bool) { return collectOpenFDPaths("/proc", openFDMaxEntries) }
+	readOpenFDsFn     func() (map[string]struct{}, bool)
 )
+
+func scanOpenFDs(ctx context.Context) (map[string]struct{}, bool) {
+	if readOpenFDsFn != nil {
+		return readOpenFDsFn()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fdCtx, cancel := context.WithTimeout(ctx, openFDScanTimeout)
+	defer cancel()
+	return collectOpenFDPathsCtx(fdCtx, "/proc", openFDMaxEntries)
+}
 
 // DiskFilesystemInfo summarizes space usage on a mounted filesystem.
 type DiskFilesystemInfo struct {
@@ -97,8 +113,8 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	scanCtx, cancel := context.WithTimeout(ctx, diskScanTimeout)
-	defer cancel()
+	cacheCtx, cancelCache := context.WithTimeout(ctx, diskScanTimeout)
+	defer cancelCache()
 
 	report := DiskHygieneReport{
 		Filesystem:        readRootFSInfo("/"),
@@ -107,13 +123,13 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 		Note:              "Active containers, Docker volumes, databases, and open files are NEVER marked safe to delete.",
 	}
 
-	openFDs, fdTruncated := readOpenFDsFn()
+	openFDs, fdTruncated := scanOpenFDs(ctx)
 	report.OpenFDScanTruncated = fdTruncated
 	rootPrefix := diskHygieneFSRoot
 
 	// 1. systemd-journald persistent logs.
 	journalDir := filepath.Join(rootPrefix, "var/log/journal")
-	if sz := dirSizeBounded(scanCtx, journalDir, diskScanMaxEntries, nil); sz >= minCacheCandidateBytes {
+	if sz := dirSizeBounded(cacheCtx, journalDir, diskScanMaxEntries, nil); sz >= minCacheCandidateBytes {
 		report.Candidates = append(report.Candidates, DiskCacheCandidate{
 			Op:          "journal_vacuum",
 			Target:      "/var/log/journal",
@@ -125,7 +141,7 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 
 	// 2. APT downloaded .deb archive cache.
 	aptDir := filepath.Join(rootPrefix, "var/cache/apt/archives")
-	if sz := dirSizeBounded(scanCtx, aptDir, diskScanMaxEntries, func(name string, d fs.DirEntry) bool {
+	if sz := dirSizeBounded(cacheCtx, aptDir, diskScanMaxEntries, func(name string, d fs.DirEntry) bool {
 		return !d.IsDir() && strings.HasSuffix(strings.ToLower(name), ".deb")
 	}); sz >= minCacheCandidateBytes {
 		report.Candidates = append(report.Candidates, DiskCacheCandidate{
@@ -137,10 +153,17 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 		})
 	}
 
-	// 3. Docker reclaimable Build Cache and dangling Images (never touches running containers or volumes).
+	// 3. Docker reclaimable Build Cache & dangling Images + active protected Images/Containers/Volumes
+	//    (dedicated sub-timeout so docker system df never starves filesystem/protected scans).
+	var dockerProtected []DiskProtectedDir
 	if _, err := lookPathFn("docker"); err == nil && rootPrefix == "" {
-		if out, err := runCmdFn(scanCtx, "docker", "system", "df", "--format", "{{json .}}"); err == nil {
-			report.Candidates = append(report.Candidates, parseDockerSystemDFReclaimable(out)...)
+		dfCtx, cancelDF := context.WithTimeout(ctx, dockerDFTimeout)
+		out, dfErr := runCmdFn(dfCtx, "docker", "system", "df", "--format", "{{json .}}")
+		cancelDF()
+		if dfErr == nil {
+			cands, prot := parseDockerSystemDF(out)
+			report.Candidates = append(report.Candidates, cands...)
+			dockerProtected = append(dockerProtected, prot...)
 		}
 	}
 
@@ -150,7 +173,7 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 		if rootPrefix != "" {
 			fsPath = filepath.Join(rootPrefix, strings.TrimPrefix(absCache, "/"))
 		}
-		if sz := dirSizeBounded(scanCtx, fsPath, diskScanMaxEntries, nil); sz >= minCacheCandidateBytes {
+		if sz := dirSizeBounded(cacheCtx, fsPath, diskScanMaxEntries, nil); sz >= minCacheCandidateBytes {
 			desc := "Allowlisted package/build cache directory (safe to regenerate)."
 			base := filepath.Base(absCache)
 			if base == "huggingface" || base == "torch" {
@@ -174,7 +197,7 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 			if rootPrefix != "" {
 				fsTmp = filepath.Join(rootPrefix, strings.TrimPrefix(tmpDir, "/"))
 			}
-			sz, skipped := scanStaleTmpBytes(scanCtx, fsTmp, tmpDir, cutoff, openFDs, diskScanMaxEntries)
+			sz, skipped := scanStaleTmpBytes(cacheCtx, fsTmp, tmpDir, cutoff, openFDs, diskScanMaxEntries)
 			if sz >= minCacheCandidateBytes {
 				report.Candidates = append(report.Candidates, DiskCacheCandidate{
 					Op:              "tmp_stale_clean",
@@ -194,8 +217,11 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 	}
 	report.ReclaimableTotalBytes = total
 
-	// 6. Top-5 largest live/data directories marked strictly protected_data_do_not_delete.
-	report.ProtectedDataDirs = collectProtectedDataDirs(scanCtx, rootPrefix, 5)
+	// 6. Top-5 largest live/data directories marked strictly protected_data_do_not_delete
+	//    (fresh dedicated sub-timeout + merged active Docker usage).
+	protCtx, cancelProt := context.WithTimeout(ctx, protectedScanTimeout)
+	defer cancelProt()
+	report.ProtectedDataDirs = collectProtectedDataDirs(protCtx, rootPrefix, 5, dockerProtected)
 	return report, nil
 }
 
@@ -227,21 +253,21 @@ func readRootFSInfo(mount string) DiskFilesystemInfo {
 	}
 	bsize := uint64(st.Bsize)
 	total := st.Blocks * bsize
-	free := st.Bavail * bsize
+	avail := st.Bavail * bsize
 	used := uint64(0)
 	if st.Blocks > st.Bfree {
 		used = (st.Blocks - st.Bfree) * bsize
 	}
 	pct := 0.0
-	if total > 0 {
-		pct = float64(used) / float64(total) * 100.0
+	if usable := used + avail; usable > 0 {
+		pct = float64(used) / float64(usable) * 100.0
 	}
 	return DiskFilesystemInfo{
 		Mount:      logical,
 		TotalBytes: total,
 		UsedBytes:  used,
-		FreeBytes:  free,
-		UsedPct:    float64(int(pct*10)) / 10.0,
+		FreeBytes:  avail,
+		UsedPct:    float64(int(pct*10+0.5)) / 10.0,
 	}
 }
 
@@ -256,11 +282,17 @@ func isProtectedTmpSubdir(name string) bool {
 		name == ".font-unix"
 }
 
-// collectOpenFDPaths scans ALL numeric PIDs under procRoot for open file descriptors
-// pointing into /tmp/ or /var/tmp/. Only matching tmp paths count toward maxTmpPaths;
-// returns truncated=true if procRoot cannot be read or maxTmpPaths is exceeded.
-func collectOpenFDPaths(procRoot string, maxTmpPaths int) (map[string]struct{}, bool) {
+// collectOpenFDPathsCtx scans numeric PIDs under procRoot for open file descriptors pointing
+// into /tmp/ or /var/tmp/, stopping fail-closed (truncated=true) if ctx expires, procRoot
+// cannot be read, or maxTmpPaths is exceeded.
+func collectOpenFDPathsCtx(ctx context.Context, procRoot string, maxTmpPaths int) (map[string]struct{}, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	out := make(map[string]struct{})
+	if ctx.Err() != nil {
+		return out, true
+	}
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return out, true
@@ -269,6 +301,9 @@ func collectOpenFDPaths(procRoot string, maxTmpPaths int) (map[string]struct{}, 
 		maxTmpPaths = openFDMaxEntries
 	}
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return out, true
+		}
 		if !e.IsDir() {
 			continue
 		}
@@ -281,6 +316,9 @@ func collectOpenFDPaths(procRoot string, maxTmpPaths int) (map[string]struct{}, 
 			continue
 		}
 		for _, fd := range fds {
+			if ctx.Err() != nil {
+				return out, true
+			}
 			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
 			if err != nil || !strings.HasPrefix(link, "/") {
 				continue
@@ -303,6 +341,9 @@ func collectOpenFDPaths(procRoot string, maxTmpPaths int) (map[string]struct{}, 
 }
 
 func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter func(name string, d fs.DirEntry) bool) int64 {
+	if ctx != nil && ctx.Err() != nil {
+		return 0
+	}
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() {
 		return 0
@@ -310,7 +351,10 @@ func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter fun
 	var total int64
 	count := 0
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return filepath.SkipAll
+		}
+		if err != nil {
 			return nil
 		}
 		count++
@@ -331,8 +375,9 @@ func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter fun
 	return total
 }
 
-func parseDockerSystemDFReclaimable(raw []byte) []DiskCacheCandidate {
-	var out []DiskCacheCandidate
+func parseDockerSystemDF(raw []byte) ([]DiskCacheCandidate, []DiskProtectedDir) {
+	var cands []DiskCacheCandidate
+	var activeDockerBytes int64
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -341,40 +386,59 @@ func parseDockerSystemDFReclaimable(raw []byte) []DiskCacheCandidate {
 		}
 		var row struct {
 			Type        string `json:"Type"`
+			Size        string `json:"Size"`
 			Reclaimable string `json:"Reclaimable"`
 		}
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			continue
 		}
+		sizeBytes := parseHumanBytes(row.Size)
 		// Docker formats Reclaimable as e.g. "1.23GB (45%)" or "0B".
-		sizeToken := strings.TrimSpace(row.Reclaimable)
-		if idx := strings.IndexByte(sizeToken, '('); idx > 0 {
-			sizeToken = strings.TrimSpace(sizeToken[:idx])
+		reclaimToken := strings.TrimSpace(row.Reclaimable)
+		if idx := strings.IndexByte(reclaimToken, '('); idx > 0 {
+			reclaimToken = strings.TrimSpace(reclaimToken[:idx])
 		}
-		bytesVal := parseHumanBytes(sizeToken)
-		if bytesVal < minCacheCandidateBytes {
-			continue
-		}
+		reclaimBytes := parseHumanBytes(reclaimToken)
+
 		switch strings.ToLower(strings.TrimSpace(row.Type)) {
 		case "build cache":
-			out = append(out, DiskCacheCandidate{
-				Op:          "docker_builder_prune",
-				Target:      "docker:build_cache",
-				SizeBytes:   bytesVal,
-				Safety:      "safe_docker_cache",
-				Description: "Unused Docker Buildx/builder cache (active containers and volumes untouched).",
-			})
+			if reclaimBytes >= minCacheCandidateBytes {
+				cands = append(cands, DiskCacheCandidate{
+					Op:          "docker_builder_prune",
+					Target:      "docker:build_cache",
+					SizeBytes:   reclaimBytes,
+					Safety:      "safe_docker_cache",
+					Description: "Unused Docker Buildx/builder cache (active containers and volumes untouched).",
+				})
+			}
 		case "images":
-			out = append(out, DiskCacheCandidate{
-				Op:          "docker_image_prune",
-				Target:      "docker:unused_images",
-				SizeBytes:   bytesVal,
-				Safety:      "safe_docker_cache",
-				Description: "Dangling Docker images (untagged layers; named rollback images, containers, and volumes untouched).",
-			})
+			if reclaimBytes >= minCacheCandidateBytes {
+				cands = append(cands, DiskCacheCandidate{
+					Op:          "docker_image_prune",
+					Target:      "docker:unused_images",
+					SizeBytes:   reclaimBytes,
+					Safety:      "safe_docker_cache",
+					Description: "Dangling Docker images (untagged layers; named rollback images, containers, and volumes untouched).",
+				})
+			}
+			if sizeBytes > reclaimBytes {
+				activeDockerBytes += sizeBytes - reclaimBytes
+			}
+		case "containers", "local volumes":
+			if sizeBytes > 0 {
+				activeDockerBytes += sizeBytes
+			}
 		}
 	}
-	return out
+	var prot []DiskProtectedDir
+	if activeDockerBytes >= minProtectedDirBytes {
+		prot = append(prot, DiskProtectedDir{
+			Path:      "/var/lib/docker",
+			SizeBytes: activeDockerBytes,
+			Safety:    "protected_data_do_not_delete",
+		})
+	}
+	return cands, prot
 }
 
 func parseHumanBytes(s string) int64 {
@@ -474,11 +538,17 @@ func isAllowedPkgCachePath(raw string) (string, bool) {
 }
 
 func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff time.Time, openFDs map[string]struct{}, maxEntries int) (int64, int) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0
+	}
 	var total int64
 	skipped := 0
 	count := 0
 	_ = filepath.WalkDir(fsRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return filepath.SkipAll
+		}
+		if err != nil {
 			return nil
 		}
 		if path == fsRoot {
@@ -520,43 +590,62 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 	return total, skipped
 }
 
-func collectProtectedDataDirs(ctx context.Context, rootPrefix string, limit int) []DiskProtectedDir {
+func collectProtectedDataDirs(ctx context.Context, rootPrefix string, limit int, seeded []DiskProtectedDir) []DiskProtectedDir {
 	if limit <= 0 {
 		limit = 5
 	}
-	var found []DiskProtectedDir
+	byPath := make(map[string]DiskProtectedDir, len(seeded))
+	for _, s := range seeded {
+		if s.Path != "" && s.SizeBytes >= minProtectedDirBytes {
+			byPath[s.Path] = s
+		}
+	}
 	for _, base := range []string{"/var/lib", "/opt", "/srv", "/home"} {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		fsBase := filepath.Join(rootPrefix, strings.TrimPrefix(base, "/"))
 		entries, err := os.ReadDir(fsBase)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			if ctx.Err() != nil {
+			if ctx != nil && ctx.Err() != nil {
 				break
 			}
 			if !e.IsDir() || e.Name() == ".cache" {
 				continue
 			}
 			logical := filepath.Join(base, e.Name())
-			sz := dirSizeBounded(ctx, filepath.Join(fsBase, e.Name()), diskScanMaxEntries/3, func(name string, _ fs.DirEntry) bool {
+			if existing, ok := byPath[logical]; ok && existing.SizeBytes >= minProtectedDirBytes {
+				// Already accurately accounted for (e.g. /var/lib/docker via docker system df);
+				// skip expensive overlay2 walk so remaining directories get full scan budget.
+				continue
+			}
+			sz := dirSizeBounded(ctx, filepath.Join(fsBase, e.Name()), diskScanMaxEntries, func(name string, _ fs.DirEntry) bool {
 				return name != ".cache"
 			})
-			if sz >= 10<<20 { // >= 10 MiB
-				found = append(found, DiskProtectedDir{
+			if sz >= minProtectedDirBytes {
+				byPath[logical] = DiskProtectedDir{
 					Path:      logical,
 					SizeBytes: sz,
 					Safety:    "protected_data_do_not_delete",
-				})
+				}
 			}
 		}
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].SizeBytes > found[j].SizeBytes })
+	found := make([]DiskProtectedDir, 0, len(byPath))
+	for _, d := range byPath {
+		found = append(found, d)
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].SizeBytes != found[j].SizeBytes {
+			return found[i].SizeBytes > found[j].SizeBytes
+		}
+		return found[i].Path < found[j].Path
+	})
 	if len(found) > limit {
 		found = found[:limit]
-	}
-	if found == nil {
-		return make([]DiskProtectedDir, 0)
 	}
 	return found
 }
@@ -652,7 +741,7 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 	if minAgeDays > maxTmpStaleMinAgeDay {
 		minAgeDays = maxTmpStaleMinAgeDay
 	}
-	openFDs, truncated := readOpenFDsFn()
+	openFDs, truncated := scanOpenFDs(ctx)
 	if truncated {
 		return 0, 0, fmt.Errorf("refusing tmp_stale_clean: open-FD scan was incomplete")
 	}

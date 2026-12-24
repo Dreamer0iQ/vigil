@@ -339,16 +339,9 @@ func (a *App) initHub(ctx context.Context) error {
 			}
 		},
 		OnNodeVulnsSynced: func(tCtx context.Context, nodeID string, vulns []core.VulnFinding) {
-			// Fired once per synced batch (after the final chunk is persisted), preventing
-			// duplicate partial AssessVulns runs when large vuln lists are chunked across frames.
-			canonical := vulns
-			if a.sub != nil && a.sub.Store != nil {
-				if openVulns, err := a.sub.Store.ListVulns(tCtx, nodeID, core.VulnStatusOpen); err == nil && len(openVulns) > 0 {
-					canonical = openVulns
-				}
-			}
-			if len(canonical) > 0 {
-				a.maybeAssessVulns(tCtx, nodeID, canonical)
+			// Fired asynchronously once per synced batch after reconciliation and canonical load.
+			if len(vulns) > 0 {
+				a.maybeAssessVulns(tCtx, nodeID, vulns)
 			}
 		},
 	})
@@ -367,6 +360,7 @@ func (a *App) initHub(ctx context.Context) error {
 		Handler:           hubSrv.Handler(),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	a.hubTLSConfig = tlsCfg
 	a.hubTLSCAFP = caFP
@@ -702,6 +696,10 @@ func (a *App) buildWebDeps() web.Deps {
 			upsertErr := upsertVulns(vCtx, a.sub.Store, findings)
 			if upsertErr != nil {
 				slog.Warn("upsert vulns failed", "count", len(findings), "err", upsertErr)
+			} else if len(findings) > 0 {
+				if rErr := reconcileNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings); rErr != nil {
+					slog.Warn("reconcile local vulns failed", "node", a.localNodeName(), "err", rErr)
+				}
 			}
 			a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
 			if upsertErr != nil {

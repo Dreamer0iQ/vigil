@@ -479,9 +479,14 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 	}
 	swapIO := m.SwapInPerSec + m.SwapOutPerSec
 
+	ioCritical := m.PSI.IO.FullAvg60 >= 30 || m.PSI.IO.SomeAvg60 >= 60 ||
+		((m.PSI.IO.FullAvg10 >= 30 || m.PSI.IO.SomeAvg10 >= 60) && loadPerCPU >= 1.0)
+	ioPressure := m.PSI.IO.FullAvg60 >= 10 || m.PSI.IO.SomeAvg60 >= 25 ||
+		((m.PSI.IO.FullAvg10 >= 10 || m.PSI.IO.SomeAvg10 >= 25) && loadPerCPU >= 0.75)
+
 	if m.OOMKillsRecent > 0 ||
 		m.PSI.Mem.SomeAvg10 >= 40 || m.PSI.Mem.FullAvg10 >= 20 ||
-		m.PSI.IO.SomeAvg10 >= 60 || m.PSI.IO.FullAvg10 >= 30 ||
+		ioCritical ||
 		m.PSI.CPU.SomeAvg10 >= 80 ||
 		memAvailPct < 5 || m.DiskPct >= 95 || m.InodesPct >= 95 ||
 		conntrackPct >= 95 || filePct >= 95 ||
@@ -491,7 +496,7 @@ func ComputeSurvivalStatus(m core.SurvivalMetrics) core.SurvivalStatus {
 		return core.SurvivalCritical
 	}
 	if m.PSI.Mem.SomeAvg10 >= 10 || m.PSI.Mem.FullAvg10 >= 5 ||
-		m.PSI.IO.SomeAvg10 >= 25 || m.PSI.IO.FullAvg10 >= 10 ||
+		ioPressure ||
 		m.PSI.CPU.SomeAvg10 >= 40 ||
 		memAvailPct < 15 || m.DiskPct >= 85 || m.InodesPct >= 85 ||
 		conntrackPct >= 80 || filePct >= 80 ||
@@ -523,7 +528,7 @@ func buildSurvivalSignals(m core.SurvivalMetrics, diskMount string) []core.Signa
 	return []core.Signal{{
 		Source:         "survival",
 		NodeID:         m.NodeID,
-		Fingerprint:    fmt.Sprintf("survival:%s:%s", m.NodeID, m.Status),
+		Fingerprint:    fmt.Sprintf("survival:%s", m.NodeID),
 		Title:          title,
 		Severity:       sev,
 		ForceImmediate: m.Status == core.SurvivalCritical,
@@ -551,7 +556,9 @@ func buildSurvivalSignals(m core.SurvivalMetrics, diskMount string) []core.Signa
 			"psi_mem_10":          m.PSI.Mem.SomeAvg10,
 			"psi_mem_full_10":     m.PSI.Mem.FullAvg10,
 			"psi_io_10":           m.PSI.IO.SomeAvg10,
+			"psi_io_60":           m.PSI.IO.SomeAvg60,
 			"psi_io_full_10":      m.PSI.IO.FullAvg10,
+			"psi_io_full_60":      m.PSI.IO.FullAvg60,
 			"conntrack_count":     m.ConntrackCount,
 			"conntrack_max":       m.ConntrackMax,
 		},
@@ -1096,13 +1103,23 @@ func collectWorstDiskMount(
 		if err != nil || st.TotalBytes == 0 {
 			continue
 		}
-		freeBytes := st.AvailBytes
-		if freeBytes == 0 && st.FreeBytes == st.TotalBytes {
-			freeBytes = st.FreeBytes
+		// Align disk% calculation to GNU df: used = TotalBytes - FreeBytes,
+		// usedPct = used / (used + AvailBytes) * 100 (matches inspect_disk_usage).
+		availBytes := st.AvailBytes
+		if availBytes == 0 && st.FreeBytes == st.TotalBytes {
+			availBytes = st.FreeBytes
+		}
+		freeForUsed := st.FreeBytes
+		if freeForUsed < availBytes {
+			freeForUsed = availBytes
 		}
 		var used uint64
-		if st.TotalBytes > freeBytes {
-			used = st.TotalBytes - freeBytes
+		if st.TotalBytes > freeForUsed {
+			used = st.TotalBytes - freeForUsed
+		}
+		var diskPct float64
+		if denom := used + availBytes; denom > 0 {
+			diskPct = round2((float64(used) / float64(denom)) * 100)
 		}
 		var inodesUsed uint64
 		if st.InodesTotal > st.InodesFree {
@@ -1115,8 +1132,8 @@ func collectWorstDiskMount(
 		cand := diskMountSample{
 			mount:       p,
 			totalBytes:  st.TotalBytes,
-			freeBytes:   freeBytes,
-			diskPct:     round2((float64(used) / float64(st.TotalBytes)) * 100),
+			freeBytes:   availBytes,
+			diskPct:     diskPct,
 			inodesTotal: st.InodesTotal,
 			inodesUsed:  inodesUsed,
 			inodesPct:   inodesPct,

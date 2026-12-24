@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	defaultMaxTurns           = 8
+	defaultMaxTurns           = 6
 	defaultToolConcurrency    = 8
 	defaultMaxToolOutputBytes = 16384
 	maxSanitizeInputBytes     = 24576
@@ -766,7 +766,11 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 	}
 	if e.store != nil {
 		if err := e.store.SaveIncident(ctx, inc); err != nil {
-			slog.Warn("agent: save incident failed", "incident_id", inc.ID, "err", err)
+			if errors.Is(err, context.Canceled) {
+				slog.Debug("agent: save incident canceled", "incident_id", inc.ID, "err", err)
+			} else {
+				slog.Warn("agent: save incident failed", "incident_id", inc.ID, "err", err)
+			}
 		}
 	}
 	if e.bus != nil {

@@ -726,7 +726,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 
 	t.Run("metrics_history", func(t *testing.T) {
 		t0 := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
-		m := &core.SurvivalMetrics{
+		mOK := &core.SurvivalMetrics{
 			NodeID:    "node-a",
 			Timestamp: t0,
 			PSI:       core.PSISet{CPU: core.PSIStats{SomeAvg10: 1.5}},
@@ -734,15 +734,40 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			DiskPct:   60.0,
 			Status:    core.SurvivalOK,
 			TopCPU:    []core.ProcessUsage{{PID: 123, Name: "nginx", CPUPct: 12.3}},
+			TopMem:    []core.ProcessUsage{{PID: 124, Name: "postgres", RSSBytes: 1024}},
+			TopIO:     []core.ProcessUsage{{PID: 125, Name: "kworker", WriteBps: 2048}},
 		}
-		if err := s.SaveMetrics(ctx, m); err != nil {
-			t.Fatalf("SaveMetrics: %v", err)
+		if err := s.SaveMetrics(ctx, mOK); err != nil {
+			t.Fatalf("SaveMetrics ok: %v", err)
+		}
+		if len(mOK.TopCPU) != 1 {
+			t.Fatalf("SaveMetrics mutated caller's TopCPU slice")
 		}
 		ms, err := s.ListMetrics(ctx, "node-a", t0.Add(-time.Second), 10)
-		if err != nil || len(ms) != 1 || ms[0].PSI.CPU.SomeAvg10 != 1.5 || len(ms[0].TopCPU) != 1 {
-			t.Fatalf("ListMetrics: %+v err=%v", ms, err)
+		if err != nil || len(ms) != 1 || ms[0].PSI.CPU.SomeAvg10 != 1.5 || len(ms[0].TopCPU) != 0 || len(ms[0].TopMem) != 0 || len(ms[0].TopIO) != 0 {
+			t.Fatalf("ListMetrics ok (expected stripped process lists): %+v err=%v", ms, err)
 		}
-		empty, err := s.ListMetrics(ctx, "node-a", t0.Add(time.Second), 10)
+
+		// Pressure/critical samples must preserve TopCPU/TopMem/TopIO for forensics.
+		t1 := t0.Add(time.Second)
+		mPress := &core.SurvivalMetrics{
+			NodeID:    "node-a",
+			Timestamp: t1,
+			PSI:       core.PSISet{CPU: core.PSIStats{SomeAvg10: 55.0}},
+			CPUPct:    92.0,
+			DiskPct:   88.0,
+			Status:    core.SurvivalPressure,
+			TopCPU:    []core.ProcessUsage{{PID: 123, Name: "nginx", CPUPct: 82.3}},
+		}
+		if err := s.SaveMetrics(ctx, mPress); err != nil {
+			t.Fatalf("SaveMetrics pressure: %v", err)
+		}
+		ms, err = s.ListMetrics(ctx, "node-a", t0.Add(500*time.Millisecond), 10)
+		if err != nil || len(ms) != 1 || len(ms[0].TopCPU) != 1 || ms[0].TopCPU[0].Name != "nginx" {
+			t.Fatalf("ListMetrics pressure (expected preserved TopCPU): %+v err=%v", ms, err)
+		}
+
+		empty, err := s.ListMetrics(ctx, "node-a", t1.Add(time.Second), 10)
 		if err != nil || len(empty) != 0 {
 			t.Fatalf("ListMetrics future since: %+v err=%v", empty, err)
 		}

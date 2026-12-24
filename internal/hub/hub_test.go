@@ -1046,8 +1046,12 @@ func TestBinarySHA256DeduplicationAndRePin(t *testing.T) {
 	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV3, 160, nextTS())
 	sendSignedHeartbeat(t, ctx, conn2, "msk-node-1", nonce2, priv, binV3, 180, nextTS())
 	waitForCondition(t, 3*time.Second, func() bool {
-		n, err := st.GetNode(ctx, "msk-node-1")
-		return err == nil && n.UptimeSec == 180
+		for _, n := range srv.ListNodes() {
+			if n.ID == "msk-node-1" && n.UptimeSec == 180 {
+				return true
+			}
+		}
+		return false
 	}, "clean binV3 heartbeats processed")
 
 	nodeClean, err := st.GetNode(ctx, "msk-node-1")

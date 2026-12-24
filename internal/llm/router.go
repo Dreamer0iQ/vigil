@@ -21,12 +21,17 @@ import (
 const (
 	cbFailureThreshold        = 3
 	cbOpenCooldown            = 60 * time.Second
+	cbAuthCooldown            = 5 * time.Minute
 	failoverPrimaryTimeout    = 20 * time.Second
 	failoverPrimaryMaxRetries = 1
 )
 
 // ErrBudgetExceeded is returned when daily LLM spend has reached DailyBudgetUSD.
 var ErrBudgetExceeded = errors.New("daily LLM budget exceeded")
+
+// ErrCircuitOpen is returned when a single-provider Tier 1 circuit breaker is open so
+// callers can fast-fail to Tier-0 deterministic triage instead of hammering a failing provider.
+var ErrCircuitOpen = errors.New("LLM provider circuit breaker open")
 
 // Router dispatches LLM requests between Tier 1 (cheap default), optional failover,
 // and optional Tier 2 (escalation) clients while enforcing the daily USD budget and recording usage.
@@ -42,13 +47,14 @@ type Router struct {
 	lastOK       bool
 	lastMsg      string
 
-	cbMu        sync.Mutex
-	cbFailures  int
-	cbOpenUntil time.Time
-	cbHalfOpen  bool
-	cbThreshold int
-	cbCooldown  time.Duration
-	now         func() time.Time
+	cbMu         sync.Mutex
+	cbFailures   int
+	cbOpenUntil  time.Time
+	cbOpenReason string
+	cbHalfOpen   bool
+	cbThreshold  int
+	cbCooldown   time.Duration
+	now          func() time.Time
 
 	budgetMu      sync.Mutex
 	budgetNotify  chan struct{}
@@ -339,6 +345,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	r.cbMu.Lock()
 	r.cbFailures = 0
 	r.cbOpenUntil = time.Time{}
+	r.cbOpenReason = ""
 	r.cbHalfOpen = false
 	r.cbMu.Unlock()
 }
@@ -364,31 +371,37 @@ func (r *Router) HasFallback() bool {
 	return r.fallback != nil
 }
 
-func (r *Router) beforePrimaryAttempt(hasFallback bool) (skipPrimary bool, halfOpenProbe bool) {
-	if !hasFallback {
-		return false, false
-	}
+func (r *Router) beforePrimaryAttempt() (skipPrimary bool, halfOpenProbe bool, openReason string, retryIn time.Duration) {
 	now := r.now()
 	r.cbMu.Lock()
 	defer r.cbMu.Unlock()
 	if r.cbOpenUntil.IsZero() {
-		return false, false
+		return false, false, "", 0
 	}
 	if now.Before(r.cbOpenUntil) {
-		return true, false
+		reason := r.cbOpenReason
+		if reason == "" {
+			reason = "provider temporarily unavailable"
+		}
+		return true, false, reason, r.cbOpenUntil.Sub(now)
 	}
 	if r.cbHalfOpen {
-		// Another goroutine is already probing primary; route immediately to fallback.
-		return true, false
+		// Another goroutine is already probing primary; fast-fail or route immediately to fallback.
+		reason := r.cbOpenReason
+		if reason == "" {
+			reason = "provider recovery probe in flight"
+		}
+		return true, false, reason, 0
 	}
 	r.cbHalfOpen = true
-	return false, true
+	return false, true, "", 0
 }
 
 func (r *Router) recordPrimarySuccess(halfOpenProbe bool) {
 	r.cbMu.Lock()
 	r.cbFailures = 0
 	r.cbOpenUntil = time.Time{}
+	r.cbOpenReason = ""
 	if halfOpenProbe {
 		r.cbHalfOpen = false
 	}
@@ -412,14 +425,39 @@ func (r *Router) recordPrimaryFailure(ctx context.Context, err error, halfOpenPr
 	if cooldown <= 0 {
 		cooldown = cbOpenCooldown
 	}
+
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusUnauthorized:
+			r.cbFailures = threshold
+			r.cbOpenUntil = r.now().Add(cbAuthCooldown)
+			r.cbOpenReason = "HTTP 401 unauthorized"
+			return
+		case http.StatusTooManyRequests:
+			if statusErr.RetryAfter > 0 {
+				d := statusErr.RetryAfter
+				if d > maxRateLimitCooldown {
+					d = maxRateLimitCooldown
+				}
+				r.cbFailures = threshold
+				r.cbOpenUntil = r.now().Add(d)
+				r.cbOpenReason = "HTTP 429 rate limited"
+				return
+			}
+		}
+	}
+
 	if halfOpenProbe {
 		r.cbFailures = threshold
 		r.cbOpenUntil = r.now().Add(cooldown)
+		r.cbOpenReason = "primary provider probe failed"
 		return
 	}
 	r.cbFailures++
 	if r.cbFailures >= threshold {
 		r.cbOpenUntil = r.now().Add(cooldown)
+		r.cbOpenReason = "consecutive primary provider failures"
 	}
 }
 
@@ -427,7 +465,7 @@ func isFailoverEligible(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, ErrBudgetExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrBudgetExceeded) || errors.Is(err, ErrCircuitOpen) {
 		return false
 	}
 	var statusErr *HTTPStatusError
@@ -443,7 +481,7 @@ func isFailoverEligible(ctx context.Context, err error) bool {
 }
 
 // Complete enforces the daily USD budget, routes to Tier 1 (with automatic failover and a
-// primary circuit breaker on persistent 5xx/429/network errors) or Tier 2 (when escalate && configured),
+// primary circuit breaker on persistent 5xx/429/401/network errors) or Tier 2 (when escalate && configured),
 // and persists token/cost usage.
 func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string, escalate bool) (*core.LLMResponse, error) {
 	r.mu.RLock()
@@ -469,8 +507,23 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 
 	skipPrimary := false
 	halfOpenProbe := false
+	openReason := ""
+	var retryIn time.Duration
 	if !useTier2 {
-		skipPrimary, halfOpenProbe = r.beforePrimaryAttempt(fb != nil)
+		skipPrimary, halfOpenProbe, openReason, retryIn = r.beforePrimaryAttempt()
+	}
+	if skipPrimary && fb == nil {
+		var openErr error
+		if retryIn > 0 {
+			openErr = fmt.Errorf("%w: %s (retry in %s)", ErrCircuitOpen, openReason, retryIn.Round(time.Second))
+		} else {
+			openErr = fmt.Errorf("%w: %s", ErrCircuitOpen, openReason)
+		}
+		r.mu.Lock()
+		r.lastOK = false
+		r.lastMsg = openErr.Error()
+		r.mu.Unlock()
+		return nil, openErr
 	}
 	pricingClient := client
 	if skipPrimary && fb != nil {

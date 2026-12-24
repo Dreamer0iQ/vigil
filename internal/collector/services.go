@@ -27,10 +27,45 @@ type ServicesCollector struct {
 	nowFn            func() time.Time
 	listSystemdFn    func(ctx context.Context) ([]core.ServiceStatus, error)
 	listDockerFn     func(ctx context.Context) ([]core.ServiceStatus, error)
+	unitFileStateFn  func(ctx context.Context, unit string) string
 	prevDockerStates map[string]string
 }
 
 var _ core.Collector = (*ServicesCollector)(nil)
+
+// benignOneshotSystemdUnits lists harmless boot-wait and periodic timer oneshot units
+// that frequently show failed state on cloud VPSes without indicating a service outage.
+var benignOneshotSystemdUnits = map[string]struct{}{
+	"systemd-networkd-wait-online.service": {},
+	"man-db.service":                       {},
+	"apt-daily.service":                    {},
+	"apt-daily-upgrade.service":            {},
+}
+
+func isBenignOneshotSystemdUnit(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	if _, ok := benignOneshotSystemdUnits[lower]; ok {
+		return true
+	}
+	if !strings.HasSuffix(lower, ".service") {
+		if _, ok := benignOneshotSystemdUnits[lower+".service"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisabledUnitFileState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "disabled", "disabled-runtime", "masked", "masked-runtime":
+		return true
+	default:
+		return false
+	}
+}
 
 // NewServicesCollector creates a ServicesCollector with a 3-minute default settling window.
 func NewServicesCollector(nodeID string, interval time.Duration) *ServicesCollector {
@@ -44,6 +79,7 @@ func NewServicesCollector(nodeID string, interval time.Duration) *ServicesCollec
 		nowFn:            time.Now,
 		listSystemdFn:    defaultListSystemd,
 		listDockerFn:     defaultListDocker,
+		unitFileStateFn:  defaultSystemdUnitFileState,
 		prevDockerStates: make(map[string]string),
 	}
 }
@@ -127,6 +163,7 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	c.mu.RLock()
 	sysdFn := c.listSystemdFn
 	dockFn := c.listDockerFn
+	unitStateFn := c.unitFileStateFn
 	now := c.nowFn().UTC()
 	c.mu.RUnlock()
 
@@ -166,6 +203,13 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	for _, s := range services {
 		stLower := strings.ToLower(s.State)
 		isDown := s.State == "failed"
+		if isDown && s.Kind == core.ServiceKindSystemd {
+			if isBenignOneshotSystemdUnit(s.Name) {
+				isDown = false
+			} else if unitStateFn != nil && isDisabledUnitFileState(unitStateFn(ctx, s.Name)) {
+				isDown = false
+			}
+		}
 		if s.Kind == core.ServiceKindDocker {
 			if stLower == "restarting" || stLower == "dead" || (!s.Healthy && s.Active) {
 				isDown = true
@@ -219,6 +263,39 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 		}
 	}
 	return signals, nil
+}
+
+func isValidUnitArg(unit string) bool {
+	if unit == "" || strings.HasPrefix(unit, "-") || len(unit) > 256 {
+		return false
+	}
+	for i := 0; i < len(unit); i++ {
+		ch := unit[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '@' || ch == '_' ||
+			ch == '.' || ch == ':' || ch == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func defaultSystemdUnitFileState(ctx context.Context, unit string) string {
+	unit = strings.TrimSpace(unit)
+	if !isValidUnitArg(unit) {
+		return ""
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return ""
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// systemctl is-enabled returns exit code 1 for disabled/masked/static units while
+	// still writing the unit file state to stdout, so inspect output regardless of err.
+	out, _ := exec.CommandContext(checkCtx, "systemctl", "is-enabled", "--", unit).Output() // #nosec G204 -- unit validated by isValidUnitArg
+	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	return strings.TrimSpace(line)
 }
 
 func defaultListSystemd(ctx context.Context) ([]core.ServiceStatus, error) {

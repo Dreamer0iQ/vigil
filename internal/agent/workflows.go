@@ -36,17 +36,27 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	e.ensureIncidentDefaults(inc)
 	stepNum := 0
 
-	// Pass 1: tool-free prompt-injection sanitizer (secrets redacted first).
-	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
-	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
-			applyDeterministicTriage(inc)
-			e.saveAndPublishIncident(ctx, inc)
-			return inc, nil
+	// Pass 1: skip LLM sanitize for strictly numeric internal survival collector signals;
+	// all other sources go through the tool-free prompt-injection sanitizer.
+	var (
+		sanitized       SanitizedEvidence
+		injectionBanner string
+	)
+	if detSan, ok := buildDeterministicSurvivalSanitized(inc); ok {
+		sanitized = detSan
+	} else {
+		var sanErr error
+		sanitized, sanErr = e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
+		if sanErr != nil {
+			if errors.Is(sanErr, llm.ErrBudgetExceeded) || errors.Is(sanErr, llm.ErrCircuitOpen) {
+				applyDeterministicTriage(inc)
+				e.saveAndPublishIncident(ctx, inc)
+				return inc, nil
+			}
+			return inc, sanErr
 		}
-		return inc, err
+		injectionBanner = e.handleInjectionSignals(ctx, inc, core.PhaseTriage, sanitized, &stepNum)
 	}
-	injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseTriage, sanitized, &stepNum)
 
 	// Pass 2: privileged read-only loop using ONLY typed sanitized facts.
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
@@ -54,16 +64,22 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	userMsg := fmt.Sprintf("Incident ID: %s\nSource: %s\nInitial Severity: %s\nSanitized Evidence JSON:\n%s",
 		inc.ID, inc.Source, inc.Severity, string(sanitizedJSON))
 
+	var survivalEvidenceAcc *collectorEvidenceAccumulator
+	if strings.EqualFold(strings.TrimSpace(inc.Source), "survival") {
+		survivalEvidenceAcc = newCollectorEvidenceAccumulator()
+	}
+
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:   inc.ID,
-		nodeID:       inc.NodeID,
-		phase:        core.PhaseTriage,
-		systemPrompt: sysTriage,
-		hostPrefix:   hostPrefix,
-		userPrompt:   userMsg,
+		incidentID:        inc.ID,
+		nodeID:            inc.NodeID,
+		phase:             core.PhaseTriage,
+		systemPrompt:      sysTriage,
+		hostPrefix:        hostPrefix,
+		userPrompt:        userMsg,
+		evidenceCollector: survivalEvidenceAcc,
 	}, &stepNum)
 	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
+		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			applyDeterministicTriage(inc)
 			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveAndPublishIncident(ctx, inc)
@@ -72,7 +88,10 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		return inc, err
 	}
 
-	verdict := parseVerdict(respText, inc.Severity)
+	if survivalEvidenceAcc != nil {
+		inc.Evidence = mergeSafeCacheTargetsIntoEvidence(inc.Evidence, survivalEvidenceAcc)
+	}
+	verdict := parseVerdictForSource(respText, inc.Severity, inc.Source)
 
 	// Escalate to Tier 2 when compromise is detected and Tier 2 is available.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
@@ -89,7 +108,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
-				verdict = escVerdict
+				verdict = enforceVerdictActionInvariants(inc.Source, escVerdict)
 			} else {
 				e.recordStep(ctx, inc.NodeID, &core.AgentStep{
 					IncidentID: inc.ID,
@@ -177,7 +196,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		evidenceCollector: evidenceAcc,
 	}, &stepNum)
 	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
+		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			if evidenceAcc.HasTargets() {
 				inc.Evidence = evidenceAcc.EncodeJSON("threat_hunt")
 			}
@@ -188,7 +207,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		return inc, err
 	}
 
-	verdict := parseVerdict(respText, core.SeverityInfo)
+	verdict := parseVerdictForSource(respText, core.SeverityInfo, "threat_hunt")
 
 	// Escalate to Tier 2 when threat hunt identifies compromise and Tier 2 is available.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
@@ -206,7 +225,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
-				verdict = escVerdict
+				verdict = enforceVerdictActionInvariants("threat_hunt", escVerdict)
 			} else {
 				e.recordStep(ctx, nodeID, &core.AgentStep{
 					IncidentID: inc.ID,
@@ -317,7 +336,7 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 			e.saveAndPublishIncident(saveCtx, inc)
 			return inc, nil
 		}
-		if errors.Is(err, llm.ErrBudgetExceeded) {
+		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			applyDeterministicBudgetFallback(inc, "disk hygiene analysis skipped")
 			e.saveAndPublishIncident(saveCtx, inc)
 			return inc, nil
@@ -325,7 +344,7 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 		return inc, err
 	}
 
-	verdict := parseVerdict(respText, core.SeverityInfo)
+	verdict := parseVerdictForSource(respText, core.SeverityInfo, "disk_hygiene")
 	if evidenceAcc.HasTargets() {
 		inc.Evidence = evidenceAcc.EncodeJSON("disk_hygiene")
 	}
@@ -411,8 +430,8 @@ func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc 
 	return nil
 }
 
-// AssessVulns sanitizes vulnerability findings and evaluates reachability, applicability,
-// and patch vs quarantine remediation on nodeID.
+// AssessVulns builds a strictly token-validated, prose-free package-grouped vulnerability
+// digest and evaluates reachability, applicability, and patch vs quarantine remediation on nodeID.
 func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.VulnFinding) (*core.Incident, error) {
 	router := e.Router()
 	if router == nil {
@@ -449,22 +468,12 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	}
 	stepNum := 0
 
-	rawVulns := compactVulnsPayload(vulns, maxSanitizeInputBytes-256)
-	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, nodeID, rawVulns, &stepNum)
-	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
-			applyDeterministicVulnFallback(inc, vulns)
-			e.saveAndPublishIncident(ctx, inc)
-			return inc, nil
-		}
-		return inc, err
-	}
-	injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseVuln, sanitized, &stepNum)
-
+	// Build a compact, prose-free, strictly token-validated package-grouped digest directly
+	// so OSV advisory prose never enters PhaseVuln and we skip an uncached Pass-1 sanitize LLM call.
+	digestJSON := buildProseFreeVulnDigest(nodeID, vulns, 10*1024)
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
-	sanitizedJSON, _ := json.Marshal(sanitized)
-	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nSanitized Vulnerability Summary JSON:\n%s",
-		nodeID, len(vulns), string(sanitizedJSON))
+	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nPackage-Grouped Vulnerability Digest JSON (prose-free, token-validated):\n%s",
+		nodeID, len(vulns), digestJSON)
 
 	vulnEvidenceAcc := newCollectorEvidenceAccumulator()
 	respText, err := e.runLoop(runCtx, router, loopParams{
@@ -477,12 +486,11 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 		evidenceCollector: vulnEvidenceAcc,
 	}, &stepNum)
 	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
+		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			if extraPorts := vulnEvidenceAcc.PortsForVulns(vulns); len(extraPorts) > 0 {
 				inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
 			}
 			applyDeterministicVulnFallback(inc, vulns)
-			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
@@ -492,12 +500,11 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	if extraPorts := vulnEvidenceAcc.PortsForVulns(vulns); len(extraPorts) > 0 {
 		inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
 	}
-	verdict := parseVerdict(respText, core.SeverityWarn)
+	verdict := parseVerdictForSource(respText, core.SeverityWarn, "vuln_scan")
 	if verdict.Verdict == "" {
 		verdict.Verdict = core.VerdictVulnRisk
 	}
 	applyVerdictToIncident(inc, verdict)
-	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
 }
