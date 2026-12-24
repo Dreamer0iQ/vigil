@@ -825,7 +825,12 @@ func TestSSHEncryptedExplicitKeyUsesSSHAgentWithoutPrompt(t *testing.T) {
 	if err := keyring.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
 		t.Fatalf("add to keyring: %v", err)
 	}
-	sockPath := filepath.Join(t.TempDir(), "agent.sock")
+	sockDir, err := os.MkdirTemp("/tmp", "vg-")
+	if err != nil {
+		t.Fatalf("mktemp unix sock dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix sock: %v", err)
