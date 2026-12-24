@@ -2,12 +2,13 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"net/netip"
-	"strings"
 	"testing"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 func TestR10ZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
@@ -39,8 +40,8 @@ func TestR10ZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 		if conn != nil {
 			_ = conn.Close()
 		}
-		if err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
-			t.Errorf("safeEgressDialFunc(%q) = %v, want egress SSRF blocked", hostPort, err)
+		if !errors.Is(err, netguard.ErrBlockedIP) {
+			t.Errorf("safeEgressDialFunc(%q) = %v, want netguard.ErrBlockedIP", hostPort, err)
 		}
 	}
 
@@ -55,8 +56,8 @@ func TestR10ZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 			Provider:   "webhook",
 			WebhookURL: targetURL,
 		})
-		if err := wh.PowerOff(ctx, node); err == nil || !strings.Contains(err.Error(), "egress SSRF blocked") {
-			t.Errorf("webhook PowerOff(%q) = %v, want egress SSRF blocked", targetURL, err)
+		if err := wh.PowerOff(ctx, node); !errors.Is(err, netguard.ErrBlockedIP) {
+			t.Errorf("webhook PowerOff(%q) = %v, want netguard.ErrBlockedIP", targetURL, err)
 		}
 	}
 }

@@ -3,8 +3,11 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"path/filepath"
@@ -28,16 +31,6 @@ var (
 	reUntrustedDelim     = regexp.MustCompile(`(?i)</?\s*untrusted_evidence\b[^>]*>`)
 	reUntrustedToolDelim = regexp.MustCompile(`(?i)</?\s*untrusted_tool_output\b[^>]*>`)
 	reCmdlineJSONField   = regexp.MustCompile(`(?is)"cmdline"\s*:\s*(?:"(?:\\.|[^"\\])*"|null|true|false|-?\d+(?:\.\d+)?|\[[^\]]*\]|\{[^}]*\}|".*$|\[.*$|\{.*$)`)
-
-	rePIDPattern             = regexp.MustCompile(`(?i)\b(?:pid|ppid|process(?:[_\s-]?id)?)\s*(?:=|:|#|\s)\s*(\d{1,7})\b`)
-	rePortKeywordPattern     = regexp.MustCompile(`(?i)\b(?:port|dport|sport|tcp|udp)\s*(?:=|:|/|\s)\s*(\d{1,5})\b`)
-	rePortProtoSuffixPattern = regexp.MustCompile(`(?i)\b(\d{1,5})/(?:tcp|udp)\b`)
-	reIPv4PortPattern        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}:(\d{1,5})\b`)
-	reIPv6BracketPortPattern = regexp.MustCompile(`\[[0-9a-fA-F:]+\]:(\d{1,5})\b`)
-	reHostPortPattern        = regexp.MustCompile(`(?i)(?:^|[\s(\["',=])(?:localhost|\*|[a-z][a-z0-9.-]*\.[a-z]{2,}):(\d{1,5})\b`)
-	reBareColonPortPattern   = regexp.MustCompile(`(?:^|[\s(\["',=]):(\d{1,5})(?:$|[\s)\]"',;/])`)
-	reIPv4Candidate          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	reIPv6Candidate          = regexp.MustCompile(`(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}`)
 )
 
 var allowedForensicRoots = []string{
@@ -117,20 +110,22 @@ func scrubCmdlineValue(v any) bool {
 	return changed
 }
 
-// actionTargetScope binds destructive/mutating PhaseResolve actions to entities
-// explicitly referenced in immutable collector-originated metadata and (only when
-// no prompt-injection signals were detected) tool-free Pass-1 sanitized facts.
-// Pass-2-authored prose (inc.Summary, inc.ProposedPlan) and raw untrusted text
-// (inc.Title, free-text inc.Evidence) are NEVER admitted into the target allowlist.
+// actionTargetScope binds destructive/mutating PhaseResolve actions strictly to
+// validated operator-approved PlannedActions, or (when PlannedActions is empty)
+// to a single immutable collector-confirmed target from the original signal.
+// Pass-1 LLM prose/ObservedPaths/Summary and Pass-2 prose are NEVER admitted into
+// the mutating target allowlist.
 type actionTargetScope struct {
 	approved        core.RecommendedAction
 	source          string
 	injectionLocked bool
-	rawLower        string
+	enforcePlanned  bool
+	planned         []core.PlannedAction
 	services        map[string]struct{}
 	ips             map[string]struct{}
 	ports           map[int]struct{}
 	pids            map[int]struct{}
+	packages        map[string]struct{}
 	entities        map[string]struct{}
 	cacheTargets    map[string]struct{}
 }
@@ -158,84 +153,72 @@ func canonicalCacheTargetKey(op, target string) string {
 	return opNorm + "|" + tgt
 }
 
-func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, approved core.RecommendedAction) *actionTargetScope {
-	s := &actionTargetScope{
-		approved:        approved,
-		injectionLocked: len(sanitized.InjectionSignals) > 0,
-		services:        make(map[string]struct{}),
-		ips:             make(map[string]struct{}),
-		ports:           make(map[int]struct{}),
-		pids:            make(map[int]struct{}),
-		entities:        make(map[string]struct{}),
-		cacheTargets:    make(map[string]struct{}),
+func newEmptyActionTargetScope(source string, approved core.RecommendedAction) *actionTargetScope {
+	return &actionTargetScope{
+		approved:     approved,
+		source:       strings.ToLower(strings.TrimSpace(source)),
+		services:     make(map[string]struct{}),
+		ips:          make(map[string]struct{}),
+		ports:        make(map[int]struct{}),
+		pids:         make(map[int]struct{}),
+		packages:     make(map[string]struct{}),
+		entities:     make(map[string]struct{}),
+		cacheTargets: make(map[string]struct{}),
 	}
+}
 
-	// 1. Immutable collector-originated structured metadata ONLY.
-	//    Strictly exclude Pass-2-authored inc.Summary/inc.ProposedPlan, raw inc.Title,
-	//    and free-text inc.Evidence so second-order prompt injection cannot smuggle targets.
-	//    Also intentionally exclude inc.NodeID from s.services/s.entities so a host named
-	//    after a service (e.g. VPS "nginx") cannot allowlist systemd_action/docker_action
-	//    on an unrelated incident.
+func buildCollectorTargetScope(inc *core.Incident, approved core.RecommendedAction) *actionTargetScope {
+	src := ""
 	if inc != nil {
-		s.source = strings.ToLower(strings.TrimSpace(inc.Source))
+		src = inc.Source
+	}
+	s := newEmptyActionTargetScope(src, approved)
+	if inc != nil {
 		s.extractFingerprintTargets(inc.Fingerprint)
 		s.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 	}
-
-	// 2. When immutable collector metadata already identified concrete targets
-	//    (services, IPs, ports, or PIDs), lock the allowlist strictly to those
-	//    collector-verified targets and NEVER widen it via free-text sanitized.Summary
-	//    or LLM-extracted entities — even if Pass-1 failed to report InjectionSignals.
-	if s.hasCollectorTargets() {
-		return s
-	}
-
-	// 3. Fallback to Pass-1 tool-free sanitized facts ONLY when immutable collector
-	//    metadata yielded no concrete targets AND zero prompt-injection signals were detected.
-	if len(sanitized.InjectionSignals) > 0 {
-		return s
-	}
-
-	var parts []string
-	if strings.TrimSpace(sanitized.Summary) != "" {
-		parts = append(parts, sanitized.Summary)
-	}
-	for _, svc := range sanitized.ObservedServices {
-		if norm := normalizeServiceToken(svc); norm != "" {
-			s.services[norm] = struct{}{}
-			parts = append(parts, svc)
-		}
-	}
-	for _, ip := range sanitized.ObservedIPs {
-		if norm, ok := normalizeIPToken(ip); ok {
-			s.ips[norm] = struct{}{}
-			parts = append(parts, norm)
-		}
-	}
-	for _, p := range sanitized.ObservedPorts {
-		if p > 0 && p <= 65535 {
-			s.ports[p] = struct{}{}
-		}
-	}
-	for _, ent := range sanitized.ObservedEntities {
-		if norm := strings.ToLower(strings.TrimSpace(ent)); norm != "" {
-			s.entities[norm] = struct{}{}
-			parts = append(parts, ent)
-		}
-	}
-	for _, path := range sanitized.ObservedPaths {
-		if strings.TrimSpace(path) != "" {
-			parts = append(parts, path)
-		}
-	}
-	trustedText := strings.Join(parts, "\n")
-	s.rawLower = strings.ToLower(trustedText)
-	s.extractStructuredTargets(trustedText)
 	return s
 }
 
-func (s *actionTargetScope) hasCollectorTargets() bool {
-	return len(s.services) > 0 || len(s.ips) > 0 || len(s.ports) > 0 || len(s.pids) > 0 || len(s.cacheTargets) > 0
+func buildActionTargetScope(inc *core.Incident, sanitized SanitizedEvidence, approved core.RecommendedAction) *actionTargetScope {
+	// 1. Immutable collector-originated structured metadata ONLY.
+	//    Strictly exclude Pass-1 LLM-authored Summary/ObservedPaths/rawLower,
+	//    Pass-2 inc.Summary/inc.ProposedPlan, raw inc.Title, free-text inc.Evidence,
+	//    and inc.NodeID so indirect prompt injection cannot smuggle targets.
+	s := buildCollectorTargetScope(inc, approved)
+	s.injectionLocked = len(sanitized.InjectionSignals) > 0
+
+	// 2. When the incident carries operator-approved structured PlannedActions,
+	//    re-validate each planned step against collector-confirmed targets and
+	//    enforce the validated PlannedActions as the EXACT PhaseResolve allowlist.
+	if inc != nil && len(inc.PlannedActions) > 0 {
+		validated := validatePlannedActions(inc.PlannedActions, approved, s)
+		if approved == inc.RecommendedAction || inc.RecommendedAction == "" || len(validated) > 0 {
+			s.enforcePlanned = true
+			s.planned = validated
+			return s
+		}
+	}
+
+	// 3. When PlannedActions is empty, restrict strictly to a single collector-confirmed
+	//    target per category from the original signal (or collector-verified safe_cache_targets
+	//    for disk_hygiene/survival), failing closed on ambiguous multi-target sets or empty metadata.
+	if len(s.services) > 1 {
+		clear(s.services)
+	}
+	if len(s.ips) > 1 {
+		clear(s.ips)
+	}
+	if len(s.ports) > 1 {
+		clear(s.ports)
+	}
+	if len(s.pids) > 1 {
+		clear(s.pids)
+	}
+	if len(s.packages) > 1 {
+		clear(s.packages)
+	}
+	return s
 }
 
 func (s *actionTargetScope) extractFingerprintTargets(fp string) {
@@ -294,6 +277,7 @@ func (s *actionTargetScope) extractFingerprintTargets(fp string) {
 		// vuln:<node>:<cve>:<pkg>
 		if sub := strings.SplitN(rest, ":", 2); len(sub) == 2 && !strings.EqualFold(sub[0], "summary") {
 			if pkg := strings.ToLower(strings.TrimSpace(sub[1])); isValidCollectorTargetIdent(pkg) {
+				s.packages[pkg] = struct{}{}
 				s.entities[pkg] = struct{}{}
 			}
 		}
@@ -387,17 +371,29 @@ func (s *actionTargetScope) extractCollectorJSONTargets(source, evidence string)
 			}
 		}
 	}
-	for _, entKey := range []string{"pkg", "package", "cve"} {
-		if raw, ok := obj[entKey].(string); ok && isValidCollectorTargetIdent(raw) {
-			s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
+	for _, pkgKey := range []string{"pkg", "package"} {
+		if raw, ok := obj[pkgKey].(string); ok && isValidCollectorTargetIdent(raw) {
+			norm := strings.ToLower(strings.TrimSpace(raw))
+			s.packages[norm] = struct{}{}
+			s.entities[norm] = struct{}{}
 		}
 	}
-	for _, entKey := range []string{"packages", "cves"} {
-		if list, ok := obj[entKey].([]any); ok {
-			for _, item := range list {
-				if raw, ok := item.(string); ok && isValidCollectorTargetIdent(raw) {
-					s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
-				}
+	if list, ok := obj["packages"].([]any); ok {
+		for _, item := range list {
+			if raw, ok := item.(string); ok && isValidCollectorTargetIdent(raw) {
+				norm := strings.ToLower(strings.TrimSpace(raw))
+				s.packages[norm] = struct{}{}
+				s.entities[norm] = struct{}{}
+			}
+		}
+	}
+	if raw, ok := obj["cve"].(string); ok && isValidCollectorTargetIdent(raw) {
+		s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
+	}
+	if list, ok := obj["cves"].([]any); ok {
+		for _, item := range list {
+			if raw, ok := item.(string); ok && isValidCollectorTargetIdent(raw) {
+				s.entities[strings.ToLower(strings.TrimSpace(raw))] = struct{}{}
 			}
 		}
 	}
@@ -518,66 +514,6 @@ func normalizeIPToken(raw string) (string, bool) {
 	return "", false
 }
 
-func (s *actionTargetScope) extractStructuredTargets(text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	for _, m := range rePIDPattern.FindAllStringSubmatch(text, -1) {
-		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 1 {
-			s.pids[pid] = struct{}{}
-		}
-	}
-	for _, rx := range []*regexp.Regexp{
-		rePortKeywordPattern,
-		rePortProtoSuffixPattern,
-		reIPv4PortPattern,
-		reIPv6BracketPortPattern,
-		reHostPortPattern,
-		reBareColonPortPattern,
-	} {
-		for _, m := range rx.FindAllStringSubmatch(text, -1) {
-			if port, err := strconv.Atoi(m[1]); err == nil && port >= 1 && port <= 65535 {
-				s.ports[port] = struct{}{}
-			}
-		}
-	}
-	for _, idx := range reIPv4Candidate.FindAllStringIndex(text, -1) {
-		start, end := idx[0], idx[1]
-		if start > 0 && isIdentChar(lowerASCII(text[start-1])) {
-			continue
-		}
-		if end < len(text) && isIdentChar(lowerASCII(text[end])) && !(text[end] == '.' && (end+1 == len(text) || !isIdentChar(lowerASCII(text[end+1])))) {
-			continue
-		}
-		if norm, ok := normalizeIPToken(text[start:end]); ok {
-			s.ips[norm] = struct{}{}
-		}
-	}
-	for _, idx := range reIPv6Candidate.FindAllStringIndex(text, -1) {
-		start, end := idx[0], idx[1]
-		if start > 0 && isHexDigit(text[start-1]) {
-			continue
-		}
-		if end < len(text) && isHexDigit(text[end]) {
-			continue
-		}
-		if norm, ok := normalizeIPToken(text[start:end]); ok {
-			s.ips[norm] = struct{}{}
-		}
-	}
-}
-
-func lowerASCII(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
-func isHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
 func normalizeServiceToken(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
 	n = strings.TrimSuffix(n, ".service")
@@ -589,10 +525,27 @@ func (s *actionTargetScope) containsToken(token string) bool {
 	if tok == "" || s == nil {
 		return false
 	}
+	if _, ok := s.packages[tok]; ok {
+		return true
+	}
 	if _, ok := s.entities[tok]; ok {
 		return true
 	}
-	return containsBoundaryMatch(s.rawLower, tok)
+	return false
+}
+
+func (s *actionTargetScope) hasPackage(pkg string) bool {
+	tok := strings.ToLower(strings.TrimSpace(pkg))
+	if tok == "" || s == nil {
+		return false
+	}
+	if _, ok := s.packages[tok]; ok {
+		return true
+	}
+	if _, ok := s.entities[tok]; ok {
+		return true
+	}
+	return false
 }
 
 func (s *actionTargetScope) hasService(name string) bool {
@@ -614,9 +567,7 @@ func (s *actionTargetScope) hasService(name string) bool {
 	if _, ok := s.entities[unit]; ok {
 		return true
 	}
-	return containsBoundaryMatch(s.rawLower, raw) ||
-		containsBoundaryMatch(s.rawLower, base) ||
-		containsBoundaryMatch(s.rawLower, unit)
+	return false
 }
 
 func (s *actionTargetScope) hasIP(ip string) bool {
@@ -671,6 +622,113 @@ func containsBoundaryMatch(haystack, needle string) bool {
 		}
 		start = pos + 1
 	}
+}
+
+// decodeCanonicalLowerActionArgs parses raw JSON arguments token-by-token, rejecting
+// ANY non-lowercase key, ANY duplicate key under strings.EqualFold (recursively across
+// nested objects), and any trailing tokens. Returns the canonical map and canonical JSON.
+func decodeCanonicalLowerActionArgs(raw string) (map[string]any, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return make(map[string]any), "{}", nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, "", fmt.Errorf("arguments must be a JSON object")
+	}
+	obj, err := decodeStrictLowerObject(dec, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	if extra, err := dec.Token(); err != io.EOF {
+		return nil, "", fmt.Errorf("unexpected trailing JSON token %v", extra)
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return nil, "", fmt.Errorf("marshal canonical arguments: %w", err)
+	}
+	return obj, string(b), nil
+}
+
+func decodeStrictLowerObject(dec *json.Decoder, depth int) (map[string]any, error) {
+	if depth > 16 {
+		return nil, fmt.Errorf("JSON nesting depth exceeded")
+	}
+	obj := make(map[string]any)
+	seenFold := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string key, got %T", keyTok)
+		}
+		lowerKey := strings.ToLower(key)
+		if key != lowerKey {
+			return nil, fmt.Errorf("non-lowercase JSON key %q is rejected", key)
+		}
+		if _, dup := seenFold[lowerKey]; dup {
+			return nil, fmt.Errorf("duplicate JSON key %q is rejected", key)
+		}
+		seenFold[lowerKey] = struct{}{}
+		val, err := decodeStrictLowerValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		obj[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("unterminated JSON object: %w", err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, fmt.Errorf("expected closing '}', got %v", endTok)
+	}
+	return obj, nil
+}
+
+func decodeStrictLowerValue(dec *json.Decoder, depth int) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON value: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); ok {
+		switch delim {
+		case '{':
+			return decodeStrictLowerObject(dec, depth)
+		case '[':
+			if depth > 16 {
+				return nil, fmt.Errorf("JSON nesting depth exceeded")
+			}
+			var arr []any
+			for dec.More() {
+				item, err := decodeStrictLowerValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, item)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("unterminated JSON array: %w", err)
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return nil, fmt.Errorf("expected closing ']', got %v", endTok)
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+		}
+	}
+	return tok, nil
 }
 
 func isSafeForensicPath(rawPath string) bool {
@@ -803,59 +861,159 @@ func (s *actionTargetScope) verifyActionOp(toolName, op string) error {
 	return nil
 }
 
+type actionCallArgs struct {
+	Op        string `json:"op"`
+	Unit      string `json:"unit"`
+	Container string `json:"container"`
+	IP        string `json:"ip"`
+	Port      int    `json:"port"`
+	PID       int    `json:"pid"`
+	Path      string `json:"path"`
+	Target    string `json:"target"`
+	Package   string `json:"package"`
+	ActionID  string `json:"action_id"`
+}
+
+func (s *actionTargetScope) matchesPlannedAction(toolName string, args actionCallArgs) bool {
+	if len(s.planned) == 0 {
+		return false
+	}
+	opNorm := strings.ToLower(strings.TrimSpace(args.Op))
+	for _, pa := range s.planned {
+		if !strings.EqualFold(pa.Tool, toolName) {
+			continue
+		}
+		paOp := strings.ToLower(strings.TrimSpace(pa.Op))
+		switch toolName {
+		case "systemd_action":
+			if paOp != "" && paOp != opNorm && !(paOp == "disable" && opNorm == "stop") {
+				continue
+			}
+			unit := normalizeServiceToken(args.Unit)
+			if unit != "" && unit == normalizeServiceToken(pa.Target) {
+				return true
+			}
+		case "docker_action":
+			if paOp != "" && paOp != opNorm {
+				continue
+			}
+			ctr := normalizeServiceToken(args.Container)
+			if ctr != "" && ctr == normalizeServiceToken(pa.Target) {
+				return true
+			}
+		case "firewall_action":
+			if paOp != opNorm {
+				continue
+			}
+			if opNorm == "close_port" {
+				if p, err := strconv.Atoi(strings.TrimSpace(pa.Target)); err == nil && p > 0 && p == args.Port {
+					return true
+				}
+			} else if opNorm == "block_ip" {
+				gotIP, ok1 := normalizeIPToken(args.IP)
+				wantIP, ok2 := normalizeIPToken(pa.Target)
+				if ok1 && ok2 && gotIP == wantIP {
+					return true
+				}
+			}
+		case "crowdsec_ban":
+			gotIP, ok1 := normalizeIPToken(args.IP)
+			wantIP, ok2 := normalizeIPToken(pa.Target)
+			if ok1 && ok2 && gotIP == wantIP {
+				return true
+			}
+		case "freeze_process", "kill_process":
+			if paOp != "" && opNorm != "" && paOp != opNorm {
+				continue
+			}
+			if pid, err := strconv.Atoi(strings.TrimSpace(pa.Target)); err == nil && pid > 1 && pid == args.PID {
+				return true
+			}
+		case "clean_cache":
+			if canonicalCacheTargetKey(opNorm, args.Target) == canonicalCacheTargetKey(paOp, pa.Target) {
+				return true
+			}
+		case "patch_package":
+			pkg := strings.ToLower(strings.TrimSpace(args.Package))
+			if pkg != "" && pkg == strings.ToLower(strings.TrimSpace(pa.Target)) {
+				return true
+			}
+		case "save_evidence":
+			if pa.Target == "" {
+				return true
+			}
+			if pid, err := strconv.Atoi(strings.TrimSpace(pa.Target)); err == nil && pid > 1 && pid == args.PID {
+				return true
+			}
+			if strings.TrimSpace(args.Path) != "" && filepath.Clean(args.Path) == filepath.Clean(pa.Target) {
+				return true
+			}
+		case "undo_action":
+			if strings.TrimSpace(args.ActionID) != "" && strings.TrimSpace(args.ActionID) == strings.TrimSpace(pa.Target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store, incidentID string, call core.ToolCall) error {
 	if s == nil {
 		return nil
 	}
-	var args struct {
-		Op        string `json:"op"`
-		Unit      string `json:"unit"`
-		Container string `json:"container"`
-		IP        string `json:"ip"`
-		Port      int    `json:"port"`
-		PID       int    `json:"pid"`
-		Path      string `json:"path"`
-		Target    string `json:"target"`
-		Package   string `json:"package"`
-		ActionID  string `json:"action_id"`
+	// Strictly validate lowercase non-duplicate JSON keys BEFORE any unmarshal/validation.
+	_, canonJSON, err := decodeCanonicalLowerActionArgs(call.Arguments)
+	if err != nil {
+		return fmt.Errorf("error: action tool %q arguments rejected: %v", call.Name, err)
 	}
-	if strings.TrimSpace(call.Arguments) != "" {
-		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-			return fmt.Errorf("error: action tool %q arguments must be valid JSON", call.Name)
-		}
+	var args actionCallArgs
+	if err := json.Unmarshal([]byte(canonJSON), &args); err != nil {
+		return fmt.Errorf("error: action tool %q arguments must be valid JSON", call.Name)
 	}
 	if err := s.verifyActionOp(call.Name, args.Op); err != nil {
 		return err
 	}
+	// Enforce exact operator-approved PlannedActions allowlist when present.
+	if s.enforcePlanned {
+		if !s.matchesPlannedAction(call.Name, args) {
+			return fmt.Errorf("error: action tool %q is outside approved planned_actions", call.Name)
+		}
+	}
 	switch call.Name {
 	case "systemd_action":
-		if unit := strings.TrimSpace(args.Unit); unit != "" && !s.hasService(unit) {
-			return fmt.Errorf("error: action tool %q target unit %q is not referenced in sanitized incident context or plan", call.Name, unit)
+		unit := strings.TrimSpace(args.Unit)
+		if unit == "" || !s.hasService(unit) {
+			return fmt.Errorf("error: action tool %q target unit %q is not referenced in collector-verified incident context or plan", call.Name, unit)
 		}
 	case "docker_action":
-		if ctr := strings.TrimSpace(args.Container); ctr != "" && !s.hasService(ctr) {
-			return fmt.Errorf("error: action tool %q target container %q is not referenced in sanitized incident context or plan", call.Name, ctr)
+		ctr := strings.TrimSpace(args.Container)
+		if ctr == "" || !s.hasService(ctr) {
+			return fmt.Errorf("error: action tool %q target container %q is not referenced in collector-verified incident context or plan", call.Name, ctr)
 		}
 	case "firewall_action":
 		opNorm := strings.ToLower(strings.TrimSpace(args.Op))
 		if opNorm == "close_port" {
 			if args.Port <= 0 || !s.hasPort(args.Port) {
-				return fmt.Errorf("error: action tool %q target port %d is not referenced in sanitized incident context or plan", call.Name, args.Port)
+				return fmt.Errorf("error: action tool %q target port %d is not referenced in collector-verified incident context or plan", call.Name, args.Port)
 			}
-		} else if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
-			return fmt.Errorf("error: action tool %q target IP %q is not referenced in sanitized incident context or plan", call.Name, ip)
+		} else {
+			ip := strings.TrimSpace(args.IP)
+			if ip == "" || !s.hasIP(ip) {
+				return fmt.Errorf("error: action tool %q target IP %q is not referenced in collector-verified incident context or plan", call.Name, ip)
+			}
 		}
 	case "crowdsec_ban":
-		if ip := strings.TrimSpace(args.IP); ip != "" && !s.hasIP(ip) {
-			return fmt.Errorf("error: action tool %q target IP %q is not referenced in sanitized incident context or plan", call.Name, ip)
+		ip := strings.TrimSpace(args.IP)
+		if ip == "" || !s.hasIP(ip) {
+			return fmt.Errorf("error: action tool %q target IP %q is not referenced in collector-verified incident context or plan", call.Name, ip)
 		}
 	case "freeze_process", "kill_process":
-		if args.PID > 0 && !s.hasPID(args.PID) {
-			return fmt.Errorf("error: action tool %q target pid %d is not referenced in sanitized incident context or plan", call.Name, args.PID)
+		if args.PID <= 1 || !s.hasPID(args.PID) {
+			return fmt.Errorf("error: action tool %q target pid %d is not referenced in collector-verified incident context or plan", call.Name, args.PID)
 		}
 	case "save_evidence":
 		if args.PID > 0 && !s.hasPID(args.PID) {
-			return fmt.Errorf("error: action tool %q target pid %d is not referenced in sanitized incident context or plan", call.Name, args.PID)
+			return fmt.Errorf("error: action tool %q target pid %d is not referenced in collector-verified incident context or plan", call.Name, args.PID)
 		}
 		if p := strings.TrimSpace(args.Path); p != "" && !isSafeForensicPath(p) {
 			return fmt.Errorf("error: action tool %q path %q is outside allowed forensic roots", call.Name, p)
@@ -881,7 +1039,7 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		}
 	case "patch_package":
 		pkg := strings.ToLower(strings.TrimSpace(args.Package))
-		if pkg == "" || !s.containsToken(pkg) {
+		if pkg == "" || !s.hasPackage(pkg) {
 			return fmt.Errorf("error: action tool %q target package %q is not referenced in collector-verified incident evidence", call.Name, args.Package)
 		}
 	case "undo_action":
@@ -900,6 +1058,375 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 	return nil
 }
 
+// validatePlannedActions filters and normalizes structured PlannedActions against
+// allowedActionToolsFor(approved), verifyActionOp, and collector-confirmed targets.
+func validatePlannedActions(actions []core.PlannedAction, approved core.RecommendedAction, collector *actionTargetScope) []core.PlannedAction {
+	if len(actions) == 0 || collector == nil {
+		return nil
+	}
+	allowedTools := allowedActionToolsFor(approved)
+	if len(allowedTools) == 0 {
+		return nil
+	}
+	checkScope := *collector
+	checkScope.approved = approved
+	checkScope.enforcePlanned = false
+
+	seen := make(map[string]struct{}, len(actions))
+	out := make([]core.PlannedAction, 0, len(actions))
+
+	for _, raw := range actions {
+		tool := strings.ToLower(strings.TrimSpace(raw.Tool))
+		if _, ok := allowedTools[tool]; !ok {
+			continue
+		}
+		op := strings.ToLower(strings.TrimSpace(raw.Op))
+		target := strings.TrimSpace(raw.Target)
+
+		// Extract target from Params fallback if Target field omitted.
+		if target == "" && len(raw.Params) > 0 {
+			for _, k := range []string{"unit", "container", "ip", "port", "pid", "target", "package", "path", "action_id"} {
+				if v, ok := raw.Params[k]; ok {
+					switch tv := v.(type) {
+					case string:
+						if strings.TrimSpace(tv) != "" {
+							target = strings.TrimSpace(tv)
+						}
+					case float64:
+						target = strconv.FormatInt(int64(tv), 10)
+					case int:
+						target = strconv.Itoa(tv)
+					}
+					if target != "" {
+						break
+					}
+				}
+			}
+		}
+		if op == "" && len(raw.Params) > 0 {
+			if v, ok := raw.Params["op"].(string); ok {
+				op = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+
+		var norm core.PlannedAction
+		var key string
+		switch tool {
+		case "systemd_action":
+			if op == "" {
+				if approved == core.ActionDisableService {
+					op = "disable"
+				} else if approved == core.ActionContain {
+					op = "stop"
+				} else {
+					op = "restart"
+				}
+			}
+			if checkScope.verifyActionOp(tool, op) != nil {
+				continue
+			}
+			svc := normalizeServiceToken(target)
+			if svc == "" || !checkScope.hasService(svc) {
+				continue
+			}
+			norm = core.PlannedAction{Tool: tool, Op: op, Target: svc}
+			key = tool + "|" + op + "|" + svc
+		case "docker_action":
+			if op == "" {
+				if approved == core.ActionDisableService || approved == core.ActionContain {
+					op = "stop"
+				} else {
+					op = "restart"
+				}
+			}
+			if checkScope.verifyActionOp(tool, op) != nil {
+				continue
+			}
+			ctr := normalizeServiceToken(target)
+			if ctr == "" || !checkScope.hasService(ctr) {
+				continue
+			}
+			norm = core.PlannedAction{Tool: tool, Op: op, Target: ctr}
+			key = tool + "|" + op + "|" + ctr
+		case "firewall_action":
+			if op == "" {
+				if _, ipOK := normalizeIPToken(target); ipOK {
+					op = "block_ip"
+				} else if p, err := strconv.Atoi(target); err == nil && p >= 1 && p <= 65535 {
+					op = "close_port"
+				}
+			}
+			if checkScope.verifyActionOp(tool, op) != nil {
+				continue
+			}
+			if op == "close_port" {
+				p, err := strconv.Atoi(target)
+				if err != nil || !checkScope.hasPort(p) {
+					continue
+				}
+				norm = core.PlannedAction{Tool: tool, Op: op, Target: strconv.Itoa(p)}
+				key = tool + "|" + op + "|" + norm.Target
+			} else if op == "block_ip" {
+				ip, ok := normalizeIPToken(target)
+				if !ok || !checkScope.hasIP(ip) {
+					continue
+				}
+				norm = core.PlannedAction{Tool: tool, Op: op, Target: ip}
+				key = tool + "|" + op + "|" + ip
+			} else {
+				continue
+			}
+		case "crowdsec_ban":
+			ip, ok := normalizeIPToken(target)
+			if !ok || !checkScope.hasIP(ip) {
+				continue
+			}
+			norm = core.PlannedAction{Tool: tool, Op: "ban", Target: ip}
+			key = tool + "|ban|" + ip
+		case "freeze_process":
+			if op == "" {
+				op = "freeze"
+			}
+			if checkScope.verifyActionOp(tool, op) != nil {
+				continue
+			}
+			pid, err := strconv.Atoi(target)
+			if err != nil || !checkScope.hasPID(pid) {
+				continue
+			}
+			norm = core.PlannedAction{Tool: tool, Op: op, Target: strconv.Itoa(pid)}
+			key = tool + "|" + op + "|" + norm.Target
+		case "clean_cache":
+			if checkScope.source != "disk_hygiene" && checkScope.source != "survival" {
+				continue
+			}
+			if checkScope.verifyActionOp(tool, op) != nil {
+				continue
+			}
+			if op == "pkg_cache_clean" && !isAllowedAgentCachePath(target) {
+				continue
+			}
+			if op == "tmp_stale_clean" && target != "" {
+				clean := filepath.Clean(target)
+				if clean != "/tmp" && clean != "/var/tmp" {
+					continue
+				}
+				target = clean
+			}
+			ck := canonicalCacheTargetKey(op, target)
+			if _, ok := checkScope.cacheTargets[ck]; !ok {
+				continue
+			}
+			_, canonTarget, _ := strings.Cut(ck, "|")
+			norm = core.PlannedAction{Tool: tool, Op: op, Target: canonTarget}
+			key = tool + "|" + ck
+		case "patch_package":
+			pkg := strings.ToLower(strings.TrimSpace(target))
+			if pkg == "" || !checkScope.hasPackage(pkg) {
+				continue
+			}
+			norm = core.PlannedAction{Tool: tool, Target: pkg}
+			key = tool + "|" + pkg
+		case "save_evidence":
+			if target != "" {
+				if pid, err := strconv.Atoi(target); err == nil && pid > 1 {
+					if !checkScope.hasPID(pid) {
+						continue
+					}
+					norm = core.PlannedAction{Tool: tool, Target: strconv.Itoa(pid)}
+					key = tool + "|pid:" + norm.Target
+				} else if isSafeForensicPath(target) {
+					clean := filepath.Clean(target)
+					norm = core.PlannedAction{Tool: tool, Target: clean}
+					key = tool + "|path:" + clean
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
+		default:
+			continue
+		}
+
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
+
+// extractAndValidatePlannedActions validates explicit verdict.PlannedActions against
+// collector-confirmed targets, or (when the LLM omitted planned_actions) extracts strictly
+// collector-confirmed actions explicitly referenced by the verdict's ProposedPlan / signal.
+func extractAndValidatePlannedActions(
+	inc *core.Incident,
+	v VerdictResult,
+	collector *actionTargetScope,
+	vulns []core.VulnFinding,
+) []core.PlannedAction {
+	if collector == nil || len(allowedActionToolsFor(v.RecommendedAction)) == 0 {
+		return nil
+	}
+	if len(v.PlannedActions) > 0 {
+		return validatePlannedActions(v.PlannedActions, v.RecommendedAction, collector)
+	}
+
+	planLower := strings.ToLower(strings.TrimSpace(v.ProposedPlan))
+	var inferred []core.PlannedAction
+
+	switch v.RecommendedAction {
+	case core.ActionResolve:
+		// 1. Disk hygiene / survival safe caches
+		if collector.source == "disk_hygiene" || collector.source == "survival" {
+			keys := sortedMapKeys(collector.cacheTargets)
+			for _, ck := range keys {
+				op, tgt, _ := strings.Cut(ck, "|")
+				if planLower == "" || strings.Contains(planLower, op) || strings.Contains(planLower, strings.ToLower(tgt)) {
+					inferred = append(inferred, core.PlannedAction{Tool: "clean_cache", Op: op, Target: tgt})
+				}
+			}
+			if len(inferred) == 0 && v.CanResolve && len(keys) > 0 &&
+				(strings.Contains(planLower, "clean") || strings.Contains(planLower, "prune") || strings.Contains(planLower, "vacuum") || strings.Contains(planLower, "cache")) {
+				for _, ck := range keys {
+					op, tgt, _ := strings.Cut(ck, "|")
+					inferred = append(inferred, core.PlannedAction{Tool: "clean_cache", Op: op, Target: tgt})
+				}
+			}
+		}
+		// 2. Patchable vulnerability packages
+		if len(inferred) == 0 && (collector.source == "vuln_scan" || collector.source == "vulns" || len(vulns) > 0) {
+			pkgs := sortedMapKeys(collector.packages)
+			for _, pkg := range pkgs {
+				if containsBoundaryMatch(planLower, pkg) {
+					inferred = append(inferred, core.PlannedAction{Tool: "patch_package", Target: pkg})
+				}
+			}
+			if len(inferred) == 0 && len(pkgs) == 1 && v.CanResolve {
+				inferred = append(inferred, core.PlannedAction{Tool: "patch_package", Target: pkgs[0]})
+			}
+		}
+		// 3. Service restart/stop
+		if len(inferred) == 0 && len(collector.services) > 0 {
+			svcs := sortedMapKeys(collector.services)
+			for _, svc := range svcs {
+				if containsBoundaryMatch(planLower, svc) || len(svcs) == 1 {
+					tool := "systemd_action"
+					if inc != nil && (strings.Contains(strings.ToLower(inc.Fingerprint), ":docker:") || strings.HasPrefix(strings.ToLower(inc.Fingerprint), "docker_risk:") || strings.Contains(planLower, "docker")) {
+						tool = "docker_action"
+					}
+					op := "restart"
+					if strings.Contains(planLower, "stop") {
+						op = "stop"
+					}
+					inferred = append(inferred, core.PlannedAction{Tool: tool, Op: op, Target: svc})
+				}
+			}
+		}
+		// 4. Firewall block_ip / close_port
+		if len(inferred) == 0 {
+			ips := sortedMapKeys(collector.ips)
+			for _, ip := range ips {
+				if strings.Contains(planLower, strings.ToLower(ip)) || len(ips) == 1 {
+					inferred = append(inferred, core.PlannedAction{Tool: "firewall_action", Op: "block_ip", Target: ip})
+				}
+			}
+			ports := sortedIntKeys(collector.ports)
+			for _, p := range ports {
+				ps := strconv.Itoa(p)
+				if containsBoundaryMatch(planLower, ps) || (len(ports) == 1 && len(ips) == 0) {
+					inferred = append(inferred, core.PlannedAction{Tool: "firewall_action", Op: "close_port", Target: ps})
+				}
+			}
+		}
+	case core.ActionDisableService:
+		svcs := sortedMapKeys(collector.services)
+		for _, svc := range svcs {
+			if containsBoundaryMatch(planLower, svc) || len(svcs) == 1 {
+				tool := "systemd_action"
+				op := "disable"
+				if (inc != nil && (strings.Contains(strings.ToLower(inc.Fingerprint), ":docker:") || strings.HasPrefix(strings.ToLower(inc.Fingerprint), "docker_risk:"))) || strings.Contains(planLower, "docker") || strings.Contains(planLower, "container") {
+					tool = "docker_action"
+					op = "stop"
+				} else if strings.Contains(planLower, "stop") && !strings.Contains(planLower, "disable") {
+					op = "stop"
+				}
+				inferred = append(inferred, core.PlannedAction{Tool: tool, Op: op, Target: svc})
+			}
+		}
+	case core.ActionFreeze:
+		pids := sortedIntKeys(collector.pids)
+		for _, pid := range pids {
+			ps := strconv.Itoa(pid)
+			if containsBoundaryMatch(planLower, ps) || len(pids) == 1 {
+				inferred = append(inferred, core.PlannedAction{Tool: "freeze_process", Op: "freeze", Target: ps})
+			}
+		}
+	case core.ActionContain:
+		ips := sortedMapKeys(collector.ips)
+		for _, ip := range ips {
+			if strings.Contains(planLower, strings.ToLower(ip)) || (len(ips) == 1 && collector.source != "threat_hunt") {
+				inferred = append(inferred, core.PlannedAction{Tool: "firewall_action", Op: "block_ip", Target: ip})
+			}
+		}
+		pids := sortedIntKeys(collector.pids)
+		for _, pid := range pids {
+			ps := strconv.Itoa(pid)
+			if containsBoundaryMatch(planLower, ps) || (len(pids) == 1 && collector.source != "threat_hunt") {
+				inferred = append(inferred, core.PlannedAction{Tool: "freeze_process", Op: "freeze", Target: ps})
+			}
+		}
+		ports := sortedIntKeys(collector.ports)
+		for _, p := range ports {
+			ps := strconv.Itoa(p)
+			if containsBoundaryMatch(planLower, ps) || (len(ports) == 1 && len(ips) == 0 && len(pids) == 0 && collector.source != "threat_hunt") {
+				inferred = append(inferred, core.PlannedAction{Tool: "firewall_action", Op: "close_port", Target: ps})
+			}
+		}
+		svcs := sortedMapKeys(collector.services)
+		for _, svc := range svcs {
+			if containsBoundaryMatch(planLower, svc) {
+				tool := "systemd_action"
+				if strings.Contains(planLower, "docker") || strings.Contains(planLower, "container") {
+					tool = "docker_action"
+				}
+				inferred = append(inferred, core.PlannedAction{Tool: tool, Op: "stop", Target: svc})
+			}
+		}
+	}
+
+	return validatePlannedActions(inferred, v.RecommendedAction, collector)
+}
+
+func renderPlannedActionsPlan(actions []core.PlannedAction, origPlan string) string {
+	origPlan = strings.TrimSpace(origPlan)
+	if len(actions) == 0 {
+		return origPlan
+	}
+	var b strings.Builder
+	for _, a := range actions {
+		if a.Op != "" && a.Target != "" {
+			fmt.Fprintf(&b, "- %s op=%s target=%s\n", a.Tool, a.Op, a.Target)
+		} else if a.Target != "" {
+			fmt.Fprintf(&b, "- %s target=%s\n", a.Tool, a.Target)
+		} else if a.Op != "" {
+			fmt.Fprintf(&b, "- %s op=%s\n", a.Tool, a.Op)
+		} else {
+			fmt.Fprintf(&b, "- %s\n", a.Tool)
+		}
+	}
+	rendered := strings.TrimSpace(b.String())
+	if origPlan == "" {
+		return rendered
+	}
+	return rendered + "\n\n" + origPlan
+}
+
 func isAllowedAgentCachePath(raw string) bool {
 	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
 		return false
@@ -911,7 +1438,7 @@ func isAllowedAgentCachePath(raw string) bool {
 	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
 	allowedSub := func(s string) bool {
 		switch s {
-		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "huggingface", "torch", "playwright", "cypress", "node-gyp":
+		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "node-gyp":
 			return true
 		default:
 			return false
@@ -987,18 +1514,104 @@ func (e *Engine) runSanitizePass(
 	return parsed, nil
 }
 
+func clampStringSlice(in []string, maxItems, maxBytes int) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		cleaned := strings.TrimSpace(sanitizeControlChars(item))
+		if cleaned == "" {
+			continue
+		}
+		if len(cleaned) > maxBytes {
+			cleaned = truncateString(cleaned, maxBytes)
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	return out
+}
+
+func clampPortsSlice(in []int, maxItems int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(in))
+	out := make([]int, 0, len(in))
+	for _, p := range in {
+		if p < 1 || p > 65535 {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	return out
+}
+
+// parseSanitizedEvidence strictly decodes the ENTIRE Pass-1 response body as a single
+// JSON object (optionally wrapped as a sole fenced block with zero surrounding prose),
+// rejecting embedded/salvaged JSON fragments in prose and enforcing per-field byte bounds.
 func parseSanitizedEvidence(content string) SanitizedEvidence {
-	se, ok := extractJSONObject(content, func(v *SanitizedEvidence) bool {
-		return strings.TrimSpace(v.Summary) != "" || strings.TrimSpace(v.SuspectedKind) != "" || len(v.ObservedEntities) > 0
-	})
-	if ok {
-		return se
+	failClosed := func() SanitizedEvidence {
+		return SanitizedEvidence{
+			Summary:          "pass-1 sanitizer returned malformed JSON; raw untrusted evidence withheld",
+			InjectionSignals: []string{"sanitizer_parse_failed"},
+			SuspectedKind:    "unparsed_evidence",
+		}
 	}
-	return SanitizedEvidence{
-		Summary:          "pass-1 sanitizer returned malformed JSON; raw untrusted evidence withheld",
-		InjectionSignals: []string{"sanitizer_parse_failed"},
-		SuspectedKind:    "unparsed_evidence",
+
+	raw := strings.TrimSpace(content)
+	if raw == "" {
+		return failClosed()
 	}
+	// Allow a single outer ```json ... ``` fence ONLY when the entire response is that fence.
+	if strings.HasPrefix(raw, "```") && strings.HasSuffix(raw, "```") && strings.Count(raw, "```") == 2 {
+		inner := raw[3 : len(raw)-3]
+		if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
+			inner = inner[nl+1:]
+		}
+		raw = strings.TrimSpace(inner)
+	}
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
+		return failClosed()
+	}
+
+	dec := json.NewDecoder(strings.NewReader(raw))
+	var se SanitizedEvidence
+	if err := dec.Decode(&se); err != nil {
+		return failClosed()
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return failClosed()
+	}
+
+	se.Summary = truncateString(strings.TrimSpace(sanitizeControlChars(se.Summary)), 1024)
+	se.SuspectedKind = truncateString(strings.TrimSpace(sanitizeControlChars(se.SuspectedKind)), 128)
+	se.ObservedEntities = clampStringSlice(se.ObservedEntities, 20, 256)
+	se.ObservedPaths = clampStringSlice(se.ObservedPaths, 20, 256)
+	se.ObservedServices = clampStringSlice(se.ObservedServices, 20, 128)
+	se.ObservedIPs = clampStringSlice(se.ObservedIPs, 20, 64)
+	se.ObservedPorts = clampPortsSlice(se.ObservedPorts, 20)
+	se.InjectionSignals = clampStringSlice(se.InjectionSignals, 20, 128)
+
+	if se.Summary == "" && se.SuspectedKind == "" && len(se.ObservedEntities) == 0 && len(se.InjectionSignals) == 0 {
+		return failClosed()
+	}
+	return se
 }
 
 func normalizeVerdictResult(vr VerdictResult, normDefaultSev core.Severity) VerdictResult {
@@ -1361,17 +1974,50 @@ func mustMarshalJSON(v any) string {
 }
 
 type lockedResolveContext struct {
-	IncidentID        string   `json:"incident_id"`
-	NodeID            string   `json:"node_id"`
-	Category          string   `json:"category,omitempty"`
-	Severity          string   `json:"severity,omitempty"`
-	Fingerprint       string   `json:"fingerprint,omitempty"`
-	InjectionDetected bool     `json:"injection_detected"`
-	AllowedServices   []string `json:"allowed_services,omitempty"`
-	AllowedIPs        []string `json:"allowed_ips,omitempty"`
-	AllowedPorts      []int    `json:"allowed_ports,omitempty"`
-	AllowedPIDs       []int    `json:"allowed_pids,omitempty"`
-	AllowedEntities   []string `json:"allowed_entities,omitempty"`
+	IncidentID        string               `json:"incident_id"`
+	NodeID            string               `json:"node_id"`
+	Category          string               `json:"category,omitempty"`
+	Severity          string               `json:"severity,omitempty"`
+	Fingerprint       string               `json:"fingerprint,omitempty"`
+	InjectionDetected bool                 `json:"injection_detected"`
+	PlannedActions    []core.PlannedAction `json:"planned_actions,omitempty"`
+	AllowedServices   []string             `json:"allowed_services,omitempty"`
+	AllowedIPs        []string             `json:"allowed_ips,omitempty"`
+	AllowedPorts      []int                `json:"allowed_ports,omitempty"`
+	AllowedPIDs       []int                `json:"allowed_pids,omitempty"`
+	AllowedEntities   []string             `json:"allowed_entities,omitempty"`
+}
+
+var reSafeLockedFP = regexp.MustCompile(`^[A-Za-z0-9._:@-]{1,96}$`)
+
+// sanitizeLockedFingerprint preserves strictly safe identifier/IP fingerprints
+// (e.g. ssh_brute:node-1:198.51.100.77) while stripping and hashing path tails
+// (e.g. /tmp/..., /var/www/..., memfd:...) or any attacker-controlled text.
+func sanitizeLockedFingerprint(fp string) string {
+	trimmed := strings.TrimSpace(fp)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "/") && !strings.Contains(strings.ToLower(trimmed), "memfd:") && reSafeLockedFP.MatchString(trimmed) {
+		return trimmed
+	}
+	parts := strings.Split(trimmed, ":")
+	safePrefix := make([]string, 0, 3)
+	for i, p := range parts {
+		if i >= 3 {
+			break
+		}
+		if strings.Contains(p, "/") || strings.EqualFold(p, "memfd") || !reSafeLockedFP.MatchString(p) {
+			break
+		}
+		safePrefix = append(safePrefix, p)
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	hashTag := "sha256:" + hex.EncodeToString(sum[:8])
+	if len(safePrefix) > 0 {
+		return strings.Join(safePrefix, ":") + ":" + hashTag
+	}
+	return hashTag
 }
 
 // buildLockedResolveContextJSON builds a minimal structured JSON payload containing
@@ -1391,9 +2037,12 @@ func buildLockedResolveContextJSON(inc *core.Incident, scope *actionTargetScope)
 			}
 		}
 		ctxObj.Severity = string(inc.Severity)
-		ctxObj.Fingerprint = inc.Fingerprint
+		ctxObj.Fingerprint = sanitizeLockedFingerprint(inc.Fingerprint)
 	}
 	if scope != nil {
+		if len(scope.planned) > 0 {
+			ctxObj.PlannedActions = scope.planned
+		}
 		ctxObj.AllowedServices = sortedMapKeys(scope.services)
 		ctxObj.AllowedIPs = sortedMapKeys(scope.ips)
 		ctxObj.AllowedPorts = sortedIntKeys(scope.ports)
@@ -2026,10 +2675,13 @@ type huntCollectorEvidence struct {
 // cwd, detail, working_dir, image, logs, HTTP bodies, config snippets).
 type collectorEvidenceAccumulator struct {
 	mu           sync.Mutex
+	diskOnly     bool
 	ips          map[string]struct{}
 	services     map[string]struct{}
 	pids         map[int]struct{}
 	ports        map[int]struct{}
+	directPIDs   map[int]struct{}
+	directPorts  map[int]struct{}
 	servicePorts map[string]map[int]struct{}
 	cacheTargets map[string]struct{}
 }
@@ -2040,9 +2692,19 @@ func newCollectorEvidenceAccumulator() *collectorEvidenceAccumulator {
 		services:     make(map[string]struct{}),
 		pids:         make(map[int]struct{}),
 		ports:        make(map[int]struct{}),
+		directPIDs:   make(map[int]struct{}),
+		directPorts:  make(map[int]struct{}),
 		servicePorts: make(map[string]map[int]struct{}),
 		cacheTargets: make(map[string]struct{}),
 	}
+}
+
+// newDiskOnlyEvidenceAccumulator captures ONLY safe_cache_targets from inspect_disk_usage,
+// preventing list_services/get_survival from polluting disk_hygiene or survival evidence.
+func newDiskOnlyEvidenceAccumulator() *collectorEvidenceAccumulator {
+	a := newCollectorEvidenceAccumulator()
+	a.diskOnly = true
+	return a
 }
 
 func (a *collectorEvidenceAccumulator) addIP(raw string) {
@@ -2074,9 +2736,23 @@ func (a *collectorEvidenceAccumulator) addPID(pid int) {
 	}
 }
 
+func (a *collectorEvidenceAccumulator) addDirectPID(pid int) {
+	a.addPID(pid)
+	if pid > 1 && len(a.directPIDs) < maxHuntEvidenceItems {
+		a.directPIDs[pid] = struct{}{}
+	}
+}
+
 func (a *collectorEvidenceAccumulator) addPort(port int) {
 	if port >= 1 && port <= 65535 && len(a.ports) < maxHuntEvidenceItems {
 		a.ports[port] = struct{}{}
+	}
+}
+
+func (a *collectorEvidenceAccumulator) addDirectPort(port int) {
+	a.addPort(port)
+	if port >= 1 && port <= 65535 && len(a.directPorts) < maxHuntEvidenceItems {
+		a.directPorts[port] = struct{}{}
 	}
 }
 
@@ -2107,6 +2783,10 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if a.diskOnly && toolName != "inspect_disk_usage" {
+		return
+	}
 
 	switch toolName {
 	case "net_connections":
@@ -2210,7 +2890,7 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 			Port int `json:"port"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &px); err == nil {
-			a.addPort(px.Port)
+			a.addDirectPort(px.Port)
 		}
 	case "list_vulns":
 		var rows []struct {
@@ -2237,7 +2917,7 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 			for _, r := range env.Findings {
 				if m := reProcExePID.FindStringSubmatch(strings.TrimSpace(r.File)); len(m) == 2 {
 					if pid, err := strconv.Atoi(m[1]); err == nil {
-						a.addPID(pid)
+						a.addDirectPID(pid)
 					}
 				}
 			}
@@ -2250,7 +2930,7 @@ func (a *collectorEvidenceAccumulator) ObserveToolOutput(toolName, rawOutput str
 			for _, r := range rows {
 				if m := reProcExePID.FindStringSubmatch(strings.TrimSpace(r.File)); len(m) == 2 {
 					if pid, err := strconv.Atoi(m[1]); err == nil {
-						a.addPID(pid)
+						a.addDirectPID(pid)
 					}
 				}
 			}
@@ -2283,6 +2963,34 @@ func (a *collectorEvidenceAccumulator) HasTargets() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.ips) > 0 || len(a.services) > 0 || len(a.pids) > 0 || len(a.ports) > 0 || len(a.cacheTargets) > 0
+}
+
+// ToValidationScope returns an actionTargetScope populated from all collector tool outputs
+// observed during the workflow so LLM-proposed PlannedActions can be strictly validated
+// without dumping bulk inventory into inc.Evidence.
+func (a *collectorEvidenceAccumulator) ToValidationScope(source string, approved core.RecommendedAction) *actionTargetScope {
+	s := newEmptyActionTargetScope(source, approved)
+	if a == nil {
+		return s
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for ip := range a.ips {
+		s.ips[ip] = struct{}{}
+	}
+	for svc := range a.services {
+		s.services[svc] = struct{}{}
+	}
+	for pid := range a.pids {
+		s.pids[pid] = struct{}{}
+	}
+	for port := range a.ports {
+		s.ports[port] = struct{}{}
+	}
+	for ck := range a.cacheTargets {
+		s.cacheTargets[ck] = struct{}{}
+	}
+	return s
 }
 
 func (a *collectorEvidenceAccumulator) PortsForVulns(vulns []core.VulnFinding) map[int]struct{} {
@@ -2339,5 +3047,100 @@ func (a *collectorEvidenceAccumulator) EncodeJSON(source string) string {
 		PIDs:             pids,
 		Ports:            ports,
 		SafeCacheTargets: sortedMapKeys(a.cacheTargets),
+	})
+}
+
+// EncodeFilteredJSON encodes ONLY targets explicitly validated in planned actions plus
+// direct finding targets (check_persistence PIDs, check_proxy ports, safe_cache_targets),
+// never bulk-vacuuming unrelated host inventory from list_services/list_ports/net_connections/get_survival.
+func (a *collectorEvidenceAccumulator) EncodeFilteredJSON(source string, planned []core.PlannedAction) string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ipSet := make(map[string]struct{})
+	svcSet := make(map[string]struct{})
+	pidSet := make(map[int]struct{})
+	portSet := make(map[int]struct{})
+	cacheSet := make(map[string]struct{})
+
+	for pid := range a.directPIDs {
+		pidSet[pid] = struct{}{}
+	}
+	for port := range a.directPorts {
+		portSet[port] = struct{}{}
+	}
+	for ck := range a.cacheTargets {
+		cacheSet[ck] = struct{}{}
+	}
+
+	for _, pa := range planned {
+		switch strings.ToLower(strings.TrimSpace(pa.Tool)) {
+		case "systemd_action", "docker_action":
+			if svc := normalizeServiceToken(pa.Target); svc != "" {
+				if _, ok := a.services[svc]; ok {
+					svcSet[svc] = struct{}{}
+				}
+			}
+		case "firewall_action":
+			if strings.EqualFold(pa.Op, "close_port") {
+				if p, err := strconv.Atoi(strings.TrimSpace(pa.Target)); err == nil {
+					if _, ok := a.ports[p]; ok {
+						portSet[p] = struct{}{}
+					}
+				}
+			} else if ip, ok := normalizeIPToken(pa.Target); ok {
+				if _, exists := a.ips[ip]; exists {
+					ipSet[ip] = struct{}{}
+				}
+			}
+		case "crowdsec_ban":
+			if ip, ok := normalizeIPToken(pa.Target); ok {
+				if _, exists := a.ips[ip]; exists {
+					ipSet[ip] = struct{}{}
+				}
+			}
+		case "freeze_process", "kill_process", "save_evidence":
+			if pid, err := strconv.Atoi(strings.TrimSpace(pa.Target)); err == nil && pid > 1 {
+				if _, ok := a.pids[pid]; ok {
+					pidSet[pid] = struct{}{}
+				}
+			}
+		case "clean_cache":
+			ck := canonicalCacheTargetKey(pa.Op, pa.Target)
+			if _, ok := a.cacheTargets[ck]; ok {
+				cacheSet[ck] = struct{}{}
+			}
+		}
+	}
+
+	if len(ipSet) == 0 && len(svcSet) == 0 && len(pidSet) == 0 && len(portSet) == 0 && len(cacheSet) == 0 {
+		return ""
+	}
+	ips := sortedMapKeys(ipSet)
+	if ips == nil {
+		ips = []string{}
+	}
+	services := sortedMapKeys(svcSet)
+	if services == nil {
+		services = []string{}
+	}
+	pids := sortedIntKeys(pidSet)
+	if pids == nil {
+		pids = []int{}
+	}
+	ports := sortedIntKeys(portSet)
+	if ports == nil {
+		ports = []int{}
+	}
+	return mustMarshalJSON(huntCollectorEvidence{
+		Source:           source,
+		IPs:              ips,
+		Services:         services,
+		PIDs:             pids,
+		Ports:            ports,
+		SafeCacheTargets: sortedMapKeys(cacheSet),
 	})
 }

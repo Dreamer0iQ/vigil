@@ -50,7 +50,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		if sanErr != nil {
 			if errors.Is(sanErr, llm.ErrBudgetExceeded) || errors.Is(sanErr, llm.ErrCircuitOpen) {
 				applyDeterministicTriage(inc)
-				e.saveAndPublishIncident(ctx, inc)
+				e.saveTriageAndPublishIncident(ctx, inc)
 				return inc, nil
 			}
 			return inc, sanErr
@@ -59,14 +59,22 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	}
 
 	// Pass 2: privileged read-only loop using ONLY typed sanitized facts.
+	// When Pass-1 detected prompt injection, withhold Pass-1 LLM-authored prose completely
+	// and pass only immutable collector metadata + hashed fingerprint.
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
-	sanitizedJSON, _ := json.Marshal(sanitized)
+	var sanitizedJSON string
+	if len(sanitized.InjectionSignals) > 0 {
+		sanitizedJSON = buildLockedResolveContextJSON(inc, buildCollectorTargetScope(inc, core.ActionNone))
+	} else {
+		b, _ := json.Marshal(sanitized)
+		sanitizedJSON = string(b)
+	}
 	userMsg := fmt.Sprintf("Incident ID: %s\nSource: %s\nInitial Severity: %s\nSanitized Evidence JSON:\n%s",
-		inc.ID, inc.Source, inc.Severity, string(sanitizedJSON))
+		inc.ID, inc.Source, inc.Severity, sanitizedJSON)
 
 	var survivalEvidenceAcc *collectorEvidenceAccumulator
 	if strings.EqualFold(strings.TrimSpace(inc.Source), "survival") {
-		survivalEvidenceAcc = newCollectorEvidenceAccumulator()
+		survivalEvidenceAcc = newDiskOnlyEvidenceAccumulator()
 	}
 
 	respText, err := e.runLoop(runCtx, router, loopParams{
@@ -82,21 +90,27 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			applyDeterministicTriage(inc)
 			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
-			e.saveAndPublishIncident(ctx, inc)
+			e.saveTriageAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
 		return inc, err
 	}
 
+	evidenceChanged := false
 	if survivalEvidenceAcc != nil {
-		inc.Evidence = mergeSafeCacheTargetsIntoEvidence(inc.Evidence, survivalEvidenceAcc)
+		merged := mergeSafeCacheTargetsIntoEvidence(inc.Evidence, survivalEvidenceAcc)
+		if merged != inc.Evidence {
+			inc.Evidence = merged
+			evidenceChanged = true
+		}
 	}
 	verdict := parseVerdictForSource(respText, inc.Severity, inc.Source)
 
 	// Escalate to Tier 2 when compromise is detected and Tier 2 is available.
+	// Wrap Tier-1's untrusted verdict JSON inside escaped <untrusted_tool_output> delimiters.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
-			inc.ID, inc.Source, string(sanitizedJSON), mustMarshalJSON(verdict))
+			inc.ID, inc.Source, sanitizedJSON, wrapUntrustedToolOutput("tier1_verdict", mustMarshalJSON(verdict)))
 		escText, escErr := e.runLoop(runCtx, router, loopParams{
 			incidentID:   inc.ID,
 			nodeID:       inc.NodeID,
@@ -144,6 +158,11 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}
 	}
 
+	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
+	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, nil)
+	verdict.PlannedActions = planned
+	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+
 	applyVerdictToIncident(inc, verdict)
 	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	saveCtx := ctx
@@ -152,7 +171,18 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelSave()
 	}
-	e.saveAndPublishIncident(saveCtx, inc)
+	if evidenceChanged && e.store != nil {
+		if existing, getErr := e.store.GetIncident(saveCtx, inc.ID); getErr == nil && existing != nil &&
+			(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
+			inc.Status = existing.Status
+			if existing.TGMessageID != 0 {
+				inc.TGMessageID = existing.TGMessageID
+			}
+			e.saveAndPublishIncident(saveCtx, inc)
+			return inc, nil
+		}
+	}
+	e.saveTriageAndPublishIncident(saveCtx, inc)
 	return inc, nil
 }
 
@@ -197,8 +227,8 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
-			if evidenceAcc.HasTargets() {
-				inc.Evidence = evidenceAcc.EncodeJSON("threat_hunt")
+			if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", nil); ev != "" {
+				inc.Evidence = ev
 			}
 			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
 			e.saveAndPublishIncident(ctx, inc)
@@ -212,7 +242,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	// Escalate to Tier 2 when threat hunt identifies compromise and Tier 2 is available.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
-			nodeID, mustMarshalJSON(verdict))
+			nodeID, wrapUntrustedToolOutput("tier1_verdict", mustMarshalJSON(verdict)))
 		escText, escErr := e.runLoop(runCtx, router, loopParams{
 			incidentID:        inc.ID,
 			nodeID:            nodeID,
@@ -259,8 +289,14 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		}
 	}
 
-	if evidenceAcc.HasTargets() {
-		inc.Evidence = evidenceAcc.EncodeJSON("threat_hunt")
+	// Validate ONLY LLM-proposed actions against collector observations; NEVER bulk-vacuum
+	// list_services/list_ports/net_connections/get_survival inventory into inc.Evidence.
+	validationScope := evidenceAcc.ToValidationScope("threat_hunt", verdict.RecommendedAction)
+	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
+	verdict.PlannedActions = planned
+	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", planned); ev != "" {
+		inc.Evidence = ev
 	}
 	applyVerdictToIncident(inc, verdict)
 	saveCtx := ctx
@@ -304,7 +340,9 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 		defer cancelSave()
 	}
 
-	evidenceAcc := newCollectorEvidenceAccumulator()
+	// Disk-only accumulator: capture ONLY inspect_disk_usage safe_* cache targets,
+	// never bulk-vacuuming host services/ports/PIDs into inc.Evidence.
+	evidenceAcc := newDiskOnlyEvidenceAccumulator()
 	router := e.Router()
 	if router == nil {
 		if fErr := e.applyDeterministicDiskHygieneFallback(runCtx, inc, evidenceAcc); fErr != nil {
@@ -316,7 +354,7 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
-	userMsg := fmt.Sprintf("Inspect disk usage and caches on node %q using inspect_disk_usage, get_survival, and list_services, distinguish safe reclaimable junk from protected live data, and return the JSON verdict with exact proposed clean_cache actions.", nodeID)
+	userMsg := fmt.Sprintf("Inspect disk usage and caches on node %q using inspect_disk_usage and get_survival, distinguish safe reclaimable junk from protected live data, and return the JSON verdict with exact proposed clean_cache planned_actions.", nodeID)
 	respText, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:        inc.ID,
 		nodeID:            nodeID,
@@ -345,8 +383,12 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 	}
 
 	verdict := parseVerdictForSource(respText, core.SeverityInfo, "disk_hygiene")
-	if evidenceAcc.HasTargets() {
-		inc.Evidence = evidenceAcc.EncodeJSON("disk_hygiene")
+	validationScope := evidenceAcc.ToValidationScope("disk_hygiene", verdict.RecommendedAction)
+	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
+	verdict.PlannedActions = planned
+	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	if ev := evidenceAcc.EncodeFilteredJSON("disk_hygiene", planned); ev != "" {
+		inc.Evidence = ev
 	}
 	applyVerdictToIncident(inc, verdict)
 	e.saveAndPublishIncident(saveCtx, inc)
@@ -367,9 +409,6 @@ func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc 
 	}
 	if acc != nil {
 		acc.ObserveToolOutput("inspect_disk_usage", res.Content)
-		if acc.HasTargets() {
-			inc.Evidence = acc.EncodeJSON("disk_hygiene")
-		}
 	}
 	var rep struct {
 		Filesystem struct {
@@ -380,6 +419,7 @@ func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc 
 			Op          string `json:"op"`
 			Target      string `json:"target"`
 			SizeBytes   int64  `json:"size_bytes"`
+			Safety      string `json:"safety"`
 			Description string `json:"description"`
 		} `json:"candidates"`
 		ProtectedDataDirs []struct {
@@ -401,9 +441,49 @@ func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc 
 	if mount == "" {
 		mount = "/"
 	}
-	if len(rep.Candidates) == 0 {
+
+	var safeCandidates []struct {
+		Op        string
+		Target    string
+		SizeBytes int64
+	}
+	var planned []core.PlannedAction
+	var safeTotalBytes int64
+	for _, c := range rep.Candidates {
+		if c.Safety != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Safety)), "safe_") {
+			continue
+		}
+		op := strings.ToLower(strings.TrimSpace(c.Op))
+		if !isValidCollectorTargetIdent(op) {
+			continue
+		}
+		if op == "pkg_cache_clean" && !isAllowedAgentCachePath(strings.TrimSpace(c.Target)) {
+			continue
+		}
+		_, canonTarget, _ := strings.Cut(canonicalCacheTargetKey(op, c.Target), "|")
+		safeCandidates = append(safeCandidates, struct {
+			Op        string
+			Target    string
+			SizeBytes int64
+		}{Op: op, Target: canonTarget, SizeBytes: c.SizeBytes})
+		planned = append(planned, core.PlannedAction{
+			Tool:   "clean_cache",
+			Op:     op,
+			Target: canonTarget,
+		})
+		safeTotalBytes += c.SizeBytes
+	}
+
+	if acc != nil {
+		if ev := acc.EncodeFilteredJSON("disk_hygiene", planned); ev != "" {
+			inc.Evidence = ev
+		}
+	}
+
+	if len(safeCandidates) == 0 {
 		inc.RecommendedAction = core.ActionNone
 		inc.CanResolve = false
+		inc.PlannedActions = nil
 		inc.Summary = fmt.Sprintf("Root disk (%s) is at %.1f%% used. No safe reclaimable caches >= 1 MiB found.", mount, rep.Filesystem.UsedPct)
 		if rep.OpenFDScanTruncated {
 			inc.Summary += " (/tmp scan skipped because open-FD scan was incomplete.)"
@@ -411,13 +491,17 @@ func (e *Engine) applyDeterministicDiskHygieneFallback(ctx context.Context, inc 
 		inc.ProposedPlan = ""
 		return nil
 	}
-	reclaimMiB := float64(rep.ReclaimableTotalBytes) / (1024 * 1024)
+	if safeTotalBytes == 0 {
+		safeTotalBytes = rep.ReclaimableTotalBytes
+	}
+	reclaimMiB := float64(safeTotalBytes) / (1024 * 1024)
 	inc.RecommendedAction = core.ActionResolve
 	inc.CanResolve = true
+	inc.PlannedActions = planned
 	inc.Summary = fmt.Sprintf("Disk (%s) %.1f%% used. Found %.1f MiB across %d safe reclaimable cache target(s); %d live data dir(s) marked protected.",
-		mount, rep.Filesystem.UsedPct, reclaimMiB, len(rep.Candidates), len(rep.ProtectedDataDirs))
+		mount, rep.Filesystem.UsedPct, reclaimMiB, len(safeCandidates), len(rep.ProtectedDataDirs))
 	var plan strings.Builder
-	for _, c := range rep.Candidates {
+	for _, c := range safeCandidates {
 		fmt.Fprintf(&plan, "- clean_cache op=%s target=%s (%.1f MiB)\n", c.Op, c.Target, float64(c.SizeBytes)/(1024*1024))
 	}
 	if len(rep.ProtectedDataDirs) > 0 {
@@ -504,14 +588,19 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	if verdict.Verdict == "" {
 		verdict.Verdict = core.VerdictVulnRisk
 	}
+	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
+	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, vulns)
+	verdict.PlannedActions = planned
+	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+
 	applyVerdictToIncident(inc, verdict)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
 }
 
 // ExecuteResolve executes the user-approved action using action tools scoped to approvedAction
-// and bound to incident entities, then runs a mandatory read-only verification pass confirming
-// recovery or containment.
+// and bound strictly to approved PlannedActions (or a single verified collector target),
+// then runs a mandatory read-only verification pass confirming recovery or containment.
 func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
 	if inc == nil {
 		return nil, errors.New("incident is nil")
@@ -559,14 +648,18 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	var resolveContextJSON string
 	if len(sanitized.InjectionSignals) > 0 {
 		// Withhold all Pass-1 LLM-authored prose when prompt injection was detected;
-		// pass only immutable collector metadata and allowlisted targets.
+		// pass only immutable collector metadata, hashed fingerprint, and allowlisted targets/plan.
 		resolveContextJSON = buildLockedResolveContextJSON(inc, targetScope)
 	} else {
 		b, _ := json.Marshal(sanitized)
 		resolveContextJSON = string(b)
 	}
-	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s\nExecute ONLY the approved action against verified incident targets.",
-		inc.ID, approvedAction, inc.Verdict, resolveContextJSON)
+	plannedSection := ""
+	if len(targetScope.planned) > 0 {
+		plannedSection = "\nApproved Planned Actions JSON (EXECUTE ONLY THESE):\n" + mustMarshalJSON(targetScope.planned)
+	}
+	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s%s\nExecute ONLY the approved action against verified incident targets.",
+		inc.ID, approvedAction, inc.Verdict, resolveContextJSON, plannedSection)
 
 	var mutatingActions atomic.Int32
 	resolveText, err := e.runLoop(runCtx, router, loopParams{
@@ -582,16 +675,19 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		mutatingActionsSucceeded: &mutatingActions,
 	}, &stepNum)
 	if err != nil {
-		if errors.Is(err, llm.ErrBudgetExceeded) {
-			if mutatingActions.Load() == 0 {
-				revertOpen()
-				return inc, err
+		if mutatingActions.Load() > 0 {
+			if errors.Is(err, llm.ErrBudgetExceeded) {
+				inc.Status = core.IncidentStatusOpen
+				inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; LLM resolve halted due to budget cap]")
+				inc.UpdatedAt = time.Now().UTC()
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				e.saveAndPublishIncident(saveCtx, inc)
+				return inc, nil
 			}
-			inc.Status = core.IncidentStatusOpen
-			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; LLM resolve halted due to budget cap]")
-			inc.UpdatedAt = time.Now().UTC()
-			e.saveAndPublishIncident(ctx, inc)
-			return inc, nil
+			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; resolve interrupted before verify: " + err.Error() + "]")
+			revertOpen()
+			return inc, fmt.Errorf("%w: %w", ErrMutatedThenFailed, err)
 		}
 		revertOpen()
 		return inc, err
@@ -611,8 +707,8 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	// Mandatory post-action verification pass (strictly read-only; must execute >= 1 read-only tool call).
-	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nSanitized Context JSON:\n%s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools against the targets in Sanitized Context JSON that the issue is resolved or contained.",
-		inc.ID, approvedAction, resolveContextJSON, wrapUntrustedToolOutput("phase_resolve_summary", truncateString(resolveText, 4096)))
+	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nSanitized Context JSON:\n%s%s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools against the targets in Sanitized Context JSON that the issue is resolved or contained.",
+		inc.ID, approvedAction, resolveContextJSON, plannedSection, wrapUntrustedToolOutput("phase_resolve_summary", truncateString(resolveText, 4096)))
 
 	var verifyReadOnlyTools atomic.Int32
 	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
@@ -627,8 +723,9 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}, &stepNum)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; verification interrupted: " + verifyErr.Error() + "]")
 			revertOpen()
-			return inc, verifyErr
+			return inc, fmt.Errorf("%w: %w", ErrMutatedThenFailed, verifyErr)
 		}
 		if errors.Is(verifyErr, llm.ErrBudgetExceeded) {
 			inc.Status = core.IncidentStatusOpen
@@ -668,6 +765,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 // AskChat answers an operator question using read-only server tools while maintaining
 // a bounded rolling per-node, per-operator conversation history (last 6 exchanges, 30m TTL).
+// Replies that invoked untrustedContentTools are NOT replayed as trusted assistant history.
 func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
 	router := e.Router()
 	if router == nil {
@@ -685,21 +783,24 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	} else {
 		redactedPrompt, _ = policy.Redact(prompt)
 	}
+	redactedPrompt = truncateString(redactedPrompt, maxAskChatPromptBytes)
 
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	historyKey := chatHistoryKey(nodeID, chatScopeFromContext(ctx))
 	prior := e.chatHistoryMessages(historyKey)
 	incidentID := "chat:" + nodeID
+	var usedUntrusted atomic.Bool
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:    incidentID,
-		nodeID:        nodeID,
-		phase:         core.PhaseChat,
-		systemPrompt:  sysChat,
-		hostPrefix:    hostPrefix,
-		priorMessages: prior,
-		userPrompt:    redactedPrompt,
-		maxTokens:     chatMaxTokens,
+		incidentID:        incidentID,
+		nodeID:            nodeID,
+		phase:             core.PhaseChat,
+		systemPrompt:      sysChat,
+		hostPrefix:        hostPrefix,
+		priorMessages:     prior,
+		userPrompt:        redactedPrompt,
+		usedUntrustedTool: &usedUntrusted,
+		maxTokens:         chatMaxTokens,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {
@@ -707,7 +808,11 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 		}
 		return "", err
 	}
-	e.appendChatExchange(historyKey, redactedPrompt, respText)
+	// Do NOT replay assistant replies derived from untrustedContentTools (read_logs, http_probe,
+	// read_config_snippet, inspect_process) as trusted role="assistant" turns in chatHistory.
+	if !usedUntrusted.Load() {
+		e.appendChatExchange(historyKey, redactedPrompt, respText)
+	}
 	return respText, nil
 }
 
@@ -734,38 +839,172 @@ func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} 
 
 // --- Deterministic Tier-0 fallbacks & verdict application ---
 
+func isCollectorConfirmedCriticalIntrusion(inc *core.Incident) bool {
+	if inc == nil || inc.Severity != core.SeverityCritical {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	if src == "intrusion" || src == "mayday" || src == "tamper" {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, prefix := range []string{
+		"canary:", "mayday:", "tamper:", "rootkit:", "extra_uid0:",
+		"log_integrity:", "persistence:", "binary_tamper:", "chain_tamper:",
+		"config_read:", "secret_read:",
+	} {
+		if strings.HasPrefix(fp, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
+	criticalFloor := isCollectorConfirmedCriticalIntrusion(inc)
 	if v.Severity != "" {
-		inc.Severity = v.Severity
+		if criticalFloor && v.Severity != core.SeverityCritical {
+			inc.Severity = core.SeverityCritical
+		} else {
+			inc.Severity = v.Severity
+		}
 	}
 	if v.Verdict != "" {
-		inc.Verdict = v.Verdict
+		if criticalFloor && v.Verdict == core.VerdictBenignNoise {
+			if inc.Verdict == "" || inc.Verdict == core.VerdictBenignNoise {
+				inc.Verdict = core.VerdictCompromise
+			}
+		} else {
+			inc.Verdict = v.Verdict
+		}
 	}
 	inc.Summary = v.Summary
 	inc.CanResolve = v.CanResolve
 	inc.RecommendedAction = v.RecommendedAction
 	inc.ProposedPlan = v.ProposedPlan
+	inc.PlannedActions = v.PlannedActions
 	inc.RiskLevel = v.RiskLevel
+	if criticalFloor && (inc.RiskLevel == "" || inc.RiskLevel == "low") {
+		inc.RiskLevel = "high"
+	}
+	if criticalFloor && inc.RecommendedAction == core.ActionNone {
+		inc.RecommendedAction = core.ActionManual
+		inc.CanResolve = false
+	}
 	inc.UpdatedAt = time.Now().UTC()
 }
 
+func hasStructuredCompromiseSignal(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	if src == "mayday" || src == "tamper" {
+		return true
+	}
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, prefix := range []string{
+		"canary:", "mayday:", "tamper:", "rootkit:", "log_integrity:",
+		"extra_uid0:", "persistence:", "binary_tamper:", "chain_tamper:",
+	} {
+		if strings.HasPrefix(fpLower, prefix) {
+			return true
+		}
+	}
+	if src == "intrusion" {
+		if inc.Severity == core.SeverityCritical {
+			return true
+		}
+		titleLower := strings.ToLower(strings.TrimSpace(inc.Title))
+		if strings.Contains(titleLower, "canary") || strings.Contains(titleLower, "rootkit") || strings.Contains(titleLower, "tamper") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSurvivalEvidenceMetrics(evidence string) (oomKills int, status string, parsed bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(evidence)), &obj); err != nil || len(obj) == 0 {
+		return 0, "", false
+	}
+	if v, ok := jsonIntValue(obj["oom_kills_recent"]); ok {
+		oomKills = v
+	}
+	if s, ok := obj["status"].(string); ok {
+		status = strings.ToLower(strings.TrimSpace(s))
+	}
+	return oomKills, status, true
+}
+
+func isDDOSPathTraversalWithoutSuccess(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if !strings.HasPrefix(fp, "path_traversal:") {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &obj); err == nil {
+		for _, k := range []string{"success_hits", "success_count", "ok_count", "status_2xx"} {
+			if n, ok := jsonIntValue(obj[k]); ok && n > 0 {
+				return false
+			}
+		}
+	}
+	return inc.Severity == core.SeverityWarn || inc.Severity == core.SeverityInfo
+}
+
 func applyDeterministicTriage(inc *core.Incident) {
-	lower := strings.ToLower(inc.Title + " " + inc.Source + " " + inc.Evidence)
+	if inc == nil {
+		return
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	titleLower := strings.ToLower(strings.TrimSpace(inc.Title))
+	ips, _, _, _ := extractDeterministicCollectorTargets(inc)
+	isCDN := false
+	for _, ip := range ips {
+		if policy.IsKnownCDNIP(ip) {
+			isCDN = true
+			break
+		}
+	}
+
 	switch {
-	case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
+	case hasStructuredCompromiseSignal(inc):
 		inc.Severity = core.SeverityCritical
 		inc.Verdict = core.VerdictCompromise
-	case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion") || strings.Contains(lower, "syn_recv") || strings.Contains(lower, "flood"):
+	case src == "ddos_logs" && (isCDN || strings.HasPrefix(fpLower, "cdn_realip_misconfig:") || strings.HasPrefix(fpLower, "high_egress:")):
+		inc.Verdict = core.VerdictMisconfig
+	case src == "ddos_logs" && isDDOSPathTraversalWithoutSuccess(inc):
+		inc.Verdict = core.VerdictBenignNoise
+	case src == "ddos_logs" || src == "intrusion" ||
+		strings.HasPrefix(fpLower, "ssh_brute:") || strings.HasPrefix(fpLower, "http_brute:") ||
+		strings.HasPrefix(fpLower, "id_enum:") || strings.HasPrefix(fpLower, "syn_recv:") ||
+		strings.HasPrefix(fpLower, "ddos:") || strings.HasPrefix(fpLower, "flood:"):
 		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 			inc.Severity = core.SeverityHigh
 		}
 		inc.Verdict = core.VerdictAttack
-	case strings.Contains(lower, "oom") || strings.Contains(lower, "down") || strings.Contains(lower, "crash") || strings.Contains(lower, "failed") || strings.Contains(lower, "restarting") || strings.HasPrefix(strings.ToLower(inc.Fingerprint), "service_down:"):
+	case src == "survival":
+		oomKills, survStatus, parsed := parseSurvivalEvidenceMetrics(inc.Evidence)
+		if (parsed && (oomKills > 0 || survStatus == "critical")) || strings.Contains(fpLower, ":oom") {
+			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+				inc.Severity = core.SeverityHigh
+			}
+			inc.Verdict = core.VerdictOutage
+		} else {
+			inc.Verdict = core.VerdictMisconfig
+		}
+	case src == "services" || strings.HasPrefix(fpLower, "service_down:") ||
+		strings.Contains(titleLower, "down") || strings.Contains(titleLower, "crash") || strings.Contains(titleLower, "restarting"):
 		if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 			inc.Severity = core.SeverityHigh
 		}
 		inc.Verdict = core.VerdictOutage
-	case strings.Contains(lower, "cve-") || strings.Contains(lower, "vuln"):
+	case src == "vulns" || src == "vuln_scan" || strings.HasPrefix(fpLower, "vuln:"):
 		inc.Verdict = core.VerdictVulnRisk
 	default:
 		if inc.Verdict == "" {
@@ -780,9 +1019,39 @@ func applyDeterministicTriageAction(inc *core.Incident) {
 	if inc == nil {
 		return
 	}
-	hasIP, hasPID, hasService, hasPort := extractDeterministicCollectorTargets(inc)
+	ips, pids, services, ports := extractDeterministicCollectorTargets(inc)
+	var nonCDNIPs []string
+	hasCDN := false
+	for _, ip := range ips {
+		if policy.IsKnownCDNIP(ip) {
+			hasCDN = true
+			continue
+		}
+		nonCDNIPs = append(nonCDNIPs, ip)
+	}
+	hasIP := len(nonCDNIPs) > 0
+	hasPID := len(pids) > 0
+	hasService := len(services) > 0
+	hasPort := len(ports) > 0
+
 	inc.CanResolve = false
+	inc.PlannedActions = nil
+
+	if strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") {
+		fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+		switch {
+		case hasCDN || strings.HasPrefix(fpLower, "cdn_realip_misconfig:") || strings.HasPrefix(fpLower, "high_egress:"):
+			inc.RecommendedAction = core.ActionManual
+			return
+		case isDDOSPathTraversalWithoutSuccess(inc):
+			inc.RecommendedAction = core.ActionNone
+			return
+		}
+	}
+
 	switch inc.Verdict {
+	case core.VerdictBenignNoise:
+		inc.RecommendedAction = core.ActionNone
 	case core.VerdictCompromise, core.VerdictAttack:
 		if hasIP || hasPID || hasService || hasPort {
 			inc.RecommendedAction = core.ActionContain
@@ -809,19 +1078,32 @@ func applyDeterministicTriageAction(inc *core.Incident) {
 			inc.RecommendedAction = core.ActionManual
 		}
 	}
+
+	// Populate deterministic validated PlannedActions when recommending an automated action.
+	if len(allowedActionToolsFor(inc.RecommendedAction)) > 0 {
+		collectorScope := buildCollectorTargetScope(inc, inc.RecommendedAction)
+		// Strip CDN IPs from collectorScope so deterministic plans never target CDN edges.
+		for ip := range collectorScope.ips {
+			if policy.IsKnownCDNIP(ip) {
+				delete(collectorScope.ips, ip)
+			}
+		}
+		v := VerdictResult{
+			RecommendedAction: inc.RecommendedAction,
+			CanResolve:        inc.CanResolve,
+		}
+		inc.PlannedActions = extractAndValidatePlannedActions(inc, v, collectorScope, nil)
+		if len(inc.PlannedActions) > 0 {
+			inc.ProposedPlan = renderPlannedActionsPlan(inc.PlannedActions, "")
+		}
+	}
 }
 
-func extractDeterministicCollectorTargets(inc *core.Incident) (hasIP, hasPID, hasService, hasPort bool) {
+func extractDeterministicCollectorTargets(inc *core.Incident) (ips []string, pids []int, services []string, ports []int) {
 	if inc == nil {
-		return false, false, false, false
+		return nil, nil, nil, nil
 	}
-	scope := &actionTargetScope{
-		ips:      make(map[string]struct{}),
-		services: make(map[string]struct{}),
-		ports:    make(map[int]struct{}),
-		pids:     make(map[int]struct{}),
-		entities: make(map[string]struct{}),
-	}
+	scope := newEmptyActionTargetScope(inc.Source, core.ActionNone)
 	scope.extractFingerprintTargets(inc.Fingerprint)
 	scope.extractCollectorJSONTargets(inc.Source, inc.Evidence)
 
@@ -923,7 +1205,7 @@ func extractDeterministicCollectorTargets(inc *core.Incident) (hasIP, hasPID, ha
 		}
 	}
 
-	return len(scope.ips) > 0, len(scope.pids) > 0, len(scope.services) > 0, len(scope.ports) > 0
+	return sortedMapKeys(scope.ips), sortedIntKeys(scope.pids), sortedMapKeys(scope.services), sortedIntKeys(scope.ports)
 }
 
 func isExposureOrPortIncident(inc *core.Incident) bool {
@@ -951,6 +1233,7 @@ func isExposureOrPortIncident(inc *core.Incident) bool {
 func applyDeterministicVulnFallback(inc *core.Incident, vulns []core.VulnFinding) {
 	hasKEV := false
 	hasCriticalExposed := false
+	exposedCriticalSvcs := make(map[string]struct{})
 	for _, v := range vulns {
 		if v.KEV {
 			hasKEV = true
@@ -958,12 +1241,29 @@ func applyDeterministicVulnFallback(inc *core.Incident, vulns []core.VulnFinding
 		if v.Exposed && v.CVSS >= 9.0 {
 			hasCriticalExposed = true
 		}
+		if v.KEV || (v.Exposed && v.CVSS >= 9.0) {
+			svcs, _ := extractVulnServiceTokens(v.Service)
+			for _, svc := range svcs {
+				exposedCriticalSvcs[svc] = struct{}{}
+			}
+		}
 	}
 	inc.Verdict = core.VerdictVulnRisk
+	inc.PlannedActions = nil
 	if hasKEV || hasCriticalExposed {
 		inc.Severity = core.SeverityCritical
 		inc.RecommendedAction = core.ActionDisableService
 		inc.RiskLevel = "high"
+		for _, svc := range sortedMapKeys(exposedCriticalSvcs) {
+			inc.PlannedActions = append(inc.PlannedActions, core.PlannedAction{
+				Tool:   "systemd_action",
+				Op:     "disable",
+				Target: svc,
+			})
+		}
+		if len(inc.PlannedActions) > 0 {
+			inc.ProposedPlan = renderPlannedActionsPlan(inc.PlannedActions, "")
+		}
 	} else {
 		inc.Severity = core.SeverityHigh
 		inc.RecommendedAction = core.ActionManual

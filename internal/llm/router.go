@@ -111,6 +111,10 @@ func defaultPricingForModel(model string) Pricing {
 		return Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.075}
 	case strings.Contains(m, "gpt-4o") || strings.Contains(m, "gpt-4.1"):
 		return Pricing{InputCostPerM: 2.50, OutputCostPerM: 10.0, CachedInputCostPerM: 1.25}
+	case strings.Contains(m, "deepseek-v4.1-flash-fast") || strings.Contains(m, "opencode"):
+		return Pricing{InputCostPerM: 0.45, OutputCostPerM: 1.80, CachedInputCostPerM: 0.045}
+	case strings.Contains(m, "deepseek-v4.1-flash-1214") || strings.Contains(m, "deepseek-flash"):
+		return Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.003}
 	case strings.Contains(m, "deepseek-reasoner") || strings.Contains(m, "deepseek-r1") || strings.HasSuffix(m, "-r1"):
 		return Pricing{InputCostPerM: 0.55, OutputCostPerM: 2.19, CachedInputCostPerM: 0.14}
 	case strings.Contains(m, "deepseek-chat") || strings.Contains(m, "deepseek-v3"):
@@ -143,6 +147,13 @@ func isLocalKeylessProvider(provider string) bool {
 	}
 }
 
+func isFreeLocalClient(c *Client) bool {
+	if c == nil {
+		return false
+	}
+	return isLocalKeylessProvider(c.ProviderName()) && isLoopbackBaseURL(c.baseURL)
+}
+
 func isLoopbackBaseURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u == nil {
@@ -163,6 +174,45 @@ func isLoopbackBaseURL(rawURL string) bool {
 		return true
 	}
 	return false
+}
+
+func tier1PricingFor(cfg config.ProviderConfig, t1Provider string) Pricing {
+	explicit := Pricing{
+		InputCostPerM:       cfg.InputCostPerM,
+		OutputCostPerM:      cfg.OutputCostPerM,
+		CachedInputCostPerM: cfg.CachedInputCostPerM,
+	}
+	if isLocalKeylessProvider(t1Provider) {
+		return explicit
+	}
+	def, hasPreset := config.Presets[t1Provider]
+	if !hasPreset || t1Provider == "custom" {
+		return explicit
+	}
+	model := strings.TrimSpace(cfg.Model)
+	allZero := explicit.InputCostPerM == 0 && explicit.OutputCostPerM == 0 && explicit.CachedInputCostPerM == 0
+	matchesDef := explicit.InputCostPerM == def.InputCostPerM &&
+		explicit.OutputCostPerM == def.OutputCostPerM &&
+		(explicit.CachedInputCostPerM == def.CachedInputCostPerM || explicit.CachedInputCostPerM == 0)
+	orDef := config.Presets["openrouter"]
+	matchesOpenRouterDef := explicit.InputCostPerM == orDef.InputCostPerM &&
+		explicit.OutputCostPerM == orDef.OutputCostPerM &&
+		(explicit.CachedInputCostPerM == orDef.CachedInputCostPerM || explicit.CachedInputCostPerM == 0)
+
+	if model != "" && !strings.EqualFold(model, def.Model) {
+		if allZero || matchesDef || matchesOpenRouterDef {
+			return defaultPricingForModel(model)
+		}
+		return explicit
+	}
+	if allZero && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
+		return Pricing{
+			InputCostPerM:       def.InputCostPerM,
+			OutputCostPerM:      def.OutputCostPerM,
+			CachedInputCostPerM: def.CachedInputCostPerM,
+		}
+	}
+	return explicit
 }
 
 func tier2PricingFor(cfg config.ProviderConfig, t2Provider, t2Base, t2Model string, override *Pricing) Pricing {
@@ -200,7 +250,7 @@ func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbBase, fbModel s
 		return Pricing{}
 	}
 	if def, ok := config.Presets[fbProvider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
-		if strings.EqualFold(strings.TrimSpace(fbModel), def.Model) || strings.Contains(strings.ToLower(fbModel), "flash") {
+		if strings.EqualFold(strings.TrimSpace(fbModel), def.Model) {
 			return Pricing{
 				InputCostPerM:       def.InputCostPerM,
 				OutputCostPerM:      def.OutputCostPerM,
@@ -270,15 +320,11 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 		t1MaxRetries = failoverPrimaryMaxRetries
 	}
 	t1 := NewClient(ClientConfig{
-		Provider: t1Provider,
-		BaseURL:  cfg.BaseURL,
-		APIKey:   cfg.APIKey,
-		Model:    cfg.Model,
-		Pricing: Pricing{
-			InputCostPerM:       cfg.InputCostPerM,
-			OutputCostPerM:      cfg.OutputCostPerM,
-			CachedInputCostPerM: cfg.CachedInputCostPerM,
-		},
+		Provider:   t1Provider,
+		BaseURL:    cfg.BaseURL,
+		APIKey:     cfg.APIKey,
+		Model:      cfg.Model,
+		Pricing:    tier1PricingFor(cfg, t1Provider),
 		Timeout:    t1Timeout,
 		MaxRetries: t1MaxRetries,
 	}, r.opts...)
@@ -539,11 +585,11 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 	if budgetEnforced {
 		budgetDay = time.Now().UTC().Format("2006-01-02")
 		est := estimateRequestCost(req, pricingClient.Pricing())
-		if err := r.reserveBudget(ctx, budgetDay, cfg.DailyBudgetUSD, est); err != nil {
+		if err := r.reserveBudgetFor(ctx, budgetDay, cfg.DailyBudgetUSD, est, isFreeLocalClient(pricingClient)); err != nil {
 			if errors.Is(err, ErrBudgetExceeded) && !useTier2 && !skipPrimary && fb != nil {
 				fbReq := req
 				fbReq.Model = fb.ModelName()
-				if estimateRequestCost(fbReq, fb.Pricing()) <= 0 {
+				if isFreeLocalClient(fb) && estimateRequestCost(fbReq, fb.Pricing()) <= 0 {
 					if halfOpenProbe {
 						r.cbMu.Lock()
 						r.cbHalfOpen = false
@@ -635,7 +681,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 				}
 				budgetDay = time.Now().UTC().Format("2006-01-02")
 				fbEst := estimateRequestCost(fbReq, fb.Pricing())
-				if fbBudgetErr := r.reserveBudget(ctx, budgetDay, cfg.DailyBudgetUSD, fbEst); fbBudgetErr != nil {
+				if fbBudgetErr := r.reserveBudgetFor(ctx, budgetDay, cfg.DailyBudgetUSD, fbEst, isFreeLocalClient(fb)); fbBudgetErr != nil {
 					err = fbBudgetErr
 				} else {
 					reservedAmt = fbEst
@@ -707,11 +753,17 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 }
 
 func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUSD float64) error {
-	if estUSD <= 0 {
-		// Local/free ($0) calls cannot increase daily spend; allow them to proceed
-		// even when paid daily spend has reached DailyBudgetUSD so free local
-		// Ollama/vLLM fallbacks continue serving after paid budget exhaustion.
+	return r.reserveBudgetFor(ctx, day, budgetUSD, estUSD, false)
+}
+
+func (r *Router) reserveBudgetFor(ctx context.Context, day string, budgetUSD, estUSD float64, allowFreeLocalBypass bool) error {
+	if allowFreeLocalBypass && estUSD <= 0 {
+		// Strictly local keyless loopback providers ($0) cannot increase daily spend;
+		// allow them to run concurrently even when paid daily spend reached DailyBudgetUSD.
 		return ctx.Err()
+	}
+	if estUSD < 0 {
+		estUSD = 0
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -743,12 +795,19 @@ func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUS
 		}
 		inFlight := r.inFlightCalls[day]
 		reserved := r.reservedUSD[day]
-		// Admit immediately when no other paid call is in flight, or when estimated headroom fits.
-		if inFlight == 0 || spent+reserved+estUSD <= budgetUSD {
-			r.inFlightCalls[day] = inFlight + 1
-			r.reservedUSD[day] = reserved + estUSD
+		// Enforce spent + reserved + estUSD <= budgetUSD even when inFlight == 0.
+		if spent+reserved+estUSD <= budgetUSD {
+			if estUSD > 0 {
+				r.inFlightCalls[day] = inFlight + 1
+				r.reservedUSD[day] = reserved + estUSD
+			}
 			r.budgetMu.Unlock()
 			return nil
+		}
+		if inFlight == 0 {
+			// No in-flight reservations exist to release headroom; fail closed immediately.
+			r.budgetMu.Unlock()
+			return ErrBudgetExceeded
 		}
 		waitCh := r.budgetNotify
 		r.budgetMu.Unlock()
@@ -822,17 +881,60 @@ func estimateRequestCost(req core.LLMRequest, p Pricing) float64 {
 	return CalculateCost(estIn, estOut, 0, p)
 }
 
-// TestConnection checks connectivity to the active Tier 1 provider and updates status.
+// TestConnection checks connectivity to the active Tier 1 provider while enforcing
+// the daily USD budget, recording usage, and avoiding clearing an unrelated half-open probe.
 func (r *Router) TestConnection(ctx context.Context) error {
 	r.mu.RLock()
+	cfg := r.cfg
 	t1 := r.tier1
 	r.mu.RUnlock()
 	if t1 == nil {
 		return errors.New("no LLM client configured")
 	}
-	err := t1.TestConnection(ctx)
+
+	testCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		testCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	pingReq := core.LLMRequest{
+		Model:           t1.ModelName(),
+		Messages:        []core.ChatMessage{{Role: "user", Content: "ping"}},
+		MaxTokens:       8,
+		DisableThinking: true,
+	}
+
+	budgetEnforced := r.store != nil && cfg.DailyBudgetUSD > 0
+	var (
+		budgetDay    string
+		reservedAmt  float64
+		reservedSlot bool
+	)
+	if budgetEnforced {
+		budgetDay = time.Now().UTC().Format("2006-01-02")
+		est := estimateRequestCost(pingReq, t1.Pricing())
+		if err := r.reserveBudgetFor(testCtx, budgetDay, cfg.DailyBudgetUSD, est, isFreeLocalClient(t1)); err != nil {
+			r.mu.Lock()
+			r.lastOK = false
+			r.lastMsg = err.Error()
+			r.mu.Unlock()
+			return err
+		}
+		reservedAmt = est
+		reservedSlot = est > 0
+	}
+	released := false
+	defer func() {
+		if reservedSlot && !released {
+			r.releaseBudget(budgetDay, reservedAmt)
+		}
+	}()
+
+	resp, err := t1.Chat(testCtx, pingReq)
 	if err == nil {
-		r.recordPrimarySuccess(true)
+		// Do NOT pass halfOpenProbe=true; TestConnection is not an atomic breaker probe.
+		r.recordPrimarySuccess(false)
 	}
 	r.mu.Lock()
 	if err != nil {
@@ -843,7 +945,33 @@ func (r *Router) TestConnection(ctx context.Context) error {
 		r.lastMsg = "ok"
 	}
 	r.mu.Unlock()
-	return err
+	if err != nil {
+		return err
+	}
+
+	if r.store != nil && resp != nil {
+		now := time.Now().UTC()
+		usage := &core.LLMUsage{
+			ID:           newUsageID(),
+			Date:         now.Format("2006-01-02"),
+			Provider:     resp.Provider,
+			Model:        resp.Model,
+			Tier:         "tier1",
+			TokensIn:     resp.TokensIn,
+			TokensOut:    resp.TokensOut,
+			CachedTokens: resp.CachedTokens,
+			CostUSD:      resp.CostUSD,
+			Task:         "test_connection",
+			CreatedAt:    now,
+		}
+		if reservedSlot {
+			r.recordAndReleaseBudget(testCtx, budgetDay, reservedAmt, usage, "test_connection", "tier1")
+			released = true
+		} else if recErr := r.store.RecordLLMUsage(testCtx, usage); recErr != nil {
+			slog.Warn("llm router: record test_connection usage failed", "err", recErr)
+		}
+	}
+	return nil
 }
 
 // Status returns the current provider configuration, daily spend, cache hit rate, and health.

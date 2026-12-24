@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 type responseFormatContextKey struct{}
@@ -194,7 +195,7 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 	c := &Client{
 		provider:    provider,
 		baseURL:     baseURL,
-		apiKey:      cfg.APIKey,
+		apiKey:      strings.TrimSpace(cfg.APIKey),
 		model:       strings.TrimSpace(cfg.Model),
 		pricing:     cfg.Pricing,
 		timeout:     timeout,
@@ -219,86 +220,24 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 }
 
 var (
-	errEgressBlocked = errors.New("llm egress blocked")
+	errEgressBlocked = netguard.ErrBlockedIP
 
-	blockedLLMEgressPrefixes = []struct {
-		prefix netip.Prefix
-		reason string
-	}{
-		{netip.MustParsePrefix("169.254.0.0/16"), "link-local / cloud metadata"},
-		{netip.MustParsePrefix("fe80::/10"), "IPv6 link-local"},
-		{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 metadata"},
-		{netip.MustParsePrefix("100.100.100.200/32"), "Alibaba Cloud metadata"},
-		{netip.MustParsePrefix("192.0.0.192/32"), "Oracle Cloud metadata"},
-		{netip.MustParsePrefix("64:ff9b::/96"), "IPv4/IPv6 NAT64 translation"},
-		{netip.MustParsePrefix("0.0.0.0/8"), "unspecified / this-network"},
+	llmNetguardOpts = netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
 	}
 )
 
-// isBlockedLLMEgressIP blocks cloud metadata, link-local, NAT64, and unspecified
-// addresses while deliberately allowing loopback (127.0.0.0/8, ::1) and private LAN
-// (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) for self-hosted Ollama/vLLM endpoints.
+// isBlockedLLMEgressIP delegates to netguard, blocking cloud metadata, link-local,
+// NAT64 (including RFC 8215 64:ff9b:1::/48), multicast, 6to4, Teredo, site-local,
+// SIIT, benchmark, broadcast, and unspecified addresses while allowing loopback
+// and private LAN endpoints for self-hosted Ollama/vLLM.
 func isBlockedLLMEgressIP(addr netip.Addr) (string, bool) {
-	if !addr.IsValid() {
-		return "invalid IP", true
-	}
-	addr = addr.Unmap().WithZone("")
-	if addr.IsUnspecified() {
-		return "unspecified address", true
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return "link-local address", true
-	}
-	for _, b := range blockedLLMEgressPrefixes {
-		if b.prefix.Contains(addr) {
-			return b.reason, true
-		}
-	}
-	return "", false
+	return netguard.BlockReason(addr, llmNetguardOpts)
 }
 
 func safeLLMDialContext(base *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
-	if base == nil {
-		base = &net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
-	}
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("llm dial invalid address %q: %w", address, err)
-		}
-		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
-			if reason, blocked := isBlockedLLMEgressIP(ip); blocked {
-				return nil, fmt.Errorf("%w: %s (%s)", errEgressBlocked, ip.Unmap(), reason)
-			}
-			return base.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		}
-		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, err
-		}
-		if len(addrs) == 0 {
-			return nil, fmt.Errorf("llm dial: no IP addresses resolved for %q", host)
-		}
-		validIPs := make([]netip.Addr, 0, len(addrs))
-		for _, ip := range addrs {
-			if reason, blocked := isBlockedLLMEgressIP(ip); blocked {
-				return nil, fmt.Errorf("%w: %s -> %s (%s)", errEgressBlocked, host, ip.Unmap(), reason)
-			}
-			validIPs = append(validIPs, ip.Unmap())
-		}
-		var lastErr error
-		for _, ip := range validIPs {
-			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
+	return netguard.DialContext(llmNetguardOpts, base)
 }
 
 func newSafeLLMHTTPClient() *http.Client {
@@ -361,7 +300,7 @@ func CalculateCost(tokensIn, tokensOut, cachedTokens int, p Pricing) float64 {
 		outputRate = 0
 	}
 	cachedRate := p.CachedInputCostPerM
-	if cachedRate < 0 {
+	if cachedRate < 0 || (cachedRate == 0 && inputRate > 0) {
 		cachedRate = inputRate
 	}
 	total := (float64(uncached)*inputRate + float64(cached)*cachedRate + float64(tokensOut)*outputRate) / 1_000_000.0
@@ -572,12 +511,64 @@ func errorMentionsCacheControl(msg string) bool {
 		strings.Contains(m, "expected string")
 }
 
+// isNonCapabilityBadRequest reports whether a 400/422 error message indicates a
+// non-capability failure (context overflow, auth/billing, unknown model, or policy)
+// where probing cache_control/thinking/response_format permutations is pointless.
+func isNonCapabilityBadRequest(msg string) bool {
+	m := strings.ToLower(msg)
+	if m == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"context_length",
+		"context length",
+		"maximum context",
+		"too many tokens",
+		"token limit",
+		"context window",
+		"prompt is too long",
+		"input is too long",
+		"exceeds the maximum",
+		"request too large",
+		"payload too large",
+		"max_tokens",
+		"invalid api key",
+		"invalid_api_key",
+		"unauthorized",
+		"authentication",
+		"insufficient_quota",
+		"insufficient balance",
+		"credit balance",
+		"billing",
+		"permission",
+		"forbidden",
+		"model_not_found",
+		"model not found",
+		"does not exist",
+		"unknown model",
+		"invalid model",
+		"no such model",
+		"not a valid model",
+		"content_policy",
+		"content policy",
+		"moderation",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) retryThinkingAndRF(
 	ctx context.Context,
 	model string,
 	baseReq chatCompletionReq,
 	firstErr *HTTPStatusError,
 ) (*core.LLMResponse, bool, bool, error) {
+	if isNonCapabilityBadRequest(firstErr.diagnosticMessage()) {
+		return nil, false, false, firstErr
+	}
 	wireReq := baseReq
 	origThinking := wireReq.Thinking
 	origRF := wireReq.ResponseFormat
@@ -599,7 +590,7 @@ func (c *Client) retryThinkingAndRF(
 			droppedResponseFormat = true
 			resp, err = c.doChat(ctx, model, wireReq)
 			if err != nil {
-				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 && !isNonCapabilityBadRequest(statusErr2.diagnosticMessage()) {
 					slog.Debug("llm client: provider also rejected thinking control; retrying without it",
 						"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
 					wireReq.Thinking = nil
@@ -614,7 +605,7 @@ func (c *Client) retryThinkingAndRF(
 			droppedThinking = true
 			resp, err = c.doChat(ctx, model, wireReq)
 			if err != nil {
-				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+				if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 && !isNonCapabilityBadRequest(statusErr2.diagnosticMessage()) {
 					if !firstMentionsThink {
 						// Ambiguous error: restore thinking and probe dropping ONLY response_format
 						// so disableThinkingUnsupported is never falsely memoized.
@@ -626,7 +617,7 @@ func (c *Client) retryThinkingAndRF(
 						droppedResponseFormat = true
 						resp, err = c.doChat(ctx, model, wireReq)
 						if err != nil {
-							if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
+							if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 && !isNonCapabilityBadRequest(statusErr3.diagnosticMessage()) {
 								slog.Debug("llm client: provider rejected both thinking and response_format; retrying without both",
 									"provider", c.provider, "model", model, "status", statusErr3.StatusCode)
 								wireReq.Thinking = nil
@@ -681,7 +672,7 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 	droppedCacheControl := false
 
 	if err != nil {
-		if statusErr, ok := isBadRequestOrUnprocessable(err); ok {
+		if statusErr, ok := isBadRequestOrUnprocessable(err); ok && !isNonCapabilityBadRequest(statusErr.diagnosticMessage()) {
 			hasOther := wireReq.Thinking != nil || wireReq.ResponseFormat != nil
 			switch {
 			case !usedCacheControl:
@@ -709,57 +700,58 @@ func (c *Client) Chat(ctx context.Context, req core.LLMRequest) (*core.LLMRespon
 					droppedCacheControl = true
 					resp, err = c.doChat(ctx, model, noCacheReq)
 					if err != nil {
-						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 && !isNonCapabilityBadRequest(statusErr2.diagnosticMessage()) {
 							resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr2)
 						}
 					}
 				case mentionsOther:
 					resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, wireReq, statusErr)
 					if err != nil {
-						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 && !isNonCapabilityBadRequest(statusErr2.diagnosticMessage()) {
 							slog.Debug("llm client: provider also rejected cache_control; retrying without it",
 								"provider", c.provider, "model", model, "status", statusErr2.StatusCode)
 							noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
 							droppedCacheControl = true
-							droppedThinking = false
-							droppedResponseFormat = false
-							if mentionsThink && noCacheReq.Thinking != nil {
+							if droppedThinking {
 								noCacheReq.Thinking = nil
-								droppedThinking = true
 							}
-							if mentionsRF && noCacheReq.ResponseFormat != nil {
+							if droppedResponseFormat {
 								noCacheReq.ResponseFormat = nil
-								droppedResponseFormat = true
 							}
 							resp, err = c.doChat(ctx, model, noCacheReq)
-							if err != nil && (noCacheReq.Thinking != nil || noCacheReq.ResponseFormat != nil) {
-								if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
-									var dt2, drf2 bool
-									resp, dt2, drf2, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr3)
-									droppedThinking = droppedThinking || dt2
-									droppedResponseFormat = droppedResponseFormat || drf2
-								}
-							}
 						}
 					}
 				default:
-					// Opaque 400/422: probe dropping ONLY cache_control first while preserving
-					// thinking/response_format so unrelated flags are never falsely memoized.
+					// Bounded opaque 400/422 probing (at most 3 probes total, never 8x):
+					// 1) drop cache_control only
+					// 2) restore cache_control and drop response_format (or thinking if RF absent)
+					// 3) drop all optional capability flags together
 					slog.Debug("llm client: probing cache_control removal on ambiguous 400/422",
 						"provider", c.provider, "model", model, "status", statusErr.StatusCode)
 					noCacheReq, _ := c.buildWireRequestWithCache(ctx, model, req, false)
 					droppedCacheControl = true
 					resp, err = c.doChat(ctx, model, noCacheReq)
 					if err != nil {
-						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 {
-							// Restore cache_control and probe dropping thinking/response_format only.
+						if statusErr2, ok2 := isBadRequestOrUnprocessable(err); ok2 && !isNonCapabilityBadRequest(statusErr2.diagnosticMessage()) {
 							droppedCacheControl = false
-							resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, wireReq, statusErr2)
+							probeReq := wireReq
+							if probeReq.ResponseFormat != nil {
+								probeReq.ResponseFormat = nil
+								droppedResponseFormat = true
+							} else if probeReq.Thinking != nil {
+								probeReq.Thinking = nil
+								droppedThinking = true
+							}
+							resp, err = c.doChat(ctx, model, probeReq)
 							if err != nil {
-								if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 {
-									// Provider rejected both cache_control and thinking/response_format.
+								if statusErr3, ok3 := isBadRequestOrUnprocessable(err); ok3 && !isNonCapabilityBadRequest(statusErr3.diagnosticMessage()) {
+									strippedReq := noCacheReq
+									strippedReq.Thinking = nil
+									strippedReq.ResponseFormat = nil
 									droppedCacheControl = true
-									resp, droppedThinking, droppedResponseFormat, err = c.retryThinkingAndRF(ctx, model, noCacheReq, statusErr3)
+									droppedThinking = wireReq.Thinking != nil
+									droppedResponseFormat = wireReq.ResponseFormat != nil
+									resp, err = c.doChat(ctx, model, strippedReq)
 								}
 							}
 						}
@@ -811,7 +803,7 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 			if cancel != nil {
 				cancel()
 			}
-			return nil, fmt.Errorf("build LLM request: %w", err)
+			return nil, fmt.Errorf("build LLM request: %w", netguard.SanitizeURLError(err))
 		}
 		c.setHeaders(httpReq)
 
@@ -820,10 +812,11 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 			if cancel != nil {
 				cancel()
 			}
+			cleanErr := netguard.SanitizeURLError(err)
 			if errors.Is(err, errEgressBlocked) {
-				return nil, fmt.Errorf("LLM request failed: %w: %s", errEgressBlocked, c.redact(err.Error()))
+				return nil, fmt.Errorf("LLM request failed: %w: %s", errEgressBlocked, c.redact(cleanErr.Error()))
 			}
-			lastErr = fmt.Errorf("LLM request failed: %s", c.redact(err.Error()))
+			lastErr = fmt.Errorf("LLM request failed: %s", c.redact(cleanErr.Error()))
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -842,7 +835,8 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 			cancel()
 		}
 		if readErr != nil {
-			lastErr = fmt.Errorf("read LLM response: %s", c.redact(readErr.Error()))
+			cleanReadErr := netguard.SanitizeURLError(readErr)
+			lastErr = fmt.Errorf("read LLM response: %s", c.redact(cleanReadErr.Error()))
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
