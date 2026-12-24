@@ -22,6 +22,7 @@ import (
 type spyMetricsStore struct {
 	*store.MemoryStore
 	pingErr               error
+	pingCalls             atomic.Int32
 	listIncidentsCalls    atomic.Int32
 	countByStatusCalls    atomic.Int32
 	listVulnsCalls        atomic.Int32
@@ -31,6 +32,7 @@ type spyMetricsStore struct {
 }
 
 func (s *spyMetricsStore) Ping(ctx context.Context) error {
+	s.pingCalls.Add(1)
 	if s.pingErr != nil {
 		return s.pingErr
 	}
@@ -75,31 +77,40 @@ func TestHealthEndpointPingsStoreAndReturns503OnDBError(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Healthy DB -> 200 {"ok":true}
+	// Healthy DB -> 200 {"ok":true}, and rapid flood hits the 2s cache (single Store.Ping).
+	for i := 0; i < 10; i++ {
+		resp, err := http.Get(ts.URL + "/api/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("healthy /api/health #%d = %d (%s), want 200", i, resp.StatusCode, string(body))
+		}
+		var okPayload map[string]any
+		if err := json.Unmarshal(body, &okPayload); err != nil {
+			t.Fatalf("unmarshal ok health: %v", err)
+		}
+		if okPayload["ok"] != true {
+			t.Fatalf("expected ok=true, got %v", okPayload)
+		}
+	}
+	if got := spy.pingCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Store.Ping across 10 rapid /api/health requests (2s cache), got %d", got)
+	}
+
+	// Expire the 2s cache and simulate unreachable DB -> 503 {"ok":false,"db":"unreachable"}.
+	spy.pingErr = errors.New("connection refused")
+	srv.healthPingMu.Lock()
+	srv.healthPingAt = time.Time{}
+	srv.healthPingMu.Unlock()
+
 	resp, err := http.Get(ts.URL + "/api/health")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("healthy /api/health = %d (%s), want 200", resp.StatusCode, string(body))
-	}
-	var okPayload map[string]any
-	if err := json.Unmarshal(body, &okPayload); err != nil {
-		t.Fatalf("unmarshal ok health: %v", err)
-	}
-	if okPayload["ok"] != true {
-		t.Fatalf("expected ok=true, got %v", okPayload)
-	}
-
-	// Unreachable DB -> 503 {"ok":false,"db":"unreachable"}
-	spy.pingErr = errors.New("connection refused")
-	resp, err = http.Get(ts.URL + "/api/health")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("unhealthy /api/health = %d (%s), want 503", resp.StatusCode, string(body))
@@ -223,7 +234,7 @@ func TestMetricsDBUpAndNoNPlusOneOrFullRowIncidentFetch(t *testing.T) {
 }
 
 func TestClientIPTrustedProxiesCIDRRightmostXFF(t *testing.T) {
-	trusted := []string{"172.18.0.0/16", "10.0.0.10", "fd00:1::/64"}
+	trusted := []string{"172.18.0.0/16", "10.0.0.10", "fd00:1::/64", "127.0.0.1"}
 	cases := []struct {
 		name       string
 		remoteAddr string

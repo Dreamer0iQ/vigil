@@ -189,6 +189,8 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 	avail := map[string]bool{}
 	ufwStatusOut := "Status: active\n"
 	hasDockerUser := true
+	iptRules := map[string]bool{}
+	nftElems := map[string]bool{}
 
 	lookPathFn = func(file string) (string, error) {
 		if avail[file] {
@@ -202,14 +204,56 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 		if name == "ufw" && joined == "status" {
 			return []byte(ufwStatusOut), nil
 		}
-		if (name == "iptables" || name == "ip6tables") && joined == "-L DOCKER-USER -n" {
-			if !hasDockerUser {
-				return nil, fmt.Errorf("no chain")
+		if name == "iptables" || name == "ip6tables" {
+			if joined == "-L DOCKER-USER -n" {
+				if !hasDockerUser {
+					return nil, fmt.Errorf("no chain")
+				}
+				return []byte("Chain DOCKER-USER"), nil
 			}
-			return []byte("Chain DOCKER-USER"), nil
+			if len(args) >= 2 {
+				ruleKey := name + ":" + strings.Join(args[1:], " ")
+				if args[0] == "-I" && len(args) >= 3 && args[1] == "DOCKER-USER" && args[2] == "1" {
+					ruleKey = name + ":DOCKER-USER " + strings.Join(args[3:], " ")
+				}
+				switch args[0] {
+				case "-C":
+					if iptRules[ruleKey] {
+						return []byte(""), nil
+					}
+					return nil, fmt.Errorf("rule not present")
+				case "-I":
+					iptRules[ruleKey] = true
+					return []byte("ok"), nil
+				case "-D":
+					if !iptRules[ruleKey] {
+						return nil, fmt.Errorf("rule not present")
+					}
+					delete(iptRules, ruleKey)
+					return []byte("ok"), nil
+				}
+			}
 		}
-		if name == "nft" && strings.HasPrefix(joined, "list chain inet vigil ") {
-			return []byte(""), nil
+		if name == "nft" {
+			if strings.HasPrefix(joined, "list chain inet vigil ") {
+				return []byte(""), nil
+			}
+			if len(args) >= 6 && args[1] == "element" {
+				elemKey := args[4] + ":" + args[5]
+				switch args[0] {
+				case "get":
+					if nftElems[elemKey] {
+						return []byte("ok"), nil
+					}
+					return nil, fmt.Errorf("not found")
+				case "add":
+					nftElems[elemKey] = true
+					return []byte("ok"), nil
+				case "delete":
+					delete(nftElems, elemKey)
+					return []byte("ok"), nil
+				}
+			}
 		}
 		return []byte("ok"), nil
 	}
@@ -251,7 +295,7 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 		t.Fatalf("expected invalid proto icmp to fail, got %+v", bad)
 	}
 
-	// 2. UFW UDP + both + DOCKER-USER + undo.
+	// 2. UFW UDP + both + DNAT-scoped DOCKER-USER + undo.
 	avail = map[string]bool{"ufw": true, "iptables": true, "ip6tables": true}
 	calls = nil
 	actUDP := extractActionID(reg.Execute(ctx, core.ToolCall{
@@ -260,16 +304,16 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 		Arguments: `{"op":"close_port","port":5353,"proto":"udp"}`,
 	}, true))
 	if !hasCall("ufw", "insert 1 deny 5353/udp") ||
-		!hasCall("iptables", "-I DOCKER-USER 1 -p udp --dport 5353 -j DROP") ||
-		!hasCall("ip6tables", "-I DOCKER-USER 1 -p udp --dport 5353 -j DROP") {
-		t.Fatalf("expected ufw 5353/udp + DOCKER-USER udp rules, got %+v", calls)
+		!hasCall("iptables", "-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p udp --dport 5353 -j DROP") ||
+		!hasCall("ip6tables", "-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p udp --dport 5353 -j DROP") {
+		t.Fatalf("expected ufw 5353/udp + DNAT DOCKER-USER udp rules, got %+v", calls)
 	}
 	calls = nil
 	if _, err := j.UndoAction(ctx, actUDP); err != nil {
 		t.Fatalf("undo ufw udp: %v", err)
 	}
-	if !hasCall("ufw", "delete deny 5353/udp") || !hasCall("iptables", "-D DOCKER-USER -p udp --dport 5353 -j DROP") {
-		t.Fatalf("expected ufw 5353/udp + DOCKER-USER delete on undo, got %+v", calls)
+	if !hasCall("ufw", "delete deny 5353/udp") || !hasCall("iptables", "-D DOCKER-USER -m conntrack --ctstate DNAT -p udp --dport 5353 -j DROP") {
+		t.Fatalf("expected ufw 5353/udp + DNAT DOCKER-USER delete on undo, got %+v", calls)
 	}
 
 	calls = nil
@@ -279,21 +323,21 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 		Arguments: `{"op":"close_port","port":5300,"proto":"both"}`,
 	}, true))
 	if !hasCall("ufw", "insert 1 deny 5300") ||
-		!hasCall("iptables", "-I DOCKER-USER 1 -p tcp --dport 5300 -j DROP") ||
-		!hasCall("iptables", "-I DOCKER-USER 1 -p udp --dport 5300 -j DROP") {
-		t.Fatalf("expected ufw 5300 (both) + DOCKER-USER tcp+udp rules, got %+v", calls)
+		!hasCall("iptables", "-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p tcp --dport 5300 -j DROP") ||
+		!hasCall("iptables", "-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p udp --dport 5300 -j DROP") {
+		t.Fatalf("expected ufw 5300 (both) + DNAT DOCKER-USER tcp+udp rules, got %+v", calls)
 	}
 	calls = nil
 	if _, err := j.UndoAction(ctx, actBoth); err != nil {
 		t.Fatalf("undo ufw both: %v", err)
 	}
 	if !hasCall("ufw", "delete deny 5300") ||
-		!hasCall("iptables", "-D DOCKER-USER -p tcp --dport 5300 -j DROP") ||
-		!hasCall("iptables", "-D DOCKER-USER -p udp --dport 5300 -j DROP") {
-		t.Fatalf("expected ufw + DOCKER-USER tcp+udp delete on undo, got %+v", calls)
+		!hasCall("iptables", "-D DOCKER-USER -m conntrack --ctstate DNAT -p tcp --dport 5300 -j DROP") ||
+		!hasCall("iptables", "-D DOCKER-USER -m conntrack --ctstate DNAT -p udp --dport 5300 -j DROP") {
+		t.Fatalf("expected ufw + DNAT DOCKER-USER tcp+udp delete on undo, got %+v", calls)
 	}
 
-	// 3. nftables: hook forward chain `vigil_forward` alongside `input` + UDP & both sets + undo.
+	// 3. nftables: lo-exempt input + DNAT-scoped vigil_forward + UDP & both sets + undo.
 	avail = map[string]bool{"nft": true, "iptables": true, "ip6tables": true}
 	calls = nil
 	actNFTBoth := extractActionID(reg.Execute(ctx, core.ToolCall{
@@ -304,11 +348,11 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 	for _, want := range []string{
 		"add chain inet vigil input { type filter hook input priority 0; policy accept; }",
 		"add chain inet vigil vigil_forward { type filter hook forward priority 0; policy accept; }",
-		"add rule inet vigil input tcp dport @blocked_ports drop",
-		"add rule inet vigil vigil_forward tcp dport @blocked_ports drop",
+		`add rule inet vigil input iifname != "lo" tcp dport @blocked_ports drop`,
+		`add rule inet vigil vigil_forward ct status dnat tcp dport @blocked_ports drop`,
 		"add element inet vigil blocked_ports { 9091 }",
-		"add rule inet vigil input udp dport @blocked_udp_ports drop",
-		"add rule inet vigil vigil_forward udp dport @blocked_udp_ports drop",
+		`add rule inet vigil input iifname != "lo" udp dport @blocked_udp_ports drop`,
+		`add rule inet vigil vigil_forward ct status dnat udp dport @blocked_udp_ports drop`,
 		"add element inet vigil blocked_udp_ports { 9091 }",
 	} {
 		if !hasCall("nft", want) {
@@ -333,7 +377,7 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 		t.Fatalf("expected nft vigil_forward drop rule for blocked_v4, got %+v", calls)
 	}
 
-	// 4. iptables / ip6tables (no ufw/nft) with proto="udp" and proto="both".
+	// 4. iptables / ip6tables (no ufw/nft) with proto="both", lo-exempt INPUT, and DNAT DOCKER-USER.
 	avail = map[string]bool{"iptables": true, "ip6tables": true}
 	calls = nil
 	actIPTBoth := extractActionID(reg.Execute(ctx, core.ToolCall{
@@ -343,11 +387,11 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 	}, true))
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		for _, pr := range []string{"tcp", "udp"} {
-			if !hasCall(bin, fmt.Sprintf("-I INPUT -p %s --dport 11211 -j DROP", pr)) {
-				t.Fatalf("missing %s INPUT %s rule in %+v", bin, pr, calls)
+			if !hasCall(bin, fmt.Sprintf("-I INPUT ! -i lo -p %s --dport 11211 -j DROP", pr)) {
+				t.Fatalf("missing %s lo-exempt INPUT %s rule in %+v", bin, pr, calls)
 			}
-			if !hasCall(bin, fmt.Sprintf("-I DOCKER-USER 1 -p %s --dport 11211 -j DROP", pr)) {
-				t.Fatalf("missing %s DOCKER-USER %s rule in %+v", bin, pr, calls)
+			if !hasCall(bin, fmt.Sprintf("-I DOCKER-USER 1 -m conntrack --ctstate DNAT -p %s --dport 11211 -j DROP", pr)) {
+				t.Fatalf("missing %s DNAT DOCKER-USER %s rule in %+v", bin, pr, calls)
 			}
 		}
 	}
@@ -357,11 +401,11 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		for _, pr := range []string{"tcp", "udp"} {
-			if !hasCall(bin, fmt.Sprintf("-D INPUT -p %s --dport 11211 -j DROP", pr)) {
-				t.Fatalf("missing %s INPUT %s delete on undo in %+v", bin, pr, calls)
+			if !hasCall(bin, fmt.Sprintf("-D INPUT ! -i lo -p %s --dport 11211 -j DROP", pr)) {
+				t.Fatalf("missing %s lo-exempt INPUT %s delete on undo in %+v", bin, pr, calls)
 			}
-			if !hasCall(bin, fmt.Sprintf("-D DOCKER-USER -p %s --dport 11211 -j DROP", pr)) {
-				t.Fatalf("missing %s DOCKER-USER %s delete on undo in %+v", bin, pr, calls)
+			if !hasCall(bin, fmt.Sprintf("-D DOCKER-USER -m conntrack --ctstate DNAT -p %s --dport 11211 -j DROP", pr)) {
+				t.Fatalf("missing %s DNAT DOCKER-USER %s delete on undo in %+v", bin, pr, calls)
 			}
 		}
 	}

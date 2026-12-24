@@ -25,12 +25,15 @@ import (
 var staticFS embed.FS
 
 const (
-	authCookieName       = "vigil_token"
-	maskedSecretDisplay  = "••••••••"
-	defaultSSEKeepalive  = 15 * time.Second
-	defaultMaxSSEClients = 64
-	maxRequestBodyBytes  = 1 << 20 // 1 MiB
+	authCookieName            = "vigil_token"
+	maskedSecretDisplay       = "••••••••"
+	defaultSSEKeepalive       = 15 * time.Second
+	defaultMaxSSEClients      = 64
+	maxRequestBodyBytes       = 1 << 20 // 1 MiB
+	defaultHealthPingCacheTTL = 2 * time.Second
 )
+
+var cryptoRandRead = rand.Read
 
 // Deps supplies all optional and required subsystems wired into the web server.
 type Deps struct {
@@ -76,6 +79,11 @@ type Server struct {
 	loginLimiter       *loginRateLimiter
 	resolvingIncidents sync.Map
 
+	healthPingMu  sync.Mutex
+	healthPingAt  time.Time
+	healthPingOK  bool
+	healthPingTTL time.Duration
+
 	workMu    sync.RWMutex
 	workPhase core.DeployPhase
 	workUntil time.Time
@@ -99,11 +107,10 @@ func New(deps Deps) *Server {
 	token := strings.TrimSpace(deps.Config.Web.AuthToken)
 	if token == "" {
 		var b [24]byte
-		if _, err := rand.Read(b[:]); err == nil {
-			token = hex.EncodeToString(b[:])
-		} else {
-			token = fmt.Sprintf("ephemeral-%d", time.Now().UnixNano())
+		if _, err := cryptoRandRead(b[:]); err != nil {
+			panic(fmt.Sprintf("web: crypto/rand failed generating ephemeral auth token: %v", err))
 		}
+		token = hex.EncodeToString(b[:])
 	}
 
 	sub, err := fs.Sub(staticFS, "static")
@@ -119,6 +126,7 @@ func New(deps Deps) *Server {
 		keepaliveEvery: defaultSSEKeepalive,
 		maxSSEClients:  defaultMaxSSEClients,
 		loginLimiter:   newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
+		healthPingTTL:  defaultHealthPingCacheTTL,
 		workPhase:      core.DeployNormal,
 		stopCh:         make(chan struct{}),
 	}
@@ -208,6 +216,7 @@ func (s *Server) ListenAndServe(addr string) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
 	}
 	return s.ListenAndServeWithTLS(httpSrv)
@@ -288,7 +297,7 @@ func (s *Server) buildHandler() http.Handler {
 	// Root SPA handler (registered without method to avoid ServeMux conflict with /api/).
 	mux.HandleFunc("/", s.handleIndex)
 
-	return withSecurityHeaders(mux)
+	return s.withSecurityHeaders(mux)
 }
 
 func (s *Server) isPaused() bool {

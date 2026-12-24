@@ -1,14 +1,125 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
+
+const (
+	minTrustTTLDays = 1
+	maxTrustTTLDays = 365
+)
+
+var reSafeServiceUnit = regexp.MustCompile(`^[a-zA-Z0-9@_.:-]+$`)
+
+func isSafeServiceUnitName(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed != "" &&
+		trimmed != "." &&
+		trimmed != ".." &&
+		!strings.HasPrefix(trimmed, "-") &&
+		len(trimmed) <= 128 &&
+		reSafeServiceUnit.MatchString(trimmed)
+}
+
+// extractValidatedServiceFromIncident extracts a validated systemd unit strictly from
+// collector-authored incident Evidence JSON or immutable ":systemd:" Fingerprint.
+// It NEVER falls back to inc.Source or LLM-authored ProposedPlan.
+func extractValidatedServiceFromIncident(inc *core.Incident) (string, error) {
+	if inc == nil {
+		return "", errors.New("incident required")
+	}
+	var raw map[string]any
+	if json.Unmarshal([]byte(inc.Evidence), &raw) == nil && raw != nil {
+		for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
+			if v, ok := raw[k].(string); ok && isSafeServiceUnitName(v) {
+				return strings.TrimSpace(v), nil
+			}
+		}
+		if list, ok := raw["services"].([]any); ok {
+			for _, item := range list {
+				switch v := item.(type) {
+				case string:
+					if isSafeServiceUnitName(v) {
+						return strings.TrimSpace(v), nil
+					}
+				case map[string]any:
+					for _, k := range []string{"unit", "service", "systemd_unit", "name"} {
+						if s, ok := v[k].(string); ok && isSafeServiceUnitName(s) {
+							return strings.TrimSpace(s), nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	if idx := strings.Index(fpLower, ":systemd:"); idx >= 0 {
+		cand := strings.TrimSpace(fp[idx+len(":systemd:"):])
+		if isSafeServiceUnitName(cand) {
+			return cand, nil
+		}
+	}
+
+	return "", fmt.Errorf("no validated service unit found in incident %s evidence", inc.ID)
+}
+
+func isAllowedResolveAction(action core.RecommendedAction) bool {
+	switch action {
+	case core.ActionResolve,
+		core.ActionContain,
+		core.ActionDisableService,
+		core.ActionFreeze,
+		core.ActionCloudKill,
+		core.ActionManual:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedTrustScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "fingerprint", "ip", "port", "service", "process", "path", "cve",
+		"exposure", "intrusion", "survival", "services", "ddos_logs", "vulns":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateTrustTTLDays(ttlDays, days *int, defaultDays int) (int, error) {
+	if ttlDays != nil {
+		if *ttlDays < minTrustTTLDays || *ttlDays > maxTrustTTLDays {
+			return 0, fmt.Errorf("ttl_days must be between %d and %d", minTrustTTLDays, maxTrustTTLDays)
+		}
+		return *ttlDays, nil
+	}
+	if days != nil {
+		if *days < minTrustTTLDays || *days > maxTrustTTLDays {
+			return 0, fmt.Errorf("days must be between %d and %d", minTrustTTLDays, maxTrustTTLDays)
+		}
+		return *days, nil
+	}
+	if defaultDays < minTrustTTLDays {
+		defaultDays = 30
+	}
+	if defaultDays > maxTrustTTLDays {
+		defaultDays = maxTrustTTLDays
+	}
+	return defaultDays, nil
+}
 
 func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
@@ -35,7 +146,7 @@ func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
 
 	items, err := s.deps.Store.ListIncidents(r.Context(), filter)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if viewFilter == "compromise" {
@@ -65,7 +176,7 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	steps, err := s.deps.Store.ListAgentSteps(r.Context(), id)
@@ -94,6 +205,7 @@ func isIncidentResolveBlocked(status string) bool {
 	case core.IncidentStatusResolving,
 		core.IncidentStatusResolved,
 		core.IncidentStatusContained,
+		core.IncidentStatusMuted,
 		core.IncidentStatusIgnored,
 		"false_positive":
 		return true
@@ -107,6 +219,21 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "store not configured")
 		return
 	}
+
+	var req struct {
+		Action  string `json:"action"`
+		Service string `json:"service"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	reqAction := core.RecommendedAction(strings.ToLower(strings.TrimSpace(req.Action)))
+	if reqAction != "" && !isAllowedResolveAction(reqAction) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported action %q", req.Action))
+		return
+	}
+
 	id := strings.TrimSpace(r.PathValue("id"))
 	if _, loaded := s.resolvingIncidents.LoadOrStore(id, struct{}{}); loaded {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being resolved", id))
@@ -120,7 +247,7 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if isIncidentResolveBlocked(inc.Status) {
@@ -128,25 +255,63 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		Action  string `json:"action"`
-		Service string `json:"service"`
-	}
-	_ = decodeOptionalJSON(r, &req)
-
-	action := core.RecommendedAction(strings.TrimSpace(req.Action))
+	action := reqAction
 	if action == "" {
-		if inc.RecommendedAction != "" && inc.RecommendedAction != core.ActionNone {
+		if isAllowedResolveAction(inc.RecommendedAction) {
 			action = inc.RecommendedAction
 		} else {
 			action = core.ActionResolve
 		}
 	}
 
+	var disableSvc string
+	if s.deps.AgentEngine == nil && action == core.ActionDisableService && s.deps.DisableServiceFn != nil {
+		if svc := strings.TrimSpace(req.Service); svc != "" {
+			if !isSafeServiceUnitName(svc) {
+				writeError(w, http.StatusBadRequest, "invalid service unit name")
+				return
+			}
+			disableSvc = svc
+		} else {
+			extracted, extractErr := extractValidatedServiceFromIncident(inc)
+			if extractErr != nil {
+				writeError(w, http.StatusBadRequest, extractErr.Error())
+				return
+			}
+			disableSvc = extracted
+		}
+	}
+
+	claimed := false
+	if atomicStore, ok := s.deps.Store.(core.IncidentAtomicStore); ok {
+		var claimErr error
+		claimed, claimErr = atomicStore.ClaimIncidentForResolve(r.Context(), id)
+		if claimErr != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(claimErr.Error()))
+			return
+		}
+		if !claimed {
+			writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already closed or resolving", id))
+			return
+		}
+	}
+
+	revertClaim := func() {
+		if !claimed {
+			return
+		}
+		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cur, getErr := s.deps.Store.GetIncident(rCtx, id); getErr == nil && cur != nil && cur.Status == core.IncidentStatusResolving {
+			_ = s.deps.Store.UpdateIncidentStatus(rCtx, id, core.IncidentStatusOpen)
+		}
+	}
+
 	if s.deps.AgentEngine != nil {
 		updated, err := s.deps.AgentEngine.ExecuteResolve(r.Context(), inc, action)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			revertClaim()
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
 		if updated != nil {
@@ -154,12 +319,9 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if action == core.ActionDisableService && s.deps.DisableServiceFn != nil {
-			svc := strings.TrimSpace(req.Service)
-			if svc == "" {
-				svc = inc.Source
-			}
-			if err := s.deps.DisableServiceFn(r.Context(), inc.NodeID, svc); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+			if err := s.deps.DisableServiceFn(r.Context(), inc.NodeID, disableSvc); err != nil {
+				revertClaim()
+				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 				return
 			}
 		}
@@ -168,7 +330,8 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 			newStatus = core.IncidentStatusContained
 		}
 		if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, newStatus); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			revertClaim()
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 		inc.Status = newStatus
@@ -191,7 +354,7 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 
@@ -200,14 +363,21 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		Scope     string `json:"scope"`
 		MatchExpr string `json:"match_expr"`
 		Note      string `json:"note"`
-		TTLDays   int    `json:"ttl_days"`
-		Days      int    `json:"days"`
+		TTLDays   *int   `json:"ttl_days"`
+		Days      *int   `json:"days"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 
-	scope := strings.TrimSpace(req.Scope)
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
 	if scope == "" {
 		scope = "fingerprint"
+	}
+	if !isAllowedTrustScope(scope) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid trust scope %q", req.Scope))
+		return
 	}
 	matchExpr := strings.TrimSpace(req.MatchExpr)
 	if matchExpr == "" {
@@ -216,15 +386,10 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 	if matchExpr == "" {
 		matchExpr = inc.ID
 	}
-	ttlDays := req.TTLDays
-	if ttlDays <= 0 && req.Days > 0 {
-		ttlDays = req.Days
-	}
-	if ttlDays <= 0 {
-		ttlDays = cfg.Security.TrustTTLDays
-	}
-	if ttlDays <= 0 {
-		ttlDays = 30
+	ttlDays, ttlErr := validateTrustTTLDays(req.TTLDays, req.Days, cfg.Security.TrustTTLDays)
+	if ttlErr != nil {
+		writeError(w, http.StatusBadRequest, ttlErr.Error())
+		return
 	}
 	note := strings.TrimSpace(req.Note)
 	if note == "" {
@@ -242,11 +407,11 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	inc.Status = core.IncidentStatusIgnored
@@ -270,7 +435,7 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 
@@ -278,7 +443,10 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		Hours int    `json:"hours"`
 		Note  string `json:"note"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 	hours := req.Hours
 	if hours <= 0 {
 		hours = 24
@@ -306,11 +474,11 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	inc.Status = core.IncidentStatusMuted

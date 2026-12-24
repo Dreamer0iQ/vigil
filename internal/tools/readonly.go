@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 const (
@@ -28,7 +30,48 @@ const (
 	maxCheckPatchBatchPackages = 12
 	maxConfigDirEntries        = 120
 	maxConfigENOENTHints       = 20
+	readLogsCmdTimeout         = 10 * time.Second
+	maxReadLogsOutputBytes     = 256 * 1024
 )
+
+type survivalSnapshotter interface {
+	Snapshot(ctx context.Context) (core.SurvivalMetrics, error)
+}
+
+// limitedWriter captures up to max bytes into buf and silently discards any excess
+// so child processes writing large output to stdout/stderr never stall on a full pipe.
+type limitedWriter struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len() < w.max {
+		rem := w.max - w.buf.Len()
+		if len(p) <= rem {
+			_, _ = w.buf.Write(p)
+		} else {
+			_, _ = w.buf.Write(p[:rem])
+			w.truncated = true
+		}
+	} else if len(p) > 0 {
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+// runJournalctlFn is overridable in tests for read_logs timeout and output-cap verification.
+var runJournalctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, readLogsCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "journalctl", args...)
+	lw := &limitedWriter{max: maxReadLogsOutputBytes}
+	cmd.Stdout = lw
+	cmd.Stderr = lw
+	err := cmd.Run()
+	return lw.buf.Bytes(), err
+}
 
 type compactVulnGroup struct {
 	Pkg            string   `json:"pkg"`
@@ -89,7 +132,15 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			}
 			fresh := freshCollectFromContext(ctx)
 			m := deps.Survival.Latest()
-			if fresh || m.Timestamp.IsZero() {
+			if fresh {
+				if snap, ok := any(deps.Survival).(survivalSnapshotter); ok {
+					if live, err := snap.Snapshot(ctx); err == nil {
+						return mustJSON(live), nil
+					}
+				}
+				_, _ = deps.Survival.Collect(ctx)
+				m = deps.Survival.Latest()
+			} else if m.Timestamp.IsZero() {
 				_, _ = deps.Survival.Collect(ctx)
 				m = deps.Survival.Latest()
 			}
@@ -205,10 +256,10 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			grep := strings.TrimSpace(p.Grep)
 			if p.Unit != "" {
 				unit := strings.TrimSpace(p.Unit)
-				if unit == "" || strings.HasPrefix(unit, "-") {
+				if !policy.IsValidSystemdUnit(unit) {
 					return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
 				}
-				if _, err := exec.LookPath("journalctl"); err != nil {
+				if _, err := lookPathFn("journalctl"); err != nil {
 					return "", fmt.Errorf("journalctl not available")
 				}
 				fetchLines := p.Lines
@@ -221,7 +272,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 						fetchLines = 2000
 					}
 				}
-				out, err := exec.CommandContext(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(fetchLines), "--no-pager").CombinedOutput()
+				out, err := runJournalctlFn(ctx, "-u", unit, "-n", strconv.Itoa(fetchLines), "--no-pager")
 				if err != nil {
 					return string(out), err
 				}
@@ -1168,11 +1219,21 @@ var defaultConfigSnippetRoots = configSnippetRoots{
 }
 
 func isDeniedConfigName(path string) bool {
+	if isDeniedEvidencePath(path) {
+		return true
+	}
 	lower := strings.ToLower(path)
-	for _, denied := range []string{"shadow", "_key", ".key", ".pem", "id_rsa", "id_ed25519", "htpasswd"} {
+	for _, denied := range []string{
+		"shadow", "_key", ".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "htpasswd", ".netrc", ".pgpass",
+	} {
 		if strings.Contains(lower, denied) {
 			return true
 		}
+	}
+	base := strings.ToLower(filepath.Base(filepath.Clean(path)))
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return true
 	}
 	return false
 }

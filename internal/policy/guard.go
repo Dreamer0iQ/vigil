@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +44,9 @@ var (
 		"/usr/lib/systemd/",
 		"/lib/systemd/",
 		"/usr/libexec/",
+		"/usr/lib/openssh/",
+		"/usr/lib/postgresql/",
+		"/usr/pgsql-",
 	}
 
 	// Anchored immediately after syslog header + sshd[pid]: / sshd-session[pid]: and end-anchored
@@ -49,6 +55,15 @@ var (
 
 	// Strict systemd unit identifier (rejects shell/systemd globs *, ?, [, ], whitespace).
 	reValidSystemdUnit = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+$`)
+
+	// Hex container ID matcher (6-64 hex characters).
+	reHexContainerID = regexp.MustCompile(`^[0-9a-fA-F]{6,64}$`)
+
+	// Extract 64-hex container IDs from /proc/self/cgroup or /proc/self/mountinfo.
+	reCgroupContainerID = regexp.MustCompile(`(?:docker[-/]|docker/containers/|containerd[-/]|cri-containerd-|libpod[-/]|kubepods[^/\s]*/[^/\s]*/)([0-9a-fA-F]{64})(?:[^0-9a-fA-F]|$)`)
+
+	// Strict Debian/Ubuntu/Linux package name without trailing '-' or '+' apt-get removal modifiers.
+	reStrictPkgName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
 
 	// Destructive / raw shell signatures strictly forbidden inside action targets/params.
 	dangerousPatterns = []*regexp.Regexp{
@@ -76,43 +91,105 @@ var (
 		"systemd-journald": {},
 		"systemd-networkd": {},
 		"systemd-resolved": {},
+		"systemd-logind":   {},
 		"dbus-daemon":      {},
+		"dbus-broker":      {},
+		"dockerd":          {},
+		"containerd":       {},
+		"containerd-shim":  {},
+		"crowdsec":         {},
+		"fail2ban-server":  {},
+		"networkmanager":   {},
+		"postgres":         {},
+		"postmaster":       {},
 	}
 
 	protectedServices = map[string]struct{}{
-		"ssh":                     {},
-		"sshd":                    {},
-		"ssh.service":             {},
-		"sshd.service":            {},
-		"ssh.socket":              {},
-		"sshd.socket":             {},
-		"systemd":                 {},
-		"systemd-journald":        {},
-		"systemd-journald.socket": {},
-		"systemd-networkd":        {},
-		"systemd-networkd.socket": {},
-		"systemd-resolved":        {},
-		"dbus":                    {},
-		"dbus.socket":             {},
-		"vigil":                   {},
-		"vigil.service":           {},
-		"tailscaled":              {},
-		"tailscaled.service":      {},
-		"networking":              {},
-		"networkmanager":          {},
-		"ufw":                     {},
-		"ufw.service":             {},
-		"crowdsec":                {},
-		"crowdsec.service":        {},
-		"fail2ban":                {},
-		"fail2ban.service":        {},
-		"docker":                  {},
-		"docker.service":          {},
-		"docker.socket":           {},
-		"dockerd":                 {},
-		"dockerd.service":         {},
-		"containerd":              {},
-		"containerd.service":      {},
+		"ssh":                               {},
+		"sshd":                              {},
+		"ssh.service":                       {},
+		"sshd.service":                      {},
+		"ssh.socket":                        {},
+		"sshd.socket":                       {},
+		"systemd":                           {},
+		"systemd-journald":                  {},
+		"systemd-journald.socket":           {},
+		"systemd-networkd":                  {},
+		"systemd-networkd.socket":           {},
+		"systemd-resolved":                  {},
+		"systemd-logind":                    {},
+		"systemd-logind.service":            {},
+		"dbus":                              {},
+		"dbus.socket":                       {},
+		"dbus-broker":                       {},
+		"dbus-broker.service":               {},
+		"vigil":                             {},
+		"vigil.service":                     {},
+		"tailscaled":                        {},
+		"tailscaled.service":                {},
+		"networking":                        {},
+		"networkmanager":                    {},
+		"ufw":                               {},
+		"ufw.service":                       {},
+		"nftables":                          {},
+		"nftables.service":                  {},
+		"firewalld":                         {},
+		"firewalld.service":                 {},
+		"netfilter-persistent":              {},
+		"netfilter-persistent.service":      {},
+		"crowdsec":                          {},
+		"crowdsec.service":                  {},
+		"crowdsec-firewall-bouncer":         {},
+		"crowdsec-firewall-bouncer.service": {},
+		"fail2ban":                          {},
+		"fail2ban.service":                  {},
+		"docker":                            {},
+		"docker.service":                    {},
+		"docker.socket":                     {},
+		"dockerd":                           {},
+		"dockerd.service":                   {},
+		"containerd":                        {},
+		"containerd.service":                {},
+		"postgresql":                        {},
+		"postgresql.service":                {},
+	}
+
+	// Systemd unit types disallowed for systemd_action (only .service, .socket, .timer, or unsuffixed service names are permitted).
+	disallowedSystemdUnitSuffixes = []string{
+		".target",
+		".slice",
+		".mount",
+		".automount",
+		".swap",
+		".scope",
+		".device",
+		".path",
+		".snapshot",
+		".busname",
+	}
+
+	// Dangerous systemd transition/emergency services that must never be started/restarted.
+	dangerousSystemdUnits = map[string]struct{}{
+		"emergency":                      {},
+		"rescue":                         {},
+		"systemd-poweroff":               {},
+		"systemd-reboot":                 {},
+		"systemd-halt":                   {},
+		"systemd-kexec":                  {},
+		"systemd-suspend":                {},
+		"systemd-hibernate":              {},
+		"systemd-hybrid-sleep":           {},
+		"systemd-suspend-then-hibernate": {},
+	}
+
+	// Critical packages that must never be removed by package management actions.
+	protectedPackages = map[string]struct{}{
+		"openssh-server": {},
+		"systemd":        {},
+		"ufw":            {},
+		"nftables":       {},
+		"iptables":       {},
+		"vigil":          {},
 	}
 
 	// Well-known CDN / reverse-proxy edge CIDR ranges (Cloudflare, Fastly, AWS CloudFront)
@@ -210,6 +287,15 @@ var (
 	}
 )
 
+const (
+	ownerKeyLoginTTL  = 4 * time.Hour
+	revokedOwnerIPTTL = 24 * time.Hour
+
+	defaultWireGuardPort = 51820
+	defaultTailscalePort = 41641
+	defaultPostgresPort  = 5432
+)
+
 type whitelistEntry struct {
 	expiresAt time.Time
 	reason    string
@@ -222,13 +308,19 @@ type Guard struct {
 	cfg               *config.Config
 	ownerIPs          map[string]whitelistEntry
 	ownerSeenEver     map[string]time.Time
-	ownerKeyLoginIPs  map[string]struct{}
+	ownerKeyLoginIPs  map[string]time.Time
+	revokedOwnerIPs   map[string]time.Time
+	ownerCIDRs        []netip.Prefix
 	ownerFPs          map[string]struct{}
 	activeSSHIPsFn    func() []string
 	whoOutputFn       func() (string, error)
 	wgSubnetsFn       func() []netip.Prefix
 	tailscaleActiveFn func() bool
+	dockerInspectFn   func(ctx context.Context, target string) (name, image, id string, err error)
+	selfCgroupFn      func() string
 	sshPort           int
+	sshPorts          []int
+	protectedPorts    map[int]string
 	procRoot          string
 	nowFn             func() time.Time
 	selfPID           int
@@ -240,20 +332,40 @@ var _ core.PolicyGuard = (*Guard)(nil)
 
 // NewGuard initializes a PolicyGuard from configuration.
 func NewGuard(cfg *config.Config) *Guard {
+	sshPorts := detectSSHPorts()
+	primarySSH := 22
+	if len(sshPorts) > 0 {
+		primarySSH = sshPorts[0]
+	}
+
 	g := &Guard{
 		cfg:              cfg,
 		ownerIPs:         make(map[string]whitelistEntry),
 		ownerSeenEver:    make(map[string]time.Time),
-		ownerKeyLoginIPs: make(map[string]struct{}),
+		ownerKeyLoginIPs: make(map[string]time.Time),
+		revokedOwnerIPs:  make(map[string]time.Time),
 		ownerFPs:         make(map[string]struct{}),
 		procRoot:         "/proc",
 		nowFn:            time.Now,
 		selfPID:          os.Getpid(),
 		selfUID:          os.Getuid(),
 		selfExe:          resolveSelfExe(),
-		sshPort:          detectSSHPort(),
+		sshPort:          primarySSH,
+		sshPorts:         sshPorts,
+		protectedPorts:   make(map[int]string),
 		whoOutputFn:      defaultWhoOutput,
+		dockerInspectFn:  defaultDockerInspect,
 	}
+
+	// Hard-coded anti-lockout ports: SSH, WireGuard, Tailscale, local PostgreSQL.
+	g.protectedPorts[22] = "SSH"
+	for _, p := range sshPorts {
+		g.protectedPorts[p] = "SSH"
+	}
+	g.protectedPorts[defaultWireGuardPort] = "WireGuard"
+	g.protectedPorts[defaultTailscalePort] = "Tailscale"
+	g.protectedPorts[defaultPostgresPort] = "PostgreSQL"
+
 	if cfg != nil {
 		for _, fp := range cfg.Security.OwnerSSHFingerprints {
 			norm := normalizeSSHFingerprint(fp)
@@ -261,10 +373,23 @@ func NewGuard(cfg *config.Config) *Guard {
 				g.ownerFPs[norm] = struct{}{}
 			}
 		}
+		if p := parseListenPort(cfg.Hub.Listen); p > 0 {
+			g.protectedPorts[p] = "Hub WS"
+		}
+		if p := parseListenPort(cfg.Web.Listen); p > 0 {
+			g.protectedPorts[p] = "Web UI"
+		}
+		if cfg.Database.Port > 0 && cfg.Database.Port <= 65535 {
+			g.protectedPorts[cfg.Database.Port] = "PostgreSQL"
+		}
+		if p := parseDSNPort(cfg.Database.DSN); p > 0 {
+			g.protectedPorts[p] = "PostgreSQL"
+		}
 	}
 	g.activeSSHIPsFn = g.defaultActiveSSHIPs
 	g.wgSubnetsFn = defaultWireGuardSubnets
 	g.tailscaleActiveFn = defaultTailscaleActive
+	g.selfCgroupFn = g.defaultSelfContainerID
 	return g
 }
 
@@ -325,11 +450,104 @@ func (g *Guard) SetTailscaleActiveFunc(fn func() bool) {
 	g.mu.Unlock()
 }
 
+// SetDockerInspectFunc overrides Docker container metadata inspection (for unit tests).
+func (g *Guard) SetDockerInspectFunc(fn func(ctx context.Context, target string) (name, image, id string, err error)) {
+	g.mu.Lock()
+	g.dockerInspectFn = fn
+	g.mu.Unlock()
+}
+
+// SetSelfCgroupFunc overrides own container ID lookup from /proc/self/cgroup (for unit tests).
+func (g *Guard) SetSelfCgroupFunc(fn func() string) {
+	g.mu.Lock()
+	g.selfCgroupFn = fn
+	g.mu.Unlock()
+}
+
+// AddOwnerCIDRs registers explicit owner CIDR prefixes (or single IPs) protected against bans.
+func (g *Guard) AddOwnerCIDRs(cidrs ...string) {
+	var parsed []netip.Prefix
+	for _, raw := range cidrs {
+		s := strings.Trim(strings.TrimSpace(raw), "[]")
+		if s == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(s); err == nil {
+			parsed = append(parsed, pfx.Masked())
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			u := addr.Unmap().WithZone("")
+			parsed = append(parsed, netip.PrefixFrom(u, u.BitLen()))
+		}
+	}
+	if len(parsed) == 0 {
+		return
+	}
+	g.mu.Lock()
+	g.ownerCIDRs = append(g.ownerCIDRs, parsed...)
+	g.mu.Unlock()
+}
+
+// AddProtectedPorts registers additional TCP/UDP ports that close_port must never block.
+func (g *Guard) AddProtectedPorts(ports ...int) {
+	g.mu.Lock()
+	if g.protectedPorts == nil {
+		g.protectedPorts = make(map[int]string)
+	}
+	for _, p := range ports {
+		if p > 0 && p <= 65535 {
+			if _, exists := g.protectedPorts[p]; !exists {
+				g.protectedPorts[p] = "protected"
+			}
+		}
+	}
+	g.mu.Unlock()
+}
+
+// IsProtectedPort reports whether port is protected from firewall close_port actions.
+func (g *Guard) IsProtectedPort(port int) (bool, string) {
+	if port <= 0 || port > 65535 {
+		return false, ""
+	}
+	if port == 22 {
+		return true, "SSH"
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if port == g.sshPort {
+		return true, "SSH"
+	}
+	for _, sp := range g.sshPorts {
+		if port == sp {
+			return true, "SSH"
+		}
+	}
+	if reason, ok := g.protectedPorts[port]; ok {
+		return true, reason
+	}
+	return false, ""
+}
+
 // SetSSHPort overrides the detected SSH port.
 func (g *Guard) SetSSHPort(port int) {
 	g.mu.Lock()
 	if port > 0 && port <= 65535 {
 		g.sshPort = port
+		if g.protectedPorts == nil {
+			g.protectedPorts = make(map[int]string)
+		}
+		g.protectedPorts[port] = "SSH"
+		found := false
+		for _, p := range g.sshPorts {
+			if p == port {
+				found = true
+				break
+			}
+		}
+		if !found {
+			g.sshPorts = append(g.sshPorts, port)
+		}
 	}
 	g.mu.Unlock()
 }
@@ -344,36 +562,138 @@ func (g *Guard) SSHPort() int {
 	return g.sshPort
 }
 
-// ParseSSHPort extracts the port number from `sshd -T` output, defaulting to 22.
-func ParseSSHPort(output string) int {
+// SSHPorts returns all configured SSH daemon ports (defaulting to [22]).
+func (g *Guard) SSHPorts() []int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if len(g.sshPorts) == 0 {
+		if g.sshPort > 0 {
+			return []int{g.sshPort}
+		}
+		return []int{22}
+	}
+	out := make([]int, len(g.sshPorts))
+	copy(out, g.sshPorts)
+	return out
+}
+
+// ParseSSHPorts extracts all valid Port directives from `sshd -T` or sshd_config text.
+func ParseSSHPorts(output string) []int {
+	var ports []int
+	seen := make(map[int]struct{})
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(strings.ToLower(line), "port ") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				if p, err := strconv.Atoi(parts[1]); err == nil && p > 0 && p <= 65535 {
-					return p
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "port") {
+			if p, err := strconv.Atoi(fields[1]); err == nil && p > 0 && p <= 65535 {
+				if _, dup := seen[p]; !dup {
+					seen[p] = struct{}{}
+					ports = append(ports, p)
 				}
 			}
 		}
 	}
+	return ports
+}
+
+// ParseSSHPort extracts the first port number from `sshd -T` output, defaulting to 22.
+func ParseSSHPort(output string) int {
+	if ports := ParseSSHPorts(output); len(ports) > 0 {
+		return ports[0]
+	}
 	return 22
 }
 
-func detectSSHPort() int {
+// ParseSSHPortsFromFiles parses all Port directives from mainConfigPath and drop-in *.conf
+// files under confDir (e.g. /etc/ssh/sshd_config and /etc/ssh/sshd_config.d).
+func ParseSSHPortsFromFiles(mainConfigPath, confDir string) []int {
+	var ports []int
+	seen := make(map[int]struct{})
+	add := func(list []int) {
+		for _, p := range list {
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				ports = append(ports, p)
+			}
+		}
+	}
+
+	if confDir != "" {
+		if entries, err := os.ReadDir(confDir); err == nil {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
+					names = append(names, e.Name())
+				}
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if data, rErr := os.ReadFile(filepath.Join(confDir, name)); rErr == nil {
+					add(ParseSSHPorts(string(data)))
+				}
+			}
+		}
+	}
+	if mainConfigPath != "" {
+		if data, err := os.ReadFile(mainConfigPath); err == nil {
+			add(ParseSSHPorts(string(data)))
+		}
+	}
+	return ports
+}
+
+func detectSSHPorts() []int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, "sshd", "-T").Output(); err == nil {
-		if p := ParseSSHPort(string(out)); p > 0 {
-			return p
+		if ports := ParseSSHPorts(string(out)); len(ports) > 0 {
+			return ports
 		}
 	}
-	// Fallback: parse /etc/ssh/sshd_config directly.
-	if data, err := os.ReadFile("/etc/ssh/sshd_config"); err == nil {
-		return ParseSSHPort(string(data))
+	// Fallback: parse /etc/ssh/sshd_config.d/*.conf and /etc/ssh/sshd_config directly.
+	if ports := ParseSSHPortsFromFiles("/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d"); len(ports) > 0 {
+		return ports
 	}
-	return 22
+	return []int{22}
+}
+
+func parseListenPort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func parseDSNPort(dsn string) int {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return 0
+	}
+	u, err := url.Parse(dsn)
+	if err != nil || u.Port() == "" {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
 }
 
 func normalizeSSHFingerprint(fp string) string {
@@ -403,6 +723,7 @@ func (g *Guard) WhitelistOwnerIP(ip string, ttl time.Duration, reason string) {
 
 	g.mu.Lock()
 	now := g.nowFn()
+	delete(g.revokedOwnerIPs, norm)
 	g.ownerIPs[norm] = whitelistEntry{
 		expiresAt: now.Add(ttl),
 		reason:    reason,
@@ -413,8 +734,35 @@ func (g *Guard) WhitelistOwnerIP(ip string, ttl time.Duration, reason string) {
 	g.mu.Unlock()
 }
 
+// RevokeOwnerIP removes ip from dynamic owner whitelists (ownerIPs and ownerKeyLoginIPs)
+// and records a 24h revoke override taking precedence over activeSSHIPsFn (while never
+// revoking loopback or link-local anti-lockout protections). Used by Telegram "Not Me! Ban IP".
+func (g *Guard) RevokeOwnerIP(ip string) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || linkLocalV4.Contains(addr) || linkLocalV6.Contains(addr) {
+		return
+	}
+	norm := addr.String()
+
+	g.mu.Lock()
+	now := g.nowFn()
+	delete(g.ownerIPs, norm)
+	delete(g.ownerKeyLoginIPs, norm)
+	delete(g.ownerSeenEver, norm)
+	if g.revokedOwnerIPs == nil {
+		g.revokedOwnerIPs = make(map[string]time.Time)
+	}
+	g.revokedOwnerIPs[norm] = now.Add(revokedOwnerIPTTL)
+	g.mu.Unlock()
+}
+
 // ProcessSSHLogLine checks an auth/sshd log line for an accepted owner public key.
-// If matched, it auto-whitelists the source IP for 2h and returns (ip, true, isNewIP).
+// If matched, it auto-whitelists the source IP for 2h (and confirms key login for 4h)
+// and returns (ip, true, isNewIP). Revoked IPs are never re-whitelisted during their revoke TTL.
 func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP bool) {
 	m := reSSHAcceptedKey.FindStringSubmatch(line)
 	if len(m) < 4 {
@@ -436,10 +784,13 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 	}
 	norm := addr.Unmap().WithZone("").String()
 	now := g.nowFn()
+	if revExp, revoked := g.revokedOwnerIPs[norm]; revoked && now.Before(revExp) {
+		return "", false, false
+	}
 	_, seen := g.ownerSeenEver[norm]
 	isNewIP = !seen
 	g.ownerSeenEver[norm] = now
-	g.ownerKeyLoginIPs[norm] = struct{}{}
+	g.ownerKeyLoginIPs[norm] = now.Add(ownerKeyLoginTTL)
 	g.ownerIPs[norm] = whitelistEntry{
 		expiresAt: now.Add(2 * time.Hour),
 		reason:    fmt.Sprintf("owner ssh key %s user=%s", fp, user),
@@ -448,8 +799,10 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 }
 
 // IsOwnerIP returns true if ip is protected by anti-lockout rules:
-// loopback, Tailscale 100.64.0.0/10, active SSH session IPs, active WireGuard/private mgmt,
-// or dynamically whitelisted via owner SSH key fingerprint.
+// loopback, link-local, explicit owner CIDRs, Tailscale 100.64.0.0/10, active verified
+// SSH session IPs, active WireGuard subnets, or dynamically whitelisted via owner SSH key.
+// Revoked IPs (via RevokeOwnerIP) override dynamic/active SSH protection for 24h while
+// loopback and link-local addresses always remain protected.
 func (g *Guard) IsOwnerIP(ip string) bool {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
@@ -464,16 +817,27 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 		return true
 	}
 
+	norm := addr.String()
 	g.mu.RLock()
 	now := g.nowFn()
-	entry, ok := g.ownerIPs[addr.String()]
+	revExp, revoked := g.revokedOwnerIPs[norm]
+	entry, ok := g.ownerIPs[norm]
+	cidrs := append([]netip.Prefix(nil), g.ownerCIDRs...)
 	activeFn := g.activeSSHIPsFn
 	wgFn := g.wgSubnetsFn
 	tsFn := g.tailscaleActiveFn
 	g.mu.RUnlock()
 
+	if revoked && now.Before(revExp) {
+		return false
+	}
 	if ok && now.Before(entry.expiresAt) {
 		return true
+	}
+	for _, pfx := range cidrs {
+		if pfx.Contains(addr) {
+			return true
+		}
 	}
 	if tailscalePrefix.Contains(addr) && tsFn != nil && tsFn() {
 		return true
@@ -635,8 +999,8 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 
 	case "close_port", "firewall_close_port":
 		port := parsePortTarget(tgt, params)
-		if port == g.SSHPort() || port == 22 {
-			return fmt.Errorf("%w: refusing to close SSH port %d", ErrAntiLockout, port)
+		if protected, reason := g.IsProtectedPort(port); protected {
+			return fmt.Errorf("%w: refusing to close protected %s port %d", ErrAntiLockout, reason, port)
 		}
 
 	case "firewall_action":
@@ -656,8 +1020,8 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 		}
 		if op == "close_port" {
 			port := parsePortTarget(tgt, params)
-			if port == g.SSHPort() || port == 22 {
-				return fmt.Errorf("%w: refusing to close SSH port %d", ErrAntiLockout, port)
+			if protected, reason := g.IsProtectedPort(port); protected {
+				return fmt.Errorf("%w: refusing to close protected %s port %d", ErrAntiLockout, reason, port)
 			}
 		}
 
@@ -666,25 +1030,36 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 		if op == "" {
 			op = strings.ToLower(strings.TrimSpace(stringParam(params, "action")))
 		}
-		if tgt != "" && !IsValidSystemdUnit(tgt) {
-			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, tgt)
-		}
 		unitParam := strings.TrimSpace(stringParam(params, "unit"))
-		if unitParam != "" && !IsValidSystemdUnit(unitParam) {
-			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, unitParam)
-		}
-		if op == "stop" || op == "disable" || op == "mask" {
-			if isProtectedService(tgt) {
-				return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, tgt)
+		for _, u := range []string{tgt, unitParam} {
+			if u == "" {
+				continue
 			}
-			if unitParam != "" && isProtectedService(unitParam) {
-				return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, unitParam)
+			if !IsValidSystemdUnit(u) {
+				return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, u)
+			}
+			if !IsAllowedSystemdActionUnit(u) {
+				return fmt.Errorf("%w: systemd unit type %q is not permitted (only .service, .socket, .timer allowed)", ErrAntiLockout, u)
+			}
+			if isDangerousSystemdUnit(u) {
+				return fmt.Errorf("%w: refusing to %s dangerous systemd unit %q", ErrAntiLockout, op, u)
+			}
+			if op == "restart" && isVigilService(u) {
+				return fmt.Errorf("%w: refusing to restart vigil service %q", ErrAntiLockout, u)
+			}
+			if op == "stop" || op == "disable" || op == "mask" {
+				if isProtectedService(u) {
+					return fmt.Errorf("%w: refusing to %s critical service %q", ErrAntiLockout, op, u)
+				}
 			}
 		}
 
 	case "stop_service", "disable_service":
 		if tgt != "" && !IsValidSystemdUnit(tgt) {
 			return fmt.Errorf("%w: invalid systemd unit %q", ErrDangerousAction, tgt)
+		}
+		if tgt != "" && !IsAllowedSystemdActionUnit(tgt) {
+			return fmt.Errorf("%w: systemd unit type %q is not permitted", ErrAntiLockout, tgt)
 		}
 		if isProtectedService(tgt) {
 			return fmt.Errorf("%w: refusing to stop/disable critical service %q", ErrAntiLockout, tgt)
@@ -703,21 +1078,192 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 
 	case "docker_action":
 		op := strings.ToLower(strings.TrimSpace(stringParam(params, "op")))
-		if (op == "stop" || op == "pause" || op == "kill") && strings.Contains(strings.ToLower(tgt), "vigil") {
-			return fmt.Errorf("%w: refusing to %s vigil container %q", ErrAntiLockout, op, tgt)
+		if op == "stop" || op == "pause" || op == "kill" || op == "restart" {
+			candidates := make([]string, 0, 2)
+			if tgt != "" {
+				candidates = append(candidates, tgt)
+			}
+			if ctr := strings.TrimSpace(stringParam(params, "container")); ctr != "" && ctr != tgt {
+				candidates = append(candidates, ctr)
+			}
+			for _, cand := range candidates {
+				if err := g.checkDockerTarget(op, cand); err != nil {
+					return err
+				}
+			}
+		}
+
+	case "patch_package", "remove_package":
+		op := strings.ToLower(strings.TrimSpace(stringParam(params, "op")))
+		if act == "remove_package" || op == "remove" || op == "purge" || op == "uninstall" || op == "erase" || op == "autoremove" {
+			for _, rawPkg := range []string{tgt, strings.TrimSpace(stringParam(params, "package"))} {
+				if rawPkg == "" {
+					continue
+				}
+				base := strings.TrimRight(strings.ToLower(rawPkg), "-+")
+				if isProtectedPackage(base) {
+					return fmt.Errorf("%w: refusing to remove critical package %q", ErrAntiLockout, base)
+				}
+			}
+			return fmt.Errorf("%w: package removal operation %q is forbidden", ErrDangerousAction, op)
+		}
+		for _, rawPkg := range []string{tgt, strings.TrimSpace(stringParam(params, "package"))} {
+			if rawPkg == "" {
+				continue
+			}
+			if strings.HasSuffix(rawPkg, "-") || strings.HasSuffix(rawPkg, "+") {
+				base := strings.TrimRight(strings.ToLower(rawPkg), "-+")
+				if isProtectedPackage(base) {
+					return fmt.Errorf("%w: refusing package modifier %q on critical package %q", ErrAntiLockout, rawPkg, base)
+				}
+				return fmt.Errorf("%w: package removal/install modifier %q is forbidden", ErrDangerousAction, rawPkg)
+			}
+			if !reStrictPkgName.MatchString(rawPkg) {
+				return fmt.Errorf("%w: invalid package name %q", ErrDangerousAction, rawPkg)
+			}
 		}
 	}
 
 	return nil
 }
 
+func (g *Guard) checkDockerTarget(op, target string) error {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil
+	}
+	g.mu.RLock()
+	selfFn := g.selfCgroupFn
+	inspectFn := g.dockerInspectFn
+	g.mu.RUnlock()
+
+	selfCID := ""
+	if selfFn != nil {
+		selfCID = selfFn()
+	}
+	if IsProtectedDockerTarget(target, selfCID) {
+		return fmt.Errorf("%w: refusing to %s protected container %q", ErrAntiLockout, op, target)
+	}
+	if inspectFn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		name, image, id, err := inspectFn(ctx, target)
+		cancel()
+		if err == nil {
+			if IsProtectedDockerMeta(name, image, id, selfCID) {
+				return fmt.Errorf("%w: refusing to %s protected container %q (resolved name=%q image=%q id=%q)", ErrAntiLockout, op, target, name, image, shortContainerID(id))
+			}
+		} else if IsHexContainerID(target) {
+			// Fail closed for hex container IDs when inspection fails so callers cannot
+			// bypass container-name protection by passing a raw hex ID.
+			return fmt.Errorf("%w: refusing to %s unverified hex container ID %q (docker inspect failed: %v)", ErrAntiLockout, op, target, err)
+		}
+	}
+	return nil
+}
+
+// IsHexContainerID reports whether s looks like a Docker hex container ID (6-64 hex chars).
+func IsHexContainerID(s string) bool {
+	return reHexContainerID.MatchString(strings.TrimSpace(s))
+}
+
+// ParseSelfContainerID extracts a 64-char hex container ID from /proc/self/cgroup
+// (or /proc/self/mountinfo) text, returning "" if not running inside a container.
+func ParseSelfContainerID(data string) string {
+	if m := reCgroupContainerID.FindStringSubmatch(data); len(m) >= 2 {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+func (g *Guard) defaultSelfContainerID() string {
+	g.mu.RLock()
+	procRoot := g.procRoot
+	g.mu.RUnlock()
+	if data, err := os.ReadFile(filepath.Join(procRoot, "self", "cgroup")); err == nil {
+		if cid := ParseSelfContainerID(string(data)); cid != "" {
+			return cid
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(procRoot, "self", "mountinfo")); err == nil {
+		if cid := ParseSelfContainerID(string(data)); cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
+func defaultDockerInspect(ctx context.Context, target string) (string, string, string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", "", "", err
+	}
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Name}}|{{.Config.Image}}|{{.Id}}", "--", target).Output()
+	if err != nil {
+		return "", "", "", err
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(parts) < 3 {
+		return "", "", "", fmt.Errorf("unexpected docker inspect output")
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2]), nil
+}
+
+// IsProtectedDockerTarget checks a raw container target name or hex ID against
+// protected names (vigil, vigil-postgres, vigil-pg) and selfContainerID.
+func IsProtectedDockerTarget(target, selfContainerID string) bool {
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(target)), "/")
+	if norm == "" {
+		return false
+	}
+	if norm == "vigil" || norm == "vigil-postgres" || norm == "vigil-pg" || strings.Contains(norm, "vigil") {
+		return true
+	}
+	selfCID := strings.ToLower(strings.TrimSpace(selfContainerID))
+	if selfCID != "" && IsHexContainerID(norm) {
+		if norm == selfCID || strings.HasPrefix(selfCID, norm) || strings.HasPrefix(norm, selfCID) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsProtectedDockerMeta checks resolved Docker inspect metadata (Name, Config.Image, Id)
+// against protected container names (vigil, vigil-postgres, vigil-pg) and selfContainerID.
+func IsProtectedDockerMeta(name, image, id, selfContainerID string) bool {
+	n := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "/")
+	img := strings.ToLower(strings.TrimSpace(image))
+	cid := strings.ToLower(strings.TrimSpace(id))
+	selfCID := strings.ToLower(strings.TrimSpace(selfContainerID))
+
+	if n == "vigil" || n == "vigil-postgres" || n == "vigil-pg" || strings.Contains(n, "vigil") {
+		return true
+	}
+	if strings.Contains(img, "vigil") {
+		return true
+	}
+	if selfCID != "" && cid != "" {
+		if cid == selfCID || (len(cid) >= 12 && strings.HasPrefix(selfCID, cid)) || (len(selfCID) >= 12 && strings.HasPrefix(cid, selfCID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func shortContainerID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
 // IsProtectedProcess returns true for PID <= 1, self, verified system/root instances of
-// systemd/sshd/vigil/tailscaled/etc., and interactive owner SSH session processes.
+// systemd/sshd/vigil/tailscaled/dockerd/containerd/crowdsec/fail2ban-server/postgres/etc.,
+// and interactive owner SSH session processes.
 //
-// Security: it NEVER trusts caller-supplied name or /proc/<pid>/status Name: (prctl-spoofable),
-// nor raw filepath.Base(exe) alone. It reads /proc/<pid>/exe, rejects "(deleted)" binaries,
-// requires a canonical path under trusted system prefixes (or vigil's own resolved exe path),
-// and verifies the process UID is root/system (or matches os.Getuid() for vigil itself).
+// Security: it NEVER trusts caller-supplied name or /proc/<pid>/status Name: alone (prctl-spoofable).
+// It inspects /proc/<pid>/exe, falls back to kernel-controlled /proc/<pid>/cgroup (protected systemd
+// units) and /proc/<pid>/comm for upgraded "(deleted)" binaries or interpreter-backed protected services,
+// and FAILS CLOSED on EACCES/EPERM (only permitting non-existent ENOENT or verified non-protected PIDs).
 func (g *Guard) IsProtectedProcess(pid int, _ string, isInteractive bool) bool {
 	if pid <= 1 || (g.selfPID > 0 && pid == g.selfPID) {
 		return true
@@ -732,26 +1278,84 @@ func (g *Guard) IsProtectedProcess(pid int, _ string, isInteractive bool) bool {
 	selfUID := g.selfUID
 	g.mu.RUnlock()
 
-	if exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err == nil {
-		if !strings.HasSuffix(exe, " (deleted)") {
-			cleanExe := filepath.Clean(exe)
-			if filepath.IsAbs(cleanExe) {
-				realUID, effUID, uidOK := readProcUIDs(procRoot, pid)
-				if uidOK {
-					// Vigil's own resolved executable running as root or vigil's own UID.
-					if selfExe != "" && cleanExe == selfExe &&
-						(realUID == 0 || realUID == selfUID) &&
-						(effUID == 0 || effUID == selfUID) {
-						return true
-					}
-					// Trusted system binary running as root or a system service UID (< 1000).
-					if hasTrustedSystemPrefix(cleanExe) &&
-						isSystemOrRootUID(realUID) &&
-						isSystemOrRootUID(effUID) &&
-						isProtectedProcBase(filepath.Base(cleanExe)) {
-						return true
-					}
-				}
+	exePath := filepath.Join(procRoot, strconv.Itoa(pid), "exe")
+	exe, err := os.Readlink(exePath)
+	if err != nil {
+		// Fail CLOSED on EACCES/EPERM or any non-ENOENT error reading /proc/<pid>/exe.
+		if isPermissionErr(err) {
+			return true
+		}
+		if !isNotExistErr(err) {
+			return true
+		}
+		// ENOENT: if the process itself exists in a protected systemd unit cgroup, protect it;
+		// otherwise allow non-existent PIDs or synthetic test entries without exe/protected cgroup.
+		realUID, effUID, uidOK, uidErr := readProcUIDsErr(procRoot, pid)
+		if isPermissionErr(uidErr) {
+			return true
+		}
+		cgProt, cgErr := isProtectedCgroup(procRoot, pid)
+		if isPermissionErr(cgErr) {
+			return true
+		}
+		if cgProt && uidOK && isSystemOrSelfUID(realUID, effUID, selfUID) {
+			return true
+		}
+		return g.IsInteractiveOwnerProcess(pid)
+	}
+
+	realUID, effUID, uidOK, uidErr := readProcUIDsErr(procRoot, pid)
+	if isPermissionErr(uidErr) {
+		return true
+	}
+
+	if strings.HasSuffix(exe, " (deleted)") {
+		// Upgraded legitimate daemons (e.g. sshd/postgres/vigil after package upgrade) have
+		// " (deleted)" on /proc/<pid>/exe. Verify via kernel-managed /proc/<pid>/cgroup +
+		// stripped exe base or /proc/<pid>/comm rather than blindly trusting a bare deleted path.
+		cgProt, cgErr := isProtectedCgroup(procRoot, pid)
+		if isPermissionErr(cgErr) {
+			return true
+		}
+		if cgProt && uidOK && isSystemOrSelfUID(realUID, effUID, selfUID) {
+			stripped := filepath.Clean(strings.TrimSuffix(exe, " (deleted)"))
+			if selfExe != "" && stripped == selfExe {
+				return true
+			}
+			if filepath.IsAbs(stripped) && hasTrustedSystemPrefix(stripped) && isProtectedProcBase(filepath.Base(stripped)) {
+				return true
+			}
+			if comm := readProcComm(procRoot, pid); isProtectedProcBase(comm) {
+				return true
+			}
+		}
+		return g.IsInteractiveOwnerProcess(pid)
+	}
+
+	cleanExe := filepath.Clean(exe)
+	if filepath.IsAbs(cleanExe) && uidOK {
+		// Vigil's own resolved executable running as root or vigil's own UID.
+		if selfExe != "" && cleanExe == selfExe &&
+			(realUID == 0 || realUID == selfUID) &&
+			(effUID == 0 || effUID == selfUID) {
+			return true
+		}
+		// Trusted system binary running as root or a system service UID (< 1000).
+		if hasTrustedSystemPrefix(cleanExe) &&
+			isSystemOrRootUID(realUID) &&
+			isSystemOrRootUID(effUID) &&
+			isProtectedProcBase(filepath.Base(cleanExe)) {
+			return true
+		}
+		// Interpreter-backed protected services (e.g. /usr/bin/python3 running fail2ban-server
+		// inside system.slice/fail2ban.service): verify via kernel-controlled cgroup + system UID.
+		if hasTrustedSystemPrefix(cleanExe) && isSystemOrSelfUID(realUID, effUID, selfUID) {
+			cgProt, cgErr := isProtectedCgroup(procRoot, pid)
+			if isPermissionErr(cgErr) {
+				return true
+			}
+			if cgProt {
+				return true
 			}
 		}
 	}
@@ -760,6 +1364,101 @@ func (g *Guard) IsProtectedProcess(pid int, _ string, isInteractive bool) bool {
 		return true
 	}
 	return false
+}
+
+func isPermissionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrPermission) || os.IsPermission(err)
+}
+
+func isNotExistErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no such process")
+}
+
+func isSystemOrSelfUID(realUID, effUID, selfUID int) bool {
+	return (isSystemOrRootUID(realUID) || realUID == selfUID) &&
+		(isSystemOrRootUID(effUID) || effUID == selfUID)
+}
+
+// isProtectedCgroup parses /proc/<pid>/cgroup and returns true if any systemd unit
+// segment in the process's cgroup path matches protectedServices.
+func isProtectedCgroup(procRoot string, pid int) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false, err
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		cgPath := strings.TrimSpace(parts[2])
+		for _, seg := range strings.Split(cgPath, "/") {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			lower := strings.ToLower(seg)
+			if strings.HasSuffix(lower, ".service") || strings.HasSuffix(lower, ".socket") {
+				if isProtectedService(seg) {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func isSSHServiceCgroup(procRoot string, pid int) bool {
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		parts := strings.SplitN(strings.TrimSpace(scanner.Text()), ":", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		for _, seg := range strings.Split(parts[2], "/") {
+			switch strings.ToLower(strings.TrimSpace(seg)) {
+			case "ssh.service", "sshd.service", "ssh.socket", "sshd.socket":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func readProcComm(procRoot string, pid int) string {
+	if data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "comm")); err == nil {
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return s
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "status")); err == nil {
+		scanner := bufio.NewScanner(strings.NewReader(string(data)))
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "Name:") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+			}
+		}
+	}
+	return ""
 }
 
 func hasTrustedSystemPrefix(cleanAbsPath string) bool {
@@ -783,7 +1482,7 @@ func isProtectedProcBase(base string) bool {
 	if _, ok := protectedProcNames[b]; ok {
 		return true
 	}
-	if strings.HasPrefix(b, "sshd:") || strings.HasPrefix(b, "sshd-") || strings.HasPrefix(b, "systemd-") {
+	if strings.HasPrefix(b, "sshd:") || strings.HasPrefix(b, "sshd-") || strings.HasPrefix(b, "systemd-") || strings.HasPrefix(b, "containerd-shim") {
 		return true
 	}
 	return false
@@ -855,8 +1554,24 @@ func isTrustedRootSSHD(procRoot string, pid int) bool {
 		return false
 	}
 	exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe"))
-	if err != nil || strings.HasSuffix(exe, " (deleted)") {
+	if err != nil {
 		return false
+	}
+	if strings.HasSuffix(exe, " (deleted)") {
+		// Only accept an upgraded "(deleted)" sshd binary when kernel-managed /proc/<pid>/cgroup
+		// proves it belongs to ssh.service/sshd.service (preventing deleted-binary spoofing).
+		stripped := filepath.Clean(strings.TrimSuffix(exe, " (deleted)"))
+		if !filepath.IsAbs(stripped) {
+			return false
+		}
+		if _, ok := trustedSSHDBinaries[stripped]; !ok {
+			return false
+		}
+		if !isSSHServiceCgroup(procRoot, pid) {
+			return false
+		}
+		realUID, effUID, uidOK := readProcUIDs(procRoot, pid)
+		return uidOK && realUID == 0 && effUID == 0
 	}
 	cleanExe := filepath.Clean(exe)
 	if !filepath.IsAbs(cleanExe) {
@@ -904,7 +1619,7 @@ func (g *Guard) hasSSHLineage(procRoot string, pid int) bool {
 	// Extract the real SSH client peer IP from the verified root sshd ancestor's
 	// actual established TCP socket fd (/proc/<sshd_pid>/fd/* -> socket:[inode]
 	// matched in /proc/net/tcp and /proc/net/tcp6).
-	peerIPs := readSSHDPeerIPs(procRoot, sshdPID, g.SSHPort())
+	peerIPs := readSSHDPeerIPs(procRoot, sshdPID, g.SSHPorts())
 	if len(peerIPs) > 0 {
 		for _, peerIP := range peerIPs {
 			if !g.IsOwnerIP(peerIP) {
@@ -944,10 +1659,15 @@ func readProcPPID(procRoot string, pid int) (int, error) {
 
 // readProcUIDs parses the real and effective UIDs from /proc/<pid>/status ("Uid:\t<r> <e> <s> <fs>").
 func readProcUIDs(procRoot string, pid int) (realUID, effUID int, ok bool) {
+	r, e, ok, _ := readProcUIDsErr(procRoot, pid)
+	return r, e, ok
+}
+
+func readProcUIDsErr(procRoot string, pid int) (realUID, effUID int, ok bool, err error) {
 	statusPath := filepath.Join(procRoot, strconv.Itoa(pid), "status")
 	data, err := os.ReadFile(statusPath)
 	if err != nil {
-		return -1, -1, false
+		return -1, -1, false, err
 	}
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	for scanner.Scan() {
@@ -957,22 +1677,22 @@ func readProcUIDs(procRoot string, pid int) (realUID, effUID int, ok bool) {
 		}
 		fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
 		if len(fields) < 2 {
-			return -1, -1, false
+			return -1, -1, false, nil
 		}
 		r, err1 := strconv.Atoi(fields[0])
 		e, err2 := strconv.Atoi(fields[1])
 		if err1 != nil || err2 != nil || r < 0 || e < 0 {
-			return -1, -1, false
+			return -1, -1, false, nil
 		}
-		return r, e, true
+		return r, e, true, nil
 	}
-	return -1, -1, false
+	return -1, -1, false, nil
 }
 
 // readSSHDPeerIPs resolves established TCP peer IPs owned by sshdPID by inspecting
 // /proc/<sshdPID>/fd/* for `socket:[inode]` links and matching those inodes against
 // /proc/<sshdPID>/net/tcp{,6} (falling back to /proc/net/tcp{,6}).
-func readSSHDPeerIPs(procRoot string, sshdPID int, sshPort int) []string {
+func readSSHDPeerIPs(procRoot string, sshdPID int, sshPorts []int) []string {
 	fdDir := filepath.Join(procRoot, strconv.Itoa(sshdPID), "fd")
 	entries, err := os.ReadDir(fdDir)
 	if err != nil || len(entries) == 0 {
@@ -993,6 +1713,13 @@ func readSSHDPeerIPs(procRoot string, sshdPID int, sshPort int) []string {
 	}
 	if len(inodes) == 0 {
 		return nil
+	}
+
+	sshPortSet := map[int]struct{}{22: {}}
+	for _, p := range sshPorts {
+		if p > 0 && p <= 65535 {
+			sshPortSet[p] = struct{}{}
+		}
 	}
 
 	var sshPortPeers []string
@@ -1039,7 +1766,7 @@ func readSSHDPeerIPs(procRoot string, sshdPID int, sshPort int) []string {
 				seenAll[peerIP] = struct{}{}
 				allPeers = append(allPeers, peerIP)
 			}
-			if int(localPort) == sshPort || localPort == 22 {
+			if _, isSSHPort := sshPortSet[int(localPort)]; isSSHPort {
 				if _, dup := seenSSH[peerIP]; !dup {
 					seenSSH[peerIP] = struct{}{}
 					sshPortPeers = append(sshPortPeers, peerIP)
@@ -1106,12 +1833,24 @@ func defaultWhoOutput() (string, error) {
 
 func (g *Guard) defaultActiveSSHIPs() []string {
 	g.mu.RLock()
+	now := g.nowFn()
 	hasFPs := len(g.ownerFPs) > 0
+	selfUID := g.selfUID
+	revoked := make(map[string]time.Time, len(g.revokedOwnerIPs))
+	for ip, exp := range g.revokedOwnerIPs {
+		if now.Before(exp) {
+			revoked[ip] = exp
+		}
+	}
 	var confirmed map[string]struct{}
 	if hasFPs {
 		confirmed = make(map[string]struct{}, len(g.ownerKeyLoginIPs))
-		for ip := range g.ownerKeyLoginIPs {
-			confirmed[ip] = struct{}{}
+		for ip, exp := range g.ownerKeyLoginIPs {
+			if now.Before(exp) {
+				if _, isRev := revoked[ip]; !isRev {
+					confirmed[ip] = struct{}{}
+				}
+			}
 		}
 	}
 	whoFn := g.whoOutputFn
@@ -1126,6 +1865,9 @@ func (g *Guard) defaultActiveSSHIPs() []string {
 	add := func(s string) {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
 			norm := addr.Unmap().WithZone("").String()
+			if _, isRev := revoked[norm]; isRev {
+				return
+			}
 			if hasFPs {
 				if _, ok := confirmed[norm]; !ok {
 					return
@@ -1137,22 +1879,43 @@ func (g *Guard) defaultActiveSSHIPs() []string {
 			}
 		}
 	}
-	if v := os.Getenv("SSH_CONNECTION"); v != "" {
-		if f := strings.Fields(v); len(f) > 0 {
-			add(f[0])
+	if hasFPs || selfUID == 0 {
+		if v := os.Getenv("SSH_CONNECTION"); v != "" {
+			if f := strings.Fields(v); len(f) > 0 {
+				add(f[0])
+			}
+		}
+		if v := os.Getenv("SSH_CLIENT"); v != "" {
+			if f := strings.Fields(v); len(f) > 0 {
+				add(f[0])
+			}
 		}
 	}
-	if v := os.Getenv("SSH_CLIENT"); v != "" {
-		if f := strings.Fields(v); len(f) > 0 {
-			add(f[0])
-		}
-	}
-	// Best-effort check of `who` output for active ssh sessions.
+	// Inspect `who` output for active SSH sessions:
+	// - When owner_ssh_fingerprints is configured: only IPs previously confirmed by owner key login (within 4h TTL).
+	// - When owner_ssh_fingerprints is empty: ONLY interactive root TTY sessions (never arbitrary unprivileged SSH users).
 	if whoFn != nil {
 		if out, err := whoFn(); err == nil {
-			for _, m := range reWhoParenIP.FindAllStringSubmatch(out, -1) {
-				if len(m) > 1 {
-					add(m[1])
+			scanner := bufio.NewScanner(strings.NewReader(out))
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" {
+					continue
+				}
+				if !hasFPs {
+					fields := strings.Fields(line)
+					if len(fields) < 2 || fields[0] != "root" {
+						continue
+					}
+					tty := fields[1]
+					if !strings.HasPrefix(tty, "pts/") && !strings.HasPrefix(tty, "tty") {
+						continue
+					}
+				}
+				for _, m := range reWhoParenIP.FindAllStringSubmatch(line, -1) {
+					if len(m) > 1 {
+						add(m[1])
+					}
 				}
 			}
 		}
@@ -1303,13 +2066,66 @@ func IsValidSystemdUnit(unit string) bool {
 	return reValidSystemdUnit.MatchString(u)
 }
 
+// IsAllowedSystemdActionUnit validates that unit is a valid systemd identifier
+// restricted to .service, .socket, .timer (or unsuffixed service names) — explicitly
+// rejecting .target, .slice, .mount, .scope, and other host-wide unit types.
+func IsAllowedSystemdActionUnit(unit string) bool {
+	if !IsValidSystemdUnit(unit) {
+		return false
+	}
+	u := strings.ToLower(strings.TrimSpace(unit))
+	if strings.HasSuffix(u, ".service") || strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".timer") {
+		return true
+	}
+	for _, bad := range disallowedSystemdUnitSuffixes {
+		if strings.HasSuffix(u, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSystemdActionSuffix(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimSuffix(n, ".service")
+	n = strings.TrimSuffix(n, ".socket")
+	n = strings.TrimSuffix(n, ".timer")
+	return n
+}
+
 func isProtectedService(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
 	if _, ok := protectedServices[n]; ok {
 		return true
 	}
-	trimmed := strings.TrimSuffix(strings.TrimSuffix(n, ".service"), ".socket")
-	_, ok := protectedServices[trimmed]
+	trimmed := stripSystemdActionSuffix(n)
+	if _, ok := protectedServices[trimmed]; ok {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "wg-quick@") ||
+		strings.HasPrefix(trimmed, "postgresql@") ||
+		strings.HasPrefix(trimmed, "postgresql-") {
+		return true
+	}
+	return false
+}
+
+func isDangerousSystemdUnit(name string) bool {
+	trimmed := stripSystemdActionSuffix(name)
+	_, ok := dangerousSystemdUnits[trimmed]
+	return ok
+}
+
+func isVigilService(name string) bool {
+	trimmed := stripSystemdActionSuffix(name)
+	return trimmed == "vigil"
+}
+
+func isProtectedPackage(pkg string) bool {
+	_, ok := protectedPackages[strings.ToLower(strings.TrimSpace(pkg))]
 	return ok
 }
 
@@ -1318,8 +2134,14 @@ func parsePortTarget(target string, params map[string]any) int {
 		switch v := p.(type) {
 		case int:
 			return v
+		case int64:
+			return int(v)
 		case float64:
 			return int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n)
+			}
 		case string:
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 				return n
@@ -1337,8 +2159,14 @@ func parsePIDTarget(target string, params map[string]any) int {
 		switch v := p.(type) {
 		case int:
 			return v
+		case int64:
+			return int(v)
 		case float64:
 			return int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n)
+			}
 		case string:
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 				return n

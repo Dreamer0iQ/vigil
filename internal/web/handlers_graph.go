@@ -170,24 +170,13 @@ func (s *Server) collectKnownNodes(ctx context.Context) (string, map[string]core
 		localName = "local"
 	}
 
-	known := make(map[string]core.NodeInfo)
-	if s.deps.Store != nil {
-		if list, err := s.deps.Store.ListNodes(ctx); err == nil {
-			for _, n := range list {
-				if n.ID == "" {
-					continue
-				}
-				known[n.ID] = n
-			}
+	collected := s.collectNodes(ctx)
+	known := make(map[string]core.NodeInfo, len(collected)+1)
+	for _, n := range collected {
+		if n.ID == "" {
+			continue
 		}
-	}
-	if s.deps.HubDispatcher != nil {
-		for _, n := range s.deps.HubDispatcher.ListNodes() {
-			if n.ID == "" {
-				continue
-			}
-			known[n.ID] = n
-		}
+		known[n.ID] = n
 	}
 
 	// Ensure local node always appears in graph topology.
@@ -231,6 +220,14 @@ func matchNodeID(itemNodeID, targetID, localName string, isLocal bool) bool {
 		return true
 	}
 	return false
+}
+
+func graphBucketNodeID(itemNodeID, localName string) string {
+	id := strings.TrimSpace(itemNodeID)
+	if id == "" || id == "local" || id == localName {
+		return localName
+	}
+	return id
 }
 
 func (s *Server) buildNodeSummary(
@@ -415,6 +412,23 @@ func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Partition backing slices by normalized node_id in O(I+A+V) to avoid O(N*(I+A+V)) scans.
+	incByNode := make(map[string][]core.Incident, len(known))
+	for _, inc := range incidents {
+		k := graphBucketNodeID(inc.NodeID, localName)
+		incByNode[k] = append(incByNode[k], inc)
+	}
+	actByNode := make(map[string][]core.ActionRecord, len(known))
+	for _, a := range actions {
+		k := graphBucketNodeID(a.NodeID, localName)
+		actByNode[k] = append(actByNode[k], a)
+	}
+	vulnByNode := make(map[string][]core.VulnFinding, len(known))
+	for _, v := range vulns {
+		k := graphBucketNodeID(v.NodeID, localName)
+		vulnByNode[k] = append(vulnByNode[k], v)
+	}
+
 	nodes := make([]graphNodeSummary, 0, len(known))
 	var totals graphTotals
 	var hubLastMon time.Time
@@ -424,7 +438,15 @@ func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 			snapCopy := snap
 			snapPtr = &snapCopy
 		}
-		ns := s.buildNodeSummary(ctx, n, localName, incidents, actions, vulns, localServices, localPorts, snapPtr)
+		nodeIncs := incByNode[n.ID]
+		nodeActs := actByNode[n.ID]
+		nodeVulns := vulnByNode[n.ID]
+		if n.ID != localName && n.Name == localName {
+			nodeIncs = append(append([]core.Incident(nil), nodeIncs...), incByNode[localName]...)
+			nodeActs = append(append([]core.ActionRecord(nil), nodeActs...), actByNode[localName]...)
+			nodeVulns = append(append([]core.VulnFinding(nil), nodeVulns...), vulnByNode[localName]...)
+		}
+		ns := s.buildNodeSummary(ctx, n, localName, nodeIncs, nodeActs, nodeVulns, localServices, localPorts, snapPtr)
 		nodes = append(nodes, ns)
 		totals.NodesTotal++
 		if ns.Status == core.NodeStatusOnline {
@@ -450,12 +472,16 @@ func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 		return nodes[i].Name < nodes[j].Name
 	})
 
-	s.cfgMu.RLock()
-	role := string(s.deps.Config.Role)
-	preset := s.deps.Config.Provider.Preset
-	model := s.deps.Config.Provider.Model
-	hubURL := s.deps.Config.Hub.URL
-	s.cfgMu.RUnlock()
+	cfg := s.snapshotConfig()
+	dbEngine := "PostgreSQL 16"
+	switch cfg.EffectiveDBDriver() {
+	case "sqlite":
+		dbEngine = "SQLite (WAL)"
+	case "postgres":
+		dbEngine = "PostgreSQL 16"
+	case "":
+		dbEngine = "None"
+	}
 
 	paused := false
 	if s.deps.AgentEngine != nil {
@@ -466,11 +492,11 @@ func (s *Server) handleGraphOverview(w http.ResponseWriter, r *http.Request) {
 		Hub: graphHubInfo{
 			ID:              localName,
 			Name:            localName,
-			Role:            role,
-			DBEngine:        "PostgreSQL 16",
-			ProviderPreset:  preset,
-			Model:           model,
-			HubURL:          hubURL,
+			Role:            string(cfg.Role),
+			DBEngine:        dbEngine,
+			ProviderPreset:  cfg.Provider.Preset,
+			Model:           cfg.Provider.Model,
+			HubURL:          cfg.Hub.URL,
 			AgentPaused:     paused,
 			LastMonitoredAt: hubLastMon,
 		},

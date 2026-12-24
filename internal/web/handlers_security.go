@@ -17,6 +17,7 @@ import (
 	"vigil/internal/core"
 	"vigil/internal/hub"
 	"vigil/internal/llm"
+	"vigil/internal/netguard"
 )
 
 func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +28,7 @@ func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	vulns, err := s.deps.Store.ListVulns(r.Context(), q.Get("node_id"), q.Get("status"))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	sortVulns(vulns)
@@ -59,7 +60,7 @@ func (s *Server) handleVulnScan(w http.ResponseWriter, r *http.Request) {
 	}
 	findings, err := s.deps.VulnScanFn(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	for i := range findings {
@@ -91,17 +92,17 @@ func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vulnerability not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if svc := strings.TrimSpace(v.Service); s.deps.DisableServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
 		if err := s.deps.DisableServiceFn(r.Context(), v.NodeID, svc); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	}
 	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusQuarantined); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	v.Status = core.VulnStatusQuarantined
@@ -122,17 +123,17 @@ func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vulnerability not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if svc := strings.TrimSpace(v.Service); s.deps.RestoreServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
 		if err := s.deps.RestoreServiceFn(r.Context(), v.NodeID, svc); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	}
 	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusOpen); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	v.Status = core.VulnStatusOpen
@@ -153,7 +154,7 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "vulnerability not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 
@@ -161,7 +162,10 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 		Days int    `json:"days"`
 		Note string `json:"note"`
 	}
-	_ = decodeOptionalJSON(r, &req)
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
 	days := req.Days
 	if days <= 0 {
 		days = 7
@@ -184,11 +188,11 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	v.Status = core.VulnStatusAccepted
@@ -202,16 +206,33 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) collectNodes(ctx context.Context) []core.NodeInfo {
 	byID := make(map[string]core.NodeInfo)
-	if s.deps.Store != nil {
-		if stored, err := s.deps.Store.ListNodes(ctx); err == nil {
-			for _, n := range stored {
+	if s.deps.HubDispatcher != nil {
+		for _, n := range s.deps.HubDispatcher.ListNodes() {
+			if n.ID != "" {
 				byID[n.ID] = n
 			}
 		}
-	}
-	if s.deps.HubDispatcher != nil {
-		for _, n := range s.deps.HubDispatcher.ListNodes() {
-			byID[n.ID] = n
+		// *hub.Server.ListNodes() already reads Store.ListNodes() and merges live heartbeats;
+		// avoid executing a duplicate Store.ListNodes() query on every request.
+		if _, isRealHub := s.deps.HubDispatcher.(*hub.Server); !isRealHub && s.deps.Store != nil {
+			if stored, err := s.deps.Store.ListNodes(ctx); err == nil {
+				for _, n := range stored {
+					if n.ID == "" {
+						continue
+					}
+					if _, exists := byID[n.ID]; !exists {
+						byID[n.ID] = n
+					}
+				}
+			}
+		}
+	} else if s.deps.Store != nil {
+		if stored, err := s.deps.Store.ListNodes(ctx); err == nil {
+			for _, n := range stored {
+				if n.ID != "" {
+					byID[n.ID] = n
+				}
+			}
 		}
 	}
 	out := make([]core.NodeInfo, 0, len(byID))
@@ -273,7 +294,7 @@ func (s *Server) hubTLSFingerprint(cfg config.Config) string {
 }
 
 func isLoopbackHost(host string) bool {
-	h := strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]"))
+	h := strings.TrimSuffix(strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]")), ".")
 	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
 		return true
 	}
@@ -293,8 +314,8 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -304,7 +325,7 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.deps.HubDispatcher.CreateJoinToken(name)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	cfg := s.snapshotConfig()
@@ -399,8 +420,8 @@ func isAllowedCloudProvider(provider string) bool {
 func (s *Server) handleSetNodeCloudBinding(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.PathValue("id"))
 	var req nodeCloudRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	s.applyNodeCloudBinding(w, r, nodeID, req)
@@ -429,13 +450,19 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 		writeError(w, http.StatusBadRequest, "instance_id is required when provider is set")
 		return
 	}
+	if provider != "" {
+		if err := config.ValidateCloudInstanceID(provider, instanceID); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	if err := s.deps.Store.SetNodeCloudBinding(r.Context(), nodeID, provider, instanceID); err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "node not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if s.deps.OnNodeCloudBinding != nil {
@@ -476,8 +503,8 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.PathValue("id"))
 	var req nodeCloudRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -495,12 +522,34 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cfg := s.snapshotConfig()
+	localName := strings.TrimSpace(cfg.NodeName)
 	var target *core.NodeInfo
 	for _, n := range s.collectNodes(r.Context()) {
 		if n.ID == nodeID {
 			copyNode := n
 			target = &copyNode
 			break
+		}
+	}
+	if target == nil && (nodeID == "local" || (localName != "" && nodeID == localName)) {
+		id := localName
+		if id == "" {
+			id = "local"
+		}
+		target = &core.NodeInfo{
+			ID:              id,
+			Name:            id,
+			Status:          core.NodeStatusOnline,
+			CloudProvider:   strings.ToLower(strings.TrimSpace(cfg.Cloud.Provider)),
+			CloudInstanceID: strings.TrimSpace(cfg.Cloud.InstanceID),
+		}
+	} else if target != nil && (target.ID == "local" || (localName != "" && target.ID == localName)) {
+		if strings.TrimSpace(target.CloudProvider) == "" {
+			target.CloudProvider = strings.ToLower(strings.TrimSpace(cfg.Cloud.Provider))
+		}
+		if strings.TrimSpace(target.CloudInstanceID) == "" {
+			target.CloudInstanceID = strings.TrimSpace(cfg.Cloud.InstanceID)
 		}
 	}
 	if target == nil {
@@ -554,7 +603,7 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 
@@ -593,8 +642,8 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		BinarySHA256 string `json:"binary_sha256"`
 	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -604,7 +653,7 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "node not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 
@@ -634,7 +683,7 @@ func (s *Server) handleListTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, err := s.deps.Store.ListTrustRules(r.Context(), r.URL.Query().Get("scope"))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if rules == nil {
@@ -652,32 +701,41 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 		Scope     string     `json:"scope"`
 		MatchExpr string     `json:"match_expr"`
 		Note      string     `json:"note"`
-		TTLDays   int        `json:"ttl_days"`
-		Days      int        `json:"days"`
+		TTLDays   *int       `json:"ttl_days"`
+		Days      *int       `json:"days"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
-	scope := strings.TrimSpace(req.Scope)
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
 	matchExpr := strings.TrimSpace(req.MatchExpr)
 	if scope == "" || matchExpr == "" {
 		writeError(w, http.StatusBadRequest, "scope and match_expr are required")
 		return
 	}
-
-	ttlDays := req.TTLDays
-	if ttlDays <= 0 && req.Days > 0 {
-		ttlDays = req.Days
+	if !isAllowedTrustScope(scope) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid trust scope %q", req.Scope))
+		return
 	}
 
+	cfg := s.snapshotConfig()
 	now := time.Now().UTC()
 	var exp *time.Time
 	if req.ExpiresAt != nil {
 		t := req.ExpiresAt.UTC()
+		if !t.After(now) || t.After(now.Add(maxTrustTTLDays*24*time.Hour)) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("expires_at must be in the future and within %d days", maxTrustTTLDays))
+			return
+		}
 		exp = &t
-	} else if ttlDays > 0 {
+	} else {
+		ttlDays, ttlErr := validateTrustTTLDays(req.TTLDays, req.Days, cfg.Security.TrustTTLDays)
+		if ttlErr != nil {
+			writeError(w, http.StatusBadRequest, ttlErr.Error())
+			return
+		}
 		t := now.Add(time.Duration(ttlDays) * 24 * time.Hour)
 		exp = &t
 	}
@@ -690,7 +748,7 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: now,
 	}
 	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	writeJSON(w, http.StatusCreated, rule)
@@ -707,7 +765,7 @@ func (s *Server) handleDeleteTrust(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "trust rule not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -807,7 +865,7 @@ func (s *Server) buildProviderPayload(ctx context.Context) map[string]any {
 		"has_tier2_api_key":             hasTier2Key,
 		"tier2_api_key_masked":          tier2Mask,
 		"ok":                            status.OK,
-		"message":                       status.Message,
+		"message":                       s.redact(status.Message),
 		"presets":                       presets,
 	}
 }
@@ -827,16 +885,53 @@ func isMaskedOrEmpty(val string) bool {
 	return false
 }
 
+func validateProviderURL(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return fmt.Errorf("invalid %s", field)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("invalid %s: must use https:// (or http:// for loopback)", field)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("invalid %s: missing host", field)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid %s: embedded credentials not allowed", field)
+	}
+	if scheme == "http" && !isLoopbackURL(trimmed) {
+		return fmt.Errorf("invalid %s: non-loopback endpoint must use https://", field)
+	}
+	return nil
+}
+
+func effectivePresetBaseURL(preset, baseURL string) string {
+	if u := strings.TrimSpace(baseURL); u != "" {
+		return u
+	}
+	if def, ok := config.Presets[strings.ToLower(strings.TrimSpace(preset))]; ok {
+		return strings.TrimSpace(def.BaseURL)
+	}
+	return ""
+}
+
 func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Preset                   *string  `json:"preset"`
 		BaseURL                  *string  `json:"base_url"`
 		Model                    *string  `json:"model"`
 		APIKey                   *string  `json:"api_key"`
+		ClearAPIKey              bool     `json:"clear_api_key"`
 		Tier2Enabled             *bool    `json:"tier2_enabled"`
 		Tier2BaseURL             *string  `json:"tier2_base_url"`
 		Tier2Model               *string  `json:"tier2_model"`
 		Tier2APIKey              *string  `json:"tier2_api_key"`
+		ClearTier2APIKey         bool     `json:"clear_tier2_api_key"`
 		Tier2InputCostPerM       *float64 `json:"tier2_input_cost_per_m"`
 		Tier2OutputCostPerM      *float64 `json:"tier2_output_cost_per_m"`
 		Tier2CachedInputCostPerM *float64 `json:"tier2_cached_input_cost_per_m"`
@@ -844,13 +939,14 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		FallbackBaseURL          *string  `json:"fallback_base_url"`
 		FallbackModel            *string  `json:"fallback_model"`
 		FallbackAPIKey           *string  `json:"fallback_api_key"`
+		ClearFallbackAPIKey      bool     `json:"clear_fallback_api_key"`
 		DailyBudgetUSD           *float64 `json:"daily_budget_usd"`
 		InputCostPerM            *float64 `json:"input_cost_per_m"`
 		OutputCostPerM           *float64 `json:"output_cost_per_m"`
 		CachedInputCostPerM      *float64 `json:"cached_input_cost_per_m"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -874,10 +970,6 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	if req.Model != nil {
 		next.Provider.Model = strings.TrimSpace(*req.Model)
 	}
-	// Preserve existing key when field is omitted, empty, or masked.
-	if req.APIKey != nil && !isMaskedOrEmpty(*req.APIKey) {
-		next.Provider.APIKey = strings.TrimSpace(*req.APIKey)
-	}
 	if req.Tier2Enabled != nil {
 		next.Provider.Tier2Enabled = *req.Tier2Enabled
 	}
@@ -886,9 +978,6 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Tier2Model != nil {
 		next.Provider.Tier2Model = strings.TrimSpace(*req.Tier2Model)
-	}
-	if req.Tier2APIKey != nil && !isMaskedOrEmpty(*req.Tier2APIKey) {
-		next.Provider.Tier2APIKey = strings.TrimSpace(*req.Tier2APIKey)
 	}
 	if req.Tier2InputCostPerM != nil && *req.Tier2InputCostPerM >= 0 {
 		next.Provider.Tier2InputCostPerM = *req.Tier2InputCostPerM
@@ -916,9 +1005,6 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	if req.FallbackModel != nil {
 		next.Provider.FallbackModel = strings.TrimSpace(*req.FallbackModel)
 	}
-	if req.FallbackAPIKey != nil && !isMaskedOrEmpty(*req.FallbackAPIKey) {
-		next.Provider.FallbackAPIKey = strings.TrimSpace(*req.FallbackAPIKey)
-	}
 	if req.DailyBudgetUSD != nil && *req.DailyBudgetUSD >= 0 {
 		next.Provider.DailyBudgetUSD = *req.DailyBudgetUSD
 	}
@@ -932,6 +1018,81 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		next.Provider.CachedInputCostPerM = *req.CachedInputCostPerM
 	}
 
+	// Enforce https:// (except loopback) on all configured provider endpoints.
+	for _, check := range []struct {
+		field string
+		raw   string
+	}{
+		{"base_url", next.Provider.BaseURL},
+		{"tier2_base_url", next.Provider.Tier2BaseURL},
+		{"fallback_base_url", next.Provider.FallbackBaseURL},
+	} {
+		if err := validateProviderURL(check.field, check.raw); err != nil {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	// Primary API key: NEVER carry over across host or preset changes without a newly supplied key.
+	prevPreset := strings.ToLower(strings.TrimSpace(prev.Provider.Preset))
+	nextPreset := strings.ToLower(strings.TrimSpace(next.Provider.Preset))
+	prevBaseURL := strings.TrimSpace(prev.Provider.BaseURL)
+	nextBaseURL := strings.TrimSpace(next.Provider.BaseURL)
+	samePrimaryPreset := prevPreset == nextPreset
+	samePrimaryHost := (prevBaseURL == "" && nextBaseURL == "") || sameEndpointHost(prevBaseURL, nextBaseURL)
+
+	switch {
+	case req.ClearAPIKey:
+		next.Provider.APIKey = ""
+	case req.APIKey != nil && !isMaskedOrEmpty(*req.APIKey):
+		next.Provider.APIKey = strings.TrimSpace(*req.APIKey)
+	case !samePrimaryPreset || !samePrimaryHost:
+		next.Provider.APIKey = ""
+	}
+
+	// Tier-2 API key: compute effective Tier-2 endpoint (inherits primary BaseURL when unset)
+	// so changing primary or Tier-2 host/preset NEVER carries over Tier2APIKey to a different host.
+	prevT2Raw := strings.TrimSpace(prev.Provider.Tier2BaseURL)
+	nextT2Raw := strings.TrimSpace(next.Provider.Tier2BaseURL)
+	prevT2Eff := prevT2Raw
+	if prevT2Eff == "" {
+		prevT2Eff = prevBaseURL
+	}
+	nextT2Eff := nextT2Raw
+	if nextT2Eff == "" {
+		nextT2Eff = nextBaseURL
+	}
+	sameTier2Host := (prevT2Eff == "" && nextT2Eff == "") || sameEndpointHost(prevT2Eff, nextT2Eff)
+	inheritsPrimaryPreset := prevT2Raw == "" && nextT2Raw == ""
+
+	switch {
+	case req.ClearTier2APIKey:
+		next.Provider.Tier2APIKey = ""
+	case req.Tier2APIKey != nil && !isMaskedOrEmpty(*req.Tier2APIKey):
+		next.Provider.Tier2APIKey = strings.TrimSpace(*req.Tier2APIKey)
+	case !sameTier2Host || (inheritsPrimaryPreset && !samePrimaryPreset):
+		next.Provider.Tier2APIKey = ""
+	}
+
+	// Fallback API key: clear whenever disabled, explicitly cleared, or fallback preset/host changes.
+	prevFBPreset := strings.ToLower(strings.TrimSpace(prev.Provider.FallbackPreset))
+	nextFBPreset := strings.ToLower(strings.TrimSpace(next.Provider.FallbackPreset))
+	prevFBEff := effectivePresetBaseURL(prevFBPreset, prev.Provider.FallbackBaseURL)
+	nextFBEff := effectivePresetBaseURL(nextFBPreset, next.Provider.FallbackBaseURL)
+	sameFBPreset := prevFBPreset == nextFBPreset
+	sameFBHost := (prevFBEff == "" && nextFBEff == "") || sameEndpointHost(prevFBEff, nextFBEff)
+	fallbackDisabled := nextFBPreset == "" && strings.TrimSpace(next.Provider.FallbackBaseURL) == ""
+
+	switch {
+	case req.ClearFallbackAPIKey:
+		next.Provider.FallbackAPIKey = ""
+	case req.FallbackAPIKey != nil && !isMaskedOrEmpty(*req.FallbackAPIKey):
+		next.Provider.FallbackAPIKey = strings.TrimSpace(*req.FallbackAPIKey)
+	case fallbackDisabled || !sameFBPreset || !sameFBHost:
+		next.Provider.FallbackAPIKey = ""
+	}
+
 	*s.deps.Config = next
 	cfgCopy := next
 	s.cfgMu.Unlock()
@@ -941,7 +1102,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 			s.cfgMu.Lock()
 			*s.deps.Config = prev
 			s.cfgMu.Unlock()
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
 	}
@@ -995,10 +1156,17 @@ func isKeylessLocalPreset(preset string) bool {
 
 func isLoopbackURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
+	if err != nil || u == nil {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if h == "" {
+		return false
+	}
 	if h == "localhost" {
 		return true
 	}
@@ -1015,8 +1183,8 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		Model   string `json:"model"`
 		APIKey  string `json:"api_key"`
 	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -1047,11 +1215,12 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		if req.Model != "" {
 			next.Provider.Model = req.Model
 		}
+		sameSavedHost := sameEndpointHost(next.Provider.BaseURL, saved.BaseURL)
 		if !isMaskedOrEmpty(req.APIKey) {
 			next.Provider.APIKey = req.APIKey
 		} else {
 			samePreset := strings.EqualFold(strings.TrimSpace(next.Provider.Preset), strings.TrimSpace(saved.Preset))
-			if samePreset && sameEndpointHost(next.Provider.BaseURL, saved.BaseURL) {
+			if samePreset && sameSavedHost {
 				next.Provider.APIKey = saved.APIKey
 			} else {
 				next.Provider.APIKey = ""
@@ -1067,7 +1236,26 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if next.Provider.APIKey == "" && !isKeylessLocalPreset(next.Provider.Preset) && !isLoopbackURL(next.Provider.BaseURL) {
+		if strings.HasPrefix(lowerURL, "http://") && !isLoopbackURL(next.Provider.BaseURL) && !sameSavedHost {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": int64(0),
+				"error":      "non-loopback base_url must use https://",
+			})
+			return
+		}
+		// Prevent unkeyed SSRF probing of arbitrary LAN/RFC1918/Tailscale/public hosts
+		// via local presets (ollama/vllm/lmstudio/local): require loopback unless
+		// already explicitly configured in cfg.Provider.BaseURL.
+		if isKeylessLocalPreset(next.Provider.Preset) && !isLoopbackURL(next.Provider.BaseURL) && !sameSavedHost {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": int64(0),
+				"error":      "local presets require a loopback base_url unless already configured",
+			})
+			return
+		}
+		if next.Provider.APIKey == "" && !isLoopbackURL(next.Provider.BaseURL) && !(isKeylessLocalPreset(next.Provider.Preset) && sameSavedHost) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":         false,
 				"latency_ms": int64(0),
@@ -1076,12 +1264,36 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		tr := &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          4,
+			IdleConnTimeout:       15 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DisableKeepAlives:     true,
+			Proxy:                 nil,
+			DialContext: netguard.DialContext(netguard.Options{
+				AllowLoopback: true,
+				AllowPrivate:  !isKeylessLocalPreset(next.Provider.Preset) || sameSavedHost,
+			}, &net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}),
+		}
+		defer tr.CloseIdleConnections()
+
 		client := llm.NewClient(llm.ClientConfig{
 			Provider: next.Provider.Preset,
 			BaseURL:  next.Provider.BaseURL,
 			APIKey:   next.Provider.APIKey,
 			Model:    next.Provider.Model,
 			Timeout:  20 * time.Second,
+			HTTPClient: &http.Client{
+				Transport: tr,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			},
 		})
 		start := time.Now()
 		err := client.TestConnection(r.Context())
@@ -1090,7 +1302,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":         false,
 				"latency_ms": latencyMS,
-				"error":      err.Error(),
+				"error":      s.redact(netguard.SanitizeURLError(err).Error()),
 			})
 			return
 		}
@@ -1113,7 +1325,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latencyMS,
-			"error":      err.Error(),
+			"error":      s.redact(netguard.SanitizeURLError(err).Error()),
 		})
 		return
 	}
@@ -1133,7 +1345,7 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	limit := parseIntQuery(q.Get("limit"), 100, 1, 500)
 	actions, err := s.deps.Store.ListActions(r.Context(), q.Get("incident_id"), q.Get("node_id"), limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	if actions == nil {
@@ -1150,7 +1362,7 @@ func (s *Server) handleUndoAudit(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "action not found")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	} else if s.deps.Store != nil {
@@ -1159,7 +1371,7 @@ func (s *Server) handleUndoAudit(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "action not found")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	} else {
@@ -1178,7 +1390,7 @@ func (s *Server) handleConfirmAudit(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "action not found")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	} else if s.deps.Store != nil {
@@ -1187,7 +1399,7 @@ func (s *Server) handleConfirmAudit(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusNotFound, "action not found")
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
 	} else {
