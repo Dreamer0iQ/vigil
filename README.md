@@ -27,15 +27,16 @@
 - Secrets can live in `/etc/vigil/vigil.env` (`0600`, loaded automatically via systemd `EnvironmentFile=-/etc/vigil/vigil.env`).
 
 ```sh
-# 1. Single VPS (solo — SQLite WAL default, SHA-256 verified binary + systemd setup)
+# 1. Single VPS (solo — SQLite WAL default, SHA-256 + Cosign verified binary + systemd setup)
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh
+# Pass --require-signature to fail closed unless cosign (checksums.txt.bundle) or gh attestation verifies
 # Reconfigure anytime: sudo vigil setup  (pass --db-driver postgres for PostgreSQL 16)
 
 # 2. Print Web UI access token & SSH tunnel command (127.0.0.1:9090)
 sudo vigil token
 ```
 
-**Hub + Remote Nodes:** run PostgreSQL 16 natively or via `docker compose up -d postgres` (or start the **Hub-only** distroless control plane + Postgres stack with `docker compose --profile app up -d`; `solo` and `node` require native Linux systemd install). Mint a one-time token on the hub (`/addnode prod-eu-1` in Telegram or **Nodes → Add Node** in the Web UI), then enroll each node (outbound-only TLS/WS, no inbound ports):
+**Hub + Remote Nodes:** run PostgreSQL 16 natively or via `docker compose up -d postgres` (set `POSTGRES_PASSWORD` in `.env` first — Compose fails fast if unset; or start the **Hub-only** distroless control plane + Postgres stack with `docker compose --profile app up -d`; `solo` and `node` require native Linux systemd install). Mint a one-time token on the hub (`/addnode prod-eu-1` in Telegram or **Nodes → Add Node** in the Web UI), then enroll each node (outbound-only TLS/WS, no inbound ports):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- \

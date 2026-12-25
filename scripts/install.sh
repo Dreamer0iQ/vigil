@@ -5,6 +5,7 @@ REPO="Dreamer0iQ/vigil"
 INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
 VIGIL_VERSION="${VIGIL_VERSION:-}"
+VIGIL_COMMIT_SHA="${VIGIL_COMMIT_SHA:-}"
 if [ -n "${VIGIL_VERSION}" ]; then
   RELEASE_BASE="https://github.com/${REPO}/releases/download/${VIGIL_VERSION}"
 else
@@ -14,11 +15,12 @@ SKIP_SETUP=0
 NO_RESTART=0
 AUTO_RESTART=0
 FROM_SOURCE=0
+REQUIRE_SIGNATURE=0
 CONFIG_PATH="/etc/vigil/config.yaml"
 SETUP_ARG_COUNT=0
 
-# Filter installer-only flags (--skip-setup, --no-restart, --auto-restart, --from-source)
-# while preserving remaining args verbatim for vigil setup.
+# Filter installer-only flags (--skip-setup, --no-restart, --auto-restart, --from-source,
+# --require-signature) while preserving remaining args verbatim for vigil setup.
 # Exclude --config/-c from SETUP_ARG_COUNT so upgrades passing --config <path>
 # do not accidentally re-run interactive setup while the daemon is live.
 NEXT_IS_CONFIG=0
@@ -45,6 +47,9 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
       --from-source)
         FROM_SOURCE=1
         ;;
+      --require-signature)
+        REQUIRE_SIGNATURE=1
+        ;;
       --config|-c)
         NEXT_IS_CONFIG=1
         set -- "$@" "${arg}"
@@ -68,6 +73,11 @@ done
 
 if [ "${NEXT_IS_CONFIG}" -eq 1 ]; then
   printf '✕ --config/-c requires a path argument\n' >&2
+  exit 1
+fi
+
+if [ "${FROM_SOURCE}" -eq 1 ] && [ "${REQUIRE_SIGNATURE}" = "1" ]; then
+  printf '✕ --require-signature cannot be combined with --from-source\n' >&2
   exit 1
 fi
 
@@ -232,6 +242,34 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
+is_valid_commit_sha() {
+  _sha="$1"
+  case "${_sha}" in
+    *[!0-9a-fA-F]*|"") return 1 ;;
+  esac
+  _len="${#_sha}"
+  [ "${_len}" -eq 40 ] || [ "${_len}" -eq 64 ]
+}
+
+validate_tarball_entries() {
+  _archive="$1"
+  _list_file="${WORK_DIR}/tar-entries.txt"
+  if ! tar -tzf "${_archive}" >"${_list_file}" 2>/dev/null; then
+    return 1
+  fi
+  if [ ! -s "${_list_file}" ]; then
+    return 1
+  fi
+  while IFS= read -r _entry; do
+    case "${_entry}" in
+      /*|*..*)
+        return 1
+        ;;
+    esac
+  done <"${_list_file}"
+  return 0
+}
+
 TARBALL="vigil-${OS}-${ARCH}.tar.gz"
 
 if [ "${FROM_SOURCE}" -eq 1 ]; then
@@ -243,7 +281,31 @@ if [ "${FROM_SOURCE}" -eq 1 ]; then
     printf '✕ git is required for --from-source builds\n' >&2
     exit 1
   fi
-  if [ -n "${VIGIL_VERSION}" ]; then
+  if [ -n "${VIGIL_COMMIT_SHA}" ]; then
+    VIGIL_COMMIT_SHA="$(printf '%s' "${VIGIL_COMMIT_SHA}" | tr '[:upper:]' '[:lower:]')"
+    if ! is_valid_commit_sha "${VIGIL_COMMIT_SHA}"; then
+      printf '✕ invalid VIGIL_COMMIT_SHA %s (expected full 40- or 64-character hex commit SHA)\n' "${VIGIL_COMMIT_SHA}" >&2
+      exit 1
+    fi
+    printf '● fetching %s at immutable commit %s (--from-source)\n' "${REPO}" "${VIGIL_COMMIT_SHA}"
+    mkdir -p "${WORK_DIR}/src"
+    if ! (
+      cd "${WORK_DIR}/src"
+      git init -q
+      git remote add origin "https://github.com/${REPO}.git"
+      git fetch --depth 1 origin "${VIGIL_COMMIT_SHA}"
+      git checkout --detach FETCH_HEAD
+    ); then
+      printf '✕ failed to fetch commit %s from https://github.com/%s.git\n' "${VIGIL_COMMIT_SHA}" "${REPO}" >&2
+      exit 1
+    fi
+    ACTUAL_HEAD="$(git -C "${WORK_DIR}/src" rev-parse HEAD 2>/dev/null || true)"
+    if [ "${ACTUAL_HEAD}" != "${VIGIL_COMMIT_SHA}" ]; then
+      printf '✕ fetched commit %s does not match requested VIGIL_COMMIT_SHA %s\n' "${ACTUAL_HEAD}" "${VIGIL_COMMIT_SHA}" >&2
+      exit 1
+    fi
+    BUILD_VERSION="${VIGIL_VERSION:-${VIGIL_COMMIT_SHA}}"
+  elif [ -n "${VIGIL_VERSION}" ]; then
     printf '● cloning %s at pinned ref %s (--from-source)\n' "${REPO}" "${VIGIL_VERSION}"
     if ! git clone --depth 1 --branch "${VIGIL_VERSION}" "https://github.com/${REPO}.git" "${WORK_DIR}/src"; then
       printf '✕ failed to clone https://github.com/%s.git at ref %s\n' "${REPO}" "${VIGIL_VERSION}" >&2
@@ -251,7 +313,7 @@ if [ "${FROM_SOURCE}" -eq 1 ]; then
     fi
     BUILD_VERSION="${VIGIL_VERSION}"
   else
-    printf '▲ WARNING: --from-source without VIGIL_VERSION clones unpinned default branch HEAD; set VIGIL_VERSION=vX.Y.Z for a pinned tag\n' >&2
+    printf '▲ WARNING: --from-source without VIGIL_COMMIT_SHA or VIGIL_VERSION clones unpinned default branch HEAD; set VIGIL_COMMIT_SHA=<40-hex-sha> or VIGIL_VERSION=vX.Y.Z\n' >&2
     if ! git clone --depth 1 "https://github.com/${REPO}.git" "${WORK_DIR}/src"; then
       printf '✕ failed to clone https://github.com/%s.git (for private repos, authenticate with gh auth login or SSH and run make build)\n' "${REPO}" >&2
       exit 1
@@ -295,7 +357,60 @@ else
     exit 1
   fi
   printf '✓ checksum verified\n'
+
+  BUNDLE_FETCHED=0
+  if fetch_https "${RELEASE_BASE}/checksums.txt.bundle" "${WORK_DIR}/checksums.txt.bundle" 2>/dev/null; then
+    if [ -s "${WORK_DIR}/checksums.txt.bundle" ]; then
+      BUNDLE_FETCHED=1
+    else
+      rm -f "${WORK_DIR}/checksums.txt.bundle"
+    fi
+  else
+    rm -f "${WORK_DIR}/checksums.txt.bundle"
+  fi
+
+  if command -v cosign >/dev/null 2>&1; then
+    if [ "${BUNDLE_FETCHED}" -ne 1 ] || [ ! -s "${WORK_DIR}/checksums.txt.bundle" ]; then
+      printf '✕ failed to download checksums.txt.bundle from %s; refusing to install unverified release\n' "${RELEASE_BASE}" >&2
+      exit 1
+    fi
+    if ! cosign verify-blob \
+      --bundle "${WORK_DIR}/checksums.txt.bundle" \
+      --certificate-identity-regexp "^https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/" \
+      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+      "${WORK_DIR}/checksums.txt" >"${WORK_DIR}/verify.log" 2>&1; then
+      printf '✕ Sigstore Cosign signature verification failed for checksums.txt; aborting install\n' >&2
+      if [ -s "${WORK_DIR}/verify.log" ]; then
+        cat "${WORK_DIR}/verify.log" >&2 || true
+      fi
+      exit 1
+    fi
+    printf '✓ verified Sigstore Cosign signature for checksums.txt\n'
+  elif command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
+    if ! gh attestation verify "${WORK_DIR}/${TARBALL}" --repo "${REPO}" >"${WORK_DIR}/verify.log" 2>&1; then
+      printf '✕ GitHub build provenance attestation verification failed for %s; aborting install\n' "${TARBALL}" >&2
+      if [ -s "${WORK_DIR}/verify.log" ]; then
+        cat "${WORK_DIR}/verify.log" >&2 || true
+      fi
+      exit 1
+    fi
+    printf '✓ verified GitHub build provenance attestation\n'
+  elif [ "${REQUIRE_SIGNATURE}" = "1" ]; then
+    printf '✕ --require-signature specified, but neither cosign nor gh (with attestation support) is installed\n' >&2
+    exit 1
+  else
+    printf 'ℹ SHA-256 verified (install cosign or pass --require-signature to verify Sigstore bundle)\n'
+  fi
+
+  if ! validate_tarball_entries "${WORK_DIR}/${TARBALL}"; then
+    printf '✕ refusing to extract %s: unsafe or unreadable archive entry\n' "${TARBALL}" >&2
+    exit 1
+  fi
   tar -xzf "${WORK_DIR}/${TARBALL}" -C "${WORK_DIR}"
+  if [ -L "${WORK_DIR}/vigil" ] || [ -L "${WORK_DIR}/vigil-${OS}-${ARCH}" ]; then
+    printf '✕ refusing to install symlinked binary from %s; aborting\n' "${TARBALL}" >&2
+    exit 1
+  fi
   if [ -f "${WORK_DIR}/vigil" ]; then
     :
   elif [ -f "${WORK_DIR}/vigil-${OS}-${ARCH}" ]; then
@@ -304,6 +419,11 @@ else
     printf '✕ unexpected release archive layout for %s (missing vigil binary); aborting\n' "${TARBALL}" >&2
     exit 1
   fi
+fi
+
+if [ ! -f "${WORK_DIR}/vigil" ] || [ -L "${WORK_DIR}/vigil" ]; then
+  printf '✕ refusing to install missing or symlinked binary (%s/vigil)\n' "${WORK_DIR}" >&2
+  exit 1
 fi
 
 BACKUP_PATH=""
