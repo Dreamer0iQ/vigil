@@ -208,6 +208,20 @@ func New(opts Options) *Bot {
 	}
 }
 
+func (b *Bot) sanitizeErrText(err error) string {
+	if b == nil {
+		return sanitizeErrText(err)
+	}
+	var tokens []string
+	if tok := strings.TrimSpace(b.cfg.BotToken); tok != "" {
+		tokens = append(tokens, tok)
+	}
+	if b.client != nil && b.client.token != "" {
+		tokens = append(tokens, b.client.token)
+	}
+	return sanitizeErrTextWithTokens(err, tokens...)
+}
+
 // resolveHubTLSFingerprint returns the canonical Hub Auto-TLS CA SHA-256 fingerprint
 // ("SHA256:<hex>") when configured explicitly, provided by callback/Hub, or readable
 // from a configured ca.crt/tls.crt path.

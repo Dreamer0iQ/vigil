@@ -97,12 +97,18 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 
 		var tail []core.SignedEvent
 		hasRecentMayday := false
+		var tailErr error
 		if s.cfg.Store != nil {
 			afterSeq := int64(0)
 			if node.LastSeq > maxDeadmanEvidenceCount {
 				afterSeq = node.LastSeq - maxDeadmanEvidenceCount
 			}
-			if evs, err := s.cfg.Store.ListSignedEvents(dbCtx, node.ID, afterSeq, maxDeadmanEvidenceCount); err == nil {
+			evs, err := s.cfg.Store.ListSignedEvents(dbCtx, node.ID, afterSeq, maxDeadmanEvidenceCount)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				tailErr = err
+				s.log.Warn("watchdog failed to load recent signed events; refusing to downgrade verdict to outage",
+					"node_id", node.ID, "err", err)
+			} else if err == nil {
 				tail = evs
 				for _, ev := range tail {
 					if isMaydayEventType(ev.EventType) {
@@ -118,17 +124,26 @@ func (s *Server) CheckHeartbeats(ctx context.Context, now time.Time) {
 		if node.Status == core.NodeStatusTampered || hasRecentMayday {
 			verdict = core.VerdictCompromise
 			recAction = core.ActionCloudKill
+		} else if tailErr != nil {
+			// Fail closed: do not falsely downgrade to VerdictOutage when recent event_chain
+			// could not be inspected to rule out a pre-silence MAYDAY.
+			verdict = core.VerdictCompromise
 		}
 
 		summary := fmt.Sprintf("Dead-Man's heartbeat timeout: node %s (%s) silent for %s",
 			node.Name, node.ID, now.Sub(node.LastHeartbeat).Round(time.Second))
+		evidence := map[string]any{
+			"node_id":        node.ID,
+			"last_heartbeat": node.LastHeartbeat,
+			"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
+			"last_events":    tail,
+		}
+		if tailErr != nil {
+			summary += " (warning: recent event_chain lookup failed; cannot rule out MAYDAY)"
+			evidence["event_tail_error"] = tailErr.Error()
+		}
 		createdInc := s.saveHubIncidentLocked(dbCtx, node, "NODE_HEARTBEAT_TIMEOUT", "heartbeat_timeout:"+node.ID, summary,
-			core.SeverityCritical, verdict, recAction, "high", map[string]any{
-				"node_id":        node.ID,
-				"last_heartbeat": node.LastHeartbeat,
-				"timeout_sec":    int(s.cfg.HeartbeatTimeout.Seconds()),
-				"last_events":    tail,
-			})
+			core.SeverityCritical, verdict, recAction, "high", evidence)
 
 		stale := s.evictSession(node.ID, nil)
 		dbCancel()

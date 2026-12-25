@@ -330,7 +330,7 @@ func (b *Bot) cbResolve(ctx context.Context, cb *CallbackQuery, incID string, ac
 	updated, err := b.agent.ExecuteResolve(ctx, inc, action)
 	stopTyping()
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", EscapeHTML(label), FormatCode(incID), EscapeHTML(err.Error())))
+		b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("⚠️ <b>%s %s:</b> %s", EscapeHTML(label), FormatCode(incID), EscapeHTML(b.sanitizeErrText(err))))
 		return
 	}
 	resolveCompleted = true
@@ -384,7 +384,7 @@ func (b *Bot) cbDisable(ctx context.Context, cb *CallbackQuery, incID string) {
 		b.answerCallback(ctx, cb.ID, ui.CbDisableRunning, false)
 		res, err := b.callbacks.OnDisableService(ctx, inc)
 		if err != nil {
-			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbDisableErrorPrefix)+EscapeHTML(err.Error()))
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbDisableErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 			return
 		}
 		disableCompleted = true
@@ -409,7 +409,7 @@ func (b *Bot) cbKeep(ctx context.Context, cb *CallbackQuery, actionID string) {
 	if b.callbacks.OnConfirm != nil {
 		if err := b.callbacks.OnConfirm(ctx, actionID); err != nil {
 			b.answerCallback(ctx, cb.ID, ui.CbConfirmErrorToast, true)
-			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbConfirmErrorPrefix)+EscapeHTML(err.Error()))
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbConfirmErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 			return
 		}
 		b.answerCallback(ctx, cb.ID, ui.CbConfirmedToast, false)
@@ -437,7 +437,7 @@ func (b *Bot) cbUndo(ctx context.Context, cb *CallbackQuery, actionID string) {
 	res, err := b.callbacks.OnUndo(ctx, actionID)
 	if err != nil {
 		b.answerCallback(ctx, cb.ID, ui.CbUndoErrorToast, true)
-		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbUndoErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbUndoErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.answerCallback(ctx, cb.ID, ui.CbUndoDoneToast, false)
@@ -471,7 +471,7 @@ func (b *Bot) cbTrust(ctx context.Context, cb *CallbackQuery, incID string) {
 	if b.callbacks.OnTrust != nil {
 		if err := b.callbacks.OnTrust(ctx, inc, defaultTrustDays); err != nil {
 			b.answerCallback(ctx, cb.ID, ui.CbTrustErrorToast, true)
-			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbTrustErrorPrefix)+EscapeHTML(err.Error()))
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbTrustErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 			return
 		}
 		if inc.Status != core.IncidentStatusIgnored && inc.Status != core.IncidentStatusMuted && b.store != nil {
@@ -816,7 +816,7 @@ func (b *Bot) cbCloudLock(ctx context.Context, cb *CallbackQuery, nonce string) 
 	})
 	res, err := b.callbacks.OnCloudLock(ctx, nodeID)
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudLockErrPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudLockErrPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if res == "" {
@@ -859,7 +859,7 @@ func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nonce string) {
 	})
 	res, err := b.callbacks.OnCloudSnapOff(ctx, nodeID)
 	if err != nil {
-		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudOffErrPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbCloudOffErrPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if res == "" {
@@ -876,7 +876,7 @@ func (b *Bot) cbNotMe(ctx context.Context, cb *CallbackQuery, ip string) {
 	}
 	if err := b.callbacks.OnBanIP(ctx, ip, "owner clicked 'not me' in telegram"); err != nil {
 		b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
-		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.answerCallback(ctx, cb.ID, ui.CbNotMeDoneToast, false)

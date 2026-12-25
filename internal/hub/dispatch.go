@@ -121,7 +121,11 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 		return nil, fmt.Errorf("%w: %s", ErrNodeTampered, nodeID)
 	}
 	if !hasCached && s.cfg.Store != nil {
-		if stored, err := s.cfg.Store.GetNode(cctx, nodeID); err == nil && stored != nil && stored.Status == core.NodeStatusTampered {
+		stored, err := s.cfg.Store.GetNode(cctx, nodeID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return nil, fmt.Errorf("verify node status for %s: %w", nodeID, err)
+		}
+		if err == nil && stored != nil && stored.Status == core.NodeStatusTampered {
 			return nil, fmt.Errorf("%w: %s", ErrNodeTampered, nodeID)
 		}
 	}
@@ -193,6 +197,10 @@ func (s *Server) DispatchCommand(ctx context.Context, nodeID string, req core.Co
 }
 
 func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env Envelope) bool {
+	if sess.cmdAckLimiter != nil && !sess.cmdAckLimiter.allow(time.Now().UTC()) {
+		s.sendError(ctx, sess, "rate_limited", "command_ack rate limit exceeded")
+		return false
+	}
 	var resp core.CommandResponse
 	if err := json.Unmarshal(env.Payload, &resp); err != nil {
 		s.log.Warn("invalid command_ack payload", "node_id", sess.nodeID, "err", err)

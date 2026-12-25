@@ -736,6 +736,7 @@ func TestVulnsGenerationCacheReleaseGoGOOSUmbrellaAndDedup(t *testing.T) {
 
 	vc := NewVulnsCollector("msk-node-1", time.Hour, filepath.Join(t.TempDir(), "vulns-cache.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", osvSrv.URL+"/kev-404")
+	testAllowLoopbackVulnsClient(vc)
 	vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 		return []PackageRef{
 			{Name: "glibc", Version: "2.35-0ubuntu3.18", Ecosystem: "Ubuntu:22.04", Exposed: true},

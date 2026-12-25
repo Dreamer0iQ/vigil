@@ -179,7 +179,7 @@ func (b *Bot) cmdScan(ctx context.Context, chatID int64) {
 	}
 	res, err := b.callbacks.OnScan(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.ScanErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ScanErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if res == "" {
@@ -229,7 +229,7 @@ func (b *Bot) cmdHunt(ctx context.Context, chatID int64, targetArg string) {
 	inc, err := b.agent.RunThreatHunt(ctx, targetNode)
 	stopTyping()
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.HuntErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if inc == nil {
@@ -247,7 +247,7 @@ func (b *Bot) cmdVulns(ctx context.Context, chatID int64) {
 	}
 	vulns, err := b.store.ListVulns(ctx, "", "")
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.VulnsErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.VulnsErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.replyHTML(ctx, chatID, formatVulnsSummary(vulns, b.lang))
@@ -261,7 +261,7 @@ func (b *Bot) cmdPorts(ctx context.Context, chatID int64) {
 	}
 	ports, err := b.callbacks.OnGetPorts(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.PortsErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.PortsErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.replyHTML(ctx, chatID, formatPortsSummary(ports, b.lang))
@@ -275,7 +275,7 @@ func (b *Bot) cmdServices(ctx context.Context, chatID int64) {
 	}
 	services, err := b.callbacks.OnGetServices(ctx)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.ServicesErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ServicesErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.replyHTML(ctx, chatID, formatServicesSummary(services, b.lang))
@@ -305,7 +305,7 @@ func (b *Bot) cmdDeployWindow(ctx context.Context, chatID int64, mode, durArg st
 				}
 			}
 			if err := b.callbacks.OnDeployWindow(ctx, clearMode, 0); err != nil {
-				b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(err.Error()))
+				b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 				return
 			}
 			if targetNode != "" {
@@ -331,7 +331,7 @@ func (b *Bot) cmdDeployWindow(ctx context.Context, chatID int64, mode, durArg st
 		dur = parsed
 	}
 	if err := b.callbacks.OnDeployWindow(ctx, mode, dur); err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.WindowErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	b.replyHTML(ctx, chatID, fmt.Sprintf(ui.WindowActivatedFmt, EscapeHTML(label), FormatCode(dur.String())))
@@ -354,7 +354,7 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 	}
 	tok, err := b.hub.CreateJoinToken(name)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.AddNodeTokenErrPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AddNodeTokenErrPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	cmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --join %s --token %s --node-name %s",
@@ -402,7 +402,7 @@ func (b *Bot) cmdUndo(ctx context.Context, chatID int64, actionID string) {
 	}
 	res, err := b.callbacks.OnUndo(ctx, actionID)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.UndoErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UndoErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if res == "" {
@@ -424,7 +424,7 @@ func (b *Bot) cmdUnban(ctx context.Context, chatID int64, ip string) {
 	}
 	res, err := b.callbacks.OnUnban(ctx, ip)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.UnbanErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UnbanErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if res == "" {
@@ -442,7 +442,7 @@ func (b *Bot) cmdCost(ctx context.Context, chatID int64) {
 	today := b.now().UTC().Format("2006-01-02")
 	spend, err := b.store.GetDailySpend(ctx, today)
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.CostErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.CostErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if spend == nil {
@@ -491,7 +491,7 @@ func (b *Bot) cmdClean(ctx context.Context, chatID int64, targetArg string) {
 	inc, err := b.agent.AnalyzeDiskHygiene(ctx, targetNode)
 	stopTyping()
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.CleanErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.CleanErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if inc == nil {
@@ -542,7 +542,7 @@ func (b *Bot) handleAsk(ctx context.Context, chatID, fromID int64, prompt string
 	answer, err := b.agent.AskChat(askCtx, targetNode, question)
 	stopTyping()
 	if err != nil {
-		b.replyHTML(ctx, chatID, EscapeHTML(ui.AskErrorPrefix)+EscapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.AskErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
 		return
 	}
 	if strings.TrimSpace(answer) == "" {

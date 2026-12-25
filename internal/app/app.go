@@ -687,6 +687,21 @@ func runHub(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	return runBrain(ctx, cfg, cfgPath, true)
 }
 
+func consumeJoinToken(cfg *config.Config) string {
+	joinTok := strings.TrimSpace(os.Getenv("VIGIL_JOIN_TOKEN"))
+	_ = os.Unsetenv("VIGIL_JOIN_TOKEN")
+	if joinTok != "" {
+		return joinTok
+	}
+	if cfg == nil {
+		return ""
+	}
+	if raw, err := os.ReadFile(JoinTokenPath(cfg)); err == nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return ""
+}
+
 func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	if strings.TrimSpace(cfg.Hub.URL) == "" {
 		return errors.New("hub.url is required for node role (run 'vigil setup --join <hub_url> --token <token>')")
@@ -708,12 +723,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	slog.Info("node identity ready", "fingerprint", hub.PubKeyFingerprint(pub))
 
 	tokPath := JoinTokenPath(cfg)
-	joinTok := strings.TrimSpace(os.Getenv("VIGIL_JOIN_TOKEN"))
-	if joinTok == "" {
-		if raw, err := os.ReadFile(tokPath); err == nil {
-			joinTok = strings.TrimSpace(string(raw))
-		}
-	}
+	joinTok := consumeJoinToken(cfg)
 
 	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services, sub.Journal)
 

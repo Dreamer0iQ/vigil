@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -46,6 +49,8 @@ const (
 	osvMaxDetailBodyBytes          = 16 << 20
 	osvMaxBatchBodyBytes           = 16 << 20
 	vulnMaxSummaryBytes            = 240
+	vulnPkgCmdTimeout              = 15 * time.Second
+	vulnKEVCacheTTL                = 24 * time.Hour
 	vulnDetailCacheFilename        = "osv-detail-cache.json"
 	vulnKEVCacheFilename           = "cisa-kev.json"
 	apkDefaultInstalledDBPath      = "/lib/apk/db/installed"
@@ -89,6 +94,7 @@ type VulnsCollector struct {
 	latest                []core.VulnFinding
 	generation            uint64
 	kevSet                map[string]struct{}
+	kevUpdatedAt          time.Time
 	kevLoaded             bool
 	vulnCache             map[string]osvVuln
 	vulnCacheTouch        map[string]int64
@@ -98,9 +104,52 @@ type VulnsCollector struct {
 	maxDetailCacheBytes   int
 	lastScanComplete      bool
 	lastQueryPartial      bool
+	nowFn                 func() time.Time
 }
 
 var _ core.Collector = (*VulnsCollector)(nil)
+
+var vulnsNetguardOpts = netguard.Options{
+	AllowLoopback: false,
+	AllowPrivate:  false,
+}
+
+func newSafeVulnsHTTPClient(opts netguard.Options) *http.Client {
+	var tr *http.Transport
+	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		tr = def.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.DialContext = netguard.DialContext(opts, &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
+	return &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (c *VulnsCollector) now() time.Time {
+	c.mu.RLock()
+	fn := c.nowFn
+	c.mu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
 
 // NewVulnsCollector creates a VulnsCollector querying OSV.dev batch and CISA KEV.
 func NewVulnsCollector(nodeID string, interval time.Duration, cachePath string) *VulnsCollector {
@@ -117,10 +166,11 @@ func NewVulnsCollector(nodeID string, interval time.Duration, cachePath string) 
 		osReleasePath:       "/etc/os-release",
 		apkInstalledPath:    apkDefaultInstalledDBPath,
 		ubuntuProStatusPath: vulnDefaultUbuntuProStatusPath,
-		httpClient:          &http.Client{Timeout: 20 * time.Second},
+		httpClient:          newSafeVulnsHTTPClient(vulnsNetguardOpts),
 		kevSet:              make(map[string]struct{}),
 		vulnCache:           make(map[string]osvVuln),
 		vulnCacheTouch:      make(map[string]int64),
+		nowFn:               time.Now,
 	}
 }
 
@@ -247,8 +297,10 @@ func (c *VulnsCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 
 	kevSet, kevErr := c.FetchCISAKEV(ctx)
 	if kevErr == nil && len(kevSet) > 0 {
+		fetchedAt := c.now()
 		c.mu.Lock()
 		c.kevSet = kevSet
+		c.kevUpdatedAt = fetchedAt
 		c.kevLoaded = true
 		c.mu.Unlock()
 		c.saveKEVCache(kevSet)
@@ -678,6 +730,7 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	seenSources := make(map[string]struct{})
+	skipped := 0
 	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), "\t")
 		if len(parts) < 3 {
@@ -725,6 +778,7 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 		srcKey := eco + ":" + qName + "@" + qVer
 		if _, exists := seenSources[srcKey]; !exists {
 			if len(seenSources) >= maxInventoryPackages {
+				skipped++
 				continue
 			}
 			seenSources[srcKey] = struct{}{}
@@ -742,6 +796,9 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 		}
 		add(PackageRef{Name: qName, Version: qVer, Ecosystem: eco, Service: svc, Exposed: exposed})
 	}
+	if skipped > 0 {
+		slog.Warn("dpkg package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
+	}
 }
 
 // parseAPKInfoOutput parses `apk info -v` lines of the form `<name>-<ver>-r<rev>`.
@@ -756,10 +813,15 @@ func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExpos
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	count := 0
-	for scanner.Scan() && count < maxInventoryPackages {
+	skipped := 0
+	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		m := reAPKPackage.FindStringSubmatch(line)
 		if len(m) != 3 {
+			continue
+		}
+		if count >= maxInventoryPackages {
+			skipped++
 			continue
 		}
 		pkgName, pkgVer := m[1], m[2]
@@ -770,6 +832,9 @@ func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExpos
 		}
 		add(PackageRef{Name: pkgName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
 		count++
+	}
+	if skipped > 0 {
+		slog.Warn("apk package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
 	}
 }
 
@@ -782,6 +847,7 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	seenOrigins := make(map[string]struct{})
+	skipped := 0
 	var pkgName, pkgVer, origin string
 
 	flush := func() {
@@ -798,6 +864,7 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 		key := alpineEco + ":" + qName + "@" + pkgVer
 		if _, exists := seenOrigins[key]; !exists {
 			if len(seenOrigins) >= maxInventoryPackages {
+				skipped++
 				return
 			}
 			seenOrigins[key] = struct{}{}
@@ -836,6 +903,9 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 		}
 	}
 	flush()
+	if skipped > 0 {
+		slog.Warn("apk installed DB inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
+	}
 }
 
 // detectRPMEcosystem inspects an os-release file and returns the OSV.dev ecosystem string
@@ -947,7 +1017,8 @@ func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposur
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	count := 0
-	for scanner.Scan() && count < maxInventoryPackages {
+	skipped := 0
+	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), "\t")
 		if len(parts) < 2 {
 			continue
@@ -966,6 +1037,10 @@ func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposur
 			}
 		}
 		if binName == "" || verRel == "" || binName == "gpg-pubkey" {
+			continue
+		}
+		if count >= maxInventoryPackages {
+			skipped++
 			continue
 		}
 		srcName := extractRPMSourceName(srcRPM, verRel)
@@ -988,6 +1063,9 @@ func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposur
 		}
 		add(PackageRef{Name: binName, Version: version, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
 		count++
+	}
+	if skipped > 0 {
+		slog.Warn("rpm package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
 	}
 }
 
@@ -1454,7 +1532,9 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		if vulnDetectUbuntuPro(uaStatusPath) {
 			detectedEco = vulnPromoteUbuntuProEcosystem(detectedEco)
 		}
-		out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
+		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+		out, err := exec.CommandContext(cmdCtx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
+		cancel()
 		if err == nil {
 			dpkgParseQueryWithOwners(out, detectedEco, ports, exposedOwners, add)
 		}
@@ -1466,7 +1546,9 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	if apkData, err := os.ReadFile(apkDBPath); err == nil && len(apkData) > 0 {
 		apkParseInstalledDB(apkData, alpineEco, ports, exposedOwners, add)
 	} else if _, err := exec.LookPath("apk"); err == nil {
-		out, err := exec.CommandContext(ctx, "apk", "info", "-v").Output()
+		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+		out, err := exec.CommandContext(cmdCtx, "apk", "info", "-v").Output()
+		cancel()
 		if err == nil {
 			apkParseInfoWithOwners(out, alpineEco, ports, exposedOwners, add)
 		}
@@ -1475,7 +1557,9 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	// 4. RPM-based distros (RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux, SUSE) if rpm is present.
 	if _, err := exec.LookPath("rpm"); err == nil {
 		rpmEco := detectRPMEcosystem(osReleasePath)
-		out, err := exec.CommandContext(ctx, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
+		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+		out, err := exec.CommandContext(cmdCtx, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
+		cancel()
 		if err == nil {
 			rpmParseQueryWithOwners(out, rpmEco, ports, exposedOwners, add)
 		}
@@ -2705,7 +2789,7 @@ func (c *VulnsCollector) saveKEVCache(kevSet map[string]struct{}) {
 	}
 	sort.Strings(cves)
 	data, err := json.Marshal(vulnKEVCacheFile{
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: c.now(),
 		CVEs:      cves,
 	})
 	if err == nil {
@@ -2714,17 +2798,24 @@ func (c *VulnsCollector) saveKEVCache(kevSet map[string]struct{}) {
 }
 
 func (c *VulnsCollector) getOrLoadKEVCache() map[string]struct{} {
-	c.mu.RLock()
+	now := c.now()
+	c.mu.Lock()
 	if len(c.kevSet) > 0 {
-		out := make(map[string]struct{}, len(c.kevSet))
-		for k := range c.kevSet {
-			out[k] = struct{}{}
+		if !c.kevUpdatedAt.IsZero() && now.Sub(c.kevUpdatedAt) <= vulnKEVCacheTTL {
+			out := make(map[string]struct{}, len(c.kevSet))
+			for k := range c.kevSet {
+				out[k] = struct{}{}
+			}
+			c.mu.Unlock()
+			return out
 		}
-		c.mu.RUnlock()
-		return out
+		// In-memory KEV cache expired past 24h TTL.
+		c.kevSet = make(map[string]struct{})
+		c.kevUpdatedAt = time.Time{}
+		c.kevLoaded = false
 	}
 	alreadyLoaded := c.kevLoaded
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if alreadyLoaded {
 		return nil
 	}
@@ -2741,6 +2832,15 @@ func (c *VulnsCollector) getOrLoadKEVCache() map[string]struct{} {
 	if err := json.Unmarshal(data, &cached); err != nil || len(cached.CVEs) == 0 {
 		return nil
 	}
+	if cached.UpdatedAt.IsZero() || now.Sub(cached.UpdatedAt) > vulnKEVCacheTTL {
+		slog.Warn("persisted cisa-kev.json cache expired past 24h TTL; ignoring", "path", path, "updated_at", cached.UpdatedAt, "ttl", vulnKEVCacheTTL)
+		c.mu.Lock()
+		c.kevSet = make(map[string]struct{})
+		c.kevUpdatedAt = time.Time{}
+		c.kevLoaded = true
+		c.mu.Unlock()
+		return nil
+	}
 	set := make(map[string]struct{}, len(cached.CVEs))
 	for _, id := range cached.CVEs {
 		if norm := strings.ToUpper(strings.TrimSpace(id)); norm != "" {
@@ -2750,6 +2850,7 @@ func (c *VulnsCollector) getOrLoadKEVCache() map[string]struct{} {
 	c.mu.Lock()
 	if len(c.kevSet) == 0 && len(set) > 0 {
 		c.kevSet = set
+		c.kevUpdatedAt = cached.UpdatedAt
 	}
 	c.kevLoaded = true
 	c.mu.Unlock()
@@ -4503,20 +4604,26 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 		return "", fmt.Errorf("invalid package name %q", pkgName)
 	}
 	if _, err := exec.LookPath("apt-cache"); err == nil {
-		out, err := exec.CommandContext(ctx, "apt-cache", "policy", "--", pkgName).CombinedOutput()
+		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+		out, err := exec.CommandContext(cmdCtx, "apt-cache", "policy", "--", pkgName).CombinedOutput()
+		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
 		}
 	}
 	if _, err := exec.LookPath("apk"); err == nil {
-		out, err := exec.CommandContext(ctx, "apk", "policy", pkgName).CombinedOutput()
+		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+		out, err := exec.CommandContext(cmdCtx, "apk", "policy", pkgName).CombinedOutput()
+		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
 		}
 	}
 	for _, bin := range []string{"dnf", "yum"} {
 		if _, err := exec.LookPath(bin); err == nil {
-			out, _ := exec.CommandContext(ctx, bin, "list", "--showduplicates", "--", pkgName).CombinedOutput()
+			cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
+			out, _ := exec.CommandContext(cmdCtx, bin, "list", "--showduplicates", "--", pkgName).CombinedOutput()
+			cancel()
 			if len(out) > 0 {
 				return strings.TrimSpace(string(out)), nil
 			}

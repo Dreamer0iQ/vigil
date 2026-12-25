@@ -416,13 +416,13 @@ func TestSuppressSelfWriteOnConfigSaveAndAutoTLS(t *testing.T) {
 }
 
 func TestAlertWebhookBlocksUnspecifiedAndIgnoresProxy(t *testing.T) {
-	for _, rawIP := range []string{"::", "0.0.0.0", "::ffff:0.0.0.0", "169.254.169.254", "fe80::1"} {
+	for _, rawIP := range []string{"::", "0.0.0.0", "::ffff:0.0.0.0", "169.254.169.254", "fe80::1", "127.0.0.1", "::1", "10.0.0.1"} {
 		addr := netip.MustParseAddr(rawIP)
 		if !isBlockedWebhookIP(addr) {
 			t.Errorf("expected isBlockedWebhookIP(%s) == true", rawIP)
 		}
 	}
-	for _, rawIP := range []string{"127.0.0.1", "::1", "93.184.216.34"} {
+	for _, rawIP := range []string{"93.184.216.34", "1.1.1.1"} {
 		addr := netip.MustParseAddr(rawIP)
 		if isBlockedWebhookIP(addr) {
 			t.Errorf("expected isBlockedWebhookIP(%s) == false", rawIP)
@@ -457,7 +457,7 @@ func TestAlertWebhookBlocksUnspecifiedAndIgnoresProxy(t *testing.T) {
 	t.Setenv("http_proxy", proxySrv.URL)
 	t.Setenv("https_proxy", proxySrv.URL)
 
-	wh := NewAlertWebhookNotifier(targetSrv.URL, "proxy-test-secret")
+	wh := newLoopbackTestWebhookNotifier(targetSrv.URL, "proxy-test-secret")
 	wh.retryBase = time.Millisecond
 	if err := wh.NotifyText(context.Background(), "direct delivery check"); err != nil {
 		t.Fatalf("NotifyText failed: %v", err)

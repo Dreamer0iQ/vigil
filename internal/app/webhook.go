@@ -32,8 +32,8 @@ const (
 var (
 	errWebhookBlockedIP = netguard.ErrBlockedIP
 	webhookNetguardOpts = netguard.Options{
-		AllowLoopback: true,
-		AllowPrivate:  true,
+		AllowLoopback: false,
+		AllowPrivate:  false,
 	}
 )
 
@@ -41,7 +41,22 @@ func isBlockedWebhookIP(addr netip.Addr) bool {
 	return netguard.IsBlockedIP(addr, webhookNetguardOpts)
 }
 
+func isLoopbackWebhookHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil && addr.Unmap().IsLoopback() {
+		return true
+	}
+	return false
+}
+
 func newSafeWebhookHTTPClient() *http.Client {
+	return newSafeWebhookHTTPClientWithOpts(webhookNetguardOpts)
+}
+
+func newSafeWebhookHTTPClientWithOpts(opts netguard.Options) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -53,7 +68,7 @@ func newSafeWebhookHTTPClient() *http.Client {
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		DialContext:           netguard.DialContext(webhookNetguardOpts, dialer),
+		DialContext:           netguard.DialContext(opts, dialer),
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,
@@ -97,21 +112,33 @@ type AlertWebhookNotifier struct {
 var _ core.Notifier = (*AlertWebhookNotifier)(nil)
 
 // NewAlertWebhookNotifier constructs an AlertWebhookNotifier when webhookURL is a
-// valid http(s) URL, returning nil when alerting webhook delivery is unconfigured.
+// valid https:// URL (or http:// on loopback), blocking loopback/private IPs by
+// default via netguard. Returns nil when unconfigured or invalid.
 func NewAlertWebhookNotifier(webhookURL, secret string) *AlertWebhookNotifier {
+	return NewAlertWebhookNotifierWithOptions(webhookURL, secret, webhookNetguardOpts)
+}
+
+// NewAlertWebhookNotifierWithOptions constructs an AlertWebhookNotifier with
+// explicit netguard dial options (e.g. explicitly opted-in private/loopback
+// receivers or local test servers), still enforcing https:// for non-loopback URLs.
+func NewAlertWebhookNotifierWithOptions(webhookURL, secret string, opts netguard.Options) *AlertWebhookNotifier {
 	raw := strings.TrimSpace(webhookURL)
 	if raw == "" {
 		return nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-		slog.Warn("ignoring invalid alert_webhook_url (expected http:// or https://)", "url", netguard.SanitizeURL(raw))
+		slog.Warn("ignoring invalid alert_webhook_url (expected https://)", "url", netguard.SanitizeURL(raw))
+		return nil
+	}
+	if u.Scheme != "https" && !isLoopbackWebhookHost(u.Hostname()) {
+		slog.Warn("ignoring non-HTTPS alert_webhook_url (https:// required for non-loopback targets)", "url", netguard.SanitizeURL(raw))
 		return nil
 	}
 	return &AlertWebhookNotifier{
 		url:         raw,
 		secret:      strings.TrimSpace(secret),
-		client:      newSafeWebhookHTTPClient(),
+		client:      newSafeWebhookHTTPClientWithOpts(opts),
 		nowFn:       func() time.Time { return time.Now().UTC() },
 		maxAttempts: defaultWebhookMaxAttempts,
 		retryBase:   defaultWebhookRetryBase,

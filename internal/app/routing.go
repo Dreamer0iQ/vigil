@@ -978,7 +978,7 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}
-	return r.inner.Execute(ctx, call, allowAction)
+	return r.inner.Execute(tools.WithScrubCmdline(ctx), call, allowAction)
 }
 
 type nodeControlTool struct {
@@ -1400,7 +1400,7 @@ func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context,
 		return inc, claimErr
 	}
 	argsJSON := mustMarshalJSON(req.Params)
-	res := e.baseTools.Execute(ctx, core.ToolCall{
+	res := e.baseTools.Execute(tools.WithScrubCmdline(ctx), core.ToolCall{
 		ID:        req.ID,
 		Name:      req.Action,
 		Arguments: argsJSON,
@@ -1485,7 +1485,7 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 	if err != nil {
 		return "", err
 	}
-	res := a.sub.Registry.Execute(ctx, core.ToolCall{
+	res := a.sub.Registry.Execute(tools.WithScrubCmdline(ctx), core.ToolCall{
 		ID:        newIncidentID(),
 		Name:      toolName,
 		Arguments: string(raw),
@@ -2111,10 +2111,13 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 		req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
 		return req, core.IncidentStatusContained, nil
 	case core.ActionContain:
-		if ip := extractTargetIP(inc); ip != "" {
+		if ip := extractBlockableTargetIP(inc); ip != "" {
 			req.Action = "firewall_action"
 			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
+		}
+		if rawIP := extractTargetIP(inc); rawIP != "" && policy.IsKnownCDNIP(rawIP) && strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") {
+			return req, "", fmt.Errorf("refusing to block known CDN/proxy IP %s on node %s (configure real-IP headers instead)", rawIP, inc.NodeID)
 		}
 		if port, proto := extractTargetPort(inc); port > 0 && isExposureOrPortIncident(inc) {
 			req.Action = "firewall_action"
@@ -2135,6 +2138,9 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 			req.Action = "systemd_action"
 			req.Params = map[string]any{"op": "stop", "unit": unit, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
+		}
+		if rawIP := extractTargetIP(inc); rawIP != "" && policy.IsKnownCDNIP(rawIP) {
+			return req, "", fmt.Errorf("refusing to block known CDN/proxy IP %s on node %s (configure real-IP headers instead)", rawIP, inc.NodeID)
 		}
 		if port, proto := extractTargetPort(inc); port > 0 {
 			req.Action = "firewall_action"
@@ -2158,10 +2164,13 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 			req.Params = map[string]any{"op": "restart", "unit": unit, "incident_id": inc.ID}
 			return req, core.IncidentStatusResolved, nil
 		}
-		if ip := extractTargetIP(inc); ip != "" {
+		if ip := extractBlockableTargetIP(inc); ip != "" {
 			req.Action = "firewall_action"
 			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
 			return req, core.IncidentStatusResolved, nil
+		}
+		if rawIP := extractTargetIP(inc); rawIP != "" && policy.IsKnownCDNIP(rawIP) {
+			return req, "", fmt.Errorf("refusing to block known CDN/proxy IP %s on node %s (configure real-IP headers instead)", rawIP, inc.NodeID)
 		}
 		if port, proto := extractTargetPort(inc); port > 0 {
 			req.Action = "firewall_action"
@@ -2583,14 +2592,32 @@ func parseIPCandidate(raw string) string {
 }
 
 func extractTargetIP(inc *core.Incident) string {
+	return extractTargetIPFiltered(inc, false)
+}
+
+func extractBlockableTargetIP(inc *core.Incident) string {
+	return extractTargetIPFiltered(inc, true)
+}
+
+func extractTargetIPFiltered(inc *core.Incident, skipCDN bool) string {
 	if inc == nil {
 		return ""
+	}
+	accept := func(raw string) string {
+		ip := parseIPCandidate(raw)
+		if ip == "" {
+			return ""
+		}
+		if skipCDN && policy.IsKnownCDNIP(ip) {
+			return ""
+		}
+		return ip
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(inc.Evidence), &raw); err == nil {
 		for _, k := range []string{"ip", "source_ip", "remote_ip", "src_ip", "attacker_ip"} {
 			if v, ok := raw[k].(string); ok {
-				if ip := parseIPCandidate(v); ip != "" {
+				if ip := accept(v); ip != "" {
 					return ip
 				}
 			}
@@ -2598,7 +2625,7 @@ func extractTargetIP(inc *core.Incident) string {
 		if list, ok := raw["ips"].([]any); ok {
 			for _, item := range list {
 				if v, ok := item.(string); ok {
-					if ip := parseIPCandidate(v); ip != "" {
+					if ip := accept(v); ip != "" {
 						return ip
 					}
 				}
@@ -2608,13 +2635,13 @@ func extractTargetIP(inc *core.Incident) string {
 			for _, item := range list {
 				switch v := item.(type) {
 				case string:
-					if ip := parseIPCandidate(v); ip != "" {
+					if ip := accept(v); ip != "" {
 						return ip
 					}
 				case map[string]any:
 					for _, k := range []string{"ip", "source_ip", "remote_ip"} {
 						if s, ok := v[k].(string); ok {
-							if ip := parseIPCandidate(s); ip != "" {
+							if ip := accept(s); ip != "" {
 								return ip
 							}
 						}

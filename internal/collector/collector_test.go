@@ -19,9 +19,14 @@ import (
 	"vigil/internal/bus"
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 	"vigil/internal/policy"
 	"vigil/internal/store"
 )
+
+func testAllowLoopbackVulnsClient(vc *VulnsCollector) {
+	vc.SetHTTPClient(newSafeVulnsHTTPClient(netguard.Options{AllowLoopback: true}))
+}
 
 func TestSurvivalCollectorPSIMemLeakTrendAndStatus(t *testing.T) {
 	procDir := t.TempDir()
@@ -337,6 +342,7 @@ func TestVulnsGoBuildInfoAndMockOSVKEV(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "vulns-cache.json")
 	vc := NewVulnsCollector("node-1", time.Hour, cachePath)
 	vc.SetEndpoints(osvSrv.URL, kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc)
 	vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 		return []PackageRef{{Name: "example.com/vuln", Version: "1.0.0", Ecosystem: "Go", Service: "api", Exposed: true}}
 	})
@@ -517,6 +523,7 @@ func TestVulnsCollectAggregatesSignals(t *testing.T) {
 
 	vc := NewVulnsCollector("node-agg", time.Hour, filepath.Join(t.TempDir(), "vulns-cache.json"))
 	vc.SetEndpoints(osvSrv.URL, kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc)
 	vc.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
 
 	sigs, err := vc.Collect(context.Background())
@@ -581,6 +588,7 @@ func TestCollectorHardeningOSVStubFanOutSOCKSSSRFCaddyAndOOMDelta(t *testing.T) 
 
 	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc)
 	vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 		svc, exp := correlatePackageExposure("php8.3-fpm", []core.PortExposure{{ProcessName: "php-fpm", Public: true}})
 		return []PackageRef{{Name: "php8.3-fpm", Version: "8.3.1", Ecosystem: "Ubuntu", Service: svc, Exposed: exp}}

@@ -18,7 +18,7 @@ import (
 const (
 	svcCommandTimeout    = 5 * time.Second
 	svcScannerMaxBytes   = 1024 * 1024 // 1 MiB
-	svcDefaultMaxInspect = 50
+	svcDefaultMaxInspect = 200
 	svcMaxRunningInspect = 200
 )
 
@@ -197,12 +197,24 @@ func svcAppendSubStateTag(subState, tag string) string {
 }
 
 func svcIsHostRootMount(src string) bool {
-	return src == "/" || src == "/root" || strings.HasPrefix(src, "/root/")
+	return src == "/" || pathWithinDir(src, "/root")
+}
+
+func svcIsBenignEtcMount(cleaned string) bool {
+	switch cleaned {
+	case "/etc/localtime", "/etc/timezone":
+		return true
+	default:
+		return false
+	}
 }
 
 func svcIsSensitiveHostMount(src string) bool {
 	cleaned := filepath.Clean(strings.TrimSpace(src))
 	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if svcIsBenignEtcMount(cleaned) {
 		return false
 	}
 	lower := strings.ToLower(cleaned)
@@ -212,14 +224,10 @@ func svcIsSensitiveHostMount(src string) bool {
 	if svcIsHostRootMount(cleaned) {
 		return true
 	}
-	switch cleaned {
-	case "/var/run", "/run", "/etc", "/dev", "/proc",
-		"/etc/shadow", "/etc/passwd", "/etc/sudoers", "/etc/sudoers.d",
-		"/etc/ssh", "/etc/systemd", "/etc/crontab", "/etc/cron.d", "/proc/sys":
-		return true
-	}
-	if strings.HasPrefix(cleaned, "/etc/systemd/") || strings.HasPrefix(cleaned, "/etc/ssh/") || strings.HasPrefix(cleaned, "/etc/sudoers.d/") {
-		return true
+	for _, dir := range []string{"/var/run", "/run", "/etc", "/dev", "/proc"} {
+		if pathWithinDir(cleaned, dir) {
+			return true
+		}
 	}
 	return false
 }
@@ -228,7 +236,7 @@ func svcIsDangerousCap(capName string) (string, bool) {
 	norm := strings.ToUpper(strings.TrimSpace(capName))
 	norm = strings.TrimPrefix(norm, "CAP_")
 	switch norm {
-	case "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "ALL", "SYS_RAWIO":
+	case "SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE", "ALL", "SYS_RAWIO", "NET_ADMIN", "BPF":
 		return norm, true
 	default:
 		return "", false
@@ -347,8 +355,8 @@ func (c *ServicesCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 			}
 		}
 
-		// Security signals for risky active containers are NEVER suppressed during Deploy Quiet Mode.
-		if s.Kind == core.ServiceKindDocker && s.Active {
+		// Security signals for risky active or restarting containers are NEVER suppressed during Deploy Quiet Mode.
+		if s.Kind == core.ServiceKindDocker && (s.Active || strings.ToLower(strings.TrimSpace(s.State)) == "restarting") {
 			risks, hostRootMounted := svcExtractDockerRisks(s)
 			if len(risks) > 0 {
 				signals = append(signals, core.Signal{
@@ -510,7 +518,7 @@ func svcParseDockerPSAndSelectInspectIDs(psOut []byte, now time.Time, maxInspect
 	return res, ids, idxByID
 }
 
-func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, inspOut []byte, now time.Time) {
+func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, inspOut []byte) {
 	trimmed := bytes.TrimSpace(inspOut)
 	if len(trimmed) == 0 {
 		return
@@ -518,13 +526,13 @@ func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, ins
 	var inspected []struct {
 		ID         string `json:"Id"`
 		Name       string `json:"Name"`
-		Created    string `json:"Created"`
 		HostConfig struct {
 			Privileged  bool     `json:"Privileged"`
 			CapAdd      []string `json:"CapAdd"`
 			PidMode     string   `json:"PidMode"`
 			NetworkMode string   `json:"NetworkMode"`
 			IpcMode     string   `json:"IpcMode"`
+			UsernsMode  string   `json:"UsernsMode"`
 			SecurityOpt []string `json:"SecurityOpt"`
 			Devices     []struct {
 				PathOnHost        string `json:"PathOnHost"`
@@ -580,18 +588,31 @@ func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, ins
 		if strings.EqualFold(strings.TrimSpace(item.HostConfig.IpcMode), "host") {
 			hostNS = append(hostNS, "ipc")
 		}
+		if strings.EqualFold(strings.TrimSpace(item.HostConfig.UsernsMode), "host") {
+			hostNS = append(hostNS, "userns")
+		}
 		if len(hostNS) > 0 {
 			res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, "host_ns="+strings.Join(hostNS, ","))
 		}
 
 		var badSecOpts []string
+		seenSecOpt := make(map[string]struct{})
+		addSecOpt := func(tag string) {
+			if _, dup := seenSecOpt[tag]; !dup {
+				seenSecOpt[tag] = struct{}{}
+				badSecOpts = append(badSecOpts, tag)
+			}
+		}
 		for _, opt := range item.HostConfig.SecurityOpt {
 			lowerOpt := strings.ToLower(strings.TrimSpace(opt))
 			if strings.Contains(lowerOpt, "seccomp=unconfined") || strings.Contains(lowerOpt, "seccomp:unconfined") {
-				badSecOpts = append(badSecOpts, "seccomp=unconfined")
+				addSecOpt("seccomp=unconfined")
 			}
 			if strings.Contains(lowerOpt, "apparmor=unconfined") || strings.Contains(lowerOpt, "apparmor:unconfined") {
-				badSecOpts = append(badSecOpts, "apparmor=unconfined")
+				addSecOpt("apparmor=unconfined")
+			}
+			if strings.Contains(lowerOpt, "label=disable") || strings.Contains(lowerOpt, "label:disable") {
+				addSecOpt("label=disable")
 			}
 		}
 		if len(badSecOpts) > 0 {
@@ -625,15 +646,6 @@ func svcApplyDockerInspect(res []core.ServiceStatus, idxByID map[string]int, ins
 				res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, fmt.Sprintf("host_mount=%s", cleaned))
 			}
 		}
-
-		if item.Created != "" {
-			if t, terr := time.Parse(time.RFC3339Nano, item.Created); terr == nil {
-				ageDays := int(now.Sub(t).Hours() / 24)
-				if ageDays >= 180 {
-					res[idx].SubState = svcAppendSubStateTag(res[idx].SubState, fmt.Sprintf("stale_age=%dd", ageDays))
-				}
-			}
-		}
 	}
 }
 
@@ -648,7 +660,7 @@ func svcListDockerWithRunner(ctx context.Context, runCmd func(ctx context.Contex
 	res, ids, idxByID := svcParseDockerPSAndSelectInspectIDs(out, now, svcDefaultMaxInspect)
 
 	// Follow up with bounded docker inspect for Privileged, CapAdd, host namespaces,
-	// SecurityOpt, Devices, sensitive mounts, and Created age.
+	// SecurityOpt, Devices, and sensitive mounts.
 	// Parse stdout JSON even when docker inspect exits non-zero (e.g. a --rm container vanished mid-inspect).
 	if len(ids) > 0 {
 		inspectCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
@@ -656,7 +668,7 @@ func svcListDockerWithRunner(ctx context.Context, runCmd func(ctx context.Contex
 		args := append([]string{"inspect"}, ids...)
 		inspOut, _ := runCmd(inspectCtx, args...)
 		if len(bytes.TrimSpace(inspOut)) > 0 {
-			svcApplyDockerInspect(res, idxByID, inspOut, now)
+			svcApplyDockerInspect(res, idxByID, inspOut)
 		}
 	}
 

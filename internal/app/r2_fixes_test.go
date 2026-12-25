@@ -142,7 +142,7 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	notifier := NewAlertWebhookNotifier(srv.URL, secret)
+	notifier := newLoopbackTestWebhookNotifier(srv.URL, secret)
 	if notifier == nil {
 		t.Fatal("expected non-nil AlertWebhookNotifier")
 	}
@@ -204,7 +204,7 @@ func TestAlertWebhookNotifierSignedDeliveryAndFiltering(t *testing.T) {
 		_, _ = w.Write([]byte("failed with " + secret))
 	}))
 	defer errSrv.Close()
-	errNotifier := NewAlertWebhookNotifier(errSrv.URL, secret)
+	errNotifier := newLoopbackTestWebhookNotifier(errSrv.URL, secret)
 	errNotifier.retryBase = time.Millisecond
 	if err := errNotifier.NotifyTamper(ctx, "edge-1", "t", "s"); err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("expected redacted error on HTTP 502, got %v", err)

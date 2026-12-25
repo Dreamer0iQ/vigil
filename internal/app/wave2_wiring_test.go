@@ -618,16 +618,21 @@ func TestHubTelegramTamperMaydayDedupAndLeafFingerprint(t *testing.T) {
 func TestWebhookNetguardSSRFAndSanitizedURLErrors(t *testing.T) {
 	ctx := context.Background()
 
-	// Netguard blocks 6to4, Teredo, SIIT, benchmark, broadcast, and IMDS.
+	// Netguard blocks 6to4, Teredo, SIIT, benchmark, broadcast, loopback, private, and IMDS.
 	for _, target := range []string{
-		"http://169.254.169.254/latest/meta-data/",
-		"http://[2002:7f00:1::1]/hook",
-		"http://[2001:0:4136:e378::1]/hook",
-		"http://[::ffff:0:127.0.0.1]/hook",
-		"http://198.18.0.1/hook",
-		"http://255.255.255.255/hook",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[2002:7f00:1::1]/hook",
+		"https://[2001:0:4136:e378::1]/hook",
+		"https://[::ffff:0:127.0.0.1]/hook",
+		"https://198.18.0.1/hook",
+		"https://255.255.255.255/hook",
+		"https://10.0.0.1/hook",
+		"https://127.0.0.1/hook",
 	} {
 		n := NewAlertWebhookNotifier(target, "")
+		if n == nil {
+			t.Fatalf("NewAlertWebhookNotifier(%q) returned nil", target)
+		}
 		n.maxAttempts = 1
 		err := n.NotifyText(ctx, "ssrf check")
 		if !errors.Is(err, netguard.ErrBlockedIP) {
@@ -640,7 +645,7 @@ func TestWebhookNetguardSSRFAndSanitizedURLErrors(t *testing.T) {
 	n.maxAttempts = 1
 	err := n.NotifyText(ctx, "leak check")
 	if err == nil {
-		t.Fatal("expected dial error to closed port 127.0.0.1:1")
+		t.Fatal("expected blocked/dial error to 127.0.0.1:1")
 	}
 	for _, leak := range []string{"TOPSECRET", "SECRET_TOKEN_XYZ", "LEAKME", "/api/webhooks"} {
 		if strings.Contains(err.Error(), leak) {

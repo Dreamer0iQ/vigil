@@ -123,8 +123,8 @@ func (s *PostgresStore) SetNodeCloudBinding(ctx context.Context, nodeID, provide
 }
 
 // DeleteNode removes an enrolled node and cascades cleanup of its hub-scoped
-// baselines (hub:*:<id>), vulns, incidents, and node_snapshots in one transaction.
-// It never touches the append-only event_chain table.
+// baselines (hub:*:<id>), vulns, agent_steps, evidence, incidents, and
+// node_snapshots in one transaction. It never touches the append-only event_chain table.
 func (s *PostgresStore) DeleteNode(ctx context.Context, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -150,6 +150,12 @@ func (s *PostgresStore) DeleteNode(ctx context.Context, id string) error {
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM vulns WHERE node_id = $1`, id); err != nil {
 		return fmt.Errorf("delete vulns for %s: %w", id, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM agent_steps WHERE incident_id IN (SELECT id FROM incidents WHERE node_id = $1)`, id); err != nil {
+		return fmt.Errorf("delete agent steps for %s: %w", id, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM evidence WHERE node_id = $1 OR incident_id IN (SELECT id FROM incidents WHERE node_id = $1)`, id); err != nil {
+		return fmt.Errorf("delete evidence for %s: %w", id, err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM incidents WHERE node_id = $1`, id); err != nil {
 		return fmt.Errorf("delete incidents for %s: %w", id, err)
@@ -428,7 +434,7 @@ func (s *PostgresStore) ListMetrics(ctx context.Context, nodeID string, since ti
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY ts DESC"
+	q += " ORDER BY ts DESC, id DESC"
 	if limit > 0 {
 		args = append(args, limit)
 		q += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -620,8 +626,9 @@ func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string
 const (
 	pruneBatchSize                  = 1000
 	expiredTrustRuleGraceDays       = 7
+	orphanSnapshotRetentionDays     = 7
 	fixedVulnsRetentionDays         = 14
-	staleAcceptedVulnsRetentionDays = 30
+	staleAcceptedVulnsRetentionDays = 365
 	terminalActionsRetentionDays    = 90
 	staleDDOSIncidentIdleHours      = 24
 )
@@ -654,6 +661,17 @@ const (
 			SELECT ctid FROM incidents
 			WHERE status IN ('resolved', 'contained', 'ignored', 'muted')
 			  AND updated_at < $1
+			  AND NOT (
+				(
+					fingerprint LIKE 'log_tampering:%'
+					OR fingerprint LIKE 'binary_sha256%'
+					OR fingerprint LIKE 'node_identity_tampered:%'
+				)
+				AND EXISTS (
+					SELECT 1 FROM nodes n
+					WHERE n.id = incidents.node_id AND n.status = 'tampered'
+				)
+			  )
 			LIMIT 1000
 		)`
 	pruneOrphanEvidenceBatchSQL = `
@@ -673,6 +691,12 @@ const (
 			SELECT ns.ctid FROM node_snapshots ns
 			WHERE ns.node_id <> 'local'
 			  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = ns.node_id)
+			  AND NOT EXISTS (SELECT 1 FROM metrics_history m WHERE m.node_id = ns.node_id)
+			  AND NOT EXISTS (
+				SELECT 1 FROM incidents i
+				WHERE i.node_id = ns.node_id AND i.status IN ('open', 'resolving')
+			  )
+			  AND ns.collected_at < $1
 			LIMIT 1000
 		)`
 	pruneExpiredTrustRulesBatchSQL = `
@@ -686,9 +710,18 @@ const (
 	pruneFixedVulnsBatchSQL = `
 		DELETE FROM vulns
 		WHERE ctid IN (
-			SELECT ctid FROM vulns
-			WHERE (status = 'fixed' AND updated_at < $1)
-			   OR (status IN ('accepted', 'quarantined') AND updated_at < $2)
+			SELECT v.ctid FROM vulns v
+			WHERE (v.status = 'fixed' AND v.updated_at < $1)
+			   OR (
+				v.status = 'accepted'
+				AND v.updated_at < $2
+				AND NOT EXISTS (
+					SELECT 1 FROM trust_rules tr
+					WHERE (tr.scope = 'cve' OR tr.scope = '*')
+					  AND (tr.match_expr = v.cve OR tr.match_expr = '*')
+					  AND (tr.expires_at IS NULL OR tr.expires_at > $3)
+				)
+			   )
 			LIMIT 1000
 		)`
 	pruneTerminalActionsBatchSQL = `
@@ -731,10 +764,11 @@ func (s *PostgresStore) deleteInBatches(ctx context.Context, query string, args 
 }
 
 // PruneOldData removes expired rows from metrics_history, agent_steps, llm_usage,
-// closed/ignored/muted incidents, terminal audit_actions, fixed/stale vulns,
-// stale idle ddos_logs open incidents (>24h), expired trust_rules, and orphaned
-// evidence/node_snapshots in bounded 1000-row batches with independent per-table
-// error collection. It NEVER modifies event_chain.
+// closed/ignored/muted incidents (preserving tamper incidents on quarantined nodes),
+// terminal audit_actions, fixed/expired-accepted vulns (never quarantined vulns),
+// stale idle ddos_logs open incidents (>24h, when ResolvedIncidentsDays > 0),
+// expired trust_rules, and orphaned evidence/node_snapshots in bounded 1000-row
+// batches with independent per-table error collection. It NEVER modifies event_chain.
 func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionPolicy) (core.PruneStats, error) {
 	now := time.Now().UTC()
 	var stats core.PruneStats
@@ -778,10 +812,16 @@ func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionP
 		if _, err := s.deleteInBatches(ctx, pruneOrphanEvidenceBatchSQL, cutoff); err != nil {
 			errs = append(errs, fmt.Errorf("prune orphan evidence: %w", err))
 		}
+
+		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
+		if _, err := s.deleteInBatches(ctx, resolveStaleDDOSIncidentsBatchSQL, ddosCutoff, now); err != nil {
+			errs = append(errs, fmt.Errorf("resolve stale ddos_logs incidents: %w", err))
+		}
 	}
 
 	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
-		if _, err := s.deleteInBatches(ctx, pruneOrphanSnapshotsBatchSQL); err != nil {
+		snapshotCutoff := now.AddDate(0, 0, -orphanSnapshotRetentionDays)
+		if _, err := s.deleteInBatches(ctx, pruneOrphanSnapshotsBatchSQL, snapshotCutoff); err != nil {
 			errs = append(errs, fmt.Errorf("prune orphan node_snapshots: %w", err))
 		}
 
@@ -794,7 +834,7 @@ func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionP
 
 		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
 		staleAcceptedCutoff := now.AddDate(0, 0, -staleAcceptedVulnsRetentionDays)
-		if _, err := s.deleteInBatches(ctx, pruneFixedVulnsBatchSQL, fixedVulnCutoff, staleAcceptedCutoff); err != nil {
+		if _, err := s.deleteInBatches(ctx, pruneFixedVulnsBatchSQL, fixedVulnCutoff, staleAcceptedCutoff, now); err != nil {
 			errs = append(errs, fmt.Errorf("prune vulns: %w", err))
 		}
 
@@ -805,11 +845,6 @@ func (s *PostgresStore) PruneOldData(ctx context.Context, policy core.RetentionP
 		actionCutoff := now.AddDate(0, 0, -actionDays)
 		if _, err := s.deleteInBatches(ctx, pruneTerminalActionsBatchSQL, actionCutoff); err != nil {
 			errs = append(errs, fmt.Errorf("prune terminal audit_actions: %w", err))
-		}
-
-		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
-		if _, err := s.deleteInBatches(ctx, resolveStaleDDOSIncidentsBatchSQL, ddosCutoff, now); err != nil {
-			errs = append(errs, fmt.Errorf("resolve stale ddos_logs incidents: %w", err))
 		}
 	}
 

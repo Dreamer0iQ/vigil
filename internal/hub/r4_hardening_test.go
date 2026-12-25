@@ -262,7 +262,8 @@ func TestFailClosedTamperClearingOnDBError(t *testing.T) {
 		t.Fatalf("fail-open bug: RePinNode cleared NodeStatusTampered to %q despite ListIncidents DB error", repinned.Status)
 	}
 
-	// Once DB recovers and incident is resolved, checkBinarySHA256 clears back to online.
+	// Once DB recovers and incident is resolved, checkBinarySHA256 MUST STILL NEVER auto-lift
+	// NodeStatusTampered (High #4); ONLY explicit operator RePinNode or UnquarantineNode clears quarantine.
 	st.mu.Lock()
 	st.failListIncErr = nil
 	st.mu.Unlock()
@@ -270,8 +271,15 @@ func TestFailClosedTamperClearingOnDBError(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.checkBinarySHA256(ctx, &checkNode, sha)
-	if checkNode.Status != core.NodeStatusOnline {
-		t.Fatalf("expected NodeStatusOnline once DB healthy and no open tamper incidents remain, got %q", checkNode.Status)
+	if checkNode.Status != core.NodeStatusTampered {
+		t.Fatalf("High #4 fail-open bug: checkBinarySHA256 auto-lifted NodeStatusTampered to %q", checkNode.Status)
+	}
+	cleared, err := srv.RePinNode(ctx, "tampered-node", sha)
+	if err != nil {
+		t.Fatalf("RePinNode after DB recovery: %v", err)
+	}
+	if cleared.Status == core.NodeStatusTampered {
+		t.Fatalf("expected explicit RePinNode to clear NodeStatusTampered once DB healthy and no tamper incidents remain, got %q", cleared.Status)
 	}
 }
 

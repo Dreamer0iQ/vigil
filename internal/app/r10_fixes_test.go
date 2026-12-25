@@ -44,10 +44,10 @@ func TestR10WebhookZonedIPv6AndUnifiedSSRFBlocklist(t *testing.T) {
 	}
 
 	for _, targetURL := range []string{
-		"http://[fe80::1%25eth0]/hook",
-		"http://192.0.0.192/opc/v2/instance/",
-		"http://[64:ff9b::a9fe:a9fe]/hook",
-		"http://[64:ff9b:1::1]/hook",
+		"https://[fe80::1%25eth0]/hook",
+		"https://192.0.0.192/opc/v2/instance/",
+		"https://[64:ff9b::a9fe:a9fe]/hook",
+		"https://[64:ff9b:1::1]/hook",
 	} {
 		n := NewAlertWebhookNotifier(targetURL, "")
 		if n == nil {

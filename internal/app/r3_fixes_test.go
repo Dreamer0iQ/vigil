@@ -58,7 +58,7 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 	}))
 	defer flakySrv.Close()
 
-	n := NewAlertWebhookNotifier(flakySrv.URL, secret)
+	n := newLoopbackTestWebhookNotifier(flakySrv.URL, secret)
 	n.retryBase = time.Millisecond
 	n.nowFn = func() time.Time { return fixedNow }
 
@@ -90,7 +90,7 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer srv502.Close()
-	n502 := NewAlertWebhookNotifier(srv502.URL, secret)
+	n502 := newLoopbackTestWebhookNotifier(srv502.URL, secret)
 	n502.retryBase = time.Millisecond
 	if err := n502.NotifyText(ctx, "node offline"); err == nil {
 		t.Fatal("expected error on persistent HTTP 502")
@@ -105,7 +105,7 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer srv400.Close()
-	n400 := NewAlertWebhookNotifier(srv400.URL, secret)
+	n400 := newLoopbackTestWebhookNotifier(srv400.URL, secret)
 	n400.retryBase = time.Millisecond
 	if err := n400.NotifyText(ctx, "bad payload"); err == nil {
 		t.Fatal("expected error on HTTP 400")
@@ -121,7 +121,7 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer srvSlowRetry.Close()
-	nCancel := NewAlertWebhookNotifier(srvSlowRetry.URL, secret)
+	nCancel := newLoopbackTestWebhookNotifier(srvSlowRetry.URL, secret)
 	nCancel.retryBase = 2 * time.Second
 	cCtx, cCancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cCancel()
@@ -132,7 +132,7 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 		t.Fatalf("expected 1 attempt before ctx cancel during backoff, got %d", cancelAttempts.Load())
 	}
 
-	// 4. SSRF DialContext IP guard blocks cloud metadata & link-local IPs immediately (zero retries).
+	// 4. SSRF DialContext IP guard blocks cloud metadata, link-local, loopback & private IPs by default.
 	for _, rawIP := range []string{
 		"169.254.169.254",
 		"169.254.0.1",
@@ -141,6 +141,10 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 		"100.100.100.200",
 		"0.0.0.0",
 		"::ffff:169.254.169.254",
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"192.168.1.1",
 	} {
 		addr, err := netip.ParseAddr(rawIP)
 		if err != nil {
@@ -150,14 +154,21 @@ func TestAlertWebhookRetriesSignedTimestampAndSSRFGuard(t *testing.T) {
 			t.Errorf("expected isBlockedWebhookIP(%s) == true", rawIP)
 		}
 	}
-	for _, allowed := range []string{"127.0.0.1", "::1", "8.8.8.8", "203.0.113.10"} {
+	for _, allowed := range []string{"8.8.8.8", "1.1.1.1", "93.184.216.34"} {
 		addr := netip.MustParseAddr(allowed)
 		if isBlockedWebhookIP(addr) {
 			t.Errorf("expected isBlockedWebhookIP(%s) == false", allowed)
 		}
 	}
 
-	imdsNotifier := NewAlertWebhookNotifier("http://169.254.169.254/latest/meta-data/", secret)
+	// Non-loopback http:// is rejected at construction; https:// to IMDS is blocked at dial time.
+	if n := NewAlertWebhookNotifier("http://169.254.169.254/latest/meta-data/", secret); n != nil {
+		t.Fatal("expected nil notifier for non-loopback http:// IMDS URL")
+	}
+	imdsNotifier := NewAlertWebhookNotifier("https://169.254.169.254/latest/meta-data/", secret)
+	if imdsNotifier == nil {
+		t.Fatal("expected non-nil notifier for https:// IMDS URL prior to dial-time SSRF check")
+	}
 	imdsNotifier.retryBase = time.Millisecond
 	err := imdsNotifier.NotifyTamper(ctx, "edge-1", "t", "s")
 	if err == nil || !errors.Is(err, errWebhookBlockedIP) {
@@ -229,7 +240,7 @@ func TestMultiNotifierDispatchesHeartbeatTimeoutToHeadlessWebhook(t *testing.T) 
 	cfg.Hub.AllowInsecureWS = true
 	cfg.Hub.HeartbeatTimeoutSec = 1
 
-	wh := NewAlertWebhookNotifier(whSrv.URL, "wh-secret")
+	wh := newLoopbackTestWebhookNotifier(whSrv.URL, "wh-secret")
 	wh.retryBase = time.Millisecond
 	a := &App{
 		cfg:          cfg,

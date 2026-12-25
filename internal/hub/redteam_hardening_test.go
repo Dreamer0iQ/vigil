@@ -1351,7 +1351,7 @@ func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
 	//    - Forged signature OR lower seq rewrite while rateLimitedExpectedSeq > 0 -> STILL triggers real LOG_TAMPERING!
 	srv.mu.Lock()
 	srv.eventRateBurst = 2
-	srv.eventRatePerSec = 20 // 1 token every 50ms
+	srv.eventRatePerSec = 5 // 1 token every 200ms (wide margin against -race scheduler jitter)
 	srv.mu.Unlock()
 
 	makeChain := func(nodeID string, pkey []byte, count int) []core.SignedEvent {
@@ -1410,9 +1410,9 @@ func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
 	if resp3RL.Type != MsgError || !strings.Contains(string(resp3RL.Payload), `"rate_limited"`) {
 		t.Fatalf("seq 3 under empty bucket = %+v, want MsgError(rate_limited)", resp3RL)
 	}
-	// Wait 65ms so 1 token refills (>25ms throttle), then send pipelined seq 5 (5 > 3):
+	// Wait 230ms so 1 token refills (<400ms so burst=2 does not refill 2 tokens), then send pipelined seq 5 (5 > 3):
 	// MUST return rate_limited and MUST NOT trigger LOG_TAMPERING!
-	time.Sleep(65 * time.Millisecond)
+	time.Sleep(230 * time.Millisecond)
 	resp5Pipe := sendAndRead(rawConn, chainRaw[4])
 	if resp5Pipe.Type != MsgError || !strings.Contains(string(resp5Pipe.Payload), `"rate_limited"`) {
 		t.Fatalf("pipelined seq 5 while rateLimitedExpectedSeq=3 got %+v, want MsgError(rate_limited)", resp5Pipe)
@@ -1420,8 +1420,8 @@ func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
 	if nPipe, _ := st.GetNode(ctx, "pipe-node"); nPipe == nil || nPipe.Status == core.NodeStatusTampered {
 		t.Fatalf("pipelined seq 5 falsely quarantined pipe-node: %+v", nPipe)
 	}
-	// Wait 65ms, then send expected seq 3 -> clears rateLimitedExpectedSeq and acks cleanly!
-	time.Sleep(65 * time.Millisecond)
+	// Wait 230ms, then send expected seq 3 -> clears rateLimitedExpectedSeq and acks cleanly!
+	time.Sleep(230 * time.Millisecond)
 	if resp3OK := sendAndRead(rawConn, chainRaw[2]); resp3OK.Type != MsgEventAck {
 		t.Fatalf("resumed seq 3 resp = %+v, want MsgEventAck", resp3OK)
 	}
@@ -1430,8 +1430,8 @@ func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
 	if resp4RL.Type != MsgError || !strings.Contains(string(resp4RL.Payload), `"rate_limited"`) {
 		t.Fatalf("seq 4 under empty bucket = %+v, want MsgError(rate_limited)", resp4RL)
 	}
-	// Wait 65ms for token refill, then send forged signature on seq 5 -> MUST STILL trigger real LOG_TAMPERING!
-	time.Sleep(65 * time.Millisecond)
+	// Wait 230ms for token refill, then send forged signature on seq 5 -> MUST STILL trigger real LOG_TAMPERING!
+	time.Sleep(230 * time.Millisecond)
 	forged := chainRaw[4]
 	forged.PayloadJSON = `{"tampered":true}`
 	respForged := sendAndRead(rawConn, forged)
@@ -1456,7 +1456,7 @@ func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
 	if resp := sendAndRead(lowConn, chainLow[2]); resp.Type != MsgError || !strings.Contains(string(resp.Payload), `"rate_limited"`) {
 		t.Fatalf("lowseq seq 3 expected rate_limited, got %+v", resp)
 	}
-	time.Sleep(65 * time.Millisecond)
+	time.Sleep(230 * time.Millisecond)
 	// Rewrite seq 1 with a different payload/hash (valid signature, seq 1 < rateLimitedExpectedSeq 3).
 	rewriteEv := core.SignedEvent{
 		Seq:         1,

@@ -297,7 +297,7 @@ func (s *SQLiteStore) IsTrusted(ctx context.Context, scope, value string) (bool,
 	var valAddr netip.Addr
 	valIsIP := false
 	if addr, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil {
-		valAddr = addr
+		valAddr = addr.Unmap()
 		valIsIP = true
 	}
 
