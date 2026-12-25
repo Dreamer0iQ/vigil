@@ -118,6 +118,7 @@ func TestCanaryWatchPathsIncludeEd25519KeyDirAndVigilSubdirs(t *testing.T) {
 	_ = os.MkdirAll(cliProc, 0o755)
 	_ = os.Symlink(selfBin, filepath.Join(cliProc, "exe"))
 	_ = os.WriteFile(filepath.Join(cliProc, "comm"), []byte("vigil\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cliProc, "status"), []byte("Name:\tvigil\nUid:\t0\t0\t0\t0\n"), 0o644)
 
 	for _, keyPath := range []string{"/var/lib/vigil/keys/node.key", "/etc/vigil/keys/node.key"} {
 		if ig, _ := shouldIgnoreFanotifyEvent(procRoot, selfBin, keyPath, fanOpen, 999, 999); !ig {

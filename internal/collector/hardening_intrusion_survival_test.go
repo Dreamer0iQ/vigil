@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -747,4 +752,363 @@ func TestManagerRedactionRecoveryClearFingerprintAndUrgentPrefixes(t *testing.T)
 	// 5. Collector panic recovery in CollectOnce.
 	mgr.Register(panickingCollector{})
 	_ = mgr.CollectOnce(context.Background())
+}
+
+func TestIntrusionVerifiedSelfBinaryReadOnlySuppressionAndAdversarialCases(t *testing.T) {
+	root := t.TempDir()
+	vigilDir := filepath.Join(root, "etc", "vigil")
+	dataDir := filepath.Join(root, "var", "lib", "vigil")
+	keysDir := filepath.Join(dataDir, "keys")
+	tlsDir := filepath.Join(dataDir, "tls")
+	procRoot := filepath.Join(root, "proc")
+	binDir := filepath.Join(root, "bin")
+	for _, d := range []string{vigilDir, keysDir, tlsDir, procRoot, binDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgPath := filepath.Join(vigilDir, "config.yaml")
+	envPath := filepath.Join(vigilDir, "vigil.env")
+	ephTok := filepath.Join(dataDir, "ephemeral_web_token")
+	nodeKey := filepath.Join(keysDir, "node.key")
+	hubKey := filepath.Join(keysDir, "hub.key")
+	caKey := filepath.Join(tlsDir, "ca.key")
+	tlsKey := filepath.Join(tlsDir, "tls.key")
+
+	// Secret-bearing config.yaml so isWatchedConfigReadSafePath is FALSE.
+	_ = os.WriteFile(cfgPath, []byte("role: hub\nprovider:\n  api_key: sk-secret-live-key-1234567890abcdef\n"), 0o600)
+	_ = os.WriteFile(envPath, []byte("VIGIL_TELEGRAM_TOKEN=secret\n"), 0o600)
+	_ = os.WriteFile(ephTok, []byte("eph-master-secret\n"), 0o600)
+	_ = os.WriteFile(nodeKey, []byte("ed25519-node-key"), 0o600)
+	_ = os.WriteFile(hubKey, []byte("ed25519-hub-key"), 0o600)
+	_ = os.WriteFile(caKey, []byte("tls-ca-key"), 0o600)
+	_ = os.WriteFile(tlsKey, []byte("tls-server-key"), 0o600)
+
+	selfBytes := []byte("ELF-vigil-v0.4.1-production-binary-payload")
+	selfBin := filepath.Join(binDir, "vigil")
+	copyBin := filepath.Join(binDir, "vigil-copy") // identical bytes/SHA-256, different inode!
+	awkBin := filepath.Join(binDir, "awk")
+	catBin := filepath.Join(binDir, "cat")
+	tamperedInPlaceBin := filepath.Join(binDir, "vigil-tampered")
+	_ = os.WriteFile(selfBin, selfBytes, 0o755)
+	_ = os.WriteFile(copyBin, selfBytes, 0o755)
+	_ = os.WriteFile(awkBin, []byte("ELF-awk-binary"), 0o755)
+	_ = os.WriteFile(catBin, []byte("ELF-cat-binary"), 0o755)
+	_ = os.WriteFile(tamperedInPlaceBin, selfBytes, 0o755)
+
+	selfID, err := computeExeIdentity(selfBin)
+	if err != nil || !selfID.valid {
+		t.Fatalf("computeExeIdentity(selfBin) failed: %v", err)
+	}
+	tamperedID, err := computeExeIdentity(tamperedInPlaceBin)
+	if err != nil || !tamperedID.valid {
+		t.Fatalf("computeExeIdentity(tamperedInPlaceBin) failed: %v", err)
+	}
+	// Overwrite tamperedInPlaceBin IN-PLACE (preserves (dev, ino), mutates SHA-256!).
+	fTamper, err := os.OpenFile(tamperedInPlaceBin, os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fTamper.Write([]byte("ELF-trojanized-vigil-in-place-overwrite!")); err != nil {
+		_ = fTamper.Close()
+		t.Fatal(err)
+	}
+	_ = fTamper.Close()
+
+	mkProc := func(pid int, exeTarget, comm, statusBody string) {
+		t.Helper()
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if exeTarget != "" {
+			if err := os.Symlink(exeTarget, filepath.Join(dir, "exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if comm != "" {
+			_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o644)
+		}
+		if statusBody != "" {
+			_ = os.WriteFile(filepath.Join(dir, "status"), []byte(statusBody), 0o644)
+		}
+	}
+
+	const (
+		daemonPID    = 1000
+		pidSelfRoot  = 2101 // verified self-binary, uid=0
+		pidAwkRoot   = 2102 // external awk, uid=0
+		pidCatRoot   = 2103 // external cat, uid=0
+		pidNonRoot   = 2104 // same binary, uid=1000
+		pidSetuid    = 2105 // same binary, real=1000 eff=0
+		pidDropEff   = 2106 // same binary, real=0 eff=1000
+		pidFSUID     = 2107 // same binary, real=0 eff=0 saved=0 fsuid=1000
+		pidNoStatus  = 2108 // same binary, missing status file
+		pidCopiedBin = 2109 // copied binary (same SHA-256, different inode), uid=0
+		pidDeleted   = 2110 // deleted binary symlink target ending in " (deleted)", uid=0
+		pidInPlace   = 2111 // same (dev, ino), mutated SHA-256 in-place, uid=0
+	)
+	mkProc(pidSelfRoot, selfBin, "vigil", "Name:\tvigil\nUid:\t0\t0\t0\t0\n")
+	mkProc(pidAwkRoot, awkBin, "awk", "Name:\tawk\nUid:\t0\t0\t0\t0\n")
+	mkProc(pidCatRoot, catBin, "cat", "Name:\tcat\nUid:\t0\t0\t0\t0\n")
+	mkProc(pidNonRoot, selfBin, "vigil", "Name:\tvigil\nUid:\t1000\t1000\t1000\t1000\n")
+	mkProc(pidSetuid, selfBin, "vigil", "Name:\tvigil\nUid:\t1000\t0\t0\t0\n")
+	mkProc(pidDropEff, selfBin, "vigil", "Name:\tvigil\nUid:\t0\t1000\t0\t0\n")
+	mkProc(pidFSUID, selfBin, "vigil", "Name:\tvigil\nUid:\t0\t0\t0\t1000\n")
+	mkProc(pidNoStatus, selfBin, "vigil", "")
+	mkProc(pidCopiedBin, copyBin, "vigil", "Name:\tvigil\nUid:\t0\t0\t0\t0\n")
+	mkProc(pidDeleted, selfBin+" (deleted)", "vigil", "Name:\tvigil\nUid:\t0\t0\t0\t0\n")
+	mkProc(pidInPlace, tamperedInPlaceBin, "vigil", "Name:\tvigil\nUid:\t0\t0\t0\t0\n")
+
+	ic := NewIntrusionCollector("de-hub", time.Minute, nil, nil, nil)
+	ic.procRoot = procRoot
+	ic.SetConfigDir(vigilDir)
+	ic.SetDataDir(dataDir)
+	ic.SetAutoFreeze(true)
+	ic.SetSelfExeIdentityFunc(func() selfExeIdentity { return selfID })
+
+	var maydaySignals []core.Signal
+	var frozenPIDs []int
+	ic.SetMaydayCallback(func(sig core.Signal, _ int, _ bool) {
+		maydaySignals = append(maydaySignals, sig)
+	})
+	ic.SetFreezePIDFunc(func(pid int) error {
+		frozenPIDs = append(frozenPIDs, pid)
+		return nil
+	})
+
+	resetRecorders := func() {
+		maydaySignals = nil
+		frozenPIDs = nil
+	}
+
+	now := time.Now()
+
+	// 1. Verified uid=0 self-binary read-only open of secret-bearing config.yaml & ephemeral_web_token -> SUPPRESSED!
+	for _, allowedPath := range []string{cfgPath, ephTok} {
+		resetRecorders()
+		if !ic.isVerifiedSelfBinaryReadOnly(pidSelfRoot, allowedPath, true) {
+			t.Fatalf("expected isVerifiedSelfBinaryReadOnly=true for verified uid=0 self-binary reading %s", allowedPath)
+		}
+		_, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", allowedPath, fanOpen, pidSelfRoot, daemonPID, now, nil)
+		if !suppressed || len(maydaySignals) != 0 || len(frozenPIDs) != 0 {
+			t.Fatalf("expected verified self-binary read of %s suppressed without MAYDAY/freeze, got suppressed=%v mayday=%d frozen=%v",
+				allowedPath, suppressed, len(maydaySignals), frozenPIDs)
+		}
+	}
+
+	assertMayday := func(label string, pid int, path string, mask uint64) {
+		t.Helper()
+		resetRecorders()
+		sig, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", path, mask, pid, daemonPID, now, nil)
+		if suppressed {
+			t.Fatalf("%s: expected CRITICAL MAYDAY (NOT suppressed) for pid=%d path=%s mask=0x%x", label, pid, path, mask)
+		}
+		if sig.Severity != core.SeverityCritical || !sig.ForceImmediate || sig.RawData["mayday"] != true {
+			t.Fatalf("%s: expected SeverityCritical ForceImmediate mayday=true, got %+v", label, sig)
+		}
+		if len(maydaySignals) != 1 || len(frozenPIDs) != 1 || frozenPIDs[0] != pid {
+			t.Fatalf("%s: expected onMayday + Auto-Freeze for pid=%d, got mayday=%d frozen=%v", label, pid, len(maydaySignals), frozenPIDs)
+		}
+	}
+
+	// 2. Non-self binaries (awk, cat) reading secret-bearing config.yaml or ephemeral_web_token -> CRITICAL MAYDAY + Auto-Freeze!
+	assertMayday("awk reading secret config.yaml", pidAwkRoot, cfgPath, fanOpen)
+	assertMayday("cat reading secret config.yaml", pidCatRoot, cfgPath, fanOpen)
+	assertMayday("cat reading ephemeral_web_token", pidCatRoot, ephTok, fanOpen)
+
+	// 3. Non-root UIDs (non-root, setuid, dropped euid, non-zero fsuid, missing status) on same binary -> CRITICAL MAYDAY!
+	for _, tc := range []struct {
+		name string
+		pid  int
+	}{
+		{"non-root uid=1000", pidNonRoot},
+		{"setuid real=1000 eff=0", pidSetuid},
+		{"dropped eff=1000", pidDropEff},
+		{"non-zero fsuid=1000", pidFSUID},
+		{"missing status file", pidNoStatus},
+	} {
+		if ic.isVerifiedSelfBinaryReadOnly(tc.pid, cfgPath, true) {
+			t.Fatalf("%s: expected isVerifiedSelfBinaryReadOnly=false", tc.name)
+		}
+		assertMayday(tc.name, tc.pid, cfgPath, fanOpen)
+	}
+
+	// 4. Copied binary (same SHA-256, different inode) and deleted binary -> CRITICAL MAYDAY!
+	assertMayday("copied binary different inode", pidCopiedBin, cfgPath, fanOpen)
+	assertMayday("deleted binary exe link", pidDeleted, cfgPath, fanOpen)
+
+	// 5a. Modified SHA-256 via hook (same dev/ino, mismatched digest) -> CRITICAL MAYDAY!
+	ic.SetExeHashFunc(func(string) ([32]byte, error) {
+		return sha256.Sum256([]byte("tampered-digest")), nil
+	})
+	if ic.isVerifiedSelfBinaryReadOnly(pidSelfRoot, cfgPath, true) {
+		t.Fatalf("expected modified SHA-256 hook to fail isVerifiedSelfBinaryReadOnly")
+	}
+	assertMayday("modified SHA-256 hook", pidSelfRoot, cfgPath, fanOpen)
+	ic.SetExeHashFunc(nil)
+
+	// 5b. Real in-place overwrite on same (dev, ino) changing actual file SHA-256 -> CRITICAL MAYDAY!
+	ic.SetSelfExeIdentityFunc(func() selfExeIdentity { return tamperedID })
+	if ic.isVerifiedSelfBinaryReadOnly(pidInPlace, cfgPath, true) {
+		t.Fatalf("expected in-place overwritten binary with same (dev,ino) to fail SHA-256 verification")
+	}
+	assertMayday("in-place overwritten binary same dev/ino", pidInPlace, cfgPath, fanOpen)
+	ic.SetSelfExeIdentityFunc(func() selfExeIdentity { return selfID })
+
+	// 6. Sensitive keys & vigil.env read by verified uid=0 self-binary -> ALWAYS CRITICAL MAYDAY!
+	for _, secretFile := range []string{nodeKey, hubKey, caKey, tlsKey, envPath} {
+		if ic.isVerifiedSelfBinaryReadOnly(pidSelfRoot, secretFile, true) {
+			t.Fatalf("expected isVerifiedSelfBinaryReadOnly=false for sensitive file %s", secretFile)
+		}
+		assertMayday("verified self-binary reading "+filepath.Base(secretFile), pidSelfRoot, secretFile, fanOpen)
+	}
+
+	// 7. ANY write/close-write/metadata event by verified uid=0 self-binary on config.yaml or ephemeral_web_token -> ALWAYS CRITICAL MAYDAY!
+	for _, writeMask := range []uint64{fanModify, fanCloseWrite, fanOpen | fanModify, fanOpen | fanCloseWrite, fanAttrib, fanDelete, fanMovedTo} {
+		if ic.isVerifiedSelfBinaryReadOnly(pidSelfRoot, cfgPath, false) {
+			t.Fatalf("expected isVerifiedSelfBinaryReadOnly(..., isReadOnly=false) == false")
+		}
+		assertMayday(fmt.Sprintf("verified self-binary write mask 0x%x on config.yaml", writeMask), pidSelfRoot, cfgPath, writeMask)
+		assertMayday(fmt.Sprintf("verified self-binary write mask 0x%x on ephemeral_web_token", writeMask), pidSelfRoot, ephTok, writeMask)
+	}
+}
+
+func TestAuditPersistenceSchemaUpgradeSilentSeedDriftAndSubsequentNewFile(t *testing.T) {
+	watchDir := t.TempDir()
+	procEmpty := t.TempDir()
+	noPasswd := filepath.Join(t.TempDir(), "no-passwd")
+
+	shortHash := func(content string) string {
+		sum := sha256.Sum256([]byte(content))
+		return hex.EncodeToString(sum[:])[:16]
+	}
+
+	// Legacy v0.3.2 tracked files.
+	existingOK := filepath.Join(watchDir, "crontab")
+	existingTampered := filepath.Join(watchDir, "authorized_keys")
+	_ = os.WriteFile(existingOK, []byte("0 * * * * root true\n"), 0o644)
+	origAuth := "ssh-ed25519 AAAA-legit-key\n"
+	_ = os.WriteFile(existingTampered, []byte(origAuth), 0o600)
+
+	// Pre-existing OS files newly added by v0.4.0 expanded defaults (NOT in v0.3.2 baseline!).
+	expandedFiles := []string{
+		filepath.Join(watchDir, "pam_common_auth"),
+		filepath.Join(watchDir, "profile_d_01.sh"),
+		filepath.Join(watchDir, "cron_daily_apt"),
+		filepath.Join(watchDir, "sshd_50_cloud.conf"),
+		filepath.Join(watchDir, "udev_99_net.rules"),
+	}
+	for i, p := range expandedFiles {
+		_ = os.WriteFile(p, []byte(fmt.Sprintf("# os default file %d\n", i)), 0o644)
+	}
+
+	// Seed legacy v0.3.2 baselines store WITHOUT __vigil_persistence_schema__!
+	legacyBaseline := map[string]string{
+		existingOK:       shortHash("0 * * * * root true\n"),
+		existingTampered: shortHash(origAuth),
+	}
+	legacyJSON, err := json.Marshal(legacyBaseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := &narrowMemBaselineStore{}
+	_ = bs.SetBaseline(context.Background(), "persistence_hashes:node-upg", string(legacyJSON))
+
+	// Attacker modifies an ALREADY-tracked file before v0.4.1 starts!
+	_ = os.WriteFile(existingTampered, []byte(origAuth+"ssh-ed25519 BBBB-attacker-key\n"), 0o600)
+
+	ic := NewIntrusionCollector("node-upg", time.Minute, nil, nil, nil)
+	ic.procRoot = procEmpty
+	ic.passwdPath = noPasswd
+	ic.persistenceGlobs = []string{filepath.Join(watchDir, "*")}
+	ic.SetBaselineStore(bs)
+
+	// Pass 1 (upgrade from legacy v0.3.2 -> v2):
+	// - MUST silently seed the 5 expanded pre-existing OS files (0 "new persistence file" alerts!)
+	// - MUST STILL alert SeverityHigh on modified existingTampered!
+	f1 := ic.AuditPersistence()
+	var driftFindings []AuditFinding
+	for _, f := range f1 {
+		if f.Rule == "persistence_drift" {
+			driftFindings = append(driftFindings, f)
+		}
+	}
+	if len(driftFindings) != 1 || driftFindings[0].File != existingTampered ||
+		driftFindings[0].Severity != core.SeverityHigh || !strings.Contains(driftFindings[0].Detail, "file modified") {
+		t.Fatalf("expected exactly 1 SeverityHigh drift alert for modified existing file and 0 false alarms for 5 expanded files, got %+v", driftFindings)
+	}
+
+	// Verify persisted baseline now carries schema v2 and all 5 newly seeded expanded paths.
+	savedB, err := bs.GetBaseline(context.Background(), "persistence_hashes:node-upg")
+	if err != nil || savedB == nil {
+		t.Fatalf("expected upgraded baseline persisted: b=%+v err=%v", savedB, err)
+	}
+	var savedMap map[string]string
+	if err := json.Unmarshal([]byte(savedB.ValueJSON), &savedMap); err != nil {
+		t.Fatalf("unmarshal upgraded baseline: %v", err)
+	}
+	if savedMap[persistenceBaselineSchemaKey] != currentPersistenceBaselineSchema {
+		t.Fatalf("expected %s=%q in persisted baseline, got %q", persistenceBaselineSchemaKey, currentPersistenceBaselineSchema, savedMap[persistenceBaselineSchemaKey])
+	}
+	for _, p := range expandedFiles {
+		if savedMap[p] == "" {
+			t.Fatalf("expected expanded path %s silently seeded into persisted baseline", p)
+		}
+	}
+
+	// Pass 2 (steady state on schema v2): 0 drift alerts.
+	for _, f := range ic.AuditPersistence() {
+		if f.Rule == "persistence_drift" {
+			t.Fatalf("expected 0 drift alerts after schema upgrade settled, got %+v", f)
+		}
+	}
+
+	// Pass 3 (subsequent brand-new attacker file dropped AFTER schema v2 upgrade): MUST alert immediately!
+	attackerDrop := filepath.Join(watchDir, "cron_backdoor")
+	_ = os.WriteFile(attackerDrop, []byte("* * * * * root /tmp/implant\n"), 0o644)
+
+	// Simulate daemon restart reloading the upgraded v2 baseline from store too!
+	icRestarted := NewIntrusionCollector("node-upg", time.Minute, nil, nil, nil)
+	icRestarted.procRoot = procEmpty
+	icRestarted.passwdPath = noPasswd
+	icRestarted.persistenceGlobs = []string{filepath.Join(watchDir, "*")}
+	icRestarted.SetBaselineStore(bs)
+
+	f3 := icRestarted.AuditPersistence()
+	var sawNewBackdoor bool
+	for _, f := range f3 {
+		if f.Rule == "persistence_drift" && f.File == attackerDrop &&
+			f.Severity == core.SeverityHigh && strings.Contains(f.Detail, "new persistence file detected") {
+			sawNewBackdoor = true
+		}
+	}
+	if !sawNewBackdoor {
+		t.Fatalf("expected SeverityHigh new persistence file alert for %s after v2 upgrade, got %+v", attackerDrop, f3)
+	}
+
+	// Fresh install MUST write persistenceBaselineSchemaKey = "v2" on initial pass.
+	freshDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(freshDir, "initial_unit.service"), []byte("[Service]\nExecStart=/bin/true\n"), 0o644)
+	bsFresh := &narrowMemBaselineStore{}
+	icFresh := NewIntrusionCollector("node-fresh", time.Minute, nil, nil, nil)
+	icFresh.procRoot = procEmpty
+	icFresh.passwdPath = noPasswd
+	icFresh.persistenceGlobs = []string{filepath.Join(freshDir, "*")}
+	icFresh.SetBaselineStore(bsFresh)
+	if fs := icFresh.AuditPersistence(); len(fs) != 0 {
+		t.Fatalf("expected 0 findings on fresh install, got %+v", fs)
+	}
+	freshB, err := bsFresh.GetBaseline(context.Background(), "persistence_hashes:node-fresh")
+	if err != nil || freshB == nil {
+		t.Fatalf("expected fresh baseline saved, err=%v", err)
+	}
+	var freshMap map[string]string
+	if err := json.Unmarshal([]byte(freshB.ValueJSON), &freshMap); err != nil {
+		t.Fatal(err)
+	}
+	if freshMap[persistenceBaselineSchemaKey] != currentPersistenceBaselineSchema {
+		t.Fatalf("expected fresh install to write %s=%q, got %+v", persistenceBaselineSchemaKey, currentPersistenceBaselineSchema, freshMap)
+	}
 }

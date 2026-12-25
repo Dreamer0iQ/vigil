@@ -1998,3 +1998,370 @@ func TestVulnsDetailCacheLRUEvictionAndOwnerParsers(t *testing.T) {
 		t.Fatalf("unexpected pkgParseAPKOwnerOutput: %+v", apkOwners)
 	}
 }
+
+func TestCompactOSVVulnStripsBloatAndSaveDetailCacheEnforces4MiBCap(t *testing.T) {
+	// 1. Giant Go advisory with 5,000 versions, 500 symbols per import, GIT commit range,
+	// unfixed range, duplicate affected entry, zero-range/zero-binary entry, and unrelated database_specific.
+	versions := make([]string, 5000)
+	for i := range versions {
+		versions[i] = fmt.Sprintf("1.22.%d-rc.%d", i/10, i%10)
+	}
+	symbols := make([]string, 500)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("VeryLongExportedSymbolNameNumber%04d", i)
+	}
+	imports := make([]map[string]any, 8)
+	for i := range imports {
+		imports[i] = map[string]any{
+			"path":    fmt.Sprintf("crypto/internal/pkg%d", i),
+			"symbols": symbols,
+			"goos":    []string{"linux", "darwin"},
+			"goarch":  []string{"amd64", "arm64"},
+		}
+	}
+	goAff := map[string]any{
+		"package":  map[string]string{"name": "stdlib", "ecosystem": "Go"},
+		"versions": versions,
+		"ranges": []any{
+			map[string]any{
+				"type": "GIT",
+				"events": []any{
+					map[string]string{"introduced": "0123456789abcdef0123456789abcdef01234567"},
+					map[string]string{"fixed": "fedcba9876543210fedcba9876543210fedcba98"},
+				},
+			},
+			map[string]any{
+				"type": "SEMVER",
+				"events": []any{
+					map[string]string{"introduced": "0"},
+					map[string]string{"fixed": "1.22.5"},
+				},
+			},
+			map[string]any{
+				"type": "SEMVER",
+				"events": []any{
+					map[string]string{"introduced": "1.23.0"},
+				},
+			},
+		},
+		"ecosystem_specific": map[string]any{
+			"imports": imports,
+		},
+		"database_specific": map[string]any{
+			"source":      "https://vuln.go.dev/ID/GO-2026-4242.json",
+			"extra_bloat": strings.Repeat("Z", 4096),
+		},
+	}
+	emptyAff := map[string]any{
+		"package":           map[string]string{"name": "stdlib", "ecosystem": "Go"},
+		"versions":          versions[:100],
+		"database_specific": map[string]any{"extra_bloat": strings.Repeat("Y", 2048)},
+	}
+	rawPayload, err := json.Marshal(map[string]any{
+		"id":       "GO-2026-4242",
+		"modified": "2026-12-24T00:00:00Z",
+		"aliases":  []string{"CVE-2026-4242", "CVE-2026-4242"},
+		"summary":  "Short summary",
+		"details":  strings.Repeat("Long advisory prose block. ", 1000),
+		"severity": []any{
+			map[string]string{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+		},
+		"database_specific": map[string]any{
+			"url":        "https://pkg.go.dev/vuln/GO-2026-4242",
+			"cwe_ids":    []string{"CWE-787", "CWE-125"},
+			"huge_field": strings.Repeat("X", 8192),
+		},
+		"affected": []any{goAff, goAff, emptyAff},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawPayload) < 100*1024 {
+		t.Fatalf("expected synthetic raw OSV JSON > 100 KB, got %d bytes", len(rawPayload))
+	}
+
+	var parsed osvVuln
+	if err := json.Unmarshal(rawPayload, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	compact := compactOSVVuln(parsed)
+	compactBytes, err := json.Marshal(compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compactBytes) >= 1024 {
+		t.Fatalf("expected compacted Go advisory < 1 KB, got %d bytes: %s", len(compactBytes), string(compactBytes))
+	}
+	compactStr := string(compactBytes)
+	for _, forbidden := range []string{"versions", "symbols", "VeryLongExportedSymbol", "GIT", "0123456789abcdef", "extra_bloat", "huge_field", "crypto/internal"} {
+		if strings.Contains(compactStr, forbidden) {
+			t.Fatalf("expected compacted JSON to strip %q, got: %s", forbidden, compactStr)
+		}
+	}
+	if len(compact.Affected) != 1 {
+		t.Fatalf("expected duplicate and empty affected entries collapsed to 1, got %d: %+v", len(compact.Affected), compact.Affected)
+	}
+	if fix := firstFixedInAffected(compact.Affected[0], "1.22.3"); fix != "1.22.5" {
+		t.Fatalf("firstFixedInAffected(1.22.3) = %q, want 1.22.5", fix)
+	}
+	if fix := firstFixedInAffected(compact.Affected[0], "1.22.5"); fix != "" {
+		t.Fatalf("firstFixedInAffected(1.22.5) = %q, want empty", fix)
+	}
+	if cve, isKEV := vulnSelectCanonicalCVE(compact, map[string]struct{}{"CVE-2026-4242": {}}); cve != "CVE-2026-4242" || !isKEV {
+		t.Fatalf("vulnSelectCanonicalCVE = (%q, %v), want (CVE-2026-4242, true)", cve, isKEV)
+	}
+	if cvss := parseOSVCVSS(compact, false); cvss != 9.8 {
+		t.Fatalf("parseOSVCVSS = %.1f, want 9.8", cvss)
+	}
+	if isNonLinuxOnlyGoAdvisory(compact, PackageRef{Name: "stdlib", Ecosystem: "Go"}) {
+		t.Fatalf("expected linux+darwin Go advisory NOT to be filtered out on Linux")
+	}
+	if len(compact.Affected[0].EcosystemSpecific.Imports) != 1 ||
+		strings.Join(compact.Affected[0].EcosystemSpecific.Imports[0].GOARCH, ",") != "amd64,arm64" {
+		t.Fatalf("expected compact GOOS/GOARCH preserved, got %+v", compact.Affected[0].EcosystemSpecific.Imports)
+	}
+
+	// Windows-only Go advisory with giant symbols MUST still be filtered out on Linux after compaction!
+	winRaw, _ := json.Marshal(map[string]any{
+		"id":      "GO-2026-4243",
+		"aliases": []string{"CVE-2026-4243"},
+		"summary": "Windows-specific syscall bug",
+		"affected": []any{
+			map[string]any{
+				"package":  map[string]string{"name": "stdlib", "ecosystem": "Go"},
+				"versions": versions[:500],
+				"ecosystem_specific": map[string]any{
+					"imports": []any{
+						map[string]any{"path": "syscall", "symbols": symbols, "goos": []string{"windows"}},
+					},
+				},
+			},
+		},
+	})
+	var winParsed osvVuln
+	if err := json.Unmarshal(winRaw, &winParsed); err != nil {
+		t.Fatal(err)
+	}
+	winCompact := compactOSVVuln(winParsed)
+	winBytes, _ := json.Marshal(winCompact)
+	if len(winBytes) >= 1024 {
+		t.Fatalf("expected compacted Windows-only Go advisory < 1 KB, got %d bytes", len(winBytes))
+	}
+	if !isNonLinuxOnlyGoAdvisory(winCompact, PackageRef{Name: "stdlib", Ecosystem: "Go"}) {
+		t.Fatalf("expected Windows-only Go advisory filtered out after compaction: %+v", winCompact)
+	}
+
+	// 2. Multi-distro Ubuntu USN: 60 affected entries + 50 binaries each + empty-range entries ->
+	// capped at 32 globally, filtered strictly to host ecosystems with compactOSVVulnForHost,
+	// qualitative severity hoisted, and binary patch matching preserved.
+	ecos := []string{"Ubuntu:16.04:LTS", "Ubuntu:18.04:LTS", "Ubuntu:20.04:LTS", "Ubuntu:22.04:LTS", "Ubuntu:24.04:LTS", "Debian:12"}
+	bigBins := make([]map[string]string, 50)
+	for i := range bigBins {
+		bigBins[i] = map[string]string{
+			"binary_name":    fmt.Sprintf("linux-modules-extra-5.15.0-%03d-generic", i),
+			"binary_version": "5.15.0-120.130",
+		}
+	}
+	bigBins[0]["binary_name"] = "php8.1-fpm"
+	var usnAffected []any
+	for i := 0; i < 60; i++ {
+		eco := ecos[i%len(ecos)]
+		pkgName := fmt.Sprintf("linux-flavor-%02d", i)
+		if i == 3 {
+			pkgName = "php8.1"
+		}
+		usnAffected = append(usnAffected, map[string]any{
+			"package": map[string]string{"name": pkgName, "ecosystem": eco},
+			"ranges": []any{
+				map[string]any{
+					"type": "ECOSYSTEM",
+					"events": []any{
+						map[string]string{"introduced": "0"},
+						map[string]string{"fixed": fmt.Sprintf("5.15.0-%d.1", 100+i)},
+					},
+				},
+			},
+			"ecosystem_specific": map[string]any{
+				"ubuntu_priority": "high",
+				"binaries":        bigBins,
+			},
+		})
+	}
+	// Add 40 unfixed zero-fix entries (ubuntu_priority only) that must be dropped after hoisting.
+	for i := 0; i < 40; i++ {
+		usnAffected = append(usnAffected, map[string]any{
+			"package": map[string]string{"name": fmt.Sprintf("unfixed-%02d", i), "ecosystem": "Ubuntu:22.04:LTS"},
+			"ranges":  []any{map[string]any{"type": "ECOSYSTEM", "events": []any{map[string]string{"introduced": "0"}}}},
+			"ecosystem_specific": map[string]any{
+				"ubuntu_priority": "high",
+			},
+		})
+	}
+	usnRaw, _ := json.Marshal(map[string]any{
+		"id":       "USN-9999-1",
+		"aliases":  []string{"CVE-2026-9999"},
+		"summary":  "Ubuntu multi-distro kernel USN",
+		"affected": usnAffected,
+	})
+	var usnParsed osvVuln
+	if err := json.Unmarshal(usnRaw, &usnParsed); err != nil {
+		t.Fatal(err)
+	}
+	usnGlobal := compactOSVVuln(usnParsed)
+	if len(usnGlobal.Affected) > maxOSVAffectedPerVuln {
+		t.Fatalf("expected global compacted affected <= %d, got %d", maxOSVAffectedPerVuln, len(usnGlobal.Affected))
+	}
+	for _, aff := range usnGlobal.Affected {
+		if len(aff.EcosystemSpecific.Binaries) > maxOSVBinariesPerAff {
+			t.Fatalf("expected binaries per affected <= %d, got %d", maxOSVBinariesPerAff, len(aff.EcosystemSpecific.Binaries))
+		}
+	}
+	if got := parseOSVCVSS(usnGlobal, false); got != 7.5 {
+		t.Fatalf("expected hoisted qualitative severity 7.5, got %.1f", got)
+	}
+
+	usnHost := compactOSVVulnForHost(usnParsed, []string{"Ubuntu:22.04:LTS", "Go"})
+	if len(usnHost.Affected) != 10 {
+		t.Fatalf("expected strictly 10 Ubuntu:22.04:LTS fixed affected entries (out of 100), got %d", len(usnHost.Affected))
+	}
+	for _, aff := range usnHost.Affected {
+		if aff.Package.Ecosystem != "Ubuntu:22.04:LTS" {
+			t.Fatalf("expected non-host ecosystem stripped, got %q", aff.Package.Ecosystem)
+		}
+	}
+	if fix := extractOSVPatchVersion(usnHost, PackageRef{Name: "php8.1-fpm", Version: "5.15.0-100.1", Ecosystem: "Ubuntu:22.04:LTS"}); fix != "5.15.0-103.1" {
+		t.Fatalf("expected binary fallback patch 5.15.0-103.1 on Ubuntu:22.04:LTS, got %q", fix)
+	}
+
+	// 3. saveOSVDetailCache MUST enforce the hard 4 MiB serialized JSON cap via LRU eviction!
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "vulns-cache.json")
+	vc := NewVulnsCollector("node-cap", time.Hour, cachePath)
+
+	// Build ~2,400 realistic compact-ish entries (~2.5 KB JSON each -> ~6 MiB > 4 MiB).
+	makeBigEntry := func(id string) osvVuln {
+		v := osvVuln{
+			ID:       id,
+			Modified: "2026-12-24T00:00:00Z",
+			Aliases:  []string{"CVE-2026-" + id[len(id)-5:]},
+			Summary:  strings.Repeat("A", vulnMaxSummaryBytes),
+		}
+		for j := 0; j < 14; j++ {
+			var aff osvAffected
+			aff.Package.Name = fmt.Sprintf("pkg-long-name-%02d-%s", j, id)
+			aff.Package.Ecosystem = "Ubuntu:22.04:LTS"
+			aff.Ranges = []struct {
+				Type   string `json:"type"`
+				Events []struct {
+					Introduced   string `json:"introduced,omitempty"`
+					Fixed        string `json:"fixed,omitempty"`
+					LastAffected string `json:"last_affected,omitempty"`
+				} `json:"events"`
+			}{
+				{
+					Type: "ECOSYSTEM",
+					Events: []struct {
+						Introduced   string `json:"introduced,omitempty"`
+						Fixed        string `json:"fixed,omitempty"`
+						LastAffected string `json:"last_affected,omitempty"`
+					}{
+						{Introduced: "0"},
+						{Fixed: fmt.Sprintf("1.2.%d-0ubuntu2.22.04.1", j)},
+					},
+				},
+			}
+			v.Affected = append(v.Affected, aff)
+		}
+		return v
+	}
+
+	const totalEntries = 2400
+	vc.mu.Lock()
+	for i := 0; i < totalEntries; i++ {
+		id := fmt.Sprintf("OSV-%05d", i)
+		vc.vulnCache[id] = makeBigEntry(id)
+		vc.vulnTouchLocked(id)
+	}
+	// Re-touch OSV-00000 so it becomes MRU and MUST survive 4 MiB LRU eviction!
+	vc.vulnTouchLocked("OSV-00000")
+	vc.mu.Unlock()
+
+	vc.saveOSVDetailCache()
+
+	detailPath := filepath.Join(dir, vulnDetailCacheFilename)
+	fi, err := os.Stat(detailPath)
+	if err != nil {
+		t.Fatalf("expected osv-detail-cache.json written: %v", err)
+	}
+	if fi.Size() > maxOSVDetailCacheBytes {
+		t.Fatalf("osv-detail-cache.json exceeded 4 MiB hard cap: got %d bytes (> %d)", fi.Size(), maxOSVDetailCacheBytes)
+	}
+	if fi.Size() < 3<<20 {
+		t.Fatalf("saveOSVDetailCache over-evicted too aggressively: got %d bytes (expected close to 4 MiB)", fi.Size())
+	}
+
+	rawSaved, err := os.ReadFile(detailPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved osvDetailCacheFile
+	if err := json.Unmarshal(rawSaved, &saved); err != nil {
+		t.Fatalf("saved osv-detail-cache.json invalid JSON: %v", err)
+	}
+	if saved.Version != osvDetailCacheVersion {
+		t.Fatalf("saved cache version = %d, want %d", saved.Version, osvDetailCacheVersion)
+	}
+	diskIDs := make(map[string]struct{}, len(saved.Entries))
+	for _, e := range saved.Entries {
+		diskIDs[e.Vuln.ID] = struct{}{}
+	}
+	if _, ok := diskIDs["OSV-00000"]; !ok {
+		t.Fatalf("expected MRU re-touched OSV-00000 retained on disk")
+	}
+	if _, ok := diskIDs[fmt.Sprintf("OSV-%05d", totalEntries-1)]; !ok {
+		t.Fatalf("expected newest entry OSV-%05d retained on disk", totalEntries-1)
+	}
+	if _, ok := diskIDs["OSV-00001"]; ok {
+		t.Fatalf("expected oldest untouched OSV-00001 evicted from disk by 4 MiB LRU cap")
+	}
+	vc.mu.RLock()
+	_, memHasEvicted := vc.vulnCache["OSV-00001"]
+	_, memHasMRU := vc.vulnCache["OSV-00000"]
+	vc.mu.RUnlock()
+	if memHasEvicted || !memHasMRU {
+		t.Fatalf("expected in-memory cache synced with 4 MiB disk eviction: memHasEvicted=%v memHasMRU=%v", memHasEvicted, memHasMRU)
+	}
+
+	// 4. Upgrading from a bloated legacy Version:1 >4 MiB cache on disk MUST automatically
+	// compact & rewrite to Version:2 <= 4 MiB on load!
+	legacyDir := t.TempDir()
+	legacyCachePath := filepath.Join(legacyDir, "vulns-cache.json")
+	legacyDetailPath := filepath.Join(legacyDir, vulnDetailCacheFilename)
+	legacyEntries := make([]osvDetailCacheEntry, 0, totalEntries)
+	for i := 0; i < totalEntries; i++ {
+		id := fmt.Sprintf("LEG-%05d", i)
+		legacyEntries = append(legacyEntries, osvDetailCacheEntry{
+			Vuln:     makeBigEntry(id),
+			LastUsed: int64(i + 1),
+		})
+	}
+	legacyBytes, err := json.Marshal(osvDetailCacheFile{Version: 1, Entries: legacyEntries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacyBytes) <= maxOSVDetailCacheBytes {
+		t.Fatalf("expected synthetic legacy cache > 4 MiB, got %d bytes", len(legacyBytes))
+	}
+	if err := os.WriteFile(legacyDetailPath, legacyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vcLegacy := NewVulnsCollector("node-legacy", time.Hour, legacyCachePath)
+	vcLegacy.ensureOSVDetailCacheLoaded([]string{"Ubuntu:22.04:LTS", "Go"})
+	reFi, err := os.Stat(legacyDetailPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reFi.Size() > maxOSVDetailCacheBytes {
+		t.Fatalf("expected oversized legacy v1 cache automatically shrunk <= 4 MiB on load, got %d bytes", reFi.Size())
+	}
+}

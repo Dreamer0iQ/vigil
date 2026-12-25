@@ -36,6 +36,10 @@ const (
 	osvBatchChunkSize              = 500
 	maxVulnDetailFetch             = 250
 	maxVulnCacheEntries            = 5000
+	maxOSVAffectedPerVuln          = 32
+	maxOSVBinariesPerAff           = 16
+	maxOSVDetailCacheBytes         = 4 << 20 // 4 MiB hard serialized JSON disk budget
+	osvDetailCacheVersion          = 2
 	vulnDetailConc                 = 6
 	maxProcMapsBytes               = 2 << 20
 	maxOSVBatchPages               = 5
@@ -67,31 +71,33 @@ type PackageRef struct {
 // VulnsCollector builds a live software inventory (including Go debug/buildinfo
 // parsed from ELF binaries of listening services) and matches against OSV.dev and CISA KEV.
 type VulnsCollector struct {
-	mu                  sync.RWMutex
-	nodeID              string
-	interval            time.Duration
-	cachePath           string
-	procRoot            string
-	osvURL              string
-	kevURL              string
-	osReleasePath       string
-	apkInstalledPath    string
-	ubuntuProStatusPath string
-	httpClient          *http.Client
-	portsFn             func() []core.PortExposure
-	inventoryFn         func(ctx context.Context) []PackageRef
-	exeOwnerFn          func(ctx context.Context, exePath string) []string
-	goInspectFn         func(binPath string) ([]PackageRef, error)
-	latest              []core.VulnFinding
-	generation          uint64
-	kevSet              map[string]struct{}
-	kevLoaded           bool
-	vulnCache           map[string]osvVuln
-	vulnCacheTouch      map[string]int64
-	vulnCacheSeq        int64
-	vulnCacheLoaded     bool
-	lastScanComplete    bool
-	lastQueryPartial    bool
+	mu                    sync.RWMutex
+	nodeID                string
+	interval              time.Duration
+	cachePath             string
+	procRoot              string
+	osvURL                string
+	kevURL                string
+	osReleasePath         string
+	apkInstalledPath      string
+	ubuntuProStatusPath   string
+	httpClient            *http.Client
+	portsFn               func() []core.PortExposure
+	inventoryFn           func(ctx context.Context) []PackageRef
+	exeOwnerFn            func(ctx context.Context, exePath string) []string
+	goInspectFn           func(binPath string) ([]PackageRef, error)
+	latest                []core.VulnFinding
+	generation            uint64
+	kevSet                map[string]struct{}
+	kevLoaded             bool
+	vulnCache             map[string]osvVuln
+	vulnCacheTouch        map[string]int64
+	vulnCacheSeq          int64
+	vulnCacheLoaded       bool
+	detailCacheEcosystems []string
+	maxDetailCacheBytes   int
+	lastScanComplete      bool
+	lastQueryPartial      bool
 }
 
 var _ core.Collector = (*VulnsCollector)(nil)
@@ -1806,9 +1812,9 @@ type osvQueryItem struct {
 
 type osvAffected struct {
 	Package struct {
-		Name      string `json:"name"`
-		Ecosystem string `json:"ecosystem"`
-	} `json:"package"`
+		Name      string `json:"name,omitempty"`
+		Ecosystem string `json:"ecosystem,omitempty"`
+	} `json:"package,omitzero"`
 	Ranges []struct {
 		Type   string `json:"type"`
 		Events []struct {
@@ -1818,22 +1824,23 @@ type osvAffected struct {
 		} `json:"events"`
 	} `json:"ranges,omitempty"`
 	EcosystemSpecific struct {
-		UbuntuPriority string `json:"ubuntu_priority"`
-		Severity       string `json:"severity"`
-		Urgency        string `json:"urgency"`
+		UbuntuPriority string `json:"ubuntu_priority,omitempty"`
+		Severity       string `json:"severity,omitempty"`
+		Urgency        string `json:"urgency,omitempty"`
 		Binaries       []struct {
-			BinaryName    string `json:"binary_name"`
-			BinaryVersion string `json:"binary_version"`
-		} `json:"binaries"`
+			BinaryName    string `json:"binary_name,omitempty"`
+			BinaryVersion string `json:"binary_version,omitempty"`
+		} `json:"binaries,omitempty"`
 		Imports []struct {
-			Path string   `json:"path"`
-			GOOS []string `json:"goos"`
-		} `json:"imports"`
-	} `json:"ecosystem_specific"`
+			Path   string   `json:"path,omitempty"`
+			GOOS   []string `json:"goos,omitempty"`
+			GOARCH []string `json:"goarch,omitempty"`
+		} `json:"imports,omitempty"`
+	} `json:"ecosystem_specific,omitzero"`
 	DatabaseSpecific struct {
-		UbuntuPriority string `json:"ubuntu_priority"`
-		Severity       string `json:"severity"`
-	} `json:"database_specific"`
+		UbuntuPriority string `json:"ubuntu_priority,omitempty"`
+		Severity       string `json:"severity,omitempty"`
+	} `json:"database_specific,omitzero"`
 }
 
 type osvVuln struct {
@@ -1849,13 +1856,13 @@ type osvVuln struct {
 		Score string `json:"score"`
 	} `json:"severity,omitempty"`
 	DatabaseSpecific struct {
-		Severity       string `json:"severity"`
-		UbuntuPriority string `json:"ubuntu_priority"`
-	} `json:"database_specific"`
+		Severity       string `json:"severity,omitempty"`
+		UbuntuPriority string `json:"ubuntu_priority,omitempty"`
+	} `json:"database_specific,omitzero"`
 	EcosystemSpecific struct {
-		Severity       string `json:"severity"`
-		UbuntuPriority string `json:"ubuntu_priority"`
-	} `json:"ecosystem_specific"`
+		Severity       string `json:"severity,omitempty"`
+		UbuntuPriority string `json:"ubuntu_priority,omitempty"`
+	} `json:"ecosystem_specific,omitzero"`
 	Affected []osvAffected `json:"affected,omitempty"`
 }
 
@@ -1865,8 +1872,9 @@ type osvDetailCacheEntry struct {
 }
 
 type osvDetailCacheFile struct {
-	Version int                   `json:"version"`
-	Entries []osvDetailCacheEntry `json:"entries"`
+	Version    int                   `json:"version"`
+	Ecosystems []string              `json:"ecosystems,omitempty"`
+	Entries    []osvDetailCacheEntry `json:"entries"`
 }
 
 type vulnKEVCacheFile struct {
@@ -1979,33 +1987,214 @@ func vulnTruncateUTF8(s string, maxBytes int) string {
 	return s[:n]
 }
 
-func osvCompactAffected(affected []osvAffected) []osvAffected {
+func collectHostEcosystems(pkgs []PackageRef) []string {
+	if len(pkgs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(eco string) {
+		eco = strings.TrimSpace(eco)
+		if eco == "" {
+			return
+		}
+		key := strings.ToLower(eco)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, eco)
+	}
+	for _, p := range pkgs {
+		add(p.Ecosystem)
+		add(vulnPkgEffectiveEcosystem(p))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func osvMatchesAnyHostEcosystem(affEco string, hostEcosystems []string) bool {
+	affEco = strings.TrimSpace(affEco)
+	if affEco == "" || strings.EqualFold(affEco, "Go") {
+		return true
+	}
+	for _, hostEco := range hostEcosystems {
+		if osvEcosystemMatches(affEco, hostEco) {
+			return true
+		}
+	}
+	return false
+}
+
+func osvHostEcosystemsCovered(cachedEcosystems, currentHostEcosystems []string) bool {
+	if len(cachedEcosystems) == 0 || len(currentHostEcosystems) == 0 {
+		return true
+	}
+	for _, cur := range currentHostEcosystems {
+		cur = strings.TrimSpace(cur)
+		if cur == "" || strings.EqualFold(cur, "Go") {
+			continue
+		}
+		covered := false
+		for _, cached := range cachedEcosystems {
+			if osvEcosystemMatches(cur, cached) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func osvAffectedQualitativeLabel(aff osvAffected) (string, float64) {
+	bestLabel := ""
+	bestScore := 0.0
+	for _, candidate := range []string{
+		aff.EcosystemSpecific.UbuntuPriority,
+		aff.EcosystemSpecific.Urgency,
+		aff.EcosystemSpecific.Severity,
+		aff.DatabaseSpecific.UbuntuPriority,
+		aff.DatabaseSpecific.Severity,
+	} {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if score := parseQualitativeSeverity(trimmed); score > bestScore {
+			bestScore = score
+			bestLabel = trimmed
+		}
+	}
+	return bestLabel, bestScore
+}
+
+func hoistAffectedQualitativeSeverity(affected []osvAffected, hostEcosystems []string) string {
+	if len(hostEcosystems) > 0 {
+		bestLabel := ""
+		bestScore := 0.0
+		for _, aff := range affected {
+			if aff.Package.Ecosystem != "" && !osvMatchesAnyHostEcosystem(aff.Package.Ecosystem, hostEcosystems) {
+				continue
+			}
+			if label, score := osvAffectedQualitativeLabel(aff); score > bestScore {
+				bestScore = score
+				bestLabel = label
+			}
+		}
+		if bestLabel != "" {
+			return bestLabel
+		}
+	}
+	bestLabel := ""
+	bestScore := 0.0
+	for _, aff := range affected {
+		if label, score := osvAffectedQualitativeLabel(aff); score > bestScore {
+			bestScore = score
+			bestLabel = label
+		}
+	}
+	return bestLabel
+}
+
+func osvAffectedDedupKey(aff osvAffected) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(aff.Package.Ecosystem))
+	b.WriteByte('\x00')
+	b.WriteString(strings.ToLower(aff.Package.Name))
+	for _, r := range aff.Ranges {
+		b.WriteByte('\x01')
+		b.WriteString(strings.ToUpper(r.Type))
+		for _, ev := range r.Events {
+			b.WriteByte('\x02')
+			b.WriteString(ev.Introduced)
+			b.WriteByte('\x03')
+			b.WriteString(ev.Fixed)
+			b.WriteByte('\x04')
+			b.WriteString(ev.LastAffected)
+		}
+	}
+	for _, imp := range aff.EcosystemSpecific.Imports {
+		b.WriteByte('\x05')
+		b.WriteString(strings.Join(imp.GOOS, ","))
+		b.WriteByte('\x06')
+		b.WriteString(strings.Join(imp.GOARCH, ","))
+	}
+	return b.String()
+}
+
+func mergeOSVAffectedBinaries(dst *osvAffected, extra []struct {
+	BinaryName    string `json:"binary_name,omitempty"`
+	BinaryVersion string `json:"binary_version,omitempty"`
+}) {
+	if len(extra) == 0 || len(dst.EcosystemSpecific.Binaries) >= maxOSVBinariesPerAff {
+		return
+	}
+	seen := make(map[string]struct{}, len(dst.EcosystemSpecific.Binaries)+len(extra))
+	if dst.Package.Name != "" {
+		seen[strings.ToLower(dst.Package.Name)] = struct{}{}
+	}
+	for _, b := range dst.EcosystemSpecific.Binaries {
+		seen[strings.ToLower(b.BinaryName)] = struct{}{}
+	}
+	for _, b := range extra {
+		if len(dst.EcosystemSpecific.Binaries) >= maxOSVBinariesPerAff {
+			break
+		}
+		bn := strings.TrimSpace(b.BinaryName)
+		if bn == "" {
+			continue
+		}
+		k := strings.ToLower(bn)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dst.EcosystemSpecific.Binaries = append(dst.EcosystemSpecific.Binaries, struct {
+			BinaryName    string `json:"binary_name,omitempty"`
+			BinaryVersion string `json:"binary_version,omitempty"`
+		}{BinaryName: bn})
+	}
+}
+
+func osvCompactAffectedForHost(affected []osvAffected, hostEcosystems []string) []osvAffected {
 	if len(affected) == 0 {
 		return nil
 	}
-	out := make([]osvAffected, 0, len(affected))
+	deduped := make([]osvAffected, 0, min(len(affected), maxOSVAffectedPerVuln))
+	seenKey := make(map[string]int, min(len(affected), maxOSVAffectedPerVuln))
+
 	for _, aff := range affected {
 		var compact osvAffected
 		compact.Package.Name = strings.TrimSpace(aff.Package.Name)
 		compact.Package.Ecosystem = strings.TrimSpace(aff.Package.Ecosystem)
-		compact.EcosystemSpecific.UbuntuPriority = strings.TrimSpace(aff.EcosystemSpecific.UbuntuPriority)
-		compact.EcosystemSpecific.Severity = strings.TrimSpace(aff.EcosystemSpecific.Severity)
-		compact.EcosystemSpecific.Urgency = strings.TrimSpace(aff.EcosystemSpecific.Urgency)
-		compact.DatabaseSpecific.UbuntuPriority = strings.TrimSpace(aff.DatabaseSpecific.UbuntuPriority)
-		compact.DatabaseSpecific.Severity = strings.TrimSpace(aff.DatabaseSpecific.Severity)
+		if len(hostEcosystems) > 0 && compact.Package.Ecosystem != "" &&
+			!osvMatchesAnyHostEcosystem(compact.Package.Ecosystem, hostEcosystems) {
+			continue
+		}
 
 		for _, r := range aff.Ranges {
+			rType := strings.TrimSpace(r.Type)
+			if strings.EqualFold(rType, "GIT") {
+				continue
+			}
 			var evs []struct {
 				Introduced   string `json:"introduced,omitempty"`
 				Fixed        string `json:"fixed,omitempty"`
 				LastAffected string `json:"last_affected,omitempty"`
 			}
+			hasFixed := false
 			for _, ev := range r.Events {
 				intro := strings.TrimSpace(ev.Introduced)
 				fixed := strings.TrimSpace(ev.Fixed)
 				last := strings.TrimSpace(ev.LastAffected)
 				if intro == "" && fixed == "" && last == "" {
 					continue
+				}
+				if fixed != "" {
+					hasFixed = true
 				}
 				evs = append(evs, struct {
 					Introduced   string `json:"introduced,omitempty"`
@@ -2017,7 +2206,7 @@ func osvCompactAffected(affected []osvAffected) []osvAffected {
 					LastAffected: last,
 				})
 			}
-			if len(evs) > 0 {
+			if len(evs) > 0 && hasFixed {
 				compact.Ranges = append(compact.Ranges, struct {
 					Type   string `json:"type"`
 					Events []struct {
@@ -2026,15 +2215,21 @@ func osvCompactAffected(affected []osvAffected) []osvAffected {
 						LastAffected string `json:"last_affected,omitempty"`
 					} `json:"events"`
 				}{
-					Type:   strings.TrimSpace(r.Type),
+					Type:   rType,
 					Events: evs,
 				})
 			}
 		}
 
 		if len(aff.EcosystemSpecific.Binaries) > 0 {
-			seenBin := make(map[string]struct{}, len(aff.EcosystemSpecific.Binaries))
+			seenBin := make(map[string]struct{}, min(len(aff.EcosystemSpecific.Binaries), maxOSVBinariesPerAff)+1)
+			if compact.Package.Name != "" {
+				seenBin[strings.ToLower(compact.Package.Name)] = struct{}{}
+			}
 			for _, b := range aff.EcosystemSpecific.Binaries {
+				if len(compact.EcosystemSpecific.Binaries) >= maxOSVBinariesPerAff {
+					break
+				}
 				bn := strings.TrimSpace(b.BinaryName)
 				if bn == "" {
 					continue
@@ -2045,75 +2240,142 @@ func osvCompactAffected(affected []osvAffected) []osvAffected {
 				}
 				seenBin[k] = struct{}{}
 				compact.EcosystemSpecific.Binaries = append(compact.EcosystemSpecific.Binaries, struct {
-					BinaryName    string `json:"binary_name"`
-					BinaryVersion string `json:"binary_version"`
+					BinaryName    string `json:"binary_name,omitempty"`
+					BinaryVersion string `json:"binary_version,omitempty"`
 				}{
 					BinaryName: bn,
 				})
 			}
 		}
 
-		// Preserve GOOS applicability for isNonLinuxOnlyGoAdvisory in 1 compact entry.
+		// Preserve GOOS and GOARCH applicability for Go advisories in 1 compact entry (strip Path & Symbols).
 		if len(aff.EcosystemSpecific.Imports) > 0 {
 			appliesLinux := false
 			var firstNonLinux string
+			allRestrictArch := true
+			seenArch := make(map[string]struct{})
+			var arches []string
 			for _, imp := range aff.EcosystemSpecific.Imports {
 				if len(imp.GOOS) == 0 {
 					appliesLinux = true
-					break
-				}
-				for _, osName := range imp.GOOS {
-					trimmed := strings.TrimSpace(osName)
-					if strings.EqualFold(trimmed, "linux") {
-						appliesLinux = true
-						break
+				} else if !appliesLinux {
+					for _, osName := range imp.GOOS {
+						trimmed := strings.TrimSpace(osName)
+						if strings.EqualFold(trimmed, "linux") {
+							appliesLinux = true
+							break
+						}
+						if firstNonLinux == "" && trimmed != "" {
+							firstNonLinux = trimmed
+						}
 					}
-					if firstNonLinux == "" && trimmed != "" {
-						firstNonLinux = trimmed
-					}
 				}
-				if appliesLinux {
-					break
+				if len(imp.GOARCH) == 0 {
+					allRestrictArch = false
+				} else if allRestrictArch {
+					for _, arch := range imp.GOARCH {
+						trimmed := strings.TrimSpace(arch)
+						if trimmed == "" {
+							continue
+						}
+						k := strings.ToLower(trimmed)
+						if _, dup := seenArch[k]; !dup && len(arches) < 8 {
+							seenArch[k] = struct{}{}
+							arches = append(arches, trimmed)
+						}
+					}
 				}
 			}
 			goos := []string{"linux"}
 			if !appliesLinux && firstNonLinux != "" {
 				goos = []string{firstNonLinux}
 			}
+			var goarch []string
+			if allRestrictArch && len(arches) > 0 {
+				goarch = arches
+			}
 			compact.EcosystemSpecific.Imports = []struct {
-				Path string   `json:"path"`
-				GOOS []string `json:"goos"`
+				Path   string   `json:"path,omitempty"`
+				GOOS   []string `json:"goos,omitempty"`
+				GOARCH []string `json:"goarch,omitempty"`
 			}{
-				{GOOS: goos},
+				{GOOS: goos, GOARCH: goarch},
 			}
 		}
 
-		hasSev := compact.EcosystemSpecific.UbuntuPriority != "" ||
-			compact.EcosystemSpecific.Severity != "" ||
-			compact.EcosystemSpecific.Urgency != "" ||
-			compact.DatabaseSpecific.UbuntuPriority != "" ||
-			compact.DatabaseSpecific.Severity != ""
 		if len(compact.Ranges) == 0 && len(compact.EcosystemSpecific.Binaries) == 0 &&
-			len(compact.EcosystemSpecific.Imports) == 0 && !hasSev {
+			len(compact.EcosystemSpecific.Imports) == 0 {
 			continue
 		}
-		out = append(out, compact)
+
+		key := osvAffectedDedupKey(compact)
+		if idx, dup := seenKey[key]; dup {
+			mergeOSVAffectedBinaries(&deduped[idx], compact.EcosystemSpecific.Binaries)
+			continue
+		}
+		seenKey[key] = len(deduped)
+		deduped = append(deduped, compact)
+	}
+
+	if len(deduped) == 0 {
+		return nil
+	}
+
+	// Prioritize entries with Ranges/Imports ahead of binaries-only entries, capped at maxOSVAffectedPerVuln.
+	out := make([]osvAffected, 0, min(len(deduped), maxOSVAffectedPerVuln))
+	for _, aff := range deduped {
+		if len(aff.Ranges) > 0 || len(aff.EcosystemSpecific.Imports) > 0 {
+			out = append(out, aff)
+			if len(out) >= maxOSVAffectedPerVuln {
+				return out
+			}
+		}
+	}
+	for _, aff := range deduped {
+		if len(aff.Ranges) == 0 && len(aff.EcosystemSpecific.Imports) == 0 {
+			out = append(out, aff)
+			if len(out) >= maxOSVAffectedPerVuln {
+				return out
+			}
+		}
 	}
 	return out
 }
 
 func compactOSVVuln(v osvVuln) osvVuln {
+	return compactOSVVulnForHost(v, nil)
+}
+
+func compactOSVVulnForHost(v osvVuln, hostEcosystems []string) osvVuln {
 	var out osvVuln
 	out.ID = strings.TrimSpace(v.ID)
 	out.Modified = strings.TrimSpace(v.Modified)
 	out.Withdrawn = strings.TrimSpace(v.Withdrawn)
-	for _, a := range v.Aliases {
-		if t := strings.TrimSpace(a); t != "" {
+	if len(v.Aliases) > 0 {
+		seen := make(map[string]struct{}, len(v.Aliases))
+		for _, a := range v.Aliases {
+			t := strings.TrimSpace(a)
+			if t == "" {
+				continue
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
 			out.Aliases = append(out.Aliases, t)
 		}
 	}
-	for _, u := range v.Upstream {
-		if t := strings.TrimSpace(u); t != "" {
+	if len(v.Upstream) > 0 {
+		seen := make(map[string]struct{}, len(v.Upstream))
+		for _, u := range v.Upstream {
+			t := strings.TrimSpace(u)
+			if t == "" {
+				continue
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
 			out.Upstream = append(out.Upstream, t)
 		}
 	}
@@ -2136,11 +2398,18 @@ func compactOSVVuln(v osvVuln) osvVuln {
 			Score: score,
 		})
 	}
-	out.DatabaseSpecific.Severity = strings.TrimSpace(v.DatabaseSpecific.Severity)
-	out.DatabaseSpecific.UbuntuPriority = strings.TrimSpace(v.DatabaseSpecific.UbuntuPriority)
-	out.EcosystemSpecific.Severity = strings.TrimSpace(v.EcosystemSpecific.Severity)
-	out.EcosystemSpecific.UbuntuPriority = strings.TrimSpace(v.EcosystemSpecific.UbuntuPriority)
-	out.Affected = osvCompactAffected(v.Affected)
+	if parseOSVCVSS(osvVuln{Severity: out.Severity}, false) == 0 {
+		out.DatabaseSpecific.Severity = strings.TrimSpace(v.DatabaseSpecific.Severity)
+		out.DatabaseSpecific.UbuntuPriority = strings.TrimSpace(v.DatabaseSpecific.UbuntuPriority)
+		out.EcosystemSpecific.Severity = strings.TrimSpace(v.EcosystemSpecific.Severity)
+		out.EcosystemSpecific.UbuntuPriority = strings.TrimSpace(v.EcosystemSpecific.UbuntuPriority)
+		if parseOSVCVSS(out, false) == 0 {
+			if hoisted := hoistAffectedQualitativeSeverity(v.Affected, hostEcosystems); hoisted != "" {
+				out.EcosystemSpecific.Severity = hoisted
+			}
+		}
+	}
+	out.Affected = osvCompactAffectedForHost(v.Affected, hostEcosystems)
 	return out
 }
 
@@ -2239,25 +2508,48 @@ func (c *VulnsCollector) vulnEvictLocked(keepID string) {
 	}
 }
 
-func (c *VulnsCollector) ensureOSVDetailCacheLoaded() {
+func (c *VulnsCollector) detailCacheByteBudget() int {
+	c.mu.RLock()
+	budget := c.maxDetailCacheBytes
+	c.mu.RUnlock()
+	if budget <= 0 {
+		return maxOSVDetailCacheBytes
+	}
+	return budget
+}
+
+func (c *VulnsCollector) ensureOSVDetailCacheLoaded(hostEcosystems []string) {
 	c.mu.RLock()
 	loaded := c.vulnCacheLoaded
 	c.mu.RUnlock()
 	if loaded {
+		if len(hostEcosystems) > 0 {
+			c.mu.Lock()
+			if len(c.detailCacheEcosystems) == 0 {
+				c.detailCacheEcosystems = append([]string(nil), hostEcosystems...)
+			}
+			c.mu.Unlock()
+		}
 		return
 	}
 
 	path := c.osvDetailCachePath()
 	var parsed osvDetailCacheFile
+	var rawSize int
 	if path != "" {
 		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			rawSize = len(data)
 			_ = json.Unmarshal(data, &parsed)
 		}
 	}
 
+	budget := c.detailCacheByteBudget()
+	ecoCovered := osvHostEcosystemsCovered(parsed.Ecosystems, hostEcosystems)
+	needsRewrite := false
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.vulnCacheLoaded {
+		c.mu.Unlock()
 		return
 	}
 	c.vulnCacheLoaded = true
@@ -2267,26 +2559,41 @@ func (c *VulnsCollector) ensureOSVDetailCacheLoaded() {
 	if c.vulnCacheTouch == nil {
 		c.vulnCacheTouch = make(map[string]int64)
 	}
-	for _, entry := range parsed.Entries {
-		id := strings.TrimSpace(entry.Vuln.ID)
-		if id == "" {
-			continue
-		}
-		// Never overwrite an entry already seeded in memory.
-		if _, exists := c.vulnCache[id]; exists {
-			continue
-		}
-		c.vulnCache[id] = compactOSVVuln(entry.Vuln)
-		touch := entry.LastUsed
-		if touch <= 0 {
-			touch = 1
-		}
-		c.vulnCacheTouch[id] = touch
-		if touch > c.vulnCacheSeq {
-			c.vulnCacheSeq = touch
+	if len(hostEcosystems) > 0 {
+		c.detailCacheEcosystems = append([]string(nil), hostEcosystems...)
+	} else if len(parsed.Ecosystems) > 0 {
+		c.detailCacheEcosystems = append([]string(nil), parsed.Ecosystems...)
+	}
+	if ecoCovered {
+		for _, entry := range parsed.Entries {
+			id := strings.TrimSpace(entry.Vuln.ID)
+			if id == "" {
+				continue
+			}
+			// Never overwrite an entry already seeded in memory.
+			if _, exists := c.vulnCache[id]; exists {
+				continue
+			}
+			c.vulnCache[id] = compactOSVVulnForHost(entry.Vuln, hostEcosystems)
+			touch := entry.LastUsed
+			if touch <= 0 {
+				touch = 1
+			}
+			c.vulnCacheTouch[id] = touch
+			if touch > c.vulnCacheSeq {
+				c.vulnCacheSeq = touch
+			}
 		}
 	}
 	c.vulnEvictLocked("")
+	if rawSize > 0 && (rawSize > budget || (len(parsed.Entries) > 0 && (parsed.Version < osvDetailCacheVersion || !ecoCovered))) {
+		needsRewrite = true
+	}
+	c.mu.Unlock()
+
+	if needsRewrite {
+		c.saveOSVDetailCache()
+	}
 }
 
 func (c *VulnsCollector) saveOSVDetailCache() {
@@ -2294,6 +2601,8 @@ func (c *VulnsCollector) saveOSVDetailCache() {
 	if path == "" {
 		return
 	}
+	budget := c.detailCacheByteBudget()
+
 	c.mu.RLock()
 	entries := make([]osvDetailCacheEntry, 0, len(c.vulnCache))
 	for id, v := range c.vulnCache {
@@ -2305,6 +2614,7 @@ func (c *VulnsCollector) saveOSVDetailCache() {
 			LastUsed: c.vulnCacheTouch[id],
 		})
 	}
+	ecosystems := append([]string(nil), c.detailCacheEcosystems...)
 	c.mu.RUnlock()
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -2313,16 +2623,75 @@ func (c *VulnsCollector) saveOSVDetailCache() {
 		}
 		return entries[i].Vuln.ID < entries[j].Vuln.ID
 	})
+
+	var evicted []osvDetailCacheEntry
 	if len(entries) > maxVulnCacheEntries {
-		entries = entries[len(entries)-maxVulnCacheEntries:]
+		cut := len(entries) - maxVulnCacheEntries
+		evicted = append(evicted, entries[:cut]...)
+		entries = entries[cut:]
 	}
-	payload := osvDetailCacheFile{
-		Version: 1,
-		Entries: entries,
+
+	var prefixBuf bytes.Buffer
+	prefixBuf.WriteString(`{"version":`)
+	prefixBuf.WriteString(strconv.Itoa(osvDetailCacheVersion))
+	if len(ecosystems) > 0 {
+		ecoBytes, err := json.Marshal(ecosystems)
+		if err != nil {
+			return
+		}
+		prefixBuf.WriteString(`,"ecosystems":`)
+		prefixBuf.Write(ecoBytes)
 	}
-	if data, err := json.Marshal(payload); err == nil {
-		_ = vulnWriteFileAtomic(path, data, 0o600)
+	prefixBuf.WriteString(`,"entries":[`)
+	prefix := prefixBuf.Bytes()
+	const suffix = `]}`
+
+	totalBytes := len(prefix) + len(suffix)
+	keptRev := make([][]byte, 0, len(entries))
+	cutIdx := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		raw, err := json.Marshal(entries[i])
+		if err != nil {
+			continue
+		}
+		needed := len(raw)
+		if len(keptRev) > 0 {
+			needed++ // ',' separator
+		}
+		if totalBytes+needed > budget {
+			cutIdx = i + 1
+			break
+		}
+		totalBytes += needed
+		keptRev = append(keptRev, raw)
 	}
+	if cutIdx > 0 {
+		evicted = append(evicted, entries[:cutIdx]...)
+	}
+
+	var out bytes.Buffer
+	out.Grow(totalBytes)
+	out.Write(prefix)
+	for j := len(keptRev) - 1; j >= 0; j-- {
+		if j < len(keptRev)-1 {
+			out.WriteByte(',')
+		}
+		out.Write(keptRev[j])
+	}
+	out.WriteString(suffix)
+
+	if len(evicted) > 0 {
+		c.mu.Lock()
+		for _, ev := range evicted {
+			if c.vulnCacheTouch[ev.Vuln.ID] == ev.LastUsed {
+				delete(c.vulnCache, ev.Vuln.ID)
+				delete(c.vulnCacheTouch, ev.Vuln.ID)
+			}
+		}
+		c.mu.Unlock()
+	}
+
+	_ = vulnWriteFileAtomic(path, out.Bytes(), 0o600)
 }
 
 func (c *VulnsCollector) saveKEVCache(kevSet map[string]struct{}) {
@@ -2387,7 +2756,7 @@ func (c *VulnsCollector) getOrLoadKEVCache() map[string]struct{} {
 	return set
 }
 
-func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id, expectedModified string) (osvVuln, bool) {
+func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Client, baseURL, id, expectedModified string, hostEcosystems []string) (osvVuln, bool) {
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") {
 		return osvVuln{}, false
 	}
@@ -2424,7 +2793,7 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 	if detail.Modified == "" && expectedModified != "" {
 		detail.Modified = expectedModified
 	}
-	detail = compactOSVVuln(detail)
+	detail = compactOSVVulnForHost(detail, hostEcosystems)
 	c.mu.Lock()
 	if c.vulnCache == nil {
 		c.vulnCache = make(map[string]osvVuln)
@@ -2440,9 +2809,11 @@ func (c *VulnsCollector) fetchOSVVulnDetail(ctx context.Context, client *http.Cl
 // and bounded concurrent GET /v1/vulns/<id> calls. Returns partial=true when stubs were
 // truncated by maxVulnDetailFetch or any detail fetch failed/was canceled.
 func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client, batchURL string, pkgs []PackageRef, batches []osvBatchResp, kevSet map[string]struct{}) bool {
-	c.ensureOSVDetailCacheLoaded()
+	hostEcosystems := collectHostEcosystems(pkgs)
+	c.ensureOSVDetailCacheLoaded(hostEcosystems)
 
 	// Pass 1: hydrate fresh cache hits in-place BEFORE counting toward maxVulnDetailFetch.
+	hydrated := make(map[string]struct{})
 	c.mu.Lock()
 	for bi := range batches {
 		for ri := range batches[bi].Results {
@@ -2454,6 +2825,7 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 				if cached, ok := c.vulnCache[v.ID]; ok && (v.Modified == "" || cached.Modified == v.Modified) {
 					c.vulnTouchLocked(v.ID)
 					batches[bi].Results[ri].Vulns[vi] = cached
+					hydrated[v.ID] = struct{}{}
 				}
 			}
 		}
@@ -2483,6 +2855,9 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 			highVal := pkgIdx < len(pkgs) && isHighValuePackage(pkgs[pkgIdx].Name)
 			for _, v := range res.Vulns {
 				if v.ID == "" || !v.isStub() {
+					continue
+				}
+				if _, ok := hydrated[v.ID]; ok {
 					continue
 				}
 				isKEV := stubMatchesKEV(v, kevSet)
@@ -2555,7 +2930,7 @@ func (c *VulnsCollector) enrichOSVStubs(ctx context.Context, client *http.Client
 				failed.Add(1)
 				return
 			}
-			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, item.id, item.modified); ok {
+			if d, ok := c.fetchOSVVulnDetail(ctx, client, baseURL, item.id, item.modified, hostEcosystems); ok {
 				fmu.Lock()
 				fetched[item.id] = d
 				fmu.Unlock()
