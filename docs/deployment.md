@@ -1,6 +1,6 @@
 # Deployment Guide
 
-This guide covers production deployment of storage backends (SQLite WAL and PostgreSQL 16), `/etc/vigil/vigil.env` secret delivery, `event_chain` verification and archival, TLS termination (including SSE and WebSocket proxying), Tailscale access, systemd hardening, and Hub-only Docker deployment.
+This guide covers production deployment of storage backends (SQLite WAL and PostgreSQL 16), `/etc/vigil/vigil.env` secret delivery, `event_chain` verification and archival, TLS termination (including SSE and WebSocket proxying), Tailscale access, systemd hardening, Hub-only Docker deployment, and release signature verification.
 
 ## 1. Storage Backends (`solo` and `hub` only)
 
@@ -32,11 +32,11 @@ sudo vigil migrate --db-driver sqlite --db-path /var/lib/vigil/vigil.db
 
 ```sh
 cp .env.example .env
-# Edit .env and set a strong POSTGRES_PASSWORD
+# Edit .env and set a strong POSTGRES_PASSWORD (required — docker compose fails fast if unset)
 docker compose up -d postgres
 ```
 
-By default, `docker-compose.yml` binds PostgreSQL strictly to `127.0.0.1:5432` on the `vigil_net` bridge network and persists data in the `vigil_pgdata` volume with an active `pg_isready` healthcheck.
+By default, `docker-compose.yml` requires `POSTGRES_PASSWORD` (no default password), binds PostgreSQL strictly to `127.0.0.1:5432` on the `vigil_net` bridge network, defaults `POSTGRES_SSLMODE` to `disable` only for that isolated local bridge (set `POSTGRES_SSLMODE=require` for external Postgres), and persists data in the `vigil_pgdata` volume with an active `pg_isready` healthcheck.
 
 ### DSN & Connection Tuning
 
@@ -291,11 +291,11 @@ The official distroless nonroot container image (`gcr.io/distroless/static-debia
 
 ```sh
 cp .env.example .env
-# Edit .env with strong POSTGRES_PASSWORD, VIGIL_WEB_TOKEN, and optional VIGIL_API_KEY / VIGIL_TG_TOKEN
+# Edit .env with strong POSTGRES_PASSWORD (required), VIGIL_WEB_TOKEN, and optional VIGIL_API_KEY / VIGIL_TG_TOKEN
 docker compose --profile app up -d
 ```
 
-`docker-compose.yml` pins the Hub image tag (`ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.3.0}`, no `:latest`), connects `vigil` and digest-pinned `postgres:16-alpine` on the shared `vigil_net` bridge network, persists Ed25519 keys/TLS state in the named volume `vigil_state:/var/lib/vigil`, and publishes `8443:8443` (Hub WebSocket) and `127.0.0.1:9090:9090` (Web UI).
+`docker-compose.yml` requires `POSTGRES_PASSWORD` (failing fast if unset), pins the Hub image tag (`ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.2}`, no `:latest`), connects `vigil` and digest-pinned `postgres:16-alpine` on the shared `vigil_net` bridge network (defaulting `POSTGRES_SSLMODE` to `disable` only on that isolated local bridge — set `POSTGRES_SSLMODE=require` for external Postgres), persists Ed25519 keys/TLS state in the named volume `vigil_state:/var/lib/vigil`, and publishes `8443:8443` (Hub WebSocket) and `127.0.0.1:9090:9090` (Web UI).
 
 ### Local Build & Standalone `docker run`
 
@@ -321,3 +321,24 @@ docker run -d --name vigil --network vigil_net --restart unless-stopped \
 ```
 
 The container defines a pure-Go `HEALTHCHECK` (`["/bin/vigil", "healthcheck", "--config", "/etc/vigil/config.yaml"]`) and creates `/etc/vigil` and `/var/lib/vigil` with `0700` permissions owned by `65532:65532`. If you bind-mount a custom `/etc/vigil/config.yaml`, ensure the file is readable by UID `65532`. For external PostgreSQL servers outside Docker, use `sslmode=require` (or `verify-full`).
+
+## 6. Release Verification (Sigstore Cosign & GitHub Attestations)
+
+Every tagged GitHub Release publishes `checksums.txt`, its keyless Sigstore Cosign bundle `checksums.txt.bundle` (signed via GitHub Actions OIDC), a CycloneDX SBOM (`vigil-sbom.cdx.json`), and GitHub build provenance attestations.
+
+- **Automatic verification in `scripts/install.sh`**: After verifying the archive SHA-256 against `checksums.txt`, the installer fetches `checksums.txt.bundle` and verifies it fail-closed via `cosign` if installed, or falls back to fail-closed `gh attestation verify` when `gh` (with attestation support) is installed.
+- **Strict fail-closed mode (`--require-signature`)**: Pass `--require-signature` so installation aborts unless either `cosign` or `gh` (with attestation support) is installed and succeeds:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh | sh -s -- --require-signature
+```
+
+- **Manual verification**:
+
+```sh
+cosign verify-blob \
+  --bundle checksums.txt.bundle \
+  --certificate-identity-regexp "^https://github.com/Dreamer0iQ/vigil/.github/workflows/release.yml@refs/tags/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  checksums.txt
+```
