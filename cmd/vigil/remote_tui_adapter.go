@@ -76,10 +76,11 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 	}
 
 	var (
-		nodes     []remote.NodeOverview
-		openIncs  []core.Incident
-		openVulns []core.VulnFinding
-		wg        sync.WaitGroup
+		nodes      []remote.NodeOverview
+		openIncs   []core.Incident
+		openIncsOK bool
+		openVulns  []core.VulnFinding
+		wg         sync.WaitGroup
 	)
 	wg.Add(3)
 	go func() {
@@ -92,6 +93,7 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 		defer wg.Done()
 		if incs, iErr := b.client.Incidents(ctx, "", core.IncidentStatusOpen, 200); iErr == nil {
 			openIncs = incs
+			openIncsOK = true
 		}
 	}()
 	go func() {
@@ -130,12 +132,23 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 
 	incByNode := make(map[string]int)
 	critByNode := make(map[string]int)
+	actionableTotal := 0
+	actionableCrit := 0
+	benignOpen := 0
 	for _, inc := range openIncs {
+		if inc.Verdict == core.VerdictBenignNoise {
+			benignOpen++
+			continue
+		}
+		actionableTotal++
 		nid := strings.TrimSpace(inc.NodeID)
 		if nid == "" {
 			nid = ov.NodeName
 		}
 		incByNode[nid]++
+		if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
+			actionableCrit++
+		}
 		if inc.Severity == core.SeverityCritical || inc.Severity == core.SeverityHigh {
 			critByNode[nid]++
 		}
@@ -226,13 +239,15 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 		Paused:         ov.Paused,
 		DailySpendUSD:  ov.DailySpendUSD,
 		DailyBudgetUSD: ov.DailyBudgetUSD,
+		LLMProvider:    strings.TrimSpace(ov.LLMProvider),
+		LLMModel:       strings.TrimSpace(ov.LLMModel),
 	}
 
 	b.mu.Lock()
 	b.lastMeta = meta
 	b.mu.Unlock()
 
-	return &tui.OverviewSnapshot{
+	snap := &tui.OverviewSnapshot{
 		Hub:           meta,
 		Nodes:         rows,
 		OpenIncidents: ov.ActiveIncidents,
@@ -240,7 +255,22 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 		OpenVulns:     ov.OpenVulns,
 		OpenKEV:       ov.KEVVulns,
 		UpdatedAt:     time.Now().UTC(),
-	}, nil
+	}
+	if openIncsOK {
+		snap.HasActionableCounts = true
+		if ov.ActiveIncidents > len(openIncs) {
+			act := ov.ActiveIncidents - benignOpen
+			if act < actionableTotal {
+				act = actionableTotal
+			}
+			snap.ActionableIncidents = act
+			snap.ActionableCritical = max(ov.CriticalIncidents, actionableCrit)
+		} else {
+			snap.ActionableIncidents = actionableTotal
+			snap.ActionableCritical = actionableCrit
+		}
+	}
+	return snap, nil
 }
 
 func nodeRowFromSurvival(id, name, status string, uptimeSec int64, m core.SurvivalMetrics) tui.NodeRow {
@@ -282,6 +312,10 @@ func (b *remoteBackend) FetchIncidentDetail(ctx context.Context, id string) (*tu
 		Incident: det.Incident,
 		Steps:    det.AgentSteps,
 	}, nil
+}
+
+func (b *remoteBackend) AnalyzeIncident(ctx context.Context, id string) (*core.Incident, error) {
+	return b.client.AnalyzeIncident(ctx, id)
 }
 
 func (b *remoteBackend) ResolveIncident(ctx context.Context, id string) (string, error) {
@@ -328,6 +362,14 @@ func (b *remoteBackend) FetchPorts(ctx context.Context, nodeID string) ([]core.P
 
 func (b *remoteBackend) FetchServices(ctx context.Context, nodeID string) ([]core.ServiceStatus, error) {
 	return b.client.Services(ctx, nodeID)
+}
+
+func (b *remoteBackend) ListCronJobs(ctx context.Context, nodeID string) ([]core.CronJob, error) {
+	resp, err := b.client.ListCronJobs(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return resp.CronJobs, nil
 }
 
 func (b *remoteBackend) FetchAudit(ctx context.Context) ([]core.ActionRecord, error) {

@@ -126,6 +126,8 @@ func run(args []string) error {
 	// Client-first remote commands
 	case "incidents", "inc", "alerts":
 		return runRemoteIncidents(hubFlag, cmdArgs)
+	case "cron", "crons", "timers":
+		return runRemoteCron(hubFlag, cmdArgs)
 	case "clean":
 		return runRemoteClean(hubFlag, cmdArgs)
 	case "ask":
@@ -420,6 +422,7 @@ func printUsage(w *os.File) {
 		{"status", "Show Hub/local survival snapshot, fleet, alerts, and spend (--json)"},
 		{"incidents", "List Hub incidents (--all, --node, --json; aliases: inc, alerts)"},
 		{"vulns", "Inspect OSV.dev + CISA KEV vulnerabilities (--scan, --json; alias: cve)"},
+		{"cron", "List cron jobs & systemd timers (--node, --suspicious, --json)"},
 		{"clean [node]", "Run Smart Disk & Cache Hygiene analysis & safe cleanup (--yes)"},
 		{"ask [node] <q>", "Ask the AI sentinel a read-only question about your host/fleet"},
 		{"resolve <id>", "Approve & execute remediation for an incident (alias: approve)"},

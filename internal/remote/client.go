@@ -81,6 +81,8 @@ type Overview struct {
 	DailyBudgetUSD    float64              `json:"daily_budget_usd"`
 	CacheHitPct       float64              `json:"cache_hit_pct"`
 	Paused            bool                 `json:"paused"`
+	LLMProvider       string               `json:"llm_provider,omitempty"`
+	LLMModel          string               `json:"llm_model,omitempty"`
 	Theme             string               `json:"theme,omitempty"`
 	Version           string               `json:"version,omitempty"`
 	Timestamp         string               `json:"timestamp,omitempty"`
@@ -105,6 +107,13 @@ type ActionResponse struct {
 	Status   string         `json:"status,omitempty"`
 	Message  string         `json:"message,omitempty"`
 	Incident *core.Incident `json:"incident,omitempty"`
+}
+
+// CronListResponse mirrors the JSON payload returned by GET /api/cron.
+type CronListResponse struct {
+	CronJobs   []core.CronJob `json:"cron_jobs"`
+	Total      int            `json:"total"`
+	Suspicious int            `json:"suspicious"`
 }
 
 // StreamEvent represents a single Server-Sent Event received from GET /api/stream.
@@ -591,6 +600,34 @@ func (c *Client) ResolveIncident(ctx context.Context, id string) (*ActionRespons
 	return &resp, nil
 }
 
+// AnalyzeIncident triggers on-demand LLM triage and remediation planning for an incident
+// via POST /api/incidents/{id}/analyze.
+func (c *Client) AnalyzeIncident(ctx context.Context, id string) (*core.Incident, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("incident id is required")
+	}
+	path := "/api/incidents/" + url.PathEscape(id) + "/analyze"
+	var raw json.RawMessage
+	if err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, &raw, longAPITimeout); err != nil {
+		return nil, err
+	}
+
+	var envelope struct {
+		OK       bool           `json:"ok"`
+		Incident *core.Incident `json:"incident"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Incident != nil {
+		return envelope.Incident, nil
+	}
+
+	var direct core.Incident
+	if err := json.Unmarshal(raw, &direct); err == nil && direct.ID != "" {
+		return &direct, nil
+	}
+	return nil, fmt.Errorf("decode response from %s: missing incident payload", path)
+}
+
 // MuteIncident mutes an incident via POST /api/incidents/{id}/mute.
 func (c *Client) MuteIncident(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
@@ -697,6 +734,22 @@ func (c *Client) Services(ctx context.Context, nodeID string) ([]core.ServiceSta
 		items = []core.ServiceStatus{}
 	}
 	return items, nil
+}
+
+// ListCronJobs lists discovered cron jobs and systemd timers from GET /api/cron.
+func (c *Client) ListCronJobs(ctx context.Context, nodeID string) (*CronListResponse, error) {
+	path := "/api/cron"
+	if nid := strings.TrimSpace(nodeID); nid != "" {
+		path += "?node=" + url.QueryEscape(nid)
+	}
+	var resp CronListResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp, defaultAPITimeout); err != nil {
+		return nil, err
+	}
+	if resp.CronJobs == nil {
+		resp.CronJobs = []core.CronJob{}
+	}
+	return &resp, nil
 }
 
 // AuditActions lists recent remediation audit actions from GET /api/audit.

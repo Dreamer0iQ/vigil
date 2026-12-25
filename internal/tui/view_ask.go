@@ -12,6 +12,12 @@ import (
 
 func (m Model) handleAskFocusedKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
+	case "tab":
+		m.askInput.Blur()
+		return m.switchTab((m.tab + 1) % tabCount)
+	case "shift+tab":
+		m.askInput.Blur()
+		return m.switchTab((m.tab + tabCount - 1) % tabCount)
 	case "esc":
 		m.askInput.Blur()
 		return m, nil
@@ -46,13 +52,13 @@ func (m Model) handleAskUnfocusedKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+n", "n":
 		m.askNodeID = m.nextNodeFilter(m.askNodeID)
 		return m, nil
-	case "1":
+	case "d":
 		return m.submitAskPrompt(askQuickPrompts[0].Prompt)
-	case "2":
+	case "t":
 		return m.submitAskPrompt(askQuickPrompts[1].Prompt)
-	case "3":
+	case "k":
 		return m.submitAskPrompt(askQuickPrompts[2].Prompt)
-	case "up", "k":
+	case "up":
 		m.askVP.ScrollUp(2)
 		return m, nil
 	case "down", "j":
@@ -79,7 +85,7 @@ func (m Model) submitAskPrompt(prompt string) (tea.Model, tea.Cmd) {
 		return m, m.setToast("Connect to a hub first ([H])", true)
 	}
 	if m.askWaiting {
-		return m, m.setToast("Waiting for previous AI reply...", false)
+		return m, m.setToast("Waiting for previous LLM reply...", false)
 	}
 	prompt = strings.TrimSpace(SanitizeTerminalText(prompt, false))
 	if prompt == "" {
@@ -115,17 +121,40 @@ func (m *Model) syncAskViewport(scrollBottom bool) {
 		w = 20
 	}
 
+	model := m.llmModelName()
+	prov := m.llmProviderName()
+	responderLabel := "vigil LLM wrapper"
+	if model != "" {
+		responderLabel = model + " via vigil"
+	}
+
 	if len(m.askMessages) == 0 && !m.askWaiting {
-		welcome := stBrandMark.Render("◎") + " " + stTextBold.Render("Vigil SecOps Assistant") + "\n\n" +
-			stMuted.Render("Ask questions about your fleet in English or Russian — Vigil inspects live telemetry, logs, ports, services, and CVEs on the target node.\n\n") +
-			stSoft.Render("Quick prompts (when input is unfocused, press Esc first):\n") +
-			"  " + keyChipAccent("1", "Disk check", "emerald") + "  " +
-			keyChipAccent("2", "24h Threats", "amber") + "  " +
-			keyChipAccent("3", "Priority KEV patches", "red") + "\n\n" +
-			stDim.Render("Tip: Press [Ctrl+N] to switch target node, [i] or [Enter] to start typing, [Esc] to unfocus input.")
-		m.askVP.SetContent(wrapTextPreservePrefix(welcome, w))
+		heading := "LLM Wrapper via vigil (unconfigured)"
+		if model != "" && prov != "" {
+			heading = fmt.Sprintf("%s (%s) via vigil", model, prov)
+		} else if model != "" {
+			heading = fmt.Sprintf("%s via vigil", model)
+		}
+		intro := wrapText("Ask questions about your fleet in English or Russian — vigil gathers read-only live telemetry, logs, ports, services, and CVEs on the target node for your configured LLM.", w)
+		qpLine := "  " +
+			stKeyCapEmerald.Render("[d]") + " " + stSoft.Render("Disk check") + "  " +
+			stKeyCapAmber.Render("[t]") + " " + stSoft.Render("24h Threats") + "  " +
+			stKeyCapRed.Render("[k]") + " " + stSoft.Render("Priority KEV patches")
+		tip := wrapText("Tip: Press [1-6] or [Tab] to switch tabs, [Ctrl+N] to cycle target node, [i] or [Enter] to type, [Esc] to unfocus.", w)
+
+		welcome := stBrandMark.Render("◎") + " " + stTextBold.Render(truncateDisplay(heading, max(w-2, 8))) + "\n\n" +
+			stMuted.Render(intro) + "\n\n" +
+			stSoft.Render("Quick prompts (when input is unfocused):") + "\n" +
+			qpLine + "\n\n" +
+			stDim.Render(tip)
+		m.askVP.SetContent(welcome)
 		m.askVP.GotoTop()
 		return
+	}
+
+	contentW := w - 2
+	if contentW < 12 {
+		contentW = 12
 	}
 
 	var blocks []string
@@ -137,17 +166,18 @@ func (m *Model) syncAskViewport(scrollBottom bool) {
 		}
 		if turn.Role == "user" {
 			hdr := stEmeraldBold.Render("▸ You") + " " + stDim.Render("· "+nodeLabel+" · "+ts)
-			body := stText.Render(wrapText(turn.Text, w-2))
+			body := stText.Render(wrapText(turn.Text, contentW))
 			blocks = append(blocks, hdr+"\n"+indentLines(body, "  "))
 		} else {
-			hdr := stCyanBold.Render("◎ vigil") + " " + stDim.Render("· "+nodeLabel+" · "+ts)
-			bodyStyle := stSoft
 			if turn.IsErr {
-				hdr = stRedBold.Render("◎ vigil (error)") + " " + stDim.Render("· "+ts)
-				bodyStyle = stRed
+				hdr := stRedBold.Render("◎ "+truncateDisplay(responderLabel, max(w-18, 12))+" (error)") + " " + stDim.Render("· "+ts)
+				body := stRed.Render(wrapText(turn.Text, contentW))
+				blocks = append(blocks, hdr+"\n"+indentLines(body, "  "))
+			} else {
+				hdr := stCyanBold.Render("◎ "+truncateDisplay(responderLabel, max(w-20, 12))) + " " + stDim.Render("· "+nodeLabel+" · "+ts)
+				body := renderMarkdown(turn.Text, contentW)
+				blocks = append(blocks, hdr+"\n"+indentLines(body, "  "))
 			}
-			body := bodyStyle.Render(wrapText(turn.Text, w-2))
-			blocks = append(blocks, hdr+"\n"+indentLines(body, "  "))
 		}
 	}
 
@@ -156,7 +186,7 @@ func (m *Model) syncAskViewport(scrollBottom bool) {
 		if m.askNodeID == "" {
 			target = "fleet"
 		}
-		blocks = append(blocks, stCyan.Render("◎ vigil is investigating "+target+"..."))
+		blocks = append(blocks, stCyan.Render("◎ querying "+truncateDisplay(responderLabel, 28)+" on "+target+"..."))
 	}
 
 	m.askVP.SetContent(strings.Join(blocks, "\n\n"))
@@ -173,13 +203,7 @@ func indentLines(s, prefix string) string {
 	return strings.Join(lines, "\n")
 }
 
-// wrapTextPreservePrefix returns already-styled welcome text unchanged when narrow wrapping is unnecessary.
-func wrapTextPreservePrefix(s string, _ int) string {
-	return s
-}
-
 func (m Model) renderAsk(w, h int) string {
-	// Top quick-prompt & target bar (3 lines: borderless compact bar + divider = 2 lines? Use 3-line rounded card or 2-line strip).
 	// Layout:
 	//   Top bar (2 lines: target selector + quick prompts)
 	//   Middle chat viewport panel (h - 5 lines)
@@ -197,9 +221,22 @@ func (m Model) renderAsk(w, h int) string {
 	}
 
 	targetChip := stCyanBold.Render("Target: "+truncateDisplay(targetName, 20)) + " " + stDim.Render("[Ctrl+N]")
-	modeChip := stEmeraldBold.Render("INPUT FOCUSED") + " " + stDim.Render("([Esc] for quick prompts / tabs)")
-	if !m.askInput.Focused() {
-		modeChip = stMuted.Render("NAV MODE") + " " + stDim.Render("([i/Enter] type · [1-3] quick prompt)")
+	var modeChip string
+	if m.askInput.Focused() {
+		if w >= 72 {
+			modeChip = stEmeraldBold.Render("INPUT") + " " + stDim.Render("([Tab] switch tab · [Esc] unfocus)")
+		} else {
+			modeChip = stEmeraldBold.Render("INPUT")
+		}
+	} else {
+		if w >= 76 {
+			modeChip = stMuted.Render("NAV") + " " + stDim.Render("([i/Enter] type · [1-6] tabs)")
+		} else {
+			modeChip = stMuted.Render("NAV")
+		}
+	}
+	if lipgloss.Width(targetChip)+lipgloss.Width(modeChip)+1 > w {
+		targetChip = stCyanBold.Render("Target: " + truncateDisplay(targetName, max(w-lipgloss.Width(modeChip)-10, 6)))
 	}
 	topLine1 := joinLeftRight(targetChip, modeChip, w)
 
@@ -208,24 +245,33 @@ func (m Model) renderAsk(w, h int) string {
 		if m.askInput.Focused() {
 			qpChips = append(qpChips, stDim.Render("["+qp.Key+"] "+qp.Label))
 		} else {
-			accent := "emerald"
-			if qp.Key == "2" {
-				accent = "amber"
-			} else if qp.Key == "3" {
-				accent = "red"
+			var capStyle lipgloss.Style
+			switch qp.Key {
+			case "d":
+				capStyle = stKeyCapEmerald
+			case "t":
+				capStyle = stKeyCapAmber
+			case "k":
+				capStyle = stKeyCapRed
+			default:
+				capStyle = stKeyCap
 			}
-			qpChips = append(qpChips, keyChipAccent(qp.Key, qp.Label, accent))
+			qpChips = append(qpChips, capStyle.Render("["+qp.Key+"]")+" "+stSoft.Render(qp.Label))
 		}
 	}
 	topLine2 := stDim.Render("Quick: ") + strings.Join(qpChips, "  ")
+	if lipgloss.Width(topLine2) > w {
+		compact := "Quick: [d] Disk  [t] Threats  [k] KEV"
+		topLine2 = stDim.Render(truncateDisplay(compact, w))
+	}
 	topBar := lipgloss.JoinVertical(lipgloss.Left, topLine1, topLine2)
 
-	// Chat panel
+	// Chat panel with honest LLM wrapper branding
 	chatRight := stDim.Render(fmt.Sprintf("%d turns · %3.0f%%", len(m.askMessages), m.askVP.ScrollPercent()*100))
 	if m.askWaiting {
 		chatRight = m.spin.View() + " " + stCyanBold.Render("Investigating...")
 	}
-	chatPanel := renderPanel("ASK VIGIL AI", chatRight, m.askVP.View(), w, chatH, !m.askInput.Focused())
+	chatPanel := renderPanel(m.askPanelTitle(), chatRight, m.askVP.View(), w, chatH, !m.askInput.Focused())
 
 	// Input box
 	inBorder := colBorder

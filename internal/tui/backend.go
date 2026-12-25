@@ -11,7 +11,7 @@ import (
 	"vigil/internal/core"
 )
 
-// Tab identifies one of the five primary workspaces in the Vigil TUI.
+// Tab identifies one of the six primary workspaces in the Vigil TUI.
 type Tab int
 
 const (
@@ -20,10 +20,11 @@ const (
 	TabVulns
 	TabCleanup
 	TabAsk
+	TabCron
 )
 
 // tabCount is the total number of top-level tabs.
-const tabCount = 5
+const tabCount = 6
 
 // String returns the human-readable label for a Tab.
 func (t Tab) String() string {
@@ -37,7 +38,9 @@ func (t Tab) String() string {
 	case TabCleanup:
 		return "Cleanup"
 	case TabAsk:
-		return "Ask AI"
+		return "Ask"
+	case TabCron:
+		return "Cron"
 	default:
 		return "Overview"
 	}
@@ -53,6 +56,8 @@ type HubMeta struct {
 	Paused         bool
 	DailySpendUSD  float64
 	DailyBudgetUSD float64
+	LLMProvider    string
+	LLMModel       string
 }
 
 // NodeRow summarizes a single managed Linux node for fleet views and inspectors.
@@ -79,13 +84,16 @@ type NodeRow struct {
 
 // OverviewSnapshot holds the fleet-wide summary returned by Backend.FetchOverview.
 type OverviewSnapshot struct {
-	Hub           HubMeta
-	Nodes         []NodeRow
-	OpenIncidents int
-	OpenCritical  int
-	OpenVulns     int
-	OpenKEV       int
-	UpdatedAt     time.Time
+	Hub                 HubMeta
+	Nodes               []NodeRow
+	OpenIncidents       int
+	OpenCritical        int
+	HasActionableCounts bool
+	ActionableIncidents int
+	ActionableCritical  int
+	OpenVulns           int
+	OpenKEV             int
+	UpdatedAt           time.Time
 }
 
 // IncidentDetail pairs an Incident with its chronological AI agent investigation steps.
@@ -147,6 +155,7 @@ type Backend interface {
 	FetchOverview(ctx context.Context) (*OverviewSnapshot, error)
 	FetchIncidents(ctx context.Context, nodeID, status string) ([]core.Incident, error)
 	FetchIncidentDetail(ctx context.Context, id string) (*IncidentDetail, error)
+	AnalyzeIncident(ctx context.Context, id string) (*core.Incident, error)
 	ResolveIncident(ctx context.Context, id string) (string, error)
 	MuteIncident(ctx context.Context, id string) error
 	TrustIncident(ctx context.Context, id string) error
@@ -156,6 +165,7 @@ type Backend interface {
 	AcceptVuln(ctx context.Context, id string) error
 	FetchPorts(ctx context.Context, nodeID string) ([]core.PortExposure, error)
 	FetchServices(ctx context.Context, nodeID string) ([]core.ServiceStatus, error)
+	ListCronJobs(ctx context.Context, nodeID string) ([]core.CronJob, error)
 	FetchAudit(ctx context.Context) ([]core.ActionRecord, error)
 	UndoAudit(ctx context.Context, id string) error
 	TriggerScan(ctx context.Context, nodeID string) error

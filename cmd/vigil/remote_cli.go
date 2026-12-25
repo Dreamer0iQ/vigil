@@ -209,8 +209,10 @@ func parseInitialTab(raw string) (tui.Tab, error) {
 		return tui.TabCleanup, nil
 	case "ask", "ai", "chat":
 		return tui.TabAsk, nil
+	case "cron", "crons", "timer", "timers":
+		return tui.TabCron, nil
 	default:
-		return tui.TabOverview, fmt.Errorf("unknown tab %q (expected overview, incidents, vulns, clean, or ask)", raw)
+		return tui.TabOverview, fmt.Errorf("unknown tab %q (expected overview, incidents, vulns, clean, ask, or cron)", raw)
 	}
 }
 
@@ -218,17 +220,17 @@ func runTUI(hubFlag string, args []string) error {
 	var tabArg string
 	for _, a := range args {
 		if isHelpFlag(a) {
-			fmt.Fprintln(os.Stdout, "Usage: vigil ui [overview|incidents|vulns|clean|ask]")
+			fmt.Fprintln(os.Stdout, "Usage: vigil ui [overview|incidents|vulns|clean|ask|cron]")
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Launch the interactive Sentinel TUI over SSH key-only transport.")
 			fmt.Fprintln(os.Stdout, "Aliases: vigil tui, vigil dash, vigil top")
 			return nil
 		}
 		if strings.HasPrefix(a, "-") {
-			return fmt.Errorf("unknown flag %q (usage: vigil ui [overview|incidents|vulns|clean|ask])", a)
+			return fmt.Errorf("unknown flag %q (usage: vigil ui [overview|incidents|vulns|clean|ask|cron])", a)
 		}
 		if tabArg != "" {
-			return fmt.Errorf("unexpected extra argument %q (usage: vigil ui [overview|incidents|vulns|clean|ask])", a)
+			return fmt.Errorf("unexpected extra argument %q (usage: vigil ui [overview|incidents|vulns|clean|ask|cron])", a)
 		}
 		tabArg = a
 	}
@@ -944,6 +946,139 @@ func runRemoteVulns(hubFlag string, args []string) error {
 			cleanTerm(nonEmptyStr(v.PatchVersion, "-")))
 	}
 	_ = tw.Flush()
+	return nil
+}
+
+func runRemoteCron(hubFlag string, args []string) error {
+	var (
+		jsonOut        bool
+		suspiciousOnly bool
+		nodeID         string
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil cron [--node <id>] [--suspicious] [--json]")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "List cron jobs and systemd timers from the connected Vigil Hub. Aliases: vigil crons, vigil timers.")
+			return nil
+		case a == "--json":
+			jsonOut = true
+		case a == "--suspicious" || a == "-s":
+			suspiciousOnly = true
+		case a == "--node" || a == "-n":
+			if i+1 >= len(args) {
+				return fmt.Errorf("flag %s requires a node ID", a)
+			}
+			nodeID = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
+		case strings.HasPrefix(a, "-n="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "-n="))
+		default:
+			return fmt.Errorf("unknown argument %q (usage: vigil cron [--node <id>] [--suspicious] [--json])", a)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+
+	resp, err := cli.ListCronJobs(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return fmt.Errorf("remote Hub does not support /api/cron yet (upgrade Hub to v0.5.0+): %w", err)
+		}
+		return err
+	}
+
+	items := make([]core.CronJob, 0, len(resp.CronJobs))
+	suspCount := 0
+	for _, j := range resp.CronJobs {
+		if suspiciousOnly && !j.Suspicious {
+			continue
+		}
+		items = append(items, j)
+		if j.Suspicious {
+			suspCount++
+		}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Suspicious != items[j].Suspicious {
+			return items[i].Suspicious
+		}
+		if items[i].NodeID != items[j].NodeID {
+			return items[i].NodeID < items[j].NodeID
+		}
+		if items[i].Kind != items[j].Kind {
+			return items[i].Kind < items[j].Kind
+		}
+		if items[i].Source != items[j].Source {
+			return items[i].Source < items[j].Source
+		}
+		return items[i].Schedule < items[j].Schedule
+	})
+
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(remote.CronListResponse{
+			CronJobs:   items,
+			Total:      len(items),
+			Suspicious: suspCount,
+		})
+	}
+
+	st := newStyler(os.Stdout)
+	subtitle := fmt.Sprintf("cron & timers · %s", cleanTerm(prof.Name))
+	if nodeID != "" {
+		subtitle += "/" + cleanTerm(nodeID)
+	}
+	if suspiciousOnly {
+		subtitle += " · suspicious"
+	}
+	st.header(os.Stdout, subtitle)
+
+	if len(items) == 0 {
+		if suspiciousOnly {
+			st.ok(os.Stdout, "No suspicious cron jobs or systemd timers found.")
+		} else {
+			st.ok(os.Stdout, "No cron jobs or systemd timers found.")
+		}
+		fmt.Fprintf(os.Stdout, "  %d jobs (%d suspicious)\n", len(items), suspCount)
+		return nil
+	}
+
+	tw := newTable(os.Stdout)
+	fmt.Fprintf(tw, "  NODE\tKIND\tSCHEDULE\tUSER\tRISK\tCOMMAND\n")
+	for _, j := range items {
+		riskCol := st.dim("ok")
+		if j.Suspicious {
+			reason := cleanTerm(strings.TrimSpace(j.RiskReason))
+			if reason != "" {
+				riskCol = st.red("RISK: " + truncate(reason, 28))
+			} else {
+				riskCol = st.red("RISK")
+			}
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
+			cleanTerm(nonEmptyStr(j.NodeID, "-")),
+			cleanTerm(nonEmptyStr(j.Kind, "cron")),
+			cleanTerm(nonEmptyStr(j.Schedule, "-")),
+			cleanTerm(nonEmptyStr(j.User, "-")),
+			riskCol,
+			truncate(cleanTerm(nonEmptyStr(j.Command, "-")), 64))
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(os.Stdout, "  %d jobs (%d suspicious)\n", len(items), suspCount)
 	return nil
 }
 

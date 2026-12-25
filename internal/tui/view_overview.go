@@ -48,6 +48,7 @@ func (m Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cmds := []tea.Cmd{
 				m.setToast("Syncing fleet telemetry...", false),
 				m.fetchOverviewCmd(),
+				m.fetchCronJobsCmd(""),
 			}
 			if sel, ok := m.selectedNode(); ok {
 				cmds = append(cmds, m.fetchNodeContextCmd(sel.ID))
@@ -109,6 +110,7 @@ func (m Model) triggerScanCmd(nodeID, nodeName string) tea.Cmd {
 			refreshOverview:  true,
 			refreshIncidents: true,
 			refreshVulns:     true,
+			refreshCron:      true,
 		}
 	}
 }
@@ -169,6 +171,12 @@ func (m Model) renderFleetListPanel(outerW, outerH int) string {
 		rightMeta = stEmerald.Render(fmt.Sprintf("%d/%d online", online, len(ns)))
 	} else if len(ns) > 0 && online < len(ns) {
 		rightMeta = stAmber.Render(fmt.Sprintf("%d/%d online", online, len(ns)))
+	}
+	if model := m.llmModelName(); model != "" && outerW >= 58 {
+		maxModelW := min(22, contentW-lipgloss.Width(rightMeta)-22)
+		if maxModelW >= 8 {
+			rightMeta = stDim.Render("LLM:"+truncateDisplay(model, maxModelW)) + " " + stFaint.Render("·") + " " + rightMeta
+		}
 	}
 
 	if m.backend == nil {
@@ -429,6 +437,20 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 	}
 	lines = append(lines, stDim.Render("Services ")+svcSummary)
 
+	cronTotal, cronSusp := m.cronCountsForNode(sel.ID)
+	var cronSummary string
+	switch {
+	case m.cronUnsupported:
+		cronSummary = stDim.Render("unavailable (upgrade Hub)")
+	case cronSusp > 0:
+		cronSummary = stSoft.Render(fmt.Sprintf("%d jobs ", cronTotal)) + stRedBold.Render(fmt.Sprintf("(%d suspicious)", cronSusp))
+	case cronTotal == 0:
+		cronSummary = stDim.Render("0 jobs")
+	default:
+		cronSummary = stSoft.Render(fmt.Sprintf("%d jobs", cronTotal))
+	}
+	lines = append(lines, stDim.Render("Cron: ")+cronSummary)
+
 	// Section 3: Open Alerts on this node
 	nodeIncs := m.openIncidentsForNode(sel.ID)
 	if bodyH >= 11 {
@@ -457,7 +479,7 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 					titleW = 10
 				}
 				row := joinLeftRight(
-					severityShort(inc.Severity)+" "+stSoft.Render(truncateDisplay(inc.Title, titleW)),
+					priorityShort(inc)+" "+stSoft.Render(truncateDisplay(inc.Title, titleW)),
 					stDim.Render(age),
 					contentW,
 				)
@@ -470,7 +492,7 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 	actionBar := keyChipAccent("s", "Scan", "emerald") + "  " +
 		keyChipAccent("c", "Smart Clean", "amber") + "  " +
 		keyChip("h", "Threat Hunt") + "  " +
-		keyChip("/", "Ask AI")
+		keyChip("/", "Ask")
 	if lipgloss.Width(actionBar) > contentW {
 		actionBar = keyChipAccent("s", "Scan", "emerald") + " " +
 			keyChipAccent("c", "Clean", "amber") + " " +
@@ -497,7 +519,7 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 func (m Model) openIncidentsForNode(nodeID string) []core.Incident {
 	var out []core.Incident
 	for _, inc := range m.incidents {
-		if inc.NodeID == nodeID && (inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving) {
+		if inc.NodeID == nodeID && (inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving) && inc.Verdict != core.VerdictBenignNoise {
 			out = append(out, inc)
 		}
 	}
