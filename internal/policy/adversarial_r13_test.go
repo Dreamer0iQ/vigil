@@ -156,21 +156,23 @@ func TestGuardProtectedProcsDeletedCgroupAndEACCESFailClosed(t *testing.T) {
 
 	// Upgraded legitimate sshd with " (deleted)" exe inside system.slice/ssh.service cgroup.
 	mkProc(3010, "sshd", "/usr/sbin/sshd (deleted)", "0::/system.slice/ssh.service\n", 0)
-	// Attacker binary with " (deleted)" exe OUTSIDE protected cgroup (user.slice).
-	mkProc(3011, "sshd", "/usr/sbin/sshd (deleted)", "0::/user.slice/user-1000.slice/session-5.scope\n", 0)
+	// Upgraded legitimate sshd-session with " (deleted)" exe moved by pam_systemd into session-*.scope.
+	mkProc(3013, "sshd-session", "/usr/lib/openssh/sshd-session (deleted)", "0::/user.slice/user-1000.slice/session-5.scope\n", 0)
+	// Attacker binary with " (deleted)" exe OUTSIDE ssh.service / session-*.scope (user@1000.service).
+	mkProc(3011, "sshd", "/usr/sbin/sshd (deleted)", "0::/user.slice/user-1000.slice/user@1000.service/app.slice\n", 0)
 	// Ordinary non-protected user process.
 	mkProc(3012, "miner", "/tmp/miner", "0::/user.slice/user-1000.slice/session-5.scope\n", 1000)
 
 	g := NewGuard(config.DefaultConfig())
 	g.SetProcRoot(procDir)
 
-	for _, pid := range []int{3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008, 3009, 3010} {
+	for _, pid := range []int{3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008, 3009, 3010, 3013} {
 		if !g.IsProtectedProcess(pid, "", false) {
 			t.Fatalf("expected pid %d to be protected", pid)
 		}
 	}
 	if g.IsProtectedProcess(3011, "sshd", false) {
-		t.Fatal("attacker deleted sshd outside ssh.service cgroup must NOT be protected")
+		t.Fatal("attacker deleted sshd outside ssh.service/session-*.scope cgroup must NOT be protected")
 	}
 	if g.IsProtectedProcess(3012, "miner", false) {
 		t.Fatal("ordinary non-protected user process 3012 must NOT be protected")
@@ -178,8 +180,11 @@ func TestGuardProtectedProcsDeletedCgroupAndEACCESFailClosed(t *testing.T) {
 	if !isTrustedRootSSHD(procDir, 3010) {
 		t.Fatal("upgraded sshd (deleted) inside ssh.service cgroup must satisfy isTrustedRootSSHD")
 	}
+	if !isTrustedRootSSHD(procDir, 3013) {
+		t.Fatal("upgraded sshd-session (deleted) inside session-*.scope cgroup must satisfy isTrustedRootSSHD")
+	}
 	if isTrustedRootSSHD(procDir, 3011) {
-		t.Fatal("deleted sshd outside ssh.service cgroup must NOT satisfy isTrustedRootSSHD")
+		t.Fatal("deleted sshd outside ssh.service/session-*.scope cgroup must NOT satisfy isTrustedRootSSHD")
 	}
 
 	// EACCES reading /proc/<pid>/exe MUST FAIL CLOSED (when running as non-root).

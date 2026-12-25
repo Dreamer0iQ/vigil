@@ -733,10 +733,11 @@ func TestAdversarialFirewallUFWIPv6IPTablesErrorsPreexistingAndSystemctlExit(t *
 		return "", os.ErrNotExist
 	}
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if len(args) > 0 && args[0] == "-C" {
+		eff := stripIPTablesWaitArgs(t, name, args)
+		if len(eff) > 0 && eff[0] == "-C" {
 			return nil, fmt.Errorf("not present")
 		}
-		if len(args) > 0 && args[0] == "-L" {
+		if len(eff) > 0 && eff[0] == "-L" {
 			return nil, fmt.Errorf("no DOCKER-USER")
 		}
 		if name == "ip6tables" {
@@ -758,14 +759,15 @@ func TestAdversarialFirewallUFWIPv6IPTablesErrorsPreexistingAndSystemctlExit(t *
 		return "", os.ErrNotExist
 	}
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if strings.Join(args, " ") == "-L DOCKER-USER -n" {
+		eff := stripIPTablesWaitArgs(t, name, args)
+		if strings.Join(eff, " ") == "-L DOCKER-USER -n" {
 			return []byte("Chain DOCKER-USER"), nil
 		}
-		key := strings.Join(args[1:], " ")
-		if args[0] == "-I" && len(args) >= 3 && args[1] == "DOCKER-USER" && args[2] == "1" {
-			key = "DOCKER-USER " + strings.Join(args[3:], " ")
+		key := strings.Join(eff[1:], " ")
+		if eff[0] == "-I" && len(eff) >= 3 && eff[1] == "DOCKER-USER" && eff[2] == "1" {
+			key = "DOCKER-USER " + strings.Join(eff[3:], " ")
 		}
-		switch args[0] {
+		switch eff[0] {
 		case "-C":
 			if iptRules[key] {
 				return []byte(""), nil
@@ -773,7 +775,7 @@ func TestAdversarialFirewallUFWIPv6IPTablesErrorsPreexistingAndSystemctlExit(t *
 			return nil, fmt.Errorf("absent")
 		case "-I":
 			iptRules[key] = true
-			if args[1] == "DOCKER-USER" {
+			if eff[1] == "DOCKER-USER" {
 				dockerInserts++
 			}
 			return []byte("ok"), nil
@@ -828,6 +830,10 @@ func TestAdversarialFirewallUFWIPv6IPTablesErrorsPreexistingAndSystemctlExit(t *
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		line := name + " " + strings.Join(args, " ")
 		sysCmds = append(sysCmds, line)
+		if name == "systemctl" && len(args) >= 2 && args[0] == "show" {
+			u := args[len(args)-1]
+			return []byte(u + "\n" + u + "\n"), nil
+		}
 		if name == "systemctl" && len(args) >= 2 && args[0] == "is-active" {
 			return []byte("inactive\n"), fmt.Errorf("exit status 3")
 		}

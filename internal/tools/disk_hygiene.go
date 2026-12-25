@@ -61,11 +61,13 @@ var (
 	reHumanSize   = regexp.MustCompile(`^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtTpP]?i?[bB]?)\s*$`)
 
 	// Overridable in tests.
-	diskHygieneFSRoot = ""
-	procMountsPath    = "/proc/mounts"
-	statfsFn          = syscall.Statfs
-	readOpenFDsFn     func() (map[string]struct{}, bool)
-	diskHygieneNowFn  = time.Now
+	diskHygieneFSRoot        = ""
+	procMountsPath           = "/proc/mounts"
+	statfsFn                 = syscall.Statfs
+	readOpenFDsFn            func() (map[string]struct{}, bool)
+	scanOpenFilesFn          func(ctx context.Context) openFileSnapshot
+	mapsScannerMaxTokenBytes = 256 * 1024
+	diskHygieneNowFn         = time.Now
 )
 
 type fileDevIno struct {
@@ -104,7 +106,23 @@ func (s openFileSnapshot) isUIDOverflowed(uid uint32) bool {
 	return ok
 }
 
+// isFileOverflowProtected fails closed whenever fileUID itself OR any other UID
+// overflowed the open-FD/maps scan cap, preventing deletion of active cross-UID files
+// in shared directories like /tmp and /var/tmp.
+func (s openFileSnapshot) isFileOverflowProtected(fileUID uint32) bool {
+	if len(s.overflowedUIDs) == 0 {
+		return false
+	}
+	if _, ok := s.overflowedUIDs[fileUID]; ok {
+		return true
+	}
+	return true
+}
+
 func scanOpenFiles(ctx context.Context) openFileSnapshot {
+	if scanOpenFilesFn != nil {
+		return scanOpenFilesFn(ctx)
+	}
 	if readOpenFDsFn != nil {
 		paths, trunc := readOpenFDsFn()
 		if paths == nil {
@@ -704,11 +722,11 @@ func collectOpenFilesCtx(ctx context.Context, procRoot string, perUIDCap int) op
 				pidUID = st.Uid
 				hasUID = true
 			}
-		} else if isOpenPermErr(sErr) {
-			snap.truncated = true
-			return snap
 		} else if isOpenNotExistErr(sErr) {
 			continue
+		} else {
+			snap.truncated = true
+			return snap
 		}
 
 		if hasUID {
@@ -813,14 +831,24 @@ func collectOpenFilesCtx(ctx context.Context, procRoot string, perUIDCap int) op
 		mapsPath := filepath.Join(pidDir, "maps")
 		mf, mErr := os.Open(mapsPath)
 		if mErr != nil {
-			if isOpenPermErr(mErr) {
-				snap.truncated = true
-				return snap
+			if isOpenNotExistErr(mErr) {
+				// Missing /proc/<pid>/maps (exited PID or synthetic test without maps) is non-fatal.
+				continue
 			}
-			// Missing /proc/<pid>/maps (exited PID or synthetic test without maps) is non-fatal.
-			continue
+			snap.truncated = true
+			return snap
 		}
 		scanner := bufio.NewScanner(mf)
+		maxTok := mapsScannerMaxTokenBytes
+		if maxTok < 4096 {
+			maxTok = 4096
+		}
+		bufSize := 64 * 1024
+		if bufSize > maxTok {
+			bufSize = maxTok
+		}
+		scanner.Buffer(make([]byte, 0, bufSize), maxTok)
+		mapsStoppedPID := false
 		for scanner.Scan() {
 			if ctx.Err() != nil {
 				_ = mf.Close()
@@ -860,10 +888,16 @@ func collectOpenFilesCtx(ctx context.Context, procRoot string, perUIDCap int) op
 				return snap
 			}
 			if stopPID {
+				mapsStoppedPID = true
 				break
 			}
 		}
+		scanErr := scanner.Err()
 		_ = mf.Close()
+		if !mapsStoppedPID && scanErr != nil && !isOpenNotExistErr(scanErr) {
+			snap.truncated = true
+			return snap
+		}
 	}
 	return snap
 }
@@ -1210,7 +1244,7 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 			if !statMaxTime(st).Before(cutoff) {
 				return nil
 			}
-			if openSnap.isUIDOverflowed(st.Uid) || openSnap.hasDevIno(st.Dev, st.Ino) {
+			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasDevIno(st.Dev, st.Ino) {
 				skipped++
 				return nil
 			}
@@ -1309,35 +1343,46 @@ func collectProtectedDataDirs(ctx context.Context, rootPrefix string, limit int,
 
 // hasOpenOrMappedFileAtFD checks recursively (strictly via O_NOFOLLOW directory FDs,
 // without crossing mount points) whether any file under dirfd is currently open,
-// memory-mapped, or owned by an overflowed UID.
+// memory-mapped, or potentially referenced by an overflowed UID. Fails closed on
+// readdir/stat/openat/fstat errors so unreadable entries are never deleted blindly.
 func hasOpenOrMappedFileAtFD(ctx context.Context, dirfd int, logicalPrefix string, rootDev uint64, openSnap openFileSnapshot, depth int) (string, bool) {
 	if depth > maxFDWalkDepth || (ctx != nil && ctx.Err() != nil) {
 		return logicalPrefix, true
 	}
 	names, err := readdirnamesAtFD(dirfd)
 	if err != nil {
-		return "", false
+		return logicalPrefix, true
 	}
 	for _, name := range names {
 		if name == "." || name == ".." || name == "" {
 			continue
 		}
+		childLogical := filepath.Clean(filepath.Join(logicalPrefix, name))
 		var st syscall.Stat_t
 		if err := fstatatNoFollow(dirfd, name, &st); err != nil {
-			continue
+			if isOpenNotExistErr(err) {
+				continue
+			}
+			return childLogical, true
 		}
 		ftype := st.Mode & syscall.S_IFMT
-		childLogical := filepath.Clean(filepath.Join(logicalPrefix, name))
 		if ftype == syscall.S_IFDIR {
 			if st.Dev != rootDev {
 				continue
 			}
 			subFD, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 			if err != nil {
-				continue
+				if isOpenNotExistErr(err) {
+					continue
+				}
+				return childLogical, true
 			}
 			var subSt syscall.Stat_t
-			if fErr := syscall.Fstat(subFD, &subSt); fErr != nil || subSt.Dev != rootDev {
+			if fErr := syscall.Fstat(subFD, &subSt); fErr != nil {
+				_ = syscall.Close(subFD)
+				return childLogical, true
+			}
+			if subSt.Dev != rootDev {
 				_ = syscall.Close(subFD)
 				continue
 			}
@@ -1351,7 +1396,7 @@ func hasOpenOrMappedFileAtFD(ctx context.Context, dirfd int, logicalPrefix strin
 		if ftype == syscall.S_IFLNK {
 			continue
 		}
-		if openSnap.isUIDOverflowed(st.Uid) || openSnap.hasPath(childLogical) || openSnap.hasDevIno(st.Dev, st.Ino) {
+		if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(childLogical) || openSnap.hasDevIno(st.Dev, st.Ino) {
 			return childLogical, true
 		}
 	}
@@ -1510,7 +1555,7 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 				continue
 			}
 			logicalPath := filepath.Clean(filepath.Join(clean, relDir, name))
-			if openSnap.isUIDOverflowed(st.Uid) || openSnap.hasPath(logicalPath) || openSnap.hasDevIno(st.Dev, st.Ino) {
+			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(logicalPath) || openSnap.hasDevIno(st.Dev, st.Ino) {
 				skipped++
 				continue
 			}

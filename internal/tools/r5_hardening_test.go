@@ -205,18 +205,20 @@ func TestFirewallClosePortProtoAndNFTablesForwardChain(t *testing.T) {
 			return []byte(ufwStatusOut), nil
 		}
 		if name == "iptables" || name == "ip6tables" {
-			if joined == "-L DOCKER-USER -n" {
+			eff := stripIPTablesWaitArgs(t, name, args)
+			effJoined := strings.Join(eff, " ")
+			if effJoined == "-L DOCKER-USER -n" {
 				if !hasDockerUser {
 					return nil, fmt.Errorf("no chain")
 				}
 				return []byte("Chain DOCKER-USER"), nil
 			}
-			if len(args) >= 2 {
-				ruleKey := name + ":" + strings.Join(args[1:], " ")
-				if args[0] == "-I" && len(args) >= 3 && args[1] == "DOCKER-USER" && args[2] == "1" {
-					ruleKey = name + ":DOCKER-USER " + strings.Join(args[3:], " ")
+			if len(eff) >= 2 {
+				ruleKey := name + ":" + strings.Join(eff[1:], " ")
+				if eff[0] == "-I" && len(eff) >= 3 && eff[1] == "DOCKER-USER" && eff[2] == "1" {
+					ruleKey = name + ":DOCKER-USER " + strings.Join(eff[3:], " ")
 				}
-				switch args[0] {
+				switch eff[0] {
 				case "-C":
 					if iptRules[ruleKey] {
 						return []byte(""), nil

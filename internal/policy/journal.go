@@ -27,28 +27,32 @@ type RevertFunc func(ctx context.Context, rec core.ActionRecord) error
 
 // Journal manages reversible action snapshots, 24h Undo expiry, and Dead-Man's Switch timers.
 type Journal struct {
-	mu              sync.Mutex
-	diskMu          sync.Mutex
-	actionLocks     [64]sync.Mutex
-	dataDir         string
-	snapshotsDir    string
-	store           core.Store
-	deadmanMinutes  int
-	deadmanDuration time.Duration
-	reverterTimeout time.Duration
-	configPath      string
-	useSystemdRun   bool
-	localNodeID     string
-	onReverted      func(core.ActionRecord)
-	reverters       map[string]RevertFunc
-	timers          map[string]*time.Timer
-	nowFn           func() time.Time
+	mu                  sync.Mutex
+	diskMu              sync.Mutex
+	actionLocks         [64]sync.Mutex
+	dataDir             string
+	snapshotsDir        string
+	store               core.Store
+	deadmanMinutes      int
+	deadmanDuration     time.Duration
+	reverterTimeout     time.Duration
+	reverterMaxAttempts int
+	reverterBaseBackoff time.Duration
+	configPath          string
+	useSystemdRun       bool
+	localNodeID         string
+	onReverted          func(core.ActionRecord)
+	reverters           map[string]RevertFunc
+	timers              map[string]*time.Timer
+	nowFn               func() time.Time
 }
 
 const (
-	systemdRunTimeout      = 10 * time.Second
-	systemdCancelTimeout   = 5 * time.Second
-	defaultReverterTimeout = 30 * time.Second
+	systemdRunTimeout          = 10 * time.Second
+	systemdCancelTimeout       = 5 * time.Second
+	defaultReverterTimeout     = 30 * time.Second
+	defaultReverterMaxAttempts = 3
+	defaultReverterBaseBackoff = 300 * time.Millisecond
 )
 
 // NewJournal creates a Journal saving full action journal records under <dataDir>/snapshots/.
@@ -59,17 +63,32 @@ func NewJournal(dataDir string, store core.Store, deadmanMinutes int) *Journal {
 	snapDir := filepath.Join(dataDir, "snapshots")
 	_ = os.MkdirAll(snapDir, 0o700)
 	return &Journal{
-		dataDir:         dataDir,
-		snapshotsDir:    snapDir,
-		store:           store,
-		deadmanMinutes:  deadmanMinutes,
-		deadmanDuration: time.Duration(deadmanMinutes) * time.Minute,
-		reverterTimeout: defaultReverterTimeout,
-		useSystemdRun:   true,
-		reverters:       make(map[string]RevertFunc),
-		timers:          make(map[string]*time.Timer),
-		nowFn:           time.Now,
+		dataDir:             dataDir,
+		snapshotsDir:        snapDir,
+		store:               store,
+		deadmanMinutes:      deadmanMinutes,
+		deadmanDuration:     time.Duration(deadmanMinutes) * time.Minute,
+		reverterTimeout:     defaultReverterTimeout,
+		reverterMaxAttempts: defaultReverterMaxAttempts,
+		reverterBaseBackoff: defaultReverterBaseBackoff,
+		useSystemdRun:       true,
+		reverters:           make(map[string]RevertFunc),
+		timers:              make(map[string]*time.Timer),
+		nowFn:               time.Now,
 	}
+}
+
+// SetReverterRetryConfig overrides the maximum retry attempts and base backoff duration
+// used when retrying transient reverter errors (primarily for unit tests).
+func (j *Journal) SetReverterRetryConfig(maxAttempts int, baseBackoff time.Duration) {
+	j.mu.Lock()
+	if maxAttempts > 0 {
+		j.reverterMaxAttempts = maxAttempts
+	}
+	if baseBackoff >= 0 {
+		j.reverterBaseBackoff = baseBackoff
+	}
+	j.mu.Unlock()
 }
 
 // SetLocalNodeID scopes Dead-Man's Switch sweeps and auto-reverts to actions owned by nodeID
@@ -258,19 +277,22 @@ func (j *Journal) isOwnedByLocalNode(actionNodeID, localNodeID string) bool {
 	return actionNodeID == localNodeID
 }
 
-func (j *Journal) lockActionFile(actionID string) func() {
-	if !isSafeActionID(actionID) || strings.TrimSpace(j.snapshotsDir) == "" {
-		return func() {}
+func (j *Journal) lockActionFile(actionID string) (func(), error) {
+	if !isSafeActionID(actionID) {
+		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
+	}
+	if strings.TrimSpace(j.snapshotsDir) == "" {
+		return nil, fmt.Errorf("policy: snapshots directory not configured for action lock")
 	}
 	if err := os.MkdirAll(j.snapshotsDir, 0o700); err != nil {
-		return func() {}
+		return nil, fmt.Errorf("create snapshots dir for action lock: %w", err)
 	}
 	lockPath := filepath.Join(j.snapshotsDir, "."+actionID+".lock")
 	unlock, err := lockFileExclusive(lockPath)
 	if err != nil {
-		return func() {}
+		return nil, fmt.Errorf("acquire action lock %s: %w", actionID, err)
 	}
-	return unlock
+	return unlock, nil
 }
 
 func isNonReversibleActionType(actionType string) bool {
@@ -295,6 +317,48 @@ func isSnapshotMarkedNonReversible(snapshotJSON string) bool {
 	return obj.Reversible != nil && !*obj.Reversible
 }
 
+func isSnapshotUndoAttempted(snapshotJSON string) bool {
+	if strings.TrimSpace(snapshotJSON) == "" {
+		return false
+	}
+	var obj struct {
+		UndoAttempted bool `json:"undo_attempted"`
+	}
+	if err := json.Unmarshal([]byte(snapshotJSON), &obj); err != nil {
+		return false
+	}
+	return obj.UndoAttempted
+}
+
+func markSnapshotUndoAttempted(snapshotJSON string) string {
+	var m map[string]any
+	if strings.TrimSpace(snapshotJSON) != "" {
+		_ = json.Unmarshal([]byte(snapshotJSON), &m)
+	}
+	if m == nil {
+		m = make(map[string]any)
+	}
+	m["undo_attempted"] = true
+	b, err := json.Marshal(m)
+	if err != nil {
+		return snapshotJSON
+	}
+	return string(b)
+}
+
+func (j *Journal) isActionUndoAttempted(rec *core.ActionRecord) bool {
+	if rec == nil {
+		return false
+	}
+	if isSnapshotUndoAttempted(rec.SnapshotJSON) {
+		return true
+	}
+	if diskRec, err := j.readActionFile(rec.ID); err == nil && isSnapshotUndoAttempted(diskRec.SnapshotJSON) {
+		return true
+	}
+	return false
+}
+
 func (j *Journal) hasReverter(actionType string) bool {
 	j.mu.Lock()
 	_, ok := j.reverters[strings.ToLower(strings.TrimSpace(actionType))]
@@ -309,15 +373,31 @@ func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
 
 	actMu := j.getActionLock(actionID)
 	actMu.Lock()
-	unlockFile := j.lockActionFile(actionID)
+	unlockFile, lockErr := j.lockActionFile(actionID)
+	if lockErr != nil {
+		actMu.Unlock()
+		return
+	}
 
 	j.mu.Lock()
 	delete(j.timers, actionID)
 	localNodeID := j.localNodeID
 	cb = j.onReverted
+	attempts := j.reverterMaxAttempts
+	timeout := j.reverterTimeout
 	j.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if attempts <= 0 {
+		attempts = defaultReverterMaxAttempts
+	}
+	if timeout <= 0 {
+		timeout = defaultReverterTimeout
+	}
+	totalBudget := time.Duration(attempts)*timeout + 5*time.Second
+	if totalBudget < 30*time.Second {
+		totalBudget = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), totalBudget)
 	defer cancel()
 
 	rec, err := j.loadAction(ctx, actionID)
@@ -325,6 +405,9 @@ func (j *Journal) autoRevertIfUnconfirmed(actionID string) {
 		!isNonReversibleActionType(rec.ActionType) && !isSnapshotMarkedNonReversible(rec.SnapshotJSON) {
 		if rErr := j.runReverter(ctx, *rec); rErr != nil {
 			if !errors.Is(rErr, ErrActionNotUndoable) {
+				// Mark undo_attempted in disk snapshot so operator can still manually retry UndoAction
+				// even after background Dead-Man sweep gives up on transient failures.
+				rec.SnapshotJSON = markSnapshotUndoAttempted(rec.SnapshotJSON)
 				_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
 			}
 		} else {
@@ -353,7 +436,10 @@ func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 	actMu := j.getActionLock(id)
 	actMu.Lock()
 	defer actMu.Unlock()
-	unlockFile := j.lockActionFile(id)
+	unlockFile, lockErr := j.lockActionFile(id)
+	if lockErr != nil {
+		return lockErr
+	}
 	defer unlockFile()
 
 	j.cancelTimer(id)
@@ -369,32 +455,51 @@ func (j *Journal) ConfirmAction(ctx context.Context, id string) error {
 }
 
 // MarkFailed disarms any Dead-Man's Switch timer and records the action as failed
-// in both store (if configured) and the local disk journal.
+// in both store (if configured) and the local disk journal. It NEVER overwrites a
+// terminal status (confirmed, undone, auto_reverted).
 func (j *Journal) MarkFailed(ctx context.Context, id string) error {
 	if !isSafeActionID(id) {
 		return fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
 	}
-	j.cancelSystemdUnit(id)
 
 	actMu := j.getActionLock(id)
 	actMu.Lock()
-	defer actMu.Unlock()
-	unlockFile := j.lockActionFile(id)
-	defer unlockFile()
-
-	j.cancelTimer(id)
+	unlockFile, lockErr := j.lockActionFile(id)
+	if lockErr != nil {
+		actMu.Unlock()
+		return lockErr
+	}
 
 	rec, err := j.loadAction(ctx, id)
 	if err != nil {
+		unlockFile()
+		actMu.Unlock()
 		return err
 	}
-	return j.persistStatus(ctx, rec, core.ActionStatusFailed)
+	switch rec.Status {
+	case core.ActionStatusConfirmed, core.ActionStatusUndone, core.ActionStatusAutoReverted:
+		unlockFile()
+		actMu.Unlock()
+		return fmt.Errorf("%w: cannot mark terminal status %s as failed", ErrActionNotUndoable, rec.Status)
+	}
+
+	j.cancelTimer(id)
+	pErr := j.persistStatus(ctx, rec, core.ActionStatusFailed)
+	unlockFile()
+	actMu.Unlock()
+
+	if pErr == nil {
+		j.cancelSystemdUnit(id)
+	}
+	return pErr
 }
 
 // UndoAction executes the registered rollback handler for action id (within UndoExpiresAt)
 // and updates its status to core.ActionStatusUndone in store (if configured) and on disk.
-// It enforces localNodeID ownership and rejects confirmed, failed, already-reverted, or
-// non-reversible actions WITHOUT mutating their recorded status to failed.
+// It retries transient reverter errors and leaves the action retryable (status applied, or
+// failed with undo_attempted) if rollback still fails so operators are never locked out of
+// manual retries. It enforces localNodeID ownership and rejects confirmed, execution-failed,
+// already-reverted, or non-reversible actions WITHOUT mutating their recorded status.
 func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord, error) {
 	if !isSafeActionID(id) {
 		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
@@ -404,7 +509,10 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	actMu := j.getActionLock(id)
 	actMu.Lock()
 	defer actMu.Unlock()
-	unlockFile := j.lockActionFile(id)
+	unlockFile, lockErr := j.lockActionFile(id)
+	if lockErr != nil {
+		return nil, lockErr
+	}
 	defer unlockFile()
 
 	j.cancelTimer(id)
@@ -427,7 +535,10 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 	case core.ActionStatusConfirmed:
 		return rec, fmt.Errorf("%w: action already confirmed", ErrActionNotUndoable)
 	case core.ActionStatusFailed:
-		return rec, fmt.Errorf("%w: cannot undo failed action", ErrActionNotUndoable)
+		if !j.isActionUndoAttempted(rec) {
+			return rec, fmt.Errorf("%w: cannot undo failed action", ErrActionNotUndoable)
+		}
+		// Prior automatic dead-man/revert attempt failed; allow explicit manual retry.
 	case core.ActionStatusApplied:
 		// proceed
 	default:
@@ -447,7 +558,21 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 		if errors.Is(err, ErrActionNotUndoable) {
 			return rec, err
 		}
-		_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
+		// Keep status retryable (remain ActionStatusApplied, or keep failed+undo_attempted)
+		// so the operator can retry `vigil undo` after transient issues (e.g. xtables lock) clear.
+		// If Dead-Man window has not expired yet on an applied action, re-arm the in-process timer.
+		if rec.Status == core.ActionStatusApplied && rec.DeadmanExpiresAt != nil {
+			if rem := rec.DeadmanExpiresAt.Sub(j.now()); rem > 0 {
+				j.mu.Lock()
+				if old, ok := j.timers[id]; ok {
+					old.Stop()
+				}
+				j.timers[id] = time.AfterFunc(rem, func() {
+					j.autoRevertIfUnconfirmed(id)
+				})
+				j.mu.Unlock()
+			}
+		}
 		return rec, fmt.Errorf("undo %s failed: %w", id, err)
 	}
 
@@ -461,6 +586,8 @@ func (j *Journal) UndoAction(ctx context.Context, id string) (*core.ActionRecord
 // action id (invoked by systemd-run `vigil deadman-revert <id>`). It strictly requires
 // status == core.ActionStatusApplied and localNodeID ownership so confirmed, undone, or
 // failed actions are never reverted and concurrent timer/systemd-run invocations cannot race.
+// Transient reverter errors are retried; if revert still fails, status remains ActionStatusApplied
+// so a subsequent `vigil undo` or daemon recovery sweep can still revert the host.
 func (j *Journal) DeadmanRevertAction(ctx context.Context, id string) (*core.ActionRecord, error) {
 	if !isSafeActionID(id) {
 		return nil, fmt.Errorf("%w: invalid action id", ErrActionNotUndoable)
@@ -472,7 +599,11 @@ func (j *Journal) DeadmanRevertAction(ctx context.Context, id string) (*core.Act
 
 	actMu := j.getActionLock(id)
 	actMu.Lock()
-	unlockFile := j.lockActionFile(id)
+	unlockFile, lockErr := j.lockActionFile(id)
+	if lockErr != nil {
+		actMu.Unlock()
+		return nil, lockErr
+	}
 
 	j.cancelTimer(id)
 
@@ -504,9 +635,8 @@ func (j *Journal) DeadmanRevertAction(ctx context.Context, id string) (*core.Act
 	}
 
 	if rErr := j.runReverter(ctx, *rec); rErr != nil {
-		if !errors.Is(rErr, ErrActionNotUndoable) {
-			_ = j.persistStatus(ctx, rec, core.ActionStatusFailed)
-		}
+		// Leave status as ActionStatusApplied (do not permanently mark failed) so manual
+		// `vigil undo` or daemon recovery sweep can still retry after transient failures.
 		unlockFile()
 		actMu.Unlock()
 		return rec, fmt.Errorf("deadman revert %s failed: %w", id, rErr)
@@ -580,7 +710,11 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 
 		actMu := j.getActionLock(cand.ID)
 		actMu.Lock()
-		unlockFile := j.lockActionFile(cand.ID)
+		unlockFile, lockErr := j.lockActionFile(cand.ID)
+		if lockErr != nil {
+			actMu.Unlock()
+			continue
+		}
 		j.cancelTimer(cand.ID)
 
 		fresh, err := j.loadAction(ctx, cand.ID)
@@ -606,6 +740,9 @@ func (j *Journal) RevertExpiredDeadman(ctx context.Context) (int, error) {
 		}
 		if err := j.runReverter(ctx, *fresh); err != nil {
 			if !errors.Is(err, ErrActionNotUndoable) {
+				// Record undo_attempted so periodic sweeps stop spinning on broken reverters
+				// while still allowing operators to manually retry UndoAction.
+				fresh.SnapshotJSON = markSnapshotUndoAttempted(fresh.SnapshotJSON)
 				_ = j.persistStatus(ctx, fresh, core.ActionStatusFailed)
 			}
 			unlockFile()
@@ -807,6 +944,8 @@ func (j *Journal) runReverter(ctx context.Context, rec core.ActionRecord) error 
 	j.mu.Lock()
 	fn, ok := j.reverters[strings.ToLower(strings.TrimSpace(rec.ActionType))]
 	timeout := j.reverterTimeout
+	maxAttempts := j.reverterMaxAttempts
+	baseBackoff := j.reverterBaseBackoff
 	j.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no reverter registered for action type %q", rec.ActionType)
@@ -814,9 +953,39 @@ func (j *Journal) runReverter(ctx context.Context, rec core.ActionRecord) error 
 	if timeout <= 0 {
 		timeout = defaultReverterTimeout
 	}
-	rctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return fn(rctx, rec)
+	if maxAttempts <= 0 {
+		maxAttempts = defaultReverterMaxAttempts
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
+				return lastErr
+			}
+			delay := baseBackoff * time.Duration(attempt)
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return lastErr
+				case <-t.C:
+				}
+			}
+		}
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		err := fn(rctx, rec)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, ErrActionNotUndoable) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return lastErr
 }
 
 func (j *Journal) cancelTimer(id string) {
