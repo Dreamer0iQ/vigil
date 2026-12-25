@@ -410,6 +410,7 @@ func TestVulnsOSVPaginationPriorityAndCVSSv4(t *testing.T) {
 
 	vc := NewVulnsCollector("node-osv", time.Hour, filepath.Join(t.TempDir(), "cache.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	kevSet := map[string]struct{}{"CVE-2026-8888": {}}
 	findings, err := vc.QueryOSVBatch(ctx, pkgs, kevSet)

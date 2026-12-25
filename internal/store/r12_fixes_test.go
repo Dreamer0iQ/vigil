@@ -779,6 +779,7 @@ func runR12AndHardeningContractTests(t *testing.T, st fullContractStore) {
 
 	t.Run("prune_old_data_extended_and_archive_event_chain", func(t *testing.T) {
 		now := time.Now().UTC()
+		old400d := now.AddDate(0, 0, -400)
 		old100d := now.AddDate(0, 0, -100)
 		old40d := now.AddDate(0, 0, -40)
 		old20d := now.AddDate(0, 0, -20)
@@ -789,9 +790,10 @@ func runR12AndHardeningContractTests(t *testing.T, st fullContractStore) {
 		if err := st.UpsertVulnsBatch(ctx, []core.VulnFinding{
 			{ID: "p-v-old-fixed", NodeID: "p-n1", CVE: "CVE-1", Pkg: "a", Status: core.VulnStatusFixed, DetectedAt: old20d, UpdatedAt: old20d},
 			{ID: "p-v-new-fixed", NodeID: "p-n1", CVE: "CVE-2", Pkg: "b", Status: core.VulnStatusFixed, DetectedAt: recent2d, UpdatedAt: recent2d},
+			{ID: "p-v-400d-acc", NodeID: "p-n1", CVE: "CVE-3A", Pkg: "c1", Status: core.VulnStatusAccepted, DetectedAt: old400d, UpdatedAt: old400d},
 			{ID: "p-v-old-acc", NodeID: "p-n1", CVE: "CVE-3", Pkg: "c", Status: core.VulnStatusAccepted, DetectedAt: old40d, UpdatedAt: old40d},
 			{ID: "p-v-new-acc", NodeID: "p-n1", CVE: "CVE-4", Pkg: "d", Status: core.VulnStatusAccepted, DetectedAt: recent2d, UpdatedAt: recent2d},
-			{ID: "p-v-old-quar", NodeID: "p-n1", CVE: "CVE-5", Pkg: "e", Status: core.VulnStatusQuarantined, DetectedAt: old40d, UpdatedAt: old40d},
+			{ID: "p-v-old-quar", NodeID: "p-n1", CVE: "CVE-5", Pkg: "e", Status: core.VulnStatusQuarantined, DetectedAt: old400d, UpdatedAt: old400d},
 			{ID: "p-v-old-open", NodeID: "p-n1", CVE: "CVE-6", Pkg: "f", Status: core.VulnStatusOpen, DetectedAt: old40d, UpdatedAt: old40d},
 		}); err != nil {
 			t.Fatalf("UpsertVulnsBatch: %v", err)
@@ -838,13 +840,14 @@ func runR12AndHardeningContractTests(t *testing.T, st fullContractStore) {
 			t.Fatalf("PruneOldData: %v", err)
 		}
 
-		// Vulns checks.
-		for _, prunedID := range []string{"p-v-old-fixed", "p-v-old-acc", "p-v-old-quar"} {
+		// Vulns checks: fixed >14d and accepted >365d without active trust_rules are pruned;
+		// accepted <365d and quarantined vulns are NEVER auto-pruned.
+		for _, prunedID := range []string{"p-v-old-fixed", "p-v-400d-acc"} {
 			if _, err := st.GetVuln(ctx, prunedID); !errors.Is(err, core.ErrNotFound) {
 				t.Fatalf("expected vuln %s pruned, got err=%v", prunedID, err)
 			}
 		}
-		for _, keptID := range []string{"p-v-new-fixed", "p-v-new-acc", "p-v-old-open"} {
+		for _, keptID := range []string{"p-v-new-fixed", "p-v-old-acc", "p-v-new-acc", "p-v-old-quar", "p-v-old-open"} {
 			if _, err := st.GetVuln(ctx, keptID); err != nil {
 				t.Fatalf("expected vuln %s kept, got err=%v", keptID, err)
 			}

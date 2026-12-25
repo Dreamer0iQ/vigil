@@ -147,7 +147,7 @@ func TestHeadlessWebhookReceivesDeadmanArmedAlert(t *testing.T) {
 	// Telegram intentionally unconfigured (headless webhook-only deployment).
 	cfg.Telegram.BotToken = ""
 
-	wh := NewAlertWebhookNotifier(whSrv.URL, "dm-secret")
+	wh := newLoopbackTestWebhookNotifier(whSrv.URL, "dm-secret")
 	wh.retryBase = time.Millisecond
 	a := &App{
 		cfg:          cfg,
@@ -211,7 +211,7 @@ func TestHubWebhookDeduplicatesTamperAndMaydayEvents(t *testing.T) {
 	}))
 	defer whSrv.Close()
 
-	wh := NewAlertWebhookNotifier(whSrv.URL, "dedup-secret")
+	wh := newLoopbackTestWebhookNotifier(whSrv.URL, "dedup-secret")
 	wh.retryBase = time.Millisecond
 
 	// Unit check: dedupHubWebhookNotifier suppresses tamper/MAYDAY incidents but passes heartbeat timeout.
@@ -348,7 +348,7 @@ func TestAlertWebhookDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 
-	wh := NewAlertWebhookNotifier(redirSrv.URL, "top-secret-hmac-key")
+	wh := newLoopbackTestWebhookNotifier(redirSrv.URL, "top-secret-hmac-key")
 	wh.retryBase = time.Millisecond
 
 	err := wh.NotifyText(context.Background(), "critical alert")

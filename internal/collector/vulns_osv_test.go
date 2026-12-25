@@ -415,6 +415,7 @@ func TestQueryOSVBatchReleaseScopedPatchVersion(t *testing.T) {
 
 	vc := NewVulnsCollector("de-node", time.Hour, filepath.Join(t.TempDir(), "cache.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	pkgs := []PackageRef{
 		{Name: "openssl", Version: "1.1.1f-1ubuntu2.20", Ecosystem: "Ubuntu:20.04:LTS", Exposed: true},
@@ -622,6 +623,7 @@ func TestEnrichOSVStubsCacheReuseExposedPriorityAndModifiedInvalidation(t *testi
 
 	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	// Include a high-index ID in kevSet to confirm UBUNTU- prefix stripping & KEV prioritization.
 	kevIdx := localCount - 5 // 0-indexed
@@ -771,6 +773,7 @@ func TestOSVDebianUrgencyWithdrawnSemverBranchesAndGoReplace(t *testing.T) {
 
 	vc := NewVulnsCollector("deb-node", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	pkgs := []PackageRef{
 		{Name: "libfoo", Version: "1.0-1", Ecosystem: "Debian:12"},
@@ -906,6 +909,7 @@ func TestEnrichOSVStubsPrioritizesExposedListeningAndGHSAGOCVEAheadOfDistroStubs
 
 	vc := NewVulnsCollector("node-osv-prio", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vc.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	// KEV set contains the CVE aliases hidden inside GHSA-aaaa-bbbb-cccc and GO-2026-7777.
 	kevSet := map[string]struct{}{
@@ -1038,6 +1042,7 @@ func TestVulnsCollectMultiScanCacheConvergenceAndRestartPersistence(t *testing.T
 	// must NOT wipe c.vulnCache, and MUST persist compact osv-detail-cache.json (0600).
 	vc1 := NewVulnsCollector("node-conv", time.Hour, cachePath)
 	vc1.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc1)
 	vc1.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
 
 	sigs1, err := vc1.Collect(ctx)
@@ -1088,6 +1093,7 @@ func TestVulnsCollectMultiScanCacheConvergenceAndRestartPersistence(t *testing.T
 	detailHits.Store(0)
 	vc2 := NewVulnsCollector("node-conv", time.Hour, cachePath)
 	vc2.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc2)
 	vc2.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
 
 	if _, err := vc2.Collect(ctx); err != nil {
@@ -1157,6 +1163,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{{Name: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu:22.04:LTS"}}
 		})
@@ -1196,6 +1203,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{
 				{Name: "a", Version: "1.0", Ecosystem: "Go", Exposed: true},
@@ -1239,6 +1247,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{{Name: "openssl", Version: "3.0.1", Ecosystem: "Ubuntu:22.04:LTS"}}
 		})
@@ -1273,6 +1282,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{{Name: "linux", Version: "6.8.0", Ecosystem: "Ubuntu:24.04:LTS"}}
 		})
@@ -1303,6 +1313,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{
 				{Name: "a", Version: "1.0", Ecosystem: "Debian:12"},
@@ -1336,6 +1347,7 @@ func TestVulnsCollectPartialFailuresPreserveCacheAndMarkIncomplete(t *testing.T)
 
 		vc := NewVulnsCollector("n1", time.Hour, cachePath)
 		vc.SetEndpoints(srv.URL+"/v1/querybatch", srv.URL+"/kev")
+		testAllowLoopbackVulnsClient(vc)
 		vc.SetInventoryFunc(func(ctx context.Context) []PackageRef {
 			return []PackageRef{
 				{Name: "a", Version: "1.0", Ecosystem: "Debian:12"},
@@ -1393,6 +1405,7 @@ func TestVulnsKEVPersistenceFallbackAcrossRestart(t *testing.T) {
 	// Scan 1: CISA KEV succeeds and persists cisa-kev.json (0600).
 	vc1 := NewVulnsCollector("node-kev", time.Hour, cachePath)
 	vc1.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc1)
 	vc1.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
 	if _, err := vc1.Collect(ctx); err != nil {
 		t.Fatal(err)
@@ -1414,6 +1427,7 @@ func TestVulnsKEVPersistenceFallbackAcrossRestart(t *testing.T) {
 	kevFail.Store(true)
 	vc2 := NewVulnsCollector("node-kev", time.Hour, cachePath)
 	vc2.SetEndpoints(osvSrv.URL+"/v1/querybatch", kevSrv.URL)
+	testAllowLoopbackVulnsClient(vc2)
 	vc2.SetInventoryFunc(func(ctx context.Context) []PackageRef { return pkgs })
 	sigs, err := vc2.Collect(ctx)
 	if err != nil {
@@ -1859,6 +1873,7 @@ func TestVulnsGoNormalizationELFDedupMultiCVEKEVAndDaemonExposure(t *testing.T) 
 	defer osvSrv.Close()
 	vcAlias := NewVulnsCollector("n-alias", time.Hour, filepath.Join(t.TempDir(), "c.json"))
 	vcAlias.SetEndpoints(osvSrv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vcAlias)
 	aliasFindings, err := vcAlias.QueryOSVBatch(ctx, []PackageRef{
 		{Name: "p1", Version: "1.0", Ecosystem: "Go"},
 		{Name: "p2", Version: "1.0", Ecosystem: "Go"},

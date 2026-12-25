@@ -64,6 +64,7 @@ func TestVulnSeverityInfoAndOSVStubDrop(t *testing.T) {
 
 	vc := NewVulnsCollector("n1", time.Hour, filepath.Join(t.TempDir(), "cache.json"))
 	vc.SetEndpoints(srv.URL+"/v1/querybatch", "")
+	testAllowLoopbackVulnsClient(vc)
 
 	findings, err := vc.QueryOSVBatch(context.Background(), pkgs, nil)
 	if err != nil {

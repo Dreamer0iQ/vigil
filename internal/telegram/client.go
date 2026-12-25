@@ -16,10 +16,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"vigil/internal/netguard"
+	"vigil/internal/policy"
 )
 
 const (
@@ -242,6 +246,9 @@ func NewClient(token string, opts ...ClientOption) *Client {
 		token:   strings.TrimSpace(token),
 		httpClient: &http.Client{
 			Timeout: 45 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		maxRateLimitRetries: defaultMaxRateLimitRetries,
 		maxRetryAfter:       defaultMaxRetryAfter,
@@ -310,7 +317,7 @@ func (c *Client) call(ctx context.Context, method string, payload any, out any) 
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("telegram %s: request failed: %s", method, redactToken(err.Error(), c.token))
+			return fmt.Errorf("telegram %s: request failed: %s", method, redactToken(netguard.SanitizeURLError(err).Error(), c.token))
 		}
 
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -415,7 +422,38 @@ func redactToken(s, token string) string {
 	if token == "" {
 		return s
 	}
-	return strings.ReplaceAll(s, token, "[REDACTED]")
+	s = strings.ReplaceAll(s, token, "[REDACTED]")
+	if strings.Contains(token, ":") {
+		s = strings.ReplaceAll(s, strings.ReplaceAll(token, ":", "%3A"), "[REDACTED]")
+		s = strings.ReplaceAll(s, strings.ReplaceAll(token, ":", "%3a"), "[REDACTED]")
+	}
+	if escaped := url.PathEscape(token); escaped != token {
+		s = strings.ReplaceAll(s, escaped, "[REDACTED]")
+	}
+	if escaped := url.QueryEscape(token); escaped != token {
+		s = strings.ReplaceAll(s, escaped, "[REDACTED]")
+	}
+	return s
+}
+
+func sanitizeErrText(err error) string {
+	return sanitizeErrTextWithTokens(err)
+}
+
+func sanitizeErrTextWithTokens(err error, tokens ...string) string {
+	if err == nil {
+		return ""
+	}
+	cleaned := netguard.SanitizeURLError(err)
+	msg := ""
+	if cleaned != nil {
+		msg = cleaned.Error()
+	}
+	for _, tok := range tokens {
+		msg = redactToken(msg, tok)
+	}
+	msg, _ = policy.Redact(msg)
+	return msg
 }
 
 // GetMe verifies the bot token and returns the bot's user profile.

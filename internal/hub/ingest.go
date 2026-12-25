@@ -93,12 +93,36 @@ func (s *Server) handleHeartbeat(ctx context.Context, sess *nodeSession, env Env
 	lock.Lock()
 	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 
-	node := s.getOrLoadNode(dbCtx, sess.nodeID)
+	node, found, loadErr := s.getOrLoadNode(dbCtx, sess.nodeID)
+	if loadErr != nil {
+		dbCancel()
+		lock.Unlock()
+		s.log.Error("failed to load node record during heartbeat", "node_id", sess.nodeID, "err", loadErr)
+		s.sendError(ctx, sess, "store_error", "failed to load node record")
+		sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+		return true
+	}
+	if !found {
+		node = core.NodeInfo{
+			ID:       sess.nodeID,
+			Name:     sess.nodeID,
+			PubKeyFP: PubKeyFingerprint(sess.pubKey),
+			Status:   core.NodeStatusOnline,
+		}
+	}
 	prevBootID := node.BootID
 	prevStatus := node.Status
 	prevBinarySHA := node.BinarySHA256
 	// Never auto-pin or promote on MsgHeartbeat (isHello == false).
-	mismatch, tamperReason, notifyTamper := s.checkBinarySHA256Mode(dbCtx, &node, hb.BinarySHA256, false)
+	mismatch, tamperReason, notifyTamper, checkErr := s.checkBinarySHA256Mode(dbCtx, &node, hb.BinarySHA256, false)
+	if checkErr != nil {
+		dbCancel()
+		lock.Unlock()
+		s.log.Error("failed to verify node binary state during heartbeat", "node_id", sess.nodeID, "err", checkErr)
+		s.sendError(ctx, sess, "store_error", "failed to verify node binary state")
+		sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+		return true
+	}
 
 	node.BootID = hb.BootID
 	node.UptimeSec = hb.UptimeSec
@@ -511,7 +535,15 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 			lock := s.getNodeLock(sess.nodeID)
 			lock.Lock()
 			dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
-			node := s.getOrLoadNode(dbCtx, sess.nodeID)
+			node, _, loadErr := s.getOrLoadNode(dbCtx, sess.nodeID)
+			if loadErr != nil {
+				lock.Unlock()
+				dbCancel()
+				s.log.Error("load node failed during rate limit", "node_id", sess.nodeID, "err", loadErr)
+				s.sendError(ctx, sess, "store_error", "failed to load node record")
+				sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+				return true
+			}
 			lastSeq := node.LastSeq
 			if s.cfg.Store != nil {
 				last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, sess.nodeID)
@@ -570,7 +602,23 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	lock.Lock()
 	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
 
-	node := s.getOrLoadNode(dbCtx, sess.nodeID)
+	node, found, loadErr := s.getOrLoadNode(dbCtx, sess.nodeID)
+	if loadErr != nil {
+		lock.Unlock()
+		dbCancel()
+		s.log.Error("load node failed during signed event ingest", "node_id", sess.nodeID, "seq", ev.Seq, "err", loadErr)
+		s.sendError(ctx, sess, "store_error", "failed to load node record")
+		sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+		return true
+	}
+	if !found {
+		node = core.NodeInfo{
+			ID:       sess.nodeID,
+			Name:     sess.nodeID,
+			PubKeyFP: PubKeyFingerprint(sess.pubKey),
+			Status:   core.NodeStatusOnline,
+		}
+	}
 
 	if err := VerifyEventSignature(sess.pubKey, ev); err != nil {
 		reason := fmt.Sprintf("LOG_TAMPERING on %s: signature/hash verification failed: %v", sess.nodeID, err)
@@ -591,11 +639,14 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 
 	// Reject future-dated events (> now + 5m) before appending to event_chain so forged
 	// far-future timestamps cannot evade retention pruning while keeping chain hashes intact.
+	// Close the WS session cleanly afterward so subsequent pipelined events from the node
+	// cannot create a seq gap and trigger a false LOG_TAMPERING quarantine.
 	if ev.TS.After(now.Add(maxFutureEventSkew)) {
 		lock.Unlock()
 		dbCancel()
 		s.sendError(ctx, sess, "future_event_ts", "event timestamp exceeds allowed future skew (+5m)")
-		return false
+		sess.close(websocket.StatusTryAgainLater, "future_event_ts; resync clock and reconnect")
+		return true
 	}
 
 	lastSeq, lastHash := node.LastSeq, node.LastHash

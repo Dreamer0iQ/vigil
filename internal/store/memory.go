@@ -23,6 +23,7 @@ type eventKey struct {
 }
 
 type metricsEntry struct {
+	id      int64
 	nodeID  string
 	ts      time.Time
 	payload []byte
@@ -45,6 +46,7 @@ type MemoryStore struct {
 	llmUsage   map[string]core.LLMUsage
 	evidence   map[string]core.EvidenceItem
 	metrics    []metricsEntry
+	metricsSeq int64
 }
 
 // NewMemoryStore initializes an empty thread-safe in-memory store.
@@ -129,6 +131,12 @@ func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	stored := cloneIncident(*inc)
+	if existing, ok := m.incidents[inc.ID]; ok {
+		if existing.NodeID != stored.NodeID {
+			return fmt.Errorf("%w: incident %q belongs to another node", ErrCrossNodeConflict, inc.ID)
+		}
+		stored.CreatedAt = existing.CreatedAt
+	}
 	if stored.Fingerprint != "" && isActiveIncidentStatus(stored.Status) {
 		for id, other := range m.incidents {
 			if id == stored.ID {
@@ -138,9 +146,6 @@ func (m *MemoryStore) SaveIncident(_ context.Context, inc *core.Incident) error 
 				return fmt.Errorf("duplicate open incident fingerprint (%q, %q)", stored.NodeID, stored.Fingerprint)
 			}
 		}
-	}
-	if existing, ok := m.incidents[inc.ID]; ok {
-		stored.CreatedAt = existing.CreatedAt
 	}
 	m.incidents[inc.ID] = stored
 	return nil
@@ -703,7 +708,7 @@ func (m *MemoryStore) IsTrusted(_ context.Context, scope, value string) (bool, e
 	var valAddr netip.Addr
 	valIsIP := false
 	if addr, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil {
-		valAddr = addr
+		valAddr = addr.Unmap()
 		valIsIP = true
 	}
 
@@ -1111,7 +1116,8 @@ func (m *MemoryStore) SetNodeCloudBinding(_ context.Context, nodeID, provider, i
 }
 
 // DeleteNode deletes an enrolled node and cascades cleanup of its hub-scoped
-// baselines (hub:*:<id>), vulns, incidents, and node_snapshots without touching event_chain.
+// baselines (hub:*:<id>), vulns, agent_steps, evidence, incidents, and
+// node_snapshots without touching event_chain.
 func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1125,9 +1131,25 @@ func (m *MemoryStore) DeleteNode(_ context.Context, id string) error {
 			delete(m.vulns, vid)
 		}
 	}
+	deletedIncidents := make(map[string]struct{})
 	for iid, inc := range m.incidents {
 		if inc.NodeID == id {
+			deletedIncidents[iid] = struct{}{}
 			delete(m.incidents, iid)
+		}
+	}
+	for sid, step := range m.agentSteps {
+		if _, ok := deletedIncidents[step.IncidentID]; ok {
+			delete(m.agentSteps, sid)
+		}
+	}
+	for eid, ev := range m.evidence {
+		if ev.NodeID == id {
+			delete(m.evidence, eid)
+			continue
+		}
+		if _, ok := deletedIncidents[ev.IncidentID]; ok {
+			delete(m.evidence, eid)
 		}
 	}
 	for key := range m.baselines {
@@ -1395,7 +1417,9 @@ func (m *MemoryStore) SaveMetrics(_ context.Context, metrics *core.SurvivalMetri
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.metricsSeq++
 	m.metrics = append(m.metrics, metricsEntry{
+		id:      m.metricsSeq,
 		nodeID:  metrics.NodeID,
 		ts:      metrics.Timestamp.UTC(),
 		payload: payload,
@@ -1419,6 +1443,9 @@ func (m *MemoryStore) ListMetrics(_ context.Context, nodeID string, since time.T
 	m.mu.RUnlock()
 
 	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].ts.Equal(matched[j].ts) {
+			return matched[i].id > matched[j].id
+		}
 		return matched[i].ts.After(matched[j].ts)
 	})
 	if limit > 0 && limit < len(matched) {
@@ -1442,7 +1469,7 @@ func (m *MemoryStore) LatestMetricsAllNodes(_ context.Context) (map[string]core.
 	latest := make(map[string]metricsEntry)
 	for _, e := range m.metrics {
 		cur, ok := latest[e.nodeID]
-		if !ok || !e.ts.Before(cur.ts) {
+		if !ok || e.ts.After(cur.ts) || (e.ts.Equal(cur.ts) && e.id > cur.id) {
 			latest[e.nodeID] = e
 		}
 	}
@@ -1572,6 +1599,11 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 		cutoff := now.AddDate(0, 0, -policy.ResolvedIncidentsDays)
 		for id, inc := range m.incidents {
 			if isPrunableIncidentStatus(inc.Status) && inc.UpdatedAt.Before(cutoff) {
+				if isTamperIncidentFingerprint(inc.Fingerprint) {
+					if n, ok := m.nodes[inc.NodeID]; ok && n.Status == core.NodeStatusTampered {
+						continue
+					}
+				}
 				delete(m.incidents, id)
 				stats.ResolvedIncidents++
 			}
@@ -1588,16 +1620,45 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				delete(m.evidence, id)
 			}
 		}
+		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
+		for id, inc := range m.incidents {
+			if inc.Source == "ddos_logs" && inc.Status == core.IncidentStatusOpen && inc.UpdatedAt.Before(ddosCutoff) {
+				inc.Status = core.IncidentStatusResolved
+				inc.UpdatedAt = now
+				m.incidents[id] = inc
+			}
+		}
 	}
 
 	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
-		for nodeID := range m.snapshots {
+		snapshotCutoff := now.AddDate(0, 0, -orphanSnapshotRetentionDays)
+		activeMetricNodes := make(map[string]struct{})
+		for _, e := range m.metrics {
+			activeMetricNodes[e.nodeID] = struct{}{}
+		}
+		activeIncidentNodes := make(map[string]struct{})
+		for _, inc := range m.incidents {
+			if isActiveIncidentStatus(inc.Status) {
+				activeIncidentNodes[inc.NodeID] = struct{}{}
+			}
+		}
+		for nodeID, snap := range m.snapshots {
 			if nodeID == "local" {
 				continue
 			}
-			if _, exists := m.nodes[nodeID]; !exists {
-				delete(m.snapshots, nodeID)
+			if _, exists := m.nodes[nodeID]; exists {
+				continue
 			}
+			if _, hasMetrics := activeMetricNodes[nodeID]; hasMetrics {
+				continue
+			}
+			if _, hasInc := activeIncidentNodes[nodeID]; hasInc {
+				continue
+			}
+			if !snap.CollectedAt.Before(snapshotCutoff) {
+				continue
+			}
+			delete(m.snapshots, nodeID)
 		}
 		trustCutoff := now.AddDate(0, 0, -expiredTrustRuleGraceDays)
 		for id, rule := range m.trustRules {
@@ -1606,11 +1667,28 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				stats.ExpiredTrustRules++
 			}
 		}
+		hasActiveCVETrustRule := func(cve string) bool {
+			for _, rule := range m.trustRules {
+				if rule.Scope != "cve" && rule.Scope != "*" {
+					continue
+				}
+				if rule.MatchExpr != cve && rule.MatchExpr != "*" {
+					continue
+				}
+				if rule.ExpiresAt == nil || rule.ExpiresAt.After(now) {
+					return true
+				}
+			}
+			return false
+		}
 		fixedVulnCutoff := now.AddDate(0, 0, -fixedVulnsRetentionDays)
 		staleAcceptedCutoff := now.AddDate(0, 0, -staleAcceptedVulnsRetentionDays)
 		for id, v := range m.vulns {
-			if (v.Status == core.VulnStatusFixed && v.UpdatedAt.Before(fixedVulnCutoff)) ||
-				((v.Status == core.VulnStatusAccepted || v.Status == core.VulnStatusQuarantined) && v.UpdatedAt.Before(staleAcceptedCutoff)) {
+			if v.Status == core.VulnStatusFixed && v.UpdatedAt.Before(fixedVulnCutoff) {
+				delete(m.vulns, id)
+				continue
+			}
+			if v.Status == core.VulnStatusAccepted && v.UpdatedAt.Before(staleAcceptedCutoff) && !hasActiveCVETrustRule(v.CVE) {
 				delete(m.vulns, id)
 			}
 		}
@@ -1624,17 +1702,15 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				delete(m.actions, id)
 			}
 		}
-		ddosCutoff := now.Add(-staleDDOSIncidentIdleHours * time.Hour)
-		for id, inc := range m.incidents {
-			if inc.Source == "ddos_logs" && inc.Status == core.IncidentStatusOpen && inc.UpdatedAt.Before(ddosCutoff) {
-				inc.Status = core.IncidentStatusResolved
-				inc.UpdatedAt = now
-				m.incidents[id] = inc
-			}
-		}
 	}
 
 	return stats, nil
+}
+
+func isTamperIncidentFingerprint(fp string) bool {
+	return strings.HasPrefix(fp, "log_tampering:") ||
+		strings.HasPrefix(fp, "binary_sha256") ||
+		strings.HasPrefix(fp, "node_identity_tampered:")
 }
 
 func isPrunableIncidentStatus(status string) bool {

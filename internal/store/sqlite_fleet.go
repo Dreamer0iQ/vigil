@@ -135,8 +135,8 @@ func (s *SQLiteStore) SetNodeCloudBinding(ctx context.Context, nodeID, provider,
 }
 
 // DeleteNode deletes an enrolled node and cascades cleanup of its hub-scoped
-// baselines (hub:*:<id>), vulns, incidents, and node_snapshots in one transaction.
-// It never touches the append-only event_chain table.
+// baselines (hub:*:<id>), vulns, agent_steps, evidence, incidents, and
+// node_snapshots in one transaction. It never touches the append-only event_chain table.
 func (s *SQLiteStore) DeleteNode(ctx context.Context, id string) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -166,6 +166,12 @@ func (s *SQLiteStore) DeleteNode(ctx context.Context, id string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM vulns WHERE node_id = ?`, id); err != nil {
 		return fmt.Errorf("delete sqlite vulns for %s: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_steps WHERE incident_id IN (SELECT id FROM incidents WHERE node_id = ?)`, id); err != nil {
+		return fmt.Errorf("delete sqlite agent steps for %s: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM evidence WHERE node_id = ? OR incident_id IN (SELECT id FROM incidents WHERE node_id = ?)`, id, id); err != nil {
+		return fmt.Errorf("delete sqlite evidence for %s: %w", id, err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM incidents WHERE node_id = ?`, id); err != nil {
 		return fmt.Errorf("delete sqlite incidents for %s: %w", id, err)
@@ -672,6 +678,17 @@ const (
 			SELECT rowid FROM incidents
 			WHERE status IN ('resolved', 'contained', 'ignored', 'muted')
 			  AND updated_at < ?
+			  AND NOT (
+				(
+					fingerprint LIKE 'log_tampering:%'
+					OR fingerprint LIKE 'binary_sha256%'
+					OR fingerprint LIKE 'node_identity_tampered:%'
+				)
+				AND EXISTS (
+					SELECT 1 FROM nodes n
+					WHERE n.id = incidents.node_id AND n.status = 'tampered'
+				)
+			  )
 			LIMIT 1000
 		)`
 	sqlitePruneOrphanEvidenceBatchSQL = `
@@ -691,6 +708,12 @@ const (
 			SELECT ns.rowid FROM node_snapshots ns
 			WHERE ns.node_id <> 'local'
 			  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = ns.node_id)
+			  AND NOT EXISTS (SELECT 1 FROM metrics_history m WHERE m.node_id = ns.node_id)
+			  AND NOT EXISTS (
+				SELECT 1 FROM incidents i
+				WHERE i.node_id = ns.node_id AND i.status IN ('open', 'resolving')
+			  )
+			  AND ns.collected_at < ?
 			LIMIT 1000
 		)`
 	sqlitePruneExpiredTrustRulesBatchSQL = `
@@ -704,9 +727,18 @@ const (
 	sqlitePruneFixedVulnsBatchSQL = `
 		DELETE FROM vulns
 		WHERE rowid IN (
-			SELECT rowid FROM vulns
-			WHERE (status = 'fixed' AND updated_at < ?)
-			   OR (status IN ('accepted', 'quarantined') AND updated_at < ?)
+			SELECT v.rowid FROM vulns v
+			WHERE (v.status = 'fixed' AND v.updated_at < ?)
+			   OR (
+				v.status = 'accepted'
+				AND v.updated_at < ?
+				AND NOT EXISTS (
+					SELECT 1 FROM trust_rules tr
+					WHERE (tr.scope = 'cve' OR tr.scope = '*')
+					  AND (tr.match_expr = v.cve OR tr.match_expr = '*')
+					  AND (tr.expires_at IS NULL OR tr.expires_at > ?)
+				)
+			   )
 			LIMIT 1000
 		)`
 	sqlitePruneTerminalActionsBatchSQL = `
@@ -805,10 +837,19 @@ func (s *SQLiteStore) PruneOldData(ctx context.Context, policy core.RetentionPol
 		if err != nil {
 			errs = append(errs, fmt.Errorf("prune sqlite orphan evidence: %w", err))
 		}
+
+		// Note positional arg order: SET updated_at = ? WHERE ... updated_at < ?
+		ddosCutoff := formatSQLiteTime(now.Add(-staleDDOSIncidentIdleHours * time.Hour))
+		dn, err := s.deleteInBatches(ctx, sqliteResolveStaleDDOSIncidentsBatchSQL, nowStr, ddosCutoff)
+		totalMutated += dn
+		if err != nil {
+			errs = append(errs, fmt.Errorf("resolve stale sqlite ddos_logs incidents: %w", err))
+		}
 	}
 
 	if policy.MetricsDays > 0 || policy.AgentStepsDays > 0 || policy.LLMUsageDays > 0 || policy.ResolvedIncidentsDays > 0 {
-		sn, err := s.deleteInBatches(ctx, sqlitePruneOrphanSnapshotsBatchSQL)
+		snapshotCutoff := formatSQLiteTime(now.AddDate(0, 0, -orphanSnapshotRetentionDays))
+		sn, err := s.deleteInBatches(ctx, sqlitePruneOrphanSnapshotsBatchSQL, snapshotCutoff)
 		totalMutated += sn
 		if err != nil {
 			errs = append(errs, fmt.Errorf("prune sqlite orphan node_snapshots: %w", err))
@@ -824,7 +865,7 @@ func (s *SQLiteStore) PruneOldData(ctx context.Context, policy core.RetentionPol
 
 		fixedVulnCutoff := formatSQLiteTime(now.AddDate(0, 0, -fixedVulnsRetentionDays))
 		staleAcceptedCutoff := formatSQLiteTime(now.AddDate(0, 0, -staleAcceptedVulnsRetentionDays))
-		vn, err := s.deleteInBatches(ctx, sqlitePruneFixedVulnsBatchSQL, fixedVulnCutoff, staleAcceptedCutoff)
+		vn, err := s.deleteInBatches(ctx, sqlitePruneFixedVulnsBatchSQL, fixedVulnCutoff, staleAcceptedCutoff, nowStr)
 		totalMutated += vn
 		if err != nil {
 			errs = append(errs, fmt.Errorf("prune sqlite vulns: %w", err))
@@ -839,14 +880,6 @@ func (s *SQLiteStore) PruneOldData(ctx context.Context, policy core.RetentionPol
 		totalMutated += an
 		if err != nil {
 			errs = append(errs, fmt.Errorf("prune sqlite terminal audit_actions: %w", err))
-		}
-
-		// Note positional arg order: SET updated_at = ? WHERE ... updated_at < ?
-		ddosCutoff := formatSQLiteTime(now.Add(-staleDDOSIncidentIdleHours * time.Hour))
-		dn, err := s.deleteInBatches(ctx, sqliteResolveStaleDDOSIncidentsBatchSQL, nowStr, ddosCutoff)
-		totalMutated += dn
-		if err != nil {
-			errs = append(errs, fmt.Errorf("resolve stale sqlite ddos_logs incidents: %w", err))
 		}
 	}
 

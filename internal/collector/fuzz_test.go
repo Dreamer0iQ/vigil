@@ -140,7 +140,7 @@ func BenchmarkParseLogLine(b *testing.B) {
 	b.Run("ssh_auth", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			_ = reSSHFailed.FindStringSubmatch(sshLine)
+			_, _ = extractSSHFailedIP(sshLine)
 		}
 	})
 }

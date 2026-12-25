@@ -743,7 +743,9 @@ func (a *App) initTelegramWithClient(ctx context.Context, tgClient *telegram.Cli
 }
 
 // handleConfigUpdate serializes provider config persistence and router updates,
-// saving to disk before mutating a.router so failed writes never desync runtime state.
+// saving the exact updated snapshot to disk under cfgUpdateMu before updating
+// a.cfg and a.router so failed writes or concurrent rollbacks never desync disk
+// and runtime state.
 func (a *App) handleConfigUpdate(updated *config.Config) error {
 	if updated == nil {
 		return errors.New("config is required")
@@ -751,19 +753,17 @@ func (a *App) handleConfigUpdate(updated *config.Config) error {
 	a.cfgUpdateMu.Lock()
 	defer a.cfgUpdateMu.Unlock()
 
-	var snap config.Config
-	a.cfgMu.RLock()
-	if a.cfg != nil {
-		snap = *a.cfg
-	} else {
-		snap = *updated
-	}
-	a.cfgMu.RUnlock()
+	snap := *updated
 
 	a.suppressSelfWrite(a.cfgPath, 3*time.Second)
 	if err := snap.Save(a.cfgPath); err != nil {
 		return err
 	}
+	a.cfgMu.Lock()
+	if a.cfg != nil {
+		*a.cfg = snap
+	}
+	a.cfgMu.Unlock()
 	if a.router != nil {
 		a.router.UpdateConfig(snap.Provider)
 	}

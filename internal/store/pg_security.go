@@ -264,7 +264,7 @@ func (s *PostgresStore) IsTrusted(ctx context.Context, scope, value string) (boo
 	var valAddr netip.Addr
 	valIsIP := false
 	if addr, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil {
-		valAddr = addr
+		valAddr = addr.Unmap()
 		valIsIP = true
 	}
 
@@ -284,8 +284,18 @@ func matchTrustExpr(expr, value string, valAddr netip.Addr, valIsIP bool) bool {
 	if expr == "*" || expr == value {
 		return true
 	}
-	if valIsIP && strings.Contains(expr, "/") {
-		if pfx, err := netip.ParsePrefix(expr); err == nil && pfx.Contains(valAddr) {
+	if valIsIP {
+		trimmedExpr := strings.TrimSpace(expr)
+		if strings.Contains(trimmedExpr, "/") {
+			if pfx, err := netip.ParsePrefix(trimmedExpr); err == nil {
+				if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+					pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+				}
+				if pfx.Contains(valAddr) {
+					return true
+				}
+			}
+		} else if exprAddr, err := netip.ParseAddr(trimmedExpr); err == nil && exprAddr.Unmap() == valAddr {
 			return true
 		}
 	}

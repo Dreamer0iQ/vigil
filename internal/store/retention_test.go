@@ -666,8 +666,17 @@ func TestPostgresBatchedPruneSQLInvariants(t *testing.T) {
 	if !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at IS NOT NULL") || !strings.Contains(pruneExpiredTrustRulesBatchSQL, "expires_at < $1") {
 		t.Errorf("trust_rules prune SQL must filter expires_at IS NOT NULL AND expires_at < $1: %s", pruneExpiredTrustRulesBatchSQL)
 	}
-	if !strings.Contains(pruneFixedVulnsBatchSQL, "'accepted'") || !strings.Contains(pruneFixedVulnsBatchSQL, "'quarantined'") {
-		t.Errorf("vulns prune SQL must include stale accepted/quarantined cleanup: %s", pruneFixedVulnsBatchSQL)
+	if !strings.Contains(pruneIncidentsBatchSQL, "log_tampering:%") ||
+		!strings.Contains(pruneIncidentsBatchSQL, "binary_sha256%") ||
+		!strings.Contains(pruneIncidentsBatchSQL, "node_identity_tampered:%") ||
+		!strings.Contains(pruneIncidentsBatchSQL, "n.status = 'tampered'") {
+		t.Errorf("incidents prune SQL must preserve tamper incidents while node is tampered: %s", pruneIncidentsBatchSQL)
+	}
+	if !strings.Contains(pruneFixedVulnsBatchSQL, "'accepted'") || strings.Contains(pruneFixedVulnsBatchSQL, "'quarantined'") {
+		t.Errorf("vulns prune SQL must prune stale accepted vulns only and NEVER quarantined vulns: %s", pruneFixedVulnsBatchSQL)
+	}
+	if !strings.Contains(pruneFixedVulnsBatchSQL, "trust_rules") || !strings.Contains(sqlitePruneFixedVulnsBatchSQL, "trust_rules") {
+		t.Errorf("vulns prune SQL must respect unexpired trust_rules for accepted vulns: pg=%s sqlite=%s", pruneFixedVulnsBatchSQL, sqlitePruneFixedVulnsBatchSQL)
 	}
 	if !strings.Contains(pruneTerminalActionsBatchSQL, "'confirmed'") || strings.Contains(pruneTerminalActionsBatchSQL, "'applied'") {
 		t.Errorf("audit_actions prune SQL must prune terminal statuses only (never applied): %s", pruneTerminalActionsBatchSQL)

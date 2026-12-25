@@ -462,7 +462,9 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatalf("ext %s: expected CRITICAL truncated against undersized 200-byte stub, got %+v", tc.ext, fsUnder)
 		}
 
-		// 3. Realistic high-entropy compressed sibling (>= minCompressedSiblingSize) with valid magic -> accepted.
+		// 3. Magic + high-entropy random bytes: when the external decompressor (zstd/xz) is installed,
+		//    it MUST fail closed (rejected as truncated); when the binary is absent, size-floor +
+		//    entropy fallback applies.
 		if err := os.WriteFile(logPath, largeLog, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -474,8 +476,19 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 		if err := os.Truncate(logPath, 0); err != nil {
 			t.Fatal(err)
 		}
-		if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-			t.Fatalf("ext %s: expected 0 findings for realistic high-entropy compressed sibling, got %+v", tc.ext, fsOK)
+		bin := "xz"
+		if tc.ext == ".1.zst" {
+			bin = "zstd"
+		}
+		if _, lookErr := exec.LookPath(bin); lookErr == nil {
+			fsFake := ic.AuditLogIntegrity(ctx)
+			if len(fsFake) != 1 || fsFake[0].Kind != "truncated" || fsFake[0].Severity != core.SeverityCritical {
+				t.Fatalf("ext %s: expected CRITICAL truncated when %s rejects magic+random decoy, got %+v", tc.ext, bin, fsFake)
+			}
+		} else {
+			if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
+				t.Fatalf("ext %s: expected 0 findings for high-entropy fallback when %s is absent, got %+v", tc.ext, bin, fsOK)
+			}
 		}
 		_ = os.Remove(sibling)
 	}
@@ -556,12 +569,37 @@ func TestAuditLogIntegrityRejectsMagicPlusZerosZstAndXzStubs(t *testing.T) {
 		_ = os.Remove(sibling)
 	}
 
-	// 4. Genuine compressed .1.xz rotated log archive MUST be accepted.
-	if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+	// 4. Genuine compressed .1.xz rotated log archive:
+	//    When xz is available, mismatched content MUST be rejected by prefix continuity,
+	//    and matching decompressed content MUST be accepted!
+	realXZ := decodeBase64Fixture(t, fixtureRealXzB64)
+	realPlain, err := io.ReadAll(bzip2.NewReader(bytes.NewReader(decodeBase64Fixture(t, fixtureRealBz2B64))))
+	if err != nil || len(realPlain) == 0 {
+		t.Fatalf("failed to decompress fixture plaintext: %v", err)
+	}
+	if _, lookErr := exec.LookPath("xz"); lookErr == nil {
+		// Mismatched content .1.xz decoy MUST be rejected.
+		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		if err := os.WriteFile(logPath+".1.xz", realXZ, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		if fsMismatch := ic.AuditLogIntegrity(ctx); len(fsMismatch) != 1 || fsMismatch[0].Kind != "truncated" {
+			t.Fatalf("expected CRITICAL truncated when .1.xz content mismatches log prefix, got %+v", fsMismatch)
+		}
+		_ = os.Remove(logPath + ".1.xz")
+	}
+
+	// Matching content .1.xz rotated archive MUST be accepted.
+	if err := os.WriteFile(logPath, realPlain, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_ = ic.AuditLogIntegrity(ctx)
-	realXZ := decodeBase64Fixture(t, fixtureRealXzB64)
 	if err := os.WriteFile(logPath+".1.xz", realXZ, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +607,7 @@ func TestAuditLogIntegrityRejectsMagicPlusZerosZstAndXzStubs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-		t.Fatalf("expected 0 findings for genuine .1.xz rotated archive, got %+v", fsOK)
+		t.Fatalf("expected 0 findings for genuine matching .1.xz rotated archive, got %+v", fsOK)
 	}
 }
 
@@ -860,7 +898,10 @@ func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
 }
 
 func TestInotifyIgnoresBenignConfigAtomicTempRenameWhileDetectingKeyDeletion(t *testing.T) {
-	root := t.TempDir()
+	// Nest deeper than AuditIsolation's maxSUIDWalkDepth (6) under /tmp so parallel
+	// test packages running AuditIsolation("/tmp") cannot walk into keysDir and emit
+	// spurious IN_OPEN events during the SuppressSelfWrite assertion window.
+	root := filepath.Join(t.TempDir(), "iso", "d1", "d2", "d3", "d4", "d5")
 	vigilDir := filepath.Join(root, "etc", "vigil")
 	keysDir := filepath.Join(root, "var", "lib", "vigil", "keys")
 	tlsDir := filepath.Join(root, "var", "lib", "vigil", "tls")

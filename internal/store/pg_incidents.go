@@ -32,14 +32,13 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 		return err
 	}
 
-	_, err = s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO incidents (
 			id, node_id, source, title, severity, verdict, summary, evidence,
 			can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status,
 			tg_message_id, fingerprint, created_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		ON CONFLICT(id) DO UPDATE SET
-			node_id = EXCLUDED.node_id,
 			source = EXCLUDED.source,
 			title = EXCLUDED.title,
 			severity = EXCLUDED.severity,
@@ -55,13 +54,20 @@ func (s *PostgresStore) SaveIncident(ctx context.Context, inc *core.Incident) er
 			tg_message_id = EXCLUDED.tg_message_id,
 			fingerprint = EXCLUDED.fingerprint,
 			updated_at = EXCLUDED.updated_at
+		WHERE incidents.node_id = EXCLUDED.node_id
 	`,
 		inc.ID, inc.NodeID, inc.Source, inc.Title, string(inc.Severity), string(inc.Verdict),
 		inc.Summary, inc.Evidence, inc.CanResolve, string(inc.RecommendedAction),
 		inc.ProposedPlan, plannedJSON, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
 		inc.CreatedAt.UTC(), inc.UpdatedAt.UTC(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: incident %q belongs to another node", ErrCrossNodeConflict, inc.ID)
+	}
+	return nil
 }
 
 // UpsertSignalIncident atomically inserts a new open incident or updates only

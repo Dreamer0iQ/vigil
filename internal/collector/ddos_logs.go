@@ -33,7 +33,7 @@ const (
 	ddosMaxJournalOutputBytes  = 4 << 20
 	ddosMaxJournalLineBytes    = 512 * 1024
 	ddosJournalTimeout         = 5 * time.Second
-	ddosAuthStaleAfter         = 24 * time.Hour
+	ddosAuthStaleAfter         = 1 * time.Hour
 	ddosIDPrefixSweepMin       = 15
 )
 
@@ -105,17 +105,69 @@ type DDOSLogsCollector struct {
 
 var _ core.Collector = (*DDOSLogsCollector)(nil)
 
-var (
-	// Anchored immediately after optional syslog/ISO timestamp + host to sshd[pid]: or sshd-session[pid]:.
-	reSSHFailed = regexp.MustCompile(`(?i)^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+(?:error:\s+)?(?:Failed\s+(?:password|publickey|keyboard-interactive(?:/\S+)?)|Invalid\s+user|pam_unix\(sshd(?:-session)?:auth\):\s+authentication\s+failure|authentication\s+failure|maximum\s+authentication\s+attempts\s+exceeded).*(?:\bfrom\s+([0-9a-fA-F.:]+)(?:\s+port\s+\d+)?|\brhost=([0-9a-fA-F.:]+))`)
+const ddosSSHDLinePrefix = `^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+`
 
-	ddosReSSHAcceptedPublicKey = regexp.MustCompile(`^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Accepted\s+publickey\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?(?::\s+[^\s:]+\s+(SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+))?\s*$`)
-	ddosReSSHAcceptedPassword  = regexp.MustCompile(`^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+Accepted\s+(?:password|keyboard-interactive(?:/\S+)?)\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?\s*$`)
+var (
+	// Strict end-anchored SSH failure patterns (one per real OpenSSH / pam_unix log format).
+	// OpenSSH patterns anchor to end-of-line so usernames containing spaces or spoofed
+	// "from <IP>" text cannot hijack the peer IP capture. The PAM pattern matches non-greedily
+	// before rhost= and rejects any prefix containing user=/rhost= so attacker-controlled user=
+	// payloads can never spoof rhost=.
+	reSSHFailedPasswordOrKbdSSH2 = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+ ssh2\s*$`)
+	reSSHFailedPasswordOrKbdBare = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+\s*$`)
+	reSSHFailedPublicKeySSH2     = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?.+ from (\S+) port \d+ ssh2(?::[^\n]*)?\s*$`)
+	reSSHFailedPublicKeyBare     = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?.+ from (\S+) port \d+\s*$`)
+	reSSHInvalidUser             = regexp.MustCompile(ddosSSHDLinePrefix + `Invalid user .* from (\S+)(?: port \d+)?\s*$`)
+	reSSHConnClosedPreauth       = regexp.MustCompile(ddosSSHDLinePrefix + `Connection closed by (?:authenticating|invalid) user .+ (\S+) port \d+ \[preauth\]\s*$`)
+	reSSHMaxAuthExceeded         = regexp.MustCompile(ddosSSHDLinePrefix + `error:\s+maximum authentication attempts exceeded for (?:invalid user )?.+ from (\S+) port \d+(?:\s+ssh\d?)?(?:\s+\[preauth\])?\s*$`)
+	reSSHFailedPAM               = regexp.MustCompile(ddosSSHDLinePrefix + `pam_unix\(sshd(?:-session)?:auth\):\s+authentication failure;([^\n]*?)\brhost=([^\s;]+)(?:\s+user=[^\n]*)?\s*$`)
+	reSSHPAMForbiddenPrefix      = regexp.MustCompile(`(?:^|[\s;])(?:user|rhost)=`)
+
+	reSSHFailedOpenSSHPatterns = []*regexp.Regexp{
+		reSSHFailedPasswordOrKbdSSH2,
+		reSSHFailedPublicKeySSH2,
+		reSSHInvalidUser,
+		reSSHConnClosedPreauth,
+		reSSHMaxAuthExceeded,
+	}
+	reSSHFailedBarePatterns = []*regexp.Regexp{
+		reSSHFailedPasswordOrKbdBare,
+		reSSHFailedPublicKeyBare,
+	}
+
+	ddosReSSHAcceptedPublicKey = regexp.MustCompile(ddosSSHDLinePrefix + `Accepted\s+publickey\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?(?::\s+[^\s:]+\s+(SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+))?\s*$`)
+	ddosReSSHAcceptedPassword  = regexp.MustCompile(ddosSSHDLinePrefix + `Accepted\s+(?:password|keyboard-interactive(?:/\S+)?)\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?\s*$`)
 
 	reAccessLog  = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+)`)
 	reSeqIDPath  = regexp.MustCompile(`/[a-zA-Z0-9_-]+/(\d+)(?:\b|/|\?)`)
 	reSeqIDQuery = regexp.MustCompile(`(?i)[?&]([a-zA-Z0-9_-]*id)=(\d+)(?:\b|&|$)`)
 )
+
+func extractSSHFailedIP(line string) (string, bool) {
+	for _, re := range reSSHFailedOpenSSHPatterns {
+		if m := re.FindStringSubmatch(line); len(m) >= 2 && m[1] != "" {
+			return m[1], true
+		}
+	}
+	// Bare "Failed ... from <IP> port <N>" without trailing ssh2 is only accepted when
+	// the line has no earlier " ssh2" token (preventing trailing-garbage spoofing).
+	if !strings.Contains(line, " ssh2") {
+		for _, re := range reSSHFailedBarePatterns {
+			if m := re.FindStringSubmatch(line); len(m) >= 2 && m[1] != "" {
+				return m[1], true
+			}
+		}
+	}
+	if m := reSSHFailedPAM.FindStringSubmatch(line); len(m) >= 3 && m[2] != "" {
+		// Reject matches where an empty rhost= caused non-greedy scanning to cross into user=
+		// (word-boundary checked so legitimate ruser= never falsely triggers rejection).
+		if reSSHPAMForbiddenPrefix.MatchString(m[1]) {
+			return "", false
+		}
+		return m[2], true
+	}
+	return "", false
+}
 
 // NewDDOSLogsCollector initializes a DDOSLogsCollector.
 func NewDDOSLogsCollector(nodeID string, interval time.Duration, guard core.PolicyGuard, authLogs, accessLogs []string) *DDOSLogsCollector {
@@ -209,25 +261,30 @@ func (c *DDOSLogsCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	}
 
 	// 2. Auth logs: SSH brute-force + Owner/non-owner SSH logins (with journald fallback when
-	// flat auth logs are absent, empty, or stale with no writes in >24h).
+	// flat auth logs are absent, empty, or stale with no writes in >1h).
 	authFileActive := false
 	for _, p := range c.authLogPaths {
 		fi, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
-		if fi.Size() > 0 && now.Sub(fi.ModTime()) <= ddosAuthStaleAfter {
+		stale := now.Sub(fi.ModTime()) > ddosAuthStaleAfter
+		if fi.Size() > 0 && !stale {
 			authFileActive = true
 		}
 		lines, oversized := c.ddosReadNewLines(p, 512*1024)
 		if oversized > 0 {
-			authFileActive = true
+			if !stale {
+				authFileActive = true
+			}
 			signals = append(signals, c.ddosOversizedLineSignal(p, oversized, now))
 		}
 		if len(lines) == 0 {
 			continue
 		}
-		authFileActive = true
+		if !stale {
+			authFileActive = true
+		}
 		c.processSSHLines(lines, now, &signals)
 	}
 	if !authFileActive {
@@ -735,11 +792,7 @@ func (c *DDOSLogsCollector) AnalyzeSSHLogLines(lines []string, now time.Time) ([
 			}
 			continue
 		}
-		if m := reSSHFailed.FindStringSubmatch(line); len(m) >= 3 {
-			rawIP := m[1]
-			if rawIP == "" {
-				rawIP = m[2]
-			}
+		if rawIP, matched := extractSSHFailedIP(line); matched {
 			normIP, addr, ok := ddosNormalizeIP(rawIP)
 			if !ok {
 				continue

@@ -31,14 +31,13 @@ func (s *SQLiteStore) SaveIncident(ctx context.Context, inc *core.Incident) erro
 		return err
 	}
 
-	_, err = s.writeDB.ExecContext(ctx, `
+	res, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO incidents (
 			id, node_id, source, title, severity, verdict, summary, evidence,
 			can_resolve, recommended_action, proposed_plan, planned_actions_json, risk_level, status,
 			tg_message_id, fingerprint, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			node_id = EXCLUDED.node_id,
 			source = EXCLUDED.source,
 			title = EXCLUDED.title,
 			severity = EXCLUDED.severity,
@@ -54,13 +53,24 @@ func (s *SQLiteStore) SaveIncident(ctx context.Context, inc *core.Incident) erro
 			tg_message_id = EXCLUDED.tg_message_id,
 			fingerprint = EXCLUDED.fingerprint,
 			updated_at = EXCLUDED.updated_at
+		WHERE incidents.node_id = EXCLUDED.node_id
 	`,
 		inc.ID, inc.NodeID, inc.Source, inc.Title, string(inc.Severity), string(inc.Verdict),
 		inc.Summary, inc.Evidence, boolToInt(inc.CanResolve), string(inc.RecommendedAction),
 		inc.ProposedPlan, plannedJSON, inc.RiskLevel, inc.Status, inc.TGMessageID, inc.Fingerprint,
 		formatSQLiteTime(inc.CreatedAt), formatSQLiteTime(inc.UpdatedAt),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: incident %q belongs to another node", ErrCrossNodeConflict, inc.ID)
+	}
+	return nil
 }
 
 // UpsertSignalIncident atomically inserts a new open incident or updates only

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,8 @@ import (
 const (
 	defaultPersistentHeartbeat = 6 * time.Hour
 	defaultUrgentCooldown      = 2 * time.Minute
+	defaultMaxLastSeen         = 16384
+	defaultTargetLastSeen      = 8192
 )
 
 type seenSignal struct {
@@ -196,6 +199,8 @@ type Manager struct {
 	dedupWindow         time.Duration
 	persistentHeartbeat time.Duration
 	lastSeen            map[string]seenSignal
+	inFlight            map[string]chan struct{}
+	maxLastSeen         int
 	nowFn               func() time.Time
 }
 
@@ -214,6 +219,8 @@ func NewManager(store core.Store, bus core.EventBus, dedupWindow time.Duration) 
 		dedupWindow:         dedupWindow,
 		persistentHeartbeat: heartbeat,
 		lastSeen:            make(map[string]seenSignal),
+		inFlight:            make(map[string]chan struct{}),
+		maxLastSeen:         defaultMaxLastSeen,
 		nowFn:               time.Now,
 	}
 }
@@ -353,6 +360,10 @@ func (m *Manager) commitLastSeen(fp string, now time.Time, sev core.Severity, st
 		return
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastSeen == nil {
+		m.lastSeen = make(map[string]seenSignal)
+	}
 	heartbeat := m.persistentHeartbeat
 	if heartbeat <= 0 {
 		heartbeat = defaultPersistentHeartbeat
@@ -361,20 +372,50 @@ func (m *Manager) commitLastSeen(fp string, now time.Time, sev core.Severity, st
 	if m.dedupWindow > maxTTL {
 		maxTTL = m.dedupWindow
 	}
-	if len(m.lastSeen) > 1024 {
+	capLimit := m.maxLastSeen
+	if capLimit <= 0 {
+		capLimit = defaultMaxLastSeen
+	}
+	pruneThreshold := 1024
+	if capLimit < pruneThreshold {
+		pruneThreshold = capLimit
+	}
+	if len(m.lastSeen) >= pruneThreshold {
 		for k, entry := range m.lastSeen {
 			if now.Sub(entry.ts) >= maxTTL {
 				delete(m.lastSeen, k)
 			}
 		}
-		// Hard bound in case a burst of unique fingerprints arrives inside the window.
-		if len(m.lastSeen) > 16384 {
-			for k := range m.lastSeen {
-				delete(m.lastSeen, k)
-				if len(m.lastSeen) <= 8192 {
-					break
-				}
+	}
+	// Hard bound: evict oldest entries deterministically (never random map iteration).
+	if _, alreadyExists := m.lastSeen[fp]; !alreadyExists && len(m.lastSeen) >= capLimit {
+		target := defaultTargetLastSeen
+		if capLimit != defaultMaxLastSeen {
+			target = capLimit / 2
+			if target < 1 {
+				target = 1
 			}
+			if target >= capLimit {
+				target = capLimit - 1
+			}
+		}
+		type seenKV struct {
+			key string
+			ts  time.Time
+		}
+		entries := make([]seenKV, 0, len(m.lastSeen))
+		for k, entry := range m.lastSeen {
+			entries = append(entries, seenKV{key: k, ts: entry.ts})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].ts.Equal(entries[j].ts) {
+				return entries[i].key < entries[j].key
+			}
+			return entries[i].ts.Before(entries[j].ts)
+		})
+		evict := len(m.lastSeen) - target
+		for i := 0; i < evict && i < len(entries); i++ {
+			delete(m.lastSeen, entries[i].key)
 		}
 	}
 	m.lastSeen[fp] = seenSignal{
@@ -382,11 +423,13 @@ func (m *Manager) commitLastSeen(fp string, now time.Time, sev core.Severity, st
 		severity: sev,
 		state:    stateKey,
 	}
-	m.mu.Unlock()
 }
 
 // Accept checks TrustRule suppression and fingerprint deduplication, redacts secrets,
-// then emits sig to the handler and EventBus. lastSeen is updated only after delivery succeeds.
+// then emits sig to the handler and EventBus. Per-fingerprint in-flight serialization
+// eliminates races between checking and updating lastSeen without blocking unrelated
+// fingerprints or holding m.mu across external callbacks. lastSeen is updated only after
+// delivery succeeds.
 func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 	if sig.TS.IsZero() {
 		sig.TS = m.nowFn().UTC()
@@ -418,43 +461,78 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 	//   persistence/open_proxy/unauth_redis/unauth_docker/survival:...:oom) use a bounded 2m cooldown.
 	// - Unchanged persistent fingerprints (same severity & state) rate-limit re-emission to a 6h
 	//   heartbeat to avoid flooding append-only event_chain.
-	now := m.nowFn()
+	var now time.Time
 	stateKey := ""
+	var handler func(ctx context.Context, sig core.Signal)
+	var handlerResult func(ctx context.Context, sig core.Signal) bool
+
 	if sig.Fingerprint != "" {
 		stateKey = signalStateKey(sig)
-		m.mu.RLock()
-		heartbeat := m.persistentHeartbeat
-		if heartbeat <= 0 {
-			heartbeat = defaultPersistentHeartbeat
-		}
-		prev, ok := m.lastSeen[sig.Fingerprint]
-		dedupWindow := m.dedupWindow
-		m.mu.RUnlock()
-
-		if ok {
-			escalated := severityRank(sig.Severity) > severityRank(prev.severity)
-			stateChanged := stateKey != prev.state
-			if !escalated && !stateChanged {
-				window := heartbeat
-				if isUrgentForceImmediateSignal(sig) {
-					window = dedupWindow
-					if window > defaultUrgentCooldown {
-						window = defaultUrgentCooldown
+		var flightDone chan struct{}
+		for {
+			m.mu.Lock()
+			if ch, busy := m.inFlight[sig.Fingerprint]; busy {
+				m.mu.Unlock()
+				if ctx != nil {
+					select {
+					case <-ch:
+					case <-ctx.Done():
+						return false
+					}
+				} else {
+					<-ch
+				}
+				continue
+			}
+			now = m.nowFn()
+			heartbeat := m.persistentHeartbeat
+			if heartbeat <= 0 {
+				heartbeat = defaultPersistentHeartbeat
+			}
+			prev, ok := m.lastSeen[sig.Fingerprint]
+			dedupWindow := m.dedupWindow
+			if ok {
+				escalated := severityRank(sig.Severity) > severityRank(prev.severity)
+				stateChanged := stateKey != prev.state
+				if !escalated && !stateChanged {
+					window := heartbeat
+					if isUrgentForceImmediateSignal(sig) {
+						window = dedupWindow
+						if window > defaultUrgentCooldown {
+							window = defaultUrgentCooldown
+						}
+					}
+					if now.Sub(prev.ts) < window {
+						m.mu.Unlock()
+						return false
 					}
 				}
-				if now.Sub(prev.ts) < window {
-					return false
-				}
 			}
+			if m.inFlight == nil {
+				m.inFlight = make(map[string]chan struct{})
+			}
+			flightDone = make(chan struct{})
+			m.inFlight[sig.Fingerprint] = flightDone
+			handler = m.onSignal
+			handlerResult = m.onSignalResult
+			m.mu.Unlock()
+			break
 		}
+		defer func() {
+			m.mu.Lock()
+			delete(m.inFlight, sig.Fingerprint)
+			close(flightDone)
+			m.mu.Unlock()
+		}()
+	} else {
+		now = m.nowFn()
+		m.mu.RLock()
+		handler = m.onSignal
+		handlerResult = m.onSignalResult
+		m.mu.RUnlock()
 	}
 
 	pubSig := redactSignalForPublish(sig)
-
-	m.mu.RLock()
-	handler := m.onSignal
-	handlerResult := m.onSignalResult
-	m.mu.RUnlock()
 
 	if handlerResult != nil {
 		if !handlerResult(ctx, pubSig) {

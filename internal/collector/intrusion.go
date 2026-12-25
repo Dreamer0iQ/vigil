@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,14 +34,25 @@ import (
 )
 
 const (
-	maxPersistenceFileBytes          = 256 * 1024
+	maxPersistenceFileBytes          = 16 << 20 // 16 MiB streaming SHA-256 ceiling
 	maxSystemMetaFileBytes           = 2 * 1024 * 1024
 	logHashSampleBytes               = 4096
-	maxSUIDWalkDepth                 = 4
-	maxSUIDWalkEntries               = 5000
+	externalDecompressTimeout        = 2 * time.Second
 	maydayQueueCap                   = 64
 	persistenceBaselineSchemaKey     = "__vigil_persistence_schema__"
-	currentPersistenceBaselineSchema = "v2"
+	currentPersistenceBaselineSchema = "v3"
+)
+
+var (
+	logFullHashMaxBytes int64 = 16 << 20 // Full streaming SHA-256 up to 16 MiB; 25/50/75% checkpoints above.
+
+	// Raised AuditIsolation walk budgets with per-directory caps to prevent single-dir starvation.
+	maxEnvWalkDepth    = 6
+	maxEnvWalkEntries  = 20000
+	maxEnvDirEntries   = 4000
+	maxSUIDWalkDepth   = 6
+	maxSUIDWalkEntries = 50000
+	maxSUIDDirEntries  = 5000
 )
 
 // selfExeIdentity caches the daemon's own /proc/self/exe (dev, ino) and SHA-256 digest.
@@ -99,17 +111,28 @@ func defaultSelfExeIdentity() selfExeIdentity {
 	return cachedSelfExe
 }
 
-// LogState stores the last observed inode, size, and rolling prefix/tail hashes of a watched log file.
+// LogHashCheckpoint stores a fixed-offset sample hash inside a large (>16 MiB) log file.
+type LogHashCheckpoint struct {
+	Offset int64  `json:"offset"`
+	Len    int64  `json:"len"`
+	Hash   string `json:"hash"`
+}
+
+// LogState stores the last observed inode, size, prefix/tail hashes, and full/checkpoint
+// hashes of a watched log file.
 type LogState struct {
-	Path       string    `json:"path"`
-	Inode      uint64    `json:"inode"`
-	Size       int64     `json:"size"`
-	PrefixHash string    `json:"prefix_hash,omitempty"`
-	PrefixLen  int64     `json:"prefix_len,omitempty"`
-	TailOffset int64     `json:"tail_offset,omitempty"`
-	TailHash   string    `json:"tail_hash,omitempty"`
-	TailLen    int64     `json:"tail_len,omitempty"`
-	CheckedAt  time.Time `json:"checked_at"`
+	Path           string              `json:"path"`
+	Inode          uint64              `json:"inode"`
+	Size           int64               `json:"size"`
+	PrefixHash     string              `json:"prefix_hash,omitempty"`
+	PrefixLen      int64               `json:"prefix_len,omitempty"`
+	TailOffset     int64               `json:"tail_offset,omitempty"`
+	TailHash       string              `json:"tail_hash,omitempty"`
+	TailLen        int64               `json:"tail_len,omitempty"`
+	FullHash       string              `json:"full_hash,omitempty"`
+	FullLen        int64               `json:"full_len,omitempty"`
+	MidCheckpoints []LogHashCheckpoint `json:"mid_checkpoints,omitempty"`
+	CheckedAt      time.Time           `json:"checked_at"`
 }
 
 // LogIntegrityFinding describes a detected log tampering or journald outage.
@@ -355,21 +378,27 @@ func (c *IntrusionCollector) Name() string { return "intrusion" }
 func (c *IntrusionCollector) Interval() time.Duration { return c.interval }
 
 // OnSignalDelivery is invoked by Manager after Accept returns so drifted persistence hashes
-// are committed to memory and BaselineStore ONLY when signal delivery actually succeeded.
+// (and symlink/deletion baseline transitions) are committed to memory and BaselineStore ONLY
+// when signal delivery actually succeeded.
 func (c *IntrusionCollector) OnSignalDelivery(sig core.Signal, accepted bool) {
 	if !accepted || sig.Source != "intrusion" || sig.RawData == nil {
 		return
 	}
 	rule, _ := sig.RawData["rule"].(string)
-	if rule != "persistence_drift" {
-		return
-	}
 	file, _ := sig.RawData["file"].(string)
-	hash, _ := sig.RawData["hash"].(string)
-	if file == "" || hash == "" || file == persistenceBaselineSchemaKey {
+	if file == "" || file == persistenceBaselineSchemaKey {
 		return
 	}
-	c.commitPersistenceHash(file, hash)
+	switch rule {
+	case "persistence_drift", "persistence_symlink":
+		hash, _ := sig.RawData["hash"].(string)
+		if hash == "" {
+			return
+		}
+		c.commitPersistenceHash(file, hash)
+	case "persistence_deleted":
+		c.deletePersistenceHash(file)
+	}
 }
 
 func (c *IntrusionCollector) commitPersistenceHash(file, hash string) {
@@ -404,6 +433,43 @@ func (c *IntrusionCollector) commitPersistenceHash(file, hash string) {
 	}
 }
 
+func (c *IntrusionCollector) deletePersistenceHash(file string) {
+	if file == "" || file == persistenceBaselineSchemaKey {
+		return
+	}
+	c.mu.Lock()
+	if c.persistenceHashes == nil {
+		c.mu.Unlock()
+		return
+	}
+	if _, exists := c.persistenceHashes[file]; !exists {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.persistenceHashes, file)
+	delete(c.pendingPersistenceHashes, file)
+	if c.persistenceHashes[persistenceBaselineSchemaKey] == "" {
+		c.persistenceHashes[persistenceBaselineSchemaKey] = currentPersistenceBaselineSchema
+	}
+	bStore := c.baselineStore
+	var snapshot map[string]string
+	if bStore != nil && len(c.persistenceHashes) > 0 {
+		snapshot = make(map[string]string, len(c.persistenceHashes))
+		for k, v := range c.persistenceHashes {
+			snapshot[k] = v
+		}
+	}
+	c.mu.Unlock()
+
+	if bStore != nil && len(snapshot) > 0 {
+		if encoded, err := json.Marshal(snapshot); err == nil {
+			bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = bStore.SetBaseline(bctx, c.persistenceBaselineKey(), string(encoded))
+			cancel()
+		}
+	}
+}
+
 // Collect runs persistence drift, isolation, and log integrity audits.
 func (c *IntrusionCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	now := time.Now().UTC()
@@ -413,11 +479,18 @@ func (c *IntrusionCollector) Collect(ctx context.Context) ([]core.Signal, error)
 	for _, f := range pFindings {
 		raw := map[string]any{"rule": f.Rule, "file": f.File, "detail": f.Detail}
 		force := false
-		if f.Rule == "persistence_drift" {
+		switch f.Rule {
+		case "persistence_drift", "persistence_symlink":
 			force = true
 			if h := pHashes[f.File]; h != "" {
 				raw["hash"] = h
 			}
+			if prevH := pPrevHashes[f.File]; prevH != "" {
+				raw["prev_hash"] = prevH
+			}
+		case "persistence_deleted":
+			force = true
+			raw["hash"] = "deleted"
 			if prevH := pPrevHashes[f.File]; prevH != "" {
 				raw["prev_hash"] = prevH
 			}
@@ -519,6 +592,11 @@ func defaultPersistencePaths() (staticPaths, globs []string) {
 			"/run/systemd/system/*.service",
 			"/run/systemd/system/*.service.d/*.conf",
 			"/var/lib/systemd/linger/*",
+			"/etc/init.d/*",
+			"/etc/modules-load.d/*",
+			"/etc/modprobe.d/*",
+			"/etc/network/if-up.d/*",
+			"/etc/apt/apt.conf.d/*",
 		}
 }
 
@@ -565,9 +643,32 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 	if maxBytes <= 0 {
-		maxBytes = maxPersistenceFileBytes
+		maxBytes = maxSystemMetaFileBytes
 	}
 	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func hashRegularFileStreaming(path string, maxBytes int64) (hashHex string, truncated bool, err error) {
+	f, err := openRegularReadOnly(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = f.Close() }()
+	if maxBytes <= 0 {
+		maxBytes = maxPersistenceFileBytes
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", false, err
+	}
+	if n == maxBytes {
+		var extra [1]byte
+		if en, _ := f.Read(extra[:]); en > 0 {
+			truncated = true
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], truncated, nil
 }
 
 func isSystemDeletedBinaryPath(basePath string) bool {
@@ -585,8 +686,9 @@ func (c *IntrusionCollector) persistenceBaselineKey() string {
 }
 
 // AuditPersistence checks authorized_keys, sshd_config, cron/crontabs, systemd units/drop-ins,
-// pam.d, ld.so.preload/ld.so.conf.d, profile.d, sudoers, UID=0 accounts, and suspicious executables
-// running from /tmp, /var/tmp, /dev/shm, /run, /memfd:, or (deleted) paths.
+// pam.d, ld.so.preload/ld.so.conf.d, profile.d, sudoers, init.d, modules/modprobe, if-up.d,
+// apt.conf.d, UID=0 accounts, and suspicious executables running from /tmp, /var/tmp, /dev/shm,
+// /run, /memfd:, or (deleted) paths.
 func (c *IntrusionCollector) AuditPersistence() []AuditFinding {
 	findings, _, _ := c.auditPersistenceInternal(false)
 	return findings
@@ -689,17 +791,60 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 
 	updates := make(map[string]string)
 	drifted := make(map[string]string)
+	deletedPaths := make(map[string]struct{})
 	schemaAdded := 0
 	for _, p := range watchFiles {
 		if p == persistenceBaselineSchemaKey {
 			continue
 		}
-		data, err := readRegularFileLimited(p, maxPersistenceFileBytes)
+		lfi, lerr := os.Lstat(p)
+		if lerr != nil {
+			continue
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(p)
+			symHash := "symlink:" + hashSliceHex16([]byte(target))
+			fileHashes[p] = symHash
+
+			oldH, existed := prev[p]
+			if existed && oldH != symHash {
+				prevHashes[p] = oldH
+				drifted[p] = symHash
+				findings = append(findings, AuditFinding{
+					Rule:     "persistence_symlink",
+					File:     p,
+					Detail:   fmt.Sprintf("persistence path is a symlink -> %s (%s -> %s)", target, oldH, symHash),
+					Severity: core.SeverityHigh,
+				})
+			} else if !existed && hasBaseline {
+				if schemaUpgrading {
+					updates[p] = symHash
+					schemaAdded++
+				} else {
+					drifted[p] = symHash
+					findings = append(findings, AuditFinding{
+						Rule:     "persistence_symlink",
+						File:     p,
+						Detail:   fmt.Sprintf("new persistence symlink detected -> %s (%s)", target, symHash),
+						Severity: core.SeverityHigh,
+					})
+				}
+			} else {
+				updates[p] = symHash
+			}
+			continue
+		}
+		if !lfi.Mode().IsRegular() {
+			continue
+		}
+
+		h, truncated, err := hashRegularFileStreaming(p, maxPersistenceFileBytes)
 		if err != nil {
 			continue
 		}
-		sum := sha256.Sum256(data)
-		h := hex.EncodeToString(sum[:])[:16]
+		if truncated {
+			slog.Warn("persistence file exceeds maximum hash ceiling; hashing prefix only", "path", p, "size", lfi.Size(), "max_bytes", maxPersistenceFileBytes)
+		}
 		fileHashes[p] = h
 
 		oldH, existed := prev[p]
@@ -730,6 +875,34 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 		}
 	}
 
+	// Diff previously baselined persistence paths against current filesystem state to catch deletions.
+	if hasBaseline {
+		var missingCandidates []string
+		for k := range prev {
+			if k == persistenceBaselineSchemaKey {
+				continue
+			}
+			if _, ok := fileHashes[k]; !ok {
+				missingCandidates = append(missingCandidates, k)
+			}
+		}
+		sort.Strings(missingCandidates)
+		for _, p := range missingCandidates {
+			_, lerr := os.Lstat(p)
+			if errors.Is(lerr, os.ErrNotExist) || errors.Is(lerr, syscall.ENOENT) || errors.Is(lerr, syscall.ENOTDIR) {
+				oldH := prev[p]
+				prevHashes[p] = oldH
+				deletedPaths[p] = struct{}{}
+				findings = append(findings, AuditFinding{
+					Rule:     "persistence_deleted",
+					File:     p,
+					Detail:   fmt.Sprintf("baselined persistence file deleted (prev %s)", oldH),
+					Severity: core.SeverityHigh,
+				})
+			}
+		}
+	}
+
 	var snapshot map[string]string
 	changed := !initialized && len(updates) > 0
 	c.mu.Lock()
@@ -755,6 +928,12 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 				changed = true
 			}
 			c.persistenceHashes[k] = v
+		}
+		for k := range deletedPaths {
+			if _, exists := c.persistenceHashes[k]; exists {
+				delete(c.persistenceHashes, k)
+				changed = true
+			}
 		}
 	}
 	if c.persistenceHashes[persistenceBaselineSchemaKey] != currentPersistenceBaselineSchema {
@@ -965,39 +1144,12 @@ func (c *IntrusionCollector) AuditIsolation() []AuditFinding {
 		}
 	}
 
-	// Check world-readable .env files in common web roots (bounded depth & file budget).
+	// Check world-readable .env files in common web roots (BFS with raised total & per-dir budgets).
 	if len(envRoots) == 0 {
 		envRoots = []string{"/srv", "/var/www", "/opt"}
 	}
-	const maxEnvWalkDepth = 4
 	for _, root := range envRoots {
-		cleanRoot := filepath.Clean(root)
-		count := 0
-		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
-			if count > 2000 {
-				return filepath.SkipAll
-			}
-			if err != nil {
-				if d != nil && d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			count++
-			if d.IsDir() {
-				if path != cleanRoot {
-					if _, skip := skippedEnvScanDirs[d.Name()]; skip {
-						return filepath.SkipDir
-					}
-					if rel, rerr := filepath.Rel(cleanRoot, path); rerr == nil {
-						depth := strings.Count(rel, string(filepath.Separator)) + 1
-						if depth > maxEnvWalkDepth {
-							return filepath.SkipDir
-						}
-					}
-				}
-				return nil
-			}
+		walkIsolationDirBFS(root, maxEnvWalkDepth, maxEnvWalkEntries, maxEnvDirEntries, skippedEnvScanDirs, func(path string, d fs.DirEntry) {
 			if isSensitiveEnvFile(d.Name()) {
 				// Use os.Stat (not d.Info/Lstat) so symlinks are checked by their resolved target mode.
 				if info, serr := os.Stat(path); serr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o004 != 0 {
@@ -1009,46 +1161,22 @@ func (c *IntrusionCollector) AuditIsolation() []AuditFinding {
 					})
 				}
 			}
-			return nil
 		})
 	}
 
-	// Recursively walk /tmp, /dev/shm, /var/tmp (bounded depth 4) for unexpected SUID/SGID regular binaries.
+	// Recursively walk /tmp, /dev/shm, /var/tmp (BFS with raised total & per-dir budgets) for unexpected SUID/SGID regular binaries.
 	if len(suidDirs) == 0 {
 		suidDirs = []string{"/tmp", "/dev/shm", "/var/tmp"}
 	}
 	for _, dir := range suidDirs {
-		cleanRoot := filepath.Clean(dir)
-		seen := 0
-		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
-			if seen >= maxSUIDWalkEntries {
-				return filepath.SkipAll
-			}
-			if err != nil {
-				if d != nil && d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			seen++
-			if d.IsDir() {
-				if path != cleanRoot {
-					if rel, rerr := filepath.Rel(cleanRoot, path); rerr == nil {
-						depth := strings.Count(rel, string(filepath.Separator)) + 1
-						if depth > maxSUIDWalkDepth {
-							return filepath.SkipDir
-						}
-					}
-				}
-				return nil
-			}
-			// WalkDir uses Lstat (d.Type/d.Info never follows symlinks).
+		walkIsolationDirBFS(dir, maxSUIDWalkDepth, maxSUIDWalkEntries, maxSUIDDirEntries, nil, func(path string, d fs.DirEntry) {
+			// DirEntry uses Lstat/d_type and never follows symlinks.
 			if d.Type()&os.ModeSymlink != 0 {
-				return nil
+				return
 			}
 			info, ierr := d.Info()
 			if ierr != nil || !info.Mode().IsRegular() {
-				return nil
+				return
 			}
 			isSUID := info.Mode()&os.ModeSetuid != 0
 			isSGID := info.Mode()&os.ModeSetgid != 0
@@ -1066,11 +1194,105 @@ func (c *IntrusionCollector) AuditIsolation() []AuditFinding {
 					Severity: core.SeverityCritical,
 				})
 			}
-			return nil
 		})
 	}
 
 	return findings
+}
+
+// walkIsolationDirBFS traverses root breadth-first with both a per-directory entry cap and a
+// total entry cap, logging warnings if either cap is hit so one crowded directory can never
+// silently starve sibling directories. Symlinks to directories are never followed.
+func walkIsolationDirBFS(
+	root string,
+	maxDepth, maxTotal, maxPerDir int,
+	skipDirNames map[string]struct{},
+	onFile func(path string, d fs.DirEntry),
+) {
+	cleanRoot := filepath.Clean(root)
+	if cleanRoot == "" || cleanRoot == "." {
+		return
+	}
+	if maxDepth < 0 {
+		maxDepth = 0
+	}
+	if maxTotal <= 0 {
+		maxTotal = 20000
+	}
+	if maxPerDir <= 0 {
+		maxPerDir = 4000
+	}
+
+	type queueItem struct {
+		path  string
+		depth int
+	}
+	queue := []queueItem{{path: cleanRoot, depth: 0}}
+	total := 0
+	dirCapWarned := 0
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		var f *os.File
+		var err error
+		if cur.depth == 0 {
+			f, err = os.Open(cur.path)
+		} else {
+			f, err = os.OpenFile(cur.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+		}
+		if err != nil {
+			continue
+		}
+		if cur.depth == 0 {
+			fi, serr := f.Stat()
+			if serr != nil || !fi.IsDir() {
+				_ = f.Close()
+				continue
+			}
+		}
+
+		entries, rerr := f.ReadDir(maxPerDir + 1)
+		_ = f.Close()
+		if rerr != nil && !errors.Is(rerr, io.EOF) && len(entries) == 0 {
+			continue
+		}
+
+		if len(entries) > maxPerDir {
+			dirCapWarned++
+			if dirCapWarned <= 5 {
+				slog.Warn("AuditIsolation walk reached per-directory entry cap; skipping remainder of directory",
+					"root", cleanRoot, "dir", cur.path, "per_dir_cap", maxPerDir)
+			}
+			entries = entries[:maxPerDir]
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+
+		for _, d := range entries {
+			if total >= maxTotal {
+				slog.Warn("AuditIsolation walk reached total entry cap",
+					"root", cleanRoot, "cap", maxTotal, "remaining_dirs", len(queue))
+				return
+			}
+			total++
+			full := filepath.Join(cur.path, d.Name())
+			if d.IsDir() {
+				if skipDirNames != nil {
+					if _, skip := skipDirNames[d.Name()]; skip {
+						continue
+					}
+				}
+				if cur.depth+1 <= maxDepth {
+					queue = append(queue, queueItem{path: full, depth: cur.depth + 1})
+				}
+				continue
+			}
+			onFile(full, d)
+		}
+	}
 }
 
 var envSensitiveTokens = map[string]struct{}{
@@ -1173,17 +1395,20 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 		prev, existed := c.logStates[p]
 		c.mu.Unlock()
 
-		prefixHash, prefixLen, tailOffset, tailHash, tailLen := snapshotLogHashes(p, size)
+		prefixHash, prefixLen, tailOffset, tailHash, tailLen, fullHash, fullLen, midCheckpoints := snapshotLogHashes(p, size)
 		nextState := LogState{
-			Path:       p,
-			Inode:      inode,
-			Size:       size,
-			PrefixHash: prefixHash,
-			PrefixLen:  prefixLen,
-			TailOffset: tailOffset,
-			TailHash:   tailHash,
-			TailLen:    tailLen,
-			CheckedAt:  now,
+			Path:           p,
+			Inode:          inode,
+			Size:           size,
+			PrefixHash:     prefixHash,
+			PrefixLen:      prefixLen,
+			TailOffset:     tailOffset,
+			TailHash:       tailHash,
+			TailLen:        tailLen,
+			FullHash:       fullHash,
+			FullLen:        fullLen,
+			MidCheckpoints: midCheckpoints,
+			CheckedAt:      now,
 		}
 
 		if !existed {
@@ -1234,8 +1459,8 @@ func (c *IntrusionCollector) AuditLogIntegrity(ctx context.Context) []LogIntegri
 			continue
 		}
 
-		// Same inode and size >= prev.Size: verify prefix & tail at prev.Size to catch equal-size
-		// or larger in-place scrubbing/overwrites of prior log history.
+		// Same inode and size >= prev.Size: verify prefix, tail, and full/checkpoint hashes at prev.Size
+		// to catch equal-size or larger in-place scrubbing/overwrites anywhere in prior log history.
 		if prev.Size > 0 && !verifyLogStateContinuity(p, prev) {
 			findings = append(findings, LogIntegrityFinding{
 				Path:      p,
@@ -1271,22 +1496,83 @@ func hashSliceHex16(data []byte) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-func snapshotLogHashes(path string, size int64) (prefixHash string, prefixLen int64, tailOffset int64, tailHash string, tailLen int64) {
+func snapshotLogHashes(path string, size int64) (
+	prefixHash string, prefixLen int64,
+	tailOffset int64, tailHash string, tailLen int64,
+	fullHash string, fullLen int64,
+	midCheckpoints []LogHashCheckpoint,
+) {
 	if size <= 0 {
-		return "", 0, 0, "", 0
+		return
 	}
 	f, err := openRegularReadOnly(path)
 	if err != nil {
-		return "", 0, 0, "", 0
+		return
 	}
 	defer func() { _ = f.Close() }()
 
-	pLen := size
-	if pLen > logHashSampleBytes {
-		pLen = logHashSampleBytes
+	if size <= logFullHashMaxBytes {
+		// Single streaming pass over [0..size): compute prefix (first 4 KiB),
+		// tail (last 4 KiB), and full streaming SHA-256 without buffering the file.
+		fullH := sha256.New()
+		pCap := size
+		if pCap > logHashSampleBytes {
+			pCap = logHashSampleBytes
+		}
+		prefixBuf := make([]byte, 0, pCap)
+		tailBuf := make([]byte, 0, logHashSampleBytes)
+		buf := make([]byte, 32*1024)
+		var total int64
+		lr := io.LimitReader(f, size)
+		for {
+			n, rerr := lr.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				_, _ = fullH.Write(chunk)
+				if int64(len(prefixBuf)) < pCap {
+					need := int(pCap) - len(prefixBuf)
+					if need > n {
+						need = n
+					}
+					prefixBuf = append(prefixBuf, chunk[:need]...)
+				}
+				if n >= logHashSampleBytes {
+					tailBuf = append(tailBuf[:0], chunk[n-logHashSampleBytes:]...)
+				} else if len(tailBuf)+n <= logHashSampleBytes {
+					tailBuf = append(tailBuf, chunk...)
+				} else {
+					drop := len(tailBuf) + n - logHashSampleBytes
+					copy(tailBuf, tailBuf[drop:])
+					tailBuf = append(tailBuf[:len(tailBuf)-drop], chunk...)
+				}
+				total += int64(n)
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				return "", 0, 0, "", 0, "", 0, nil
+			}
+		}
+		if total > 0 {
+			fullLen = total
+			fullHash = hex.EncodeToString(fullH.Sum(nil))[:16]
+			if len(prefixBuf) > 0 {
+				prefixHash = hashSliceHex16(prefixBuf)
+				prefixLen = int64(len(prefixBuf))
+			}
+			if len(tailBuf) > 0 {
+				tailLen = int64(len(tailBuf))
+				tailOffset = total - tailLen
+				tailHash = hashSliceHex16(tailBuf)
+			}
+		}
+		return
 	}
-	pBuf := make([]byte, pLen)
-	if n, rerr := io.ReadFull(f, pBuf); n > 0 && (rerr == nil || errors.Is(rerr, io.ErrUnexpectedEOF)) {
+
+	// Large log (> 16 MiB): hash prefix 4 KiB, tail 4 KiB, and middle checkpoints at 25%, 50%, 75%.
+	pBuf := make([]byte, logHashSampleBytes)
+	if n, rerr := f.ReadAt(pBuf, 0); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
 		prefixHash = hashSliceHex16(pBuf[:n])
 		prefixLen = int64(n)
 	}
@@ -1295,26 +1581,41 @@ func snapshotLogHashes(path string, size int64) (prefixHash string, prefixLen in
 	if tOff < 0 {
 		tOff = 0
 	}
-	tWant := size - tOff
-	if tOff == 0 && tWant == prefixLen && prefixHash != "" {
-		return prefixHash, prefixLen, 0, prefixHash, prefixLen
-	}
-	tBuf := make([]byte, tWant)
+	tBuf := make([]byte, size-tOff)
 	if n, rerr := f.ReadAt(tBuf, tOff); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
 		tailOffset = tOff
 		tailHash = hashSliceHex16(tBuf[:n])
 		tailLen = int64(n)
 	}
-	return prefixHash, prefixLen, tailOffset, tailHash, tailLen
+
+	for _, off := range []int64{size / 4, size / 2, (size * 3) / 4} {
+		want := int64(logHashSampleBytes)
+		if off+want > size {
+			want = size - off
+		}
+		if off < 0 || want <= 0 {
+			continue
+		}
+		cpBuf := make([]byte, want)
+		if n, rerr := f.ReadAt(cpBuf, off); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
+			midCheckpoints = append(midCheckpoints, LogHashCheckpoint{
+				Offset: off,
+				Len:    int64(n),
+				Hash:   hashSliceHex16(cpBuf[:n]),
+			})
+		}
+	}
+	return
 }
 
 func verifyLogStateContinuity(path string, prev LogState) bool {
-	if prev.PrefixHash == "" && prev.TailHash == "" {
+	if prev.PrefixHash == "" && prev.TailHash == "" && prev.FullHash == "" && len(prev.MidCheckpoints) == 0 {
 		return true
 	}
 	f, err := openRegularReadOnly(path)
 	if err != nil {
-		return true
+		// Fail closed: an unreadable, symlink-swapped, or non-regular tracked log is tamper.
+		return false
 	}
 	defer func() { _ = f.Close() }()
 
@@ -1335,6 +1636,32 @@ func verifyLogStateContinuity(path string, prev LogState) bool {
 			return false
 		}
 		if hashSliceHex16(buf) != prev.TailHash {
+			return false
+		}
+	}
+	if prev.FullLen > 0 && prev.FullHash != "" {
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return false
+		}
+		h := sha256.New()
+		n, cerr := io.CopyN(h, f, prev.FullLen)
+		if cerr != nil || n < prev.FullLen {
+			return false
+		}
+		if hex.EncodeToString(h.Sum(nil))[:16] != prev.FullHash {
+			return false
+		}
+	}
+	for _, cp := range prev.MidCheckpoints {
+		if cp.Len <= 0 || cp.Hash == "" {
+			continue
+		}
+		buf := make([]byte, cp.Len)
+		n, rerr := f.ReadAt(buf, cp.Offset)
+		if int64(n) < cp.Len || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+			return false
+		}
+		if hashSliceHex16(buf) != cp.Hash {
 			return false
 		}
 	}
@@ -1614,6 +1941,71 @@ func hasValidHighEntropyCompressedSibling(path string) bool {
 	return zeroRatio <= maxCompressedPayloadZeroRate && entropy >= minCompressedPayloadEntropy
 }
 
+// hasValidExternalCompressedSiblingContinuity invokes `<bin> -dc` (zstd or xz) with a
+// bounded 2s timeout when installed, feeding the regular file over stdin (no path flag
+// injection or symlink TOCTOU) and reading at most 4 KiB via io.LimitReader to verify
+// actual prefix hash continuity against prev.PrefixHash. Returns handled=false only when
+// the binary is not installed on PATH; when installed, fails closed on any decompression
+// error or prefix hash mismatch (defeating magic+random-bytes decoys).
+func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int64, prefixHash string, prefixLen int64) (handled bool, valid bool) {
+	binPath, err := exec.LookPath(bin)
+	if err != nil {
+		return false, false
+	}
+	f, err := openRegularReadOnly(path)
+	if err != nil {
+		return true, false
+	}
+	defer func() { _ = f.Close() }()
+
+	want := prefixLen
+	if prefixHash == "" || want <= 0 {
+		want = minGzipUncompressedBytes(prevSize)
+	}
+	if want > logHashSampleBytes {
+		want = logHashSampleBytes
+	}
+	if want <= 0 {
+		want = 16
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), externalDecompressTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath, "-dc") // #nosec G204 -- bin is hardcoded "zstd" or "xz" resolved via exec.LookPath; input passed via Stdin
+	cmd.Stdin = f
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return true, false
+	}
+	if err := cmd.Start(); err != nil {
+		return true, false
+	}
+
+	buf := make([]byte, want)
+	n, readErr := io.ReadFull(io.LimitReader(stdout, want), buf)
+	// Stop the decompressor once the prefix sample has been read so huge rotated logs return immediately.
+	cancel()
+	waitErr := cmd.Wait()
+
+	if int64(n) < want {
+		return true, false
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return true, false
+	}
+	if prefixHash != "" && prefixLen > 0 {
+		cmpLen := prefixLen
+		if cmpLen > int64(n) {
+			return true, false
+		}
+		return true, hashSliceHex16(buf[:cmpLen]) == prefixHash
+	}
+	// When no prefix hash was recorded, require clean decompression or sufficient decompressed output.
+	_ = waitErr
+	return true, true
+}
+
 // minCompressedSiblingSize computes the minimum on-disk compressed byte floor for
 // non-gzip rotated siblings (.zst/.xz) so tiny header-only stubs are rejected.
 func minCompressedSiblingSize(prevSize int64) int64 {
@@ -1696,7 +2088,24 @@ func hasRotatedSiblingWithinChecked(
 					continue
 				}
 				return true, sid
-			default: // .zst, .xz
+			case strings.HasSuffix(lowerCand, ".zst"):
+				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "zstd", prevSize, prev.PrefixHash, prev.PrefixLen); handled {
+					if !ok {
+						continue
+					}
+					return true, sid
+				}
+				if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidHighEntropyCompressedSibling(cand) {
+					continue
+				}
+				return true, sid
+			default: // .xz
+				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "xz", prevSize, prev.PrefixHash, prev.PrefixLen); handled {
+					if !ok {
+						continue
+					}
+					return true, sid
+				}
 				if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidHighEntropyCompressedSibling(cand) {
 					continue
 				}
@@ -2941,7 +3350,9 @@ func (c *IntrusionCollector) hasRecentFanotifyEvent(path string, now time.Time) 
 
 // SuppressSelfWrite temporarily suppresses inotify MAYDAY alerts for path (and its atomic
 // temp-file siblings) for window while vigil performs self-initiated atomic writes such as
-// config.Save() or Auto-TLS rotations. Safe for concurrent use.
+// config.Save() or Auto-TLS rotations. When given a TLS directory path, suppression is
+// narrowed strictly to tls.crt and tls.key rather than blanket-suppressing the entire
+// directory. Safe for concurrent use.
 // Note: fanotify uses kernel PID attribution (evPID == selfPID) exclusively and never uses
 // SuppressSelfWrite so external processes cannot ride vigil's self-write windows.
 func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration) {
@@ -2950,6 +3361,14 @@ func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration
 		return
 	}
 	clean := filepath.Clean(trimmed)
+	targets := []string{clean}
+	if c.isProtectedTLSPath(clean) && isKeyDirectoryPath(trimmed) {
+		targets = []string{
+			filepath.Join(clean, "tls.crt"),
+			filepath.Join(clean, "tls.key"),
+		}
+	}
+
 	now := time.Now()
 	exp := now.Add(window)
 
@@ -2962,8 +3381,10 @@ func (c *IntrusionCollector) SuppressSelfWrite(path string, window time.Duration
 			delete(c.selfWriteUntil, k)
 		}
 	}
-	if prev, ok := c.selfWriteUntil[clean]; !ok || exp.After(prev) {
-		c.selfWriteUntil[clean] = exp
+	for _, t := range targets {
+		if prev, ok := c.selfWriteUntil[t]; !ok || exp.After(prev) {
+			c.selfWriteUntil[t] = exp
+		}
 	}
 	c.mu.Unlock()
 }
@@ -3019,11 +3440,6 @@ func (c *IntrusionCollector) isSelfWriteSuppressed(path string, now time.Time) b
 			delete(c.selfWriteUntil, target)
 			continue
 		}
-		// Match both exact paths and directory-scoped suppressions (e.g. <DataDir>/tls
-		// during Auto-TLS startup/rotation); file targets never match sibling files.
-		if pathWithinDir(clean, target) {
-			return true
-		}
 		if !isTemp {
 			continue
 		}
@@ -3039,8 +3455,8 @@ func (c *IntrusionCollector) isSelfWriteSuppressed(path string, now time.Time) b
 }
 
 // hasActiveSelfWriteForTemp reports whether there is an active (unexpired) SuppressSelfWrite
-// targeting path's directory or a file in path's directory (used to gate benign temp suppression
-// in inotify so external temp-file creation outside self-write windows ALWAYS alerts).
+// targeting a file in path's directory (used to gate benign temp suppression in inotify so
+// external temp-file creation outside self-write windows ALWAYS alerts).
 func (c *IntrusionCollector) hasActiveSelfWriteForTemp(path string, now time.Time) bool {
 	if path == "" {
 		return false
@@ -3054,7 +3470,7 @@ func (c *IntrusionCollector) hasActiveSelfWriteForTemp(path string, now time.Tim
 			delete(c.selfWriteUntil, target)
 			continue
 		}
-		if pathWithinDir(clean, target) || filepath.Dir(target) == dir {
+		if filepath.Dir(target) == dir {
 			return true
 		}
 	}

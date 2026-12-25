@@ -190,11 +190,9 @@ func openSQLiteWithOptions(ctx context.Context, rawPath string, maxConns int32, 
 		return nil, err
 	}
 
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(absPath, 0o600); err != nil {
-			_ = writeDB.Close()
-			return nil, fmt.Errorf("chmod sqlite db 0600: %w", err)
-		}
+	if err := chmodSQLiteFiles(absPath); err != nil {
+		_ = writeDB.Close()
+		return nil, err
 	}
 
 	s := &SQLiteStore{
@@ -226,7 +224,26 @@ func openSQLiteWithOptions(ctx context.Context, rawPath string, maxConns int32, 
 		return nil, fmt.Errorf("ping sqlite read pool: %w", err)
 	}
 	s.readDB = readDB
+	if err := chmodSQLiteFiles(absPath); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+func chmodSQLiteFiles(absPath string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if err := os.Chmod(absPath, 0o600); err != nil {
+		return fmt.Errorf("chmod sqlite db 0600: %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(absPath+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chmod sqlite %s 0600: %w", suffix, err)
+		}
+	}
+	return nil
 }
 
 // Ping verifies live connectivity to the SQLite database.

@@ -57,9 +57,11 @@ type Envelope struct {
 
 // ChallengePayload is sent by the hub in MsgChallenge frames.
 type ChallengePayload struct {
-	Nonce       string `json:"nonce"`
-	HubPubKey   string `json:"hub_pubkey"`
-	HubPubKeyFP string `json:"hub_pubkey_fp"`
+	Nonce              string `json:"nonce"`
+	HubPubKey          string `json:"hub_pubkey"`
+	HubPubKeyFP        string `json:"hub_pubkey_fp"`
+	TLSBindingRequired bool   `json:"tls_binding_required,omitempty"`
+	TLSBindingDisabled bool   `json:"tls_binding_disabled,omitempty"`
 }
 
 // HelloPayload is sent by a node in MsgHello frames to prove key possession
