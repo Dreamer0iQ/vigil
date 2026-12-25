@@ -999,9 +999,9 @@ func TestSSHTunnelLifecycleRaceKeepAliveTimeoutAndPromptPause(t *testing.T) {
 		KnownHostsPath:     khPause,
 		DisableSSHAgent:    true,
 		DisableDefaultKeys: true,
-		Timeout:            60 * time.Millisecond,
+		Timeout:            300 * time.Millisecond,
 		TrustHostKeyFn: func(string, string, string) (bool, error) {
-			time.Sleep(120 * time.Millisecond) // 2x Timeout!
+			time.Sleep(600 * time.Millisecond) // 2x Timeout!
 			return true, nil
 		},
 	})
