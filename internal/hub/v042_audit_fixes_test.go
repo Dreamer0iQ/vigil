@@ -141,13 +141,48 @@ func TestHigh3_GetOrLoadNodeAndCheckBinaryFailClosedOnStoreError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. NewServer MUST log startup hydration errors (not silently swallow them).
+	// 1. NewServer MUST fail closed (returning an error AND logging it) on startup ListNodes/ListBaselines errors.
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	st.mu.Lock()
 	st.listNodesErr = errors.New("startup list_nodes timeout")
+	st.listBaselinesErr = nil
+	st.mu.Unlock()
+
+	if _, err := NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		WatchdogInterval: time.Hour,
+		Logger:           logger,
+	}); err == nil || !strings.Contains(err.Error(), "startup list_nodes timeout") {
+		t.Fatalf("expected NewServer to fail closed on ListNodes error, got: %v", err)
+	}
+
+	st.mu.Lock()
+	st.listNodesErr = nil
 	st.listBaselinesErr = errors.New("startup list_baselines timeout")
+	st.mu.Unlock()
+
+	if _, err := NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		WatchdogInterval: time.Hour,
+		Logger:           logger,
+	}); err == nil || !strings.Contains(err.Error(), "startup list_baselines timeout") {
+		t.Fatalf("expected NewServer to fail closed on ListBaselines error, got: %v", err)
+	}
+
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "startup list_nodes timeout") || !strings.Contains(logOut, "startup list_baselines timeout") {
+		t.Fatalf("expected NewServer to log startup ListNodes/ListBaselines errors, got logs:\n%s", logOut)
+	}
+
+	// Clear list errors so Hub starts cleanly, then remove db-err-node from in-memory cache
+	// and inject GetNode error to exercise getOrLoadNode + handshake fail-closed path.
+	st.mu.Lock()
+	st.listNodesErr = nil
+	st.listBaselinesErr = nil
 	st.mu.Unlock()
 
 	srv, err := NewServer(ServerConfig{
@@ -161,16 +196,11 @@ func TestHigh3_GetOrLoadNodeAndCheckBinaryFailClosedOnStoreError(t *testing.T) {
 	}
 	defer srv.Close()
 
-	logOut := logBuf.String()
-	if !strings.Contains(logOut, "startup list_nodes timeout") || !strings.Contains(logOut, "startup list_baselines timeout") {
-		t.Fatalf("expected NewServer to log startup ListNodes/ListBaselines errors, got logs:\n%s", logOut)
-	}
+	srv.mu.Lock()
+	delete(srv.nodes, "db-err-node")
+	srv.mu.Unlock()
 
-	// Because startup hydration failed, srv.nodes does NOT contain db-err-node yet.
-	// Clear list errors, inject GetNode error, and test direct getOrLoadNode + handshake!
 	st.mu.Lock()
-	st.listNodesErr = nil
-	st.listBaselinesErr = nil
 	st.getNodeErr = errors.New("postgres read timeout")
 	st.mu.Unlock()
 

@@ -547,7 +547,10 @@ func isProtectedService(name string) bool {
 	}
 	if strings.HasPrefix(trimmed, "wg-quick@") ||
 		strings.HasPrefix(trimmed, "postgresql@") ||
-		strings.HasPrefix(trimmed, "postgresql-") {
+		strings.HasPrefix(trimmed, "postgresql-") ||
+		strings.HasPrefix(trimmed, "vigil@") ||
+		strings.HasPrefix(trimmed, "sshd@") ||
+		strings.HasPrefix(trimmed, "ssh@") {
 		return true
 	}
 	return false
@@ -561,7 +564,7 @@ func isDangerousSystemdUnit(name string) bool {
 
 func isVigilService(name string) bool {
 	trimmed := stripSystemdActionSuffix(name)
-	return trimmed == "vigil"
+	return trimmed == "vigil" || strings.HasPrefix(trimmed, "vigil@")
 }
 
 func defaultSystemdShow(ctx context.Context, unit string) (string, []string, error) {

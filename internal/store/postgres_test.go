@@ -338,6 +338,37 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		if got, _ := s.IsTrusted(ctx, "ip", "10.20.5.7"); got {
 			t.Fatal("expected deleted rule to stop matching")
 		}
+
+		// Storage-layer wildcard rejection.
+		for _, bad := range []string{"*", "a*", "?a", "[a-z]*", "0.0.0.0/0", "::/0"} {
+			if err := s.SaveTrustRule(ctx, &core.TrustRule{
+				ID: "tr-bad-" + bad, Scope: "process", MatchExpr: bad,
+			}); err == nil {
+				t.Fatalf("SaveTrustRule(%q) succeeded, want error", bad)
+			}
+		}
+
+		// Atomic SaveTrustRuleAndUpdateIncident / SaveTrustRuleAndUpdateVuln contract.
+		atomicStore, ok := s.(core.TrustRuleAtomicStore)
+		if !ok {
+			t.Fatal("store does not implement core.TrustRuleAtomicStore")
+		}
+		if err := atomicStore.SaveTrustRuleAndUpdateIncident(ctx, &core.TrustRule{
+			ID: "tr-contract-orphan-inc", Scope: "process", MatchExpr: "/usr/bin/ok-daemon",
+		}, "no-such-incident", core.IncidentStatusMuted); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("SaveTrustRuleAndUpdateIncident(missing) = %v, want ErrNotFound", err)
+		}
+		if _, err := s.GetTrustRule(ctx, "tr-contract-orphan-inc"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("orphan incident trust rule leaked: %v", err)
+		}
+		if err := atomicStore.SaveTrustRuleAndUpdateVuln(ctx, &core.TrustRule{
+			ID: "tr-contract-orphan-vuln", Scope: "cve", MatchExpr: "CVE-2025-8888",
+		}, "no-such-vuln", core.VulnStatusAccepted); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("SaveTrustRuleAndUpdateVuln(missing) = %v, want ErrNotFound", err)
+		}
+		if _, err := s.GetTrustRule(ctx, "tr-contract-orphan-vuln"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("orphan vuln trust rule leaked: %v", err)
+		}
 	})
 
 	t.Run("baselines", func(t *testing.T) {
@@ -951,9 +982,19 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		t2 := t1.Add(time.Minute)
 
 		if err := s.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
-			NodeID:      "snap-a",
-			Services:    []core.ServiceStatus{{Name: "nginx.service", State: "active", Active: true}},
-			Ports:       []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 80, Public: true}},
+			NodeID:   "snap-a",
+			Services: []core.ServiceStatus{{Name: "nginx.service", State: "active", Active: true}},
+			Ports:    []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 80, Public: true}},
+			CronJobs: []core.CronJob{{
+				NodeID:     "snap-a",
+				Kind:       "cron",
+				Source:     "/etc/cron.d/backup",
+				Schedule:   "0 2 * * *",
+				User:       "root",
+				Command:    "/usr/local/bin/backup.sh",
+				FilePath:   "/etc/cron.d/backup",
+				Suspicious: false,
+			}},
 			CollectedAt: t1,
 		}); err != nil {
 			t.Fatalf("SaveNodeSnapshot snap-a v1: %v", err)
@@ -968,12 +1009,32 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		}
 		// Upsert snap-a with newer state so ListLatestNodeSnapshots returns only the latest per node.
 		if err := s.SaveNodeSnapshot(ctx, &core.NodeSnapshot{
-			NodeID:      "snap-a",
-			Services:    []core.ServiceStatus{{Name: "caddy.service", State: "active", Active: true}},
-			Ports:       []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, Public: true, Warnings: []string{"tls-ok"}}},
+			NodeID:   "snap-a",
+			Services: []core.ServiceStatus{{Name: "caddy.service", State: "active", Active: true}},
+			Ports:    []core.PortExposure{{Proto: "tcp", LocalAddr: "0.0.0.0", Port: 443, Public: true, Warnings: []string{"tls-ok"}}},
+			CronJobs: []core.CronJob{{
+				NodeID:     "snap-a",
+				Kind:       "timer",
+				Source:     "systemd",
+				Schedule:   "daily",
+				User:       "root",
+				Command:    "/usr/bin/certbot renew",
+				FilePath:   "/etc/systemd/system/certbot.timer",
+				NextRun:    "2026-12-26T00:00:00Z",
+				Suspicious: true,
+				RiskReason: "custom timer",
+			}},
 			CollectedAt: t2,
 		}); err != nil {
 			t.Fatalf("SaveNodeSnapshot snap-a v2: %v", err)
+		}
+
+		gotSingle, err := s.GetNodeSnapshot(ctx, "snap-a")
+		if err != nil {
+			t.Fatalf("GetNodeSnapshot snap-a: %v", err)
+		}
+		if len(gotSingle.CronJobs) != 1 || gotSingle.CronJobs[0].Kind != "timer" || gotSingle.CronJobs[0].Command != "/usr/bin/certbot renew" || !gotSingle.CronJobs[0].Suspicious || gotSingle.CronJobs[0].RiskReason != "custom timer" {
+			t.Fatalf("unexpected GetNodeSnapshot CronJobs for snap-a: %+v", gotSingle.CronJobs)
 		}
 
 		snaps, err := s.ListLatestNodeSnapshots(ctx)
@@ -981,7 +1042,7 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 			t.Fatalf("ListLatestNodeSnapshots: %v", err)
 		}
 		gotA, ok := snaps["snap-a"]
-		if !ok || len(gotA.Services) != 1 || gotA.Services[0].Name != "caddy.service" || len(gotA.Ports) != 1 || gotA.Ports[0].Port != 443 {
+		if !ok || len(gotA.Services) != 1 || gotA.Services[0].Name != "caddy.service" || len(gotA.Ports) != 1 || gotA.Ports[0].Port != 443 || len(gotA.CronJobs) != 1 || gotA.CronJobs[0].Kind != "timer" {
 			t.Fatalf("unexpected latest snapshot for snap-a: ok=%v got=%+v", ok, gotA)
 		}
 		if !gotA.CollectedAt.Equal(t2) {
@@ -995,11 +1056,12 @@ func runStoreContractTests(t *testing.T, s core.Store) {
 		// Verify returned snapshots are isolated copies (mutations do not leak back into store).
 		gotA.Services[0].Name = "mutated.service"
 		gotA.Ports[0].Warnings[0] = "mutated"
+		gotA.CronJobs[0].Command = "mutated-cmd"
 		reloaded, err := s.ListLatestNodeSnapshots(ctx)
 		if err != nil {
 			t.Fatalf("ListLatestNodeSnapshots reload: %v", err)
 		}
-		if reloaded["snap-a"].Services[0].Name != "caddy.service" || reloaded["snap-a"].Ports[0].Warnings[0] != "tls-ok" {
+		if reloaded["snap-a"].Services[0].Name != "caddy.service" || reloaded["snap-a"].Ports[0].Warnings[0] != "tls-ok" || reloaded["snap-a"].CronJobs[0].Command != "/usr/bin/certbot renew" {
 			t.Fatalf("mutation leaked into store: %+v", reloaded["snap-a"])
 		}
 	})

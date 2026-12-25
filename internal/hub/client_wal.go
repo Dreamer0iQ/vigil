@@ -158,6 +158,16 @@ func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 
 	clampFuture := c.clampFutureOnReconnect
 	c.clampFutureOnReconnect = false
+	syncedNow := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
+
+	// Always clamp pending priority MAYDAY timestamps to the Hub-synced clock before
+	// any early return so a fast local clock can never promote a future-dated MAYDAY
+	// and trigger an infinite future_event_ts reconnect loop.
+	for i := range c.maydayQueue {
+		if c.maydayQueue[i].ts.IsZero() || c.maydayQueue[i].ts.After(syncedNow) {
+			c.maydayQueue[i].ts = syncedNow
+		}
+	}
 
 	all := c.ring.all()
 	if len(all) == 0 {
@@ -185,13 +195,14 @@ func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 	}
 
 	clamped := false
+	clampLimit := syncedNow.Add(maxFutureEventSkew / 2)
 	if clampFuture {
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		for i := range all {
-			if all[i].TS.After(now) {
-				all[i].TS = now
-				clamped = true
-			}
+		clampLimit = syncedNow
+	}
+	for i := range all {
+		if all[i].TS.IsZero() || all[i].TS.After(clampLimit) {
+			all[i].TS = syncedNow
+			clamped = true
 		}
 	}
 
@@ -239,13 +250,17 @@ func (c *NodeClient) rechainPreHandshakeLocked(hubSeq int64, hubHash string) {
 	for _, oldEv := range all {
 		_, wasMayday := c.maydaySeqs[oldEv.Seq]
 		curSeq++
+		evTS := oldEv.TS.UTC().Truncate(time.Microsecond)
+		if evTS.IsZero() || evTS.After(syncedNow) {
+			evTS = syncedNow
+		}
 		ev := core.SignedEvent{
 			Seq:         curSeq,
 			NodeID:      oldEv.NodeID,
 			EventType:   oldEv.EventType,
 			PrevHash:    curHash,
 			PayloadJSON: oldEv.PayloadJSON,
-			TS:          oldEv.TS,
+			TS:          evTS,
 		}
 		if err := SignEvent(c.privKey, &ev); err != nil {
 			continue
@@ -499,72 +514,106 @@ func (c *NodeClient) compactWALLocked() {
 	c.chainStateMu.Unlock()
 
 	maxBytes := c.maxWALBytes()
-	var buf bytes.Buffer
-	for i := range ringEvs {
-		ev := ringEvs[i]
-		if ev.Seq <= ackedSeq {
-			continue
-		}
-		_, isM := maydaySeqs[ev.Seq]
+
+	// Priority 1: serialize and preserve ALL pending MAYDAYs FIRST within the WAL cap
+	// so high-volume normal traffic in ringEvs can NEVER evict priority tamper alerts.
+	encodedMaydays := make([][]byte, 0, len(maydays))
+	for _, pm := range maydays {
 		b, err := json.Marshal(walEntry{
-			Kind:     "event",
-			NodeID:   c.cfg.NodeID,
-			Event:    &ev,
-			IsMayday: isM || isMaydayEventType(ev.EventType),
+			Kind:        "mayday_pending",
+			NodeID:      c.cfg.NodeID,
+			MaydayID:    pm.id,
+			EventType:   pm.eventType,
+			PayloadJSON: pm.payloadJSON,
+			TS:          pm.ts,
 		})
 		if err != nil {
 			continue
 		}
-		if maxBytes > 0 && int64(buf.Len()+len(b)+1) > maxBytes {
-			c.log.Warn("pending events WAL reached size cap during compaction; truncating oldest excess entries",
-				"path", c.walPath, "max_bytes", maxBytes)
-			break
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
+		encodedMaydays = append(encodedMaydays, b)
 	}
 
-	// Keep the newest pending MAYDAYs that fit within the remaining WAL size budget.
-	if len(maydays) > 0 {
-		encodedMaydays := make([][]byte, 0, len(maydays))
-		for _, pm := range maydays {
+	maydayStart := 0
+	maydayBytes := int64(0)
+	if maxBytes > 0 && len(encodedMaydays) > 0 {
+		maydayStart = len(encodedMaydays)
+		for i := len(encodedMaydays) - 1; i >= 0; i-- {
+			need := int64(len(encodedMaydays[i]) + 1)
+			if maydayBytes+need > maxBytes {
+				break
+			}
+			maydayBytes += need
+			maydayStart = i
+		}
+		if maydayStart > 0 {
+			c.log.Warn("pending events WAL reached size cap during compaction; truncating oldest excess pending MAYDAYs",
+				"path", c.walPath, "max_bytes", maxBytes, "dropped_maydays", maydayStart)
+		}
+	} else {
+		for _, b := range encodedMaydays {
+			maydayBytes += int64(len(b) + 1)
+		}
+	}
+	keptMaydays := encodedMaydays[maydayStart:]
+
+	// Priority 2: fill the remaining WAL budget with the newest unacknowledged ringEvs
+	// (keeping a contiguous newest suffix in ascending seq order).
+	var keptEvents [][]byte
+	droppedEvents := 0
+	remaining := maxBytes - maydayBytes
+	if maxBytes <= 0 || remaining > 0 {
+		usedEvBytes := int64(0)
+		for i := len(ringEvs) - 1; i >= 0; i-- {
+			ev := ringEvs[i]
+			if ev.Seq <= ackedSeq {
+				continue
+			}
+			_, isM := maydaySeqs[ev.Seq]
 			b, err := json.Marshal(walEntry{
-				Kind:        "mayday_pending",
-				NodeID:      c.cfg.NodeID,
-				MaydayID:    pm.id,
-				EventType:   pm.eventType,
-				PayloadJSON: pm.payloadJSON,
-				TS:          pm.ts,
+				Kind:     "event",
+				NodeID:   c.cfg.NodeID,
+				Event:    &ev,
+				IsMayday: isM || isMaydayEventType(ev.EventType),
 			})
 			if err != nil {
 				continue
 			}
-			encodedMaydays = append(encodedMaydays, b)
-		}
-		startIdx := 0
-		if maxBytes > 0 {
-			remaining := maxBytes - int64(buf.Len())
-			used := int64(0)
-			startIdx = len(encodedMaydays)
-			for i := len(encodedMaydays) - 1; i >= 0; i-- {
-				need := int64(len(encodedMaydays[i]) + 1)
-				if used+need > remaining && startIdx < len(encodedMaydays) {
-					break
-				}
-				if used+need > remaining {
-					// Even a single MAYDAY exceeds remaining budget; keep it only if buf is empty.
-					if buf.Len() > 0 {
-						break
+			need := int64(len(b) + 1)
+			if maxBytes > 0 && usedEvBytes+need > remaining {
+				droppedEvents++
+				for j := i - 1; j >= 0; j-- {
+					if ringEvs[j].Seq > ackedSeq {
+						droppedEvents++
 					}
 				}
-				used += need
-				startIdx = i
+				break
+			}
+			usedEvBytes += need
+			keptEvents = append(keptEvents, b)
+		}
+		for l, r := 0, len(keptEvents)-1; l < r; l, r = l+1, r-1 {
+			keptEvents[l], keptEvents[r] = keptEvents[r], keptEvents[l]
+		}
+	} else {
+		for i := range ringEvs {
+			if ringEvs[i].Seq > ackedSeq {
+				droppedEvents++
 			}
 		}
-		for i := startIdx; i < len(encodedMaydays); i++ {
-			buf.Write(encodedMaydays[i])
-			buf.WriteByte('\n')
-		}
+	}
+	if droppedEvents > 0 {
+		c.log.Warn("pending events WAL reached size cap during compaction; truncating oldest excess entries",
+			"path", c.walPath, "max_bytes", maxBytes, "dropped_events", droppedEvents, "kept_maydays", len(keptMaydays))
+	}
+
+	var buf bytes.Buffer
+	for _, b := range keptMaydays {
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	for _, b := range keptEvents {
+		buf.Write(b)
+		buf.WriteByte('\n')
 	}
 
 	c.notifySelfWrite(c.walPath)

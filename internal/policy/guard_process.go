@@ -245,8 +245,13 @@ func isSSHServiceCgroup(procRoot string, pid int) bool {
 			continue
 		}
 		for _, seg := range strings.Split(parts[2], "/") {
-			switch strings.ToLower(strings.TrimSpace(seg)) {
+			lower := strings.ToLower(strings.TrimSpace(seg))
+			switch lower {
 			case "ssh.service", "sshd.service", "ssh.socket", "sshd.socket":
+				return true
+			}
+			if (strings.HasSuffix(lower, ".service") || strings.HasSuffix(lower, ".socket")) &&
+				(strings.HasPrefix(lower, "ssh@") || strings.HasPrefix(lower, "sshd@")) {
 				return true
 			}
 		}

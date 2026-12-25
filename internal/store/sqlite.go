@@ -44,7 +44,7 @@ type sqlRowScanner interface {
 
 // OpenSQLite opens (or creates) a SQLite database at path (or ":memory:"),
 // configures WAL mode, security/memory PRAGMAs, 0600 file permissions, and runs
-// idempotent schema migrations v1..v9.
+// idempotent schema migrations v1..v10.
 func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 	return openSQLiteWithOptions(ctx, path, 0, false, false)
 }

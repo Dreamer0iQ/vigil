@@ -193,6 +193,12 @@ func (s *SQLiteStore) UpdateActionStatus(ctx context.Context, id, status string)
 // --- Trust rules ---
 
 func (s *SQLiteStore) SaveTrustRule(ctx context.Context, rule *core.TrustRule) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
 	if rule.CreatedAt.IsZero() {
 		rule.CreatedAt = time.Now().UTC()
 	}
@@ -206,6 +212,124 @@ func (s *SQLiteStore) SaveTrustRule(ctx context.Context, rule *core.TrustRule) e
 			expires_at = EXCLUDED.expires_at
 	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, formatSQLiteTimePtr(rule.ExpiresAt), formatSQLiteTime(rule.CreatedAt))
 	return err
+}
+
+// SaveTrustRuleAndUpdateIncident validates rule, verifies incidentID exists, upserts rule,
+// and updates incident status atomically inside a single SQLite transaction.
+func (s *SQLiteStore) SaveTrustRuleAndUpdateIncident(ctx context.Context, rule *core.TrustRule, incidentID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sqlite trust rule incident tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE incidents SET status = ?, updated_at = ? WHERE id = ?`,
+		newStatus, formatSQLiteTime(now), incidentID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return core.ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO trust_rules (id, scope, match_expr, note, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = EXCLUDED.scope,
+			match_expr = EXCLUDED.match_expr,
+			note = EXCLUDED.note,
+			expires_at = EXCLUDED.expires_at
+	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, formatSQLiteTimePtr(rule.ExpiresAt), formatSQLiteTime(rule.CreatedAt)); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sqlite trust rule incident tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// SaveTrustRuleAndUpdateVuln validates rule, verifies vulnID exists, upserts rule,
+// and updates vulnerability status atomically inside a single SQLite transaction.
+func (s *SQLiteStore) SaveTrustRuleAndUpdateVuln(ctx context.Context, rule *core.TrustRule, vulnID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sqlite trust rule vuln tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE vulns SET status = ?, updated_at = ? WHERE id = ?`,
+		newStatus, formatSQLiteTime(now), vulnID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return core.ErrNotFound
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO trust_rules (id, scope, match_expr, note, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = EXCLUDED.scope,
+			match_expr = EXCLUDED.match_expr,
+			note = EXCLUDED.note,
+			expires_at = EXCLUDED.expires_at
+	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, formatSQLiteTimePtr(rule.ExpiresAt), formatSQLiteTime(rule.CreatedAt)); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sqlite trust rule vuln tx: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func scanSQLiteTrustRule(row sqlRowScanner) (*core.TrustRule, error) {

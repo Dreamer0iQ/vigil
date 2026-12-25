@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 var sqliteSchemaMigrations = []schemaMigration{
@@ -319,6 +320,12 @@ var sqliteSchemaMigrations = []schemaMigration{
 			`CREATE INDEX IF NOT EXISTS idx_vulns_node_status_rank ON vulns (node_id, status, kev DESC, cvss DESC, detected_at DESC)`,
 		},
 	},
+	{
+		version: 10,
+		stmts: []string{
+			`ALTER TABLE node_snapshots ADD COLUMN cron_jobs_json TEXT NOT NULL DEFAULT '[]'`,
+		},
+	},
 }
 
 func readSQLiteSchemaVersion(ctx context.Context, q interface {
@@ -336,6 +343,48 @@ func readSQLiteSchemaVersion(ctx context.Context, q interface {
 		return 0, fmt.Errorf("read sqlite schema_migrations version: %w", err)
 	}
 	return currentVersion, nil
+}
+
+func sqliteTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// execSQLiteMigrationStmt executes a migration statement, making
+// "ALTER TABLE <table> ADD COLUMN <col> ..." idempotent if the column already exists.
+func execSQLiteMigrationStmt(ctx context.Context, tx *sql.Tx, stmt string) error {
+	fields := strings.Fields(stmt)
+	if len(fields) >= 6 &&
+		strings.EqualFold(fields[0], "ALTER") &&
+		strings.EqualFold(fields[1], "TABLE") &&
+		strings.EqualFold(fields[3], "ADD") &&
+		strings.EqualFold(fields[4], "COLUMN") {
+		table := strings.Trim(fields[2], "`\"[]")
+		col := strings.Trim(fields[5], "`\"[]")
+		if has, err := sqliteTableHasColumn(ctx, tx, table, col); err != nil {
+			return err
+		} else if has {
+			return nil
+		}
+	}
+	_, err := tx.ExecContext(ctx, stmt)
+	return err
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -400,7 +449,7 @@ func (s *SQLiteStore) applyMigration(ctx context.Context, mig schemaMigration, c
 	}
 
 	for _, stmt := range mig.stmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		if err := execSQLiteMigrationStmt(ctx, tx, stmt); err != nil {
 			return fmt.Errorf("migrate sqlite v%d: %w", mig.version, err)
 		}
 	}

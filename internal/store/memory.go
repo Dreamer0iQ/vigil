@@ -648,21 +648,83 @@ func (m *MemoryStore) UpdateActionStatus(_ context.Context, id, status string) e
 
 // --- Trust rules ---
 
-func (m *MemoryStore) SaveTrustRule(_ context.Context, rule *core.TrustRule) error {
-	if rule.CreatedAt.IsZero() {
-		rule.CreatedAt = time.Now().UTC()
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryStore) saveTrustRuleLocked(rule *core.TrustRule) {
 	if existing, ok := m.trustRules[rule.ID]; ok {
 		existing.Scope = rule.Scope
 		existing.MatchExpr = rule.MatchExpr
 		existing.Note = rule.Note
 		existing.ExpiresAt = cloneTimePtr(rule.ExpiresAt)
 		m.trustRules[rule.ID] = existing
-		return nil
+		return
 	}
 	m.trustRules[rule.ID] = cloneTrustRule(*rule)
+}
+
+func (m *MemoryStore) SaveTrustRule(_ context.Context, rule *core.TrustRule) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = time.Now().UTC()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.saveTrustRuleLocked(rule)
+	return nil
+}
+
+// SaveTrustRuleAndUpdateIncident validates rule, verifies incidentID exists, upserts rule,
+// and updates incident status atomically under MemoryStore's write mutex.
+func (m *MemoryStore) SaveTrustRuleAndUpdateIncident(_ context.Context, rule *core.TrustRule, incidentID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inc, ok := m.incidents[incidentID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	inc.Status = newStatus
+	inc.UpdatedAt = now
+	m.incidents[incidentID] = inc
+	m.saveTrustRuleLocked(rule)
+	return nil
+}
+
+// SaveTrustRuleAndUpdateVuln validates rule, verifies vulnID exists, upserts rule,
+// and updates vulnerability status atomically under MemoryStore's write mutex.
+func (m *MemoryStore) SaveTrustRuleAndUpdateVuln(_ context.Context, rule *core.TrustRule, vulnID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.vulns[vulnID]
+	if !ok {
+		return core.ErrNotFound
+	}
+	v.Status = newStatus
+	v.UpdatedAt = now
+	m.vulns[vulnID] = v
+	m.saveTrustRuleLocked(rule)
 	return nil
 }
 
@@ -1509,6 +1571,10 @@ func cloneNodeSnapshot(snap core.NodeSnapshot) core.NodeSnapshot {
 			cp.Ports[i] = p
 		}
 	}
+	if snap.CronJobs != nil {
+		cp.CronJobs = make([]core.CronJob, len(snap.CronJobs))
+		copy(cp.CronJobs, snap.CronJobs)
+	}
 	return cp
 }
 
@@ -1672,7 +1738,7 @@ func (m *MemoryStore) PruneOldData(_ context.Context, policy core.RetentionPolic
 				if rule.Scope != "cve" && rule.Scope != "*" {
 					continue
 				}
-				if rule.MatchExpr != cve && rule.MatchExpr != "*" {
+				if rule.MatchExpr != cve {
 					continue
 				}
 				if rule.ExpiresAt == nil || rule.ExpiresAt.After(now) {

@@ -339,7 +339,7 @@ func (c *NodeClient) enqueueMaydayLocked(eventType, payloadJSON string, ts time.
 		id:          id,
 		eventType:   eventType,
 		payloadJSON: payloadJSON,
-		ts:          ts.UTC().Truncate(time.Microsecond),
+		ts:          c.clampEventTSLocked(ts),
 	})
 	c.notifyMaydayLocked()
 	return id
@@ -434,7 +434,7 @@ func (c *NodeClient) promoteMaydaysLocked(baseSeq int64, baseHash string) (promo
 			EventType:   pm.eventType,
 			PrevHash:    curHash,
 			PayloadJSON: pm.payloadJSON,
-			TS:          pm.ts,
+			TS:          c.clampEventTSLocked(pm.ts),
 		}
 		if err := SignEvent(c.privKey, &ev); err != nil {
 			continue
@@ -453,7 +453,7 @@ func (c *NodeClient) promoteMaydaysLocked(baseSeq int64, baseHash string) (promo
 			EventType:   oldEv.EventType,
 			PrevHash:    curHash,
 			PayloadJSON: oldEv.PayloadJSON,
-			TS:          oldEv.TS,
+			TS:          c.clampEventTSLocked(oldEv.TS),
 		}
 		if err := SignEvent(c.privKey, &ev); err != nil {
 			continue
@@ -493,7 +493,7 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 		c.log.Warn("event_ack missing timestamp", "seq", ack.AckSeq)
 		return
 	}
-	skew := time.Since(ack.TS)
+	skew := c.syncedNowUTC().Sub(ack.TS)
 	if skew < -commandMaxSkew || skew > commandMaxSkew {
 		c.log.Warn("event_ack timestamp outside allowed skew window", "seq", ack.AckSeq, "skew", skew)
 		return
@@ -511,6 +511,7 @@ func (c *NodeClient) handleEventAck(hubPub ed25519.PublicKey, sessionNonce strin
 	var persistHash string
 	var needWALCompact bool
 	c.mu.Lock()
+	c.recordHubClockLocked(ack.TS)
 	if seq <= c.lastSeq {
 		ev, inRing := c.ring.find(seq)
 		if inRing && ack.AckHash != "" && ev.Hash != ack.AckHash {
@@ -757,12 +758,12 @@ func (c *NodeClient) SendMayday(ctx context.Context, eventType string, payload a
 		return fmt.Errorf("marshal event payload: %w", err)
 	}
 	payloadStr := capEventPayloadJSON(c.cfg.NodeID, eventType, payloadBytes)
-	ts := time.Now().UTC().Truncate(time.Microsecond)
 
 	// Non-blocking fast path serialized with compactWAL via walMu -> mu (never acquires eventMu).
 	c.walMu.Lock()
 	c.mu.Lock()
 	if c.replaying {
+		ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 		id := c.enqueueMaydayLocked(eventType, payloadStr, ts)
 		c.mu.Unlock()
 		c.appendWALEntryLocked(walEntry{
@@ -777,6 +778,7 @@ func (c *NodeClient) SendMayday(ctx context.Context, eventType string, payload a
 		return nil
 	}
 	if !c.connected || c.conn == nil {
+		ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 		id := c.enqueueMaydayLocked(eventType, payloadStr, ts)
 		c.mu.Unlock()
 		c.appendWALEntryLocked(walEntry{
@@ -843,13 +845,15 @@ func (c *NodeClient) emitEventPayload(ctx context.Context, msgType, eventType, p
 	c.mu.Lock()
 	if isMayday {
 		if c.replaying {
+			ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 			c.mu.Unlock()
-			c.enqueueAndPersistMayday(eventType, payloadStr, time.Now().UTC().Truncate(time.Microsecond))
+			c.enqueueAndPersistMayday(eventType, payloadStr, ts)
 			return nil, nil
 		}
 		if !c.connected || c.conn == nil {
+			ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 			c.mu.Unlock()
-			c.enqueueAndPersistMayday(eventType, payloadStr, time.Now().UTC().Truncate(time.Microsecond))
+			c.enqueueAndPersistMayday(eventType, payloadStr, ts)
 			return nil, ErrNotConnected
 		}
 	}
@@ -857,8 +861,9 @@ func (c *NodeClient) emitEventPayload(ctx context.Context, msgType, eventType, p
 	for c.ring.isFull() && c.ring.oldestSeq() > c.ackedSeq {
 		if (!c.connected || c.conn == nil) && !c.replaying {
 			if isMayday {
+				ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 				c.mu.Unlock()
-				c.enqueueAndPersistMayday(eventType, payloadStr, time.Now().UTC().Truncate(time.Microsecond))
+				c.enqueueAndPersistMayday(eventType, payloadStr, ts)
 				return nil, ErrNotConnected
 			}
 			c.offlineDropped++
@@ -899,8 +904,9 @@ func (c *NodeClient) emitEventPayload(ctx context.Context, msgType, eventType, p
 						c.connected = false
 						c.notifyAckLocked()
 					}
+					ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 					c.mu.Unlock()
-					c.enqueueAndPersistMayday(eventType, payloadStr, time.Now().UTC().Truncate(time.Microsecond))
+					c.enqueueAndPersistMayday(eventType, payloadStr, ts)
 					if stalled != nil {
 						_ = stalled.CloseNow()
 					}
@@ -927,7 +933,7 @@ func (c *NodeClient) emitEventPayload(ctx context.Context, msgType, eventType, p
 
 	if isMayday && (c.replaying || !c.connected || c.conn == nil) {
 		wasReplaying := c.replaying
-		ts := time.Now().UTC().Truncate(time.Microsecond)
+		ts := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
 		id := c.enqueueMaydayLocked(eventType, payloadStr, ts)
 		c.mu.Unlock()
 		c.appendWALEntryLocked(walEntry{
@@ -956,7 +962,7 @@ func (c *NodeClient) emitEventPayload(ctx context.Context, msgType, eventType, p
 		EventType:   eventType,
 		PrevHash:    prevHash,
 		PayloadJSON: payloadStr,
-		TS:          time.Now().UTC().Truncate(time.Microsecond),
+		TS:          c.syncedNowLocked().UTC().Truncate(time.Microsecond),
 	}
 	if err := SignEvent(c.privKey, &ev); err != nil {
 		c.mu.Unlock()
@@ -1060,7 +1066,7 @@ func (c *NodeClient) sendBusyCommandAck(ctx context.Context, conn *websocket.Con
 	if env.TS.IsZero() {
 		return
 	}
-	skew := time.Since(env.TS)
+	skew := c.syncedNowUTC().Sub(env.TS)
 	if skew < -commandMaxSkew || skew > commandMaxSkew {
 		return
 	}
@@ -1111,7 +1117,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 		})
 		return
 	}
-	skew := time.Since(env.TS)
+	skew := c.syncedNowUTC().Sub(env.TS)
 	if skew < -commandMaxSkew || skew > commandMaxSkew {
 		c.sendCommandAck(ctx, conn, sessionNonce, core.CommandResponse{
 			ID:    req.ID,
@@ -1201,7 +1207,7 @@ func (c *NodeClient) handleCommand(ctx context.Context, conn *websocket.Conn, hu
 }
 
 func (c *NodeClient) sendCommandAck(ctx context.Context, conn *websocket.Conn, sessionNonce string, resp core.CommandResponse) {
-	ackTS := time.Now().UTC()
+	ackTS := c.syncedNowUTC()
 	rawPayload, err := json.Marshal(resp)
 	if err != nil {
 		return
