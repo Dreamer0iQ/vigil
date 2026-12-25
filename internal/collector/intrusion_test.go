@@ -462,9 +462,9 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 			t.Fatalf("ext %s: expected CRITICAL truncated against undersized 200-byte stub, got %+v", tc.ext, fsUnder)
 		}
 
-		// 3. Magic + high-entropy random bytes: when the external decompressor (zstd/xz) is installed,
-		//    it MUST fail closed (rejected as truncated); when the binary is absent, size-floor +
-		//    entropy fallback applies.
+		// 3. Magic + high-entropy random bytes MUST ALWAYS fail closed (rejected as CRITICAL truncated)
+		//    whether or not the external decompressor (zstd/xz) is installed — never accept unverified
+		//    random-byte decoys via an entropy fallback.
 		if err := os.WriteFile(logPath, largeLog, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -476,19 +476,9 @@ func TestAuditLogIntegrityCompressedNonGzipSizeFloors(t *testing.T) {
 		if err := os.Truncate(logPath, 0); err != nil {
 			t.Fatal(err)
 		}
-		bin := "xz"
-		if tc.ext == ".1.zst" {
-			bin = "zstd"
-		}
-		if _, lookErr := exec.LookPath(bin); lookErr == nil {
-			fsFake := ic.AuditLogIntegrity(ctx)
-			if len(fsFake) != 1 || fsFake[0].Kind != "truncated" || fsFake[0].Severity != core.SeverityCritical {
-				t.Fatalf("ext %s: expected CRITICAL truncated when %s rejects magic+random decoy, got %+v", tc.ext, bin, fsFake)
-			}
-		} else {
-			if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-				t.Fatalf("ext %s: expected 0 findings for high-entropy fallback when %s is absent, got %+v", tc.ext, bin, fsOK)
-			}
+		fsFake := ic.AuditLogIntegrity(ctx)
+		if len(fsFake) != 1 || fsFake[0].Kind != "truncated" || fsFake[0].Severity != core.SeverityCritical {
+			t.Fatalf("ext %s: expected CRITICAL truncated against magic+random decoy, got %+v", tc.ext, fsFake)
 		}
 		_ = os.Remove(sibling)
 	}
@@ -593,21 +583,21 @@ func TestAuditLogIntegrityRejectsMagicPlusZerosZstAndXzStubs(t *testing.T) {
 			t.Fatalf("expected CRITICAL truncated when .1.xz content mismatches log prefix, got %+v", fsMismatch)
 		}
 		_ = os.Remove(logPath + ".1.xz")
-	}
 
-	// Matching content .1.xz rotated archive MUST be accepted.
-	if err := os.WriteFile(logPath, realPlain, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = ic.AuditLogIntegrity(ctx)
-	if err := os.WriteFile(logPath+".1.xz", realXZ, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(logPath, 0); err != nil {
-		t.Fatal(err)
-	}
-	if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
-		t.Fatalf("expected 0 findings for genuine matching .1.xz rotated archive, got %+v", fsOK)
+		// Matching content .1.xz rotated archive MUST be accepted when xz is installed.
+		if err := os.WriteFile(logPath, realPlain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = ic.AuditLogIntegrity(ctx)
+		if err := os.WriteFile(logPath+".1.xz", realXZ, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(logPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		if fsOK := ic.AuditLogIntegrity(ctx); len(fsOK) != 0 {
+			t.Fatalf("expected 0 findings for genuine matching .1.xz rotated archive, got %+v", fsOK)
+		}
 	}
 }
 

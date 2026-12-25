@@ -28,6 +28,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sys/unix"
+
 	"vigil/internal/core"
 	"vigil/internal/netguard"
 )
@@ -58,9 +60,10 @@ const (
 )
 
 var (
-	reAPKPackage    = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
-	vulnReGoPre     = regexp.MustCompile(`^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(alpha|beta|rc)([0-9]+)$`)
-	vulnReGoTwoPart = regexp.MustCompile(`^([0-9]+)\.([0-9]+)$`)
+	reAPKPackage           = regexp.MustCompile(`^(.+)-([0-9][^\s-]*-r[0-9]+)$`)
+	vulnReGoPre            = regexp.MustCompile(`^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(alpha|beta|rc)([0-9]+)$`)
+	vulnReGoTwoPart        = regexp.MustCompile(`^([0-9]+)\.([0-9]+)$`)
+	runningKernelReleaseFn = defaultRunningKernelRelease
 )
 
 // PackageRef identifies a discovered software package or Go module dependency.
@@ -76,35 +79,36 @@ type PackageRef struct {
 // VulnsCollector builds a live software inventory (including Go debug/buildinfo
 // parsed from ELF binaries of listening services) and matches against OSV.dev and CISA KEV.
 type VulnsCollector struct {
-	mu                    sync.RWMutex
-	nodeID                string
-	interval              time.Duration
-	cachePath             string
-	procRoot              string
-	osvURL                string
-	kevURL                string
-	osReleasePath         string
-	apkInstalledPath      string
-	ubuntuProStatusPath   string
-	httpClient            *http.Client
-	portsFn               func() []core.PortExposure
-	inventoryFn           func(ctx context.Context) []PackageRef
-	exeOwnerFn            func(ctx context.Context, exePath string) []string
-	goInspectFn           func(binPath string) ([]PackageRef, error)
-	latest                []core.VulnFinding
-	generation            uint64
-	kevSet                map[string]struct{}
-	kevUpdatedAt          time.Time
-	kevLoaded             bool
-	vulnCache             map[string]osvVuln
-	vulnCacheTouch        map[string]int64
-	vulnCacheSeq          int64
-	vulnCacheLoaded       bool
-	detailCacheEcosystems []string
-	maxDetailCacheBytes   int
-	lastScanComplete      bool
-	lastQueryPartial      bool
-	nowFn                 func() time.Time
+	mu                     sync.RWMutex
+	nodeID                 string
+	interval               time.Duration
+	cachePath              string
+	procRoot               string
+	osvURL                 string
+	kevURL                 string
+	osReleasePath          string
+	apkInstalledPath       string
+	ubuntuProStatusPath    string
+	httpClient             *http.Client
+	portsFn                func() []core.PortExposure
+	inventoryFn            func(ctx context.Context) []PackageRef
+	exeOwnerFn             func(ctx context.Context, exePath string) []string
+	goInspectFn            func(binPath string) ([]PackageRef, error)
+	runningKernelReleaseFn func() string
+	latest                 []core.VulnFinding
+	generation             uint64
+	kevSet                 map[string]struct{}
+	kevUpdatedAt           time.Time
+	kevLoaded              bool
+	vulnCache              map[string]osvVuln
+	vulnCacheTouch         map[string]int64
+	vulnCacheSeq           int64
+	vulnCacheLoaded        bool
+	detailCacheEcosystems  []string
+	maxDetailCacheBytes    int
+	lastScanComplete       bool
+	lastQueryPartial       bool
+	nowFn                  func() time.Time
 }
 
 var _ core.Collector = (*VulnsCollector)(nil)
@@ -241,6 +245,13 @@ func (c *VulnsCollector) SetAPKInstalledPath(path string) {
 func (c *VulnsCollector) SetUbuntuProStatusPath(path string) {
 	c.mu.Lock()
 	c.ubuntuProStatusPath = path
+	c.mu.Unlock()
+}
+
+// SetRunningKernelReleaseFunc overrides running kernel release detection (for tests).
+func (c *VulnsCollector) SetRunningKernelReleaseFunc(fn func() string) {
+	c.mu.Lock()
+	c.runningKernelReleaseFn = fn
 	c.mu.Unlock()
 }
 
@@ -718,18 +729,265 @@ func (c *VulnsCollector) aggregateSignals(findings []core.VulnFinding, now time.
 	return signals
 }
 
+func readKernelReleaseFromProc(procRoot string) string {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	data, err := os.ReadFile(filepath.Join(procRoot, "sys", "kernel", "osrelease"))
+	if err == nil {
+		if rel := strings.TrimSpace(string(data)); rel != "" {
+			return rel
+		}
+	}
+	return ""
+}
+
+func defaultRunningKernelRelease() string {
+	if rel := readKernelReleaseFromProc("/proc"); rel != "" {
+		return rel
+	}
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err == nil {
+		return strings.TrimSpace(unix.ByteSliceToString(uts.Release[:]))
+	}
+	return ""
+}
+
+func currentRunningKernelRelease() string {
+	if fn := runningKernelReleaseFn; fn != nil {
+		return strings.TrimSpace(fn())
+	}
+	return ""
+}
+
+var kernelArchSuffixes = []string{
+	".x86_64",
+	".aarch64",
+	".arm64",
+	".amd64",
+	".ppc64le",
+	".s390x",
+	".riscv64",
+	".i686",
+	".i386",
+	".armv7hl",
+}
+
+func stripKernelArchSuffix(release string) string {
+	rel := strings.TrimSpace(release)
+	lower := strings.ToLower(rel)
+	for _, sfx := range kernelArchSuffixes {
+		if idx := strings.Index(lower, sfx); idx > 0 {
+			after := idx + len(sfx)
+			if after == len(rel) || rel[after] == '+' || rel[after] == '-' {
+				return rel[:idx]
+			}
+		}
+	}
+	return rel
+}
+
+// splitKernelRelease decomposes a Linux `uname -r` release string into:
+// - cleanRel: release with trailing RPM-style arch suffix (e.g. .x86_64) stripped
+// - abiPrefix: <upstream>-<abi> when the 2nd dash component starts with a digit (e.g. "5.4.0-216", "6.1.0-28", "5.14.0-427.37.1.el9_4")
+// - upstream: leading upstream version component before the first '-' (e.g. "5.4.0", "6.6.58")
+// - flavor: trailing kernel flavor suffix if present (e.g. "generic", "amd64", "cloud-amd64", "lts")
+func splitKernelRelease(release string) (cleanRel, abiPrefix, upstream, flavor string) {
+	cleanRel = stripKernelArchSuffix(release)
+	if cleanRel == "" {
+		return "", "", "", ""
+	}
+	firstDash := strings.IndexByte(cleanRel, '-')
+	if firstDash < 0 {
+		return cleanRel, cleanRel, cleanRel, ""
+	}
+	upstream = cleanRel[:firstDash]
+	rest := cleanRel[firstDash+1:]
+	if rest == "" {
+		return cleanRel, upstream, upstream, ""
+	}
+	secondDash := strings.IndexByte(rest, '-')
+	var abi string
+	if secondDash < 0 {
+		abi = rest
+	} else {
+		abi = rest[:secondDash]
+		flavor = rest[secondDash+1:]
+	}
+	if len(abi) > 0 && abi[0] >= '0' && abi[0] <= '9' {
+		abiPrefix = upstream + "-" + abi
+	} else {
+		abiPrefix = upstream
+		flavor = rest
+	}
+	return cleanRel, abiPrefix, upstream, flavor
+}
+
+// extractKernelABIPrefix extracts the running kernel ABI prefix from `uname -r`
+// (e.g. "5.4.0-216" from "5.4.0-216-generic", "6.1.0-28" from "6.1.0-28-amd64").
+func extractKernelABIPrefix(release string) string {
+	_, abiPrefix, _, _ := splitKernelRelease(release)
+	return abiPrefix
+}
+
+// isLinuxKernelPackage reports whether a distro binary/source package represents
+// a Linux kernel image, module, header, or signed kernel package.
+func isLinuxKernelPackage(binName, srcName string) bool {
+	b := strings.ToLower(strings.TrimSpace(binName))
+	s := strings.ToLower(strings.TrimSpace(srcName))
+
+	if b == "kernel-srpm-macros" || b == "kernel-rpm-macros" ||
+		s == "kernel-srpm-macros" || s == "kernel-rpm-macros" {
+		return false
+	}
+
+	if b == "kernel" || strings.HasPrefix(b, "kernel-") ||
+		strings.HasPrefix(b, "linux-image-") ||
+		strings.HasPrefix(b, "linux-modules-") ||
+		strings.HasPrefix(b, "linux-headers-") ||
+		strings.HasPrefix(b, "linux-objects-") ||
+		strings.HasPrefix(b, "linux-buildinfo-") ||
+		strings.HasPrefix(b, "linux-tools-") {
+		return true
+	}
+
+	switch b {
+	case "linux-lts", "linux-virt", "linux-edge", "linux-rpi", "linux-rpi2", "linux-rpi4", "linux-stable", "linux-hardened", "linux-vanilla":
+		return true
+	}
+	if strings.HasPrefix(b, "linux-lts-") || strings.HasPrefix(b, "linux-virt-") ||
+		strings.HasPrefix(b, "linux-edge-") || strings.HasPrefix(b, "linux-rpi-") {
+		return true
+	}
+
+	if s == "linux" || s == "linux-signed" || s == "kernel" ||
+		strings.HasPrefix(s, "linux-signed-") ||
+		strings.HasPrefix(s, "linux-hwe-") ||
+		strings.HasPrefix(s, "linux-aws") ||
+		strings.HasPrefix(s, "linux-gcp") ||
+		strings.HasPrefix(s, "linux-azure") ||
+		strings.HasPrefix(s, "linux-kvm") ||
+		strings.HasPrefix(s, "linux-oracle") ||
+		strings.HasPrefix(s, "linux-ibm") ||
+		strings.HasPrefix(s, "linux-lowlatency") ||
+		strings.HasPrefix(s, "linux-raspi") ||
+		strings.HasPrefix(s, "linux-oem") ||
+		strings.HasPrefix(s, "linux-gke") ||
+		strings.HasPrefix(s, "linux-intel") ||
+		strings.HasPrefix(s, "linux-nvidia") ||
+		strings.HasPrefix(s, "kernel-") {
+		return true
+	}
+
+	switch s {
+	case "linux-lts", "linux-virt", "linux-edge", "linux-rpi", "linux-rpi2", "linux-rpi4", "linux-stable", "linux-hardened", "linux-vanilla":
+		return true
+	}
+	return false
+}
+
+// kernelTokenMatches reports whether needle appears inside haystack on numeric/dot boundaries
+// (so ABI "5.4.0-21" does not falsely match "5.4.0-216").
+func kernelTokenMatches(haystack, needle string) bool {
+	h := strings.ToLower(strings.TrimSpace(haystack))
+	n := strings.ToLower(strings.TrimSpace(needle))
+	if h == "" || n == "" {
+		return false
+	}
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	off := 0
+	for off < len(h) {
+		idx := strings.Index(h[off:], n)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		end := pos + len(n)
+		leftOK := pos == 0 || (!isDigit(h[pos-1]) && h[pos-1] != '.')
+		rightOK := end == len(h) || !isDigit(h[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = pos + 1
+	}
+	return false
+}
+
+func kernelBinNameHasConflictingFlavor(binName, abiPrefix, flavor string) bool {
+	if flavor == "" || abiPrefix == "" {
+		return false
+	}
+	lb := strings.ToLower(strings.TrimSpace(binName))
+	la := strings.ToLower(strings.TrimSpace(abiPrefix))
+	lf := strings.ToLower(strings.TrimSpace(flavor))
+	needle := la + "-"
+	idx := strings.Index(lb, needle)
+	if idx < 0 {
+		return false
+	}
+	suffix := lb[idx+len(needle):]
+	if suffix == "" || suffix == lf || strings.HasPrefix(suffix, lf+"-") ||
+		suffix == "common" || strings.HasPrefix(suffix, "common-") {
+		return false
+	}
+	return true
+}
+
+func matchesRunningKernel(binName, srcName, binVer, srcVer, runningRelease string, isAPK bool) bool {
+	cleanRel, abiPrefix, upstream, flavor := splitKernelRelease(runningRelease)
+	if cleanRel == "" {
+		return true
+	}
+	if kernelBinNameHasConflictingFlavor(binName, abiPrefix, flavor) {
+		return false
+	}
+	for _, field := range []string{binName, binVer, srcVer} {
+		if kernelTokenMatches(field, cleanRel) {
+			return true
+		}
+	}
+	if abiPrefix != "" && abiPrefix != cleanRel {
+		for _, field := range []string{binName, binVer, srcVer} {
+			if kernelTokenMatches(field, abiPrefix) {
+				return true
+			}
+		}
+	}
+	if isAPK && upstream != "" {
+		if flavor != "" {
+			wantPkg := "linux-" + strings.ToLower(flavor)
+			lb := strings.ToLower(strings.TrimSpace(binName))
+			ls := strings.ToLower(strings.TrimSpace(srcName))
+			if strings.HasPrefix(lb, "linux-") && lb != wantPkg && !strings.HasPrefix(lb, wantPkg+"-") &&
+				(ls == "" || (ls != wantPkg && !strings.HasPrefix(ls, wantPkg+"-"))) {
+				return false
+			}
+		}
+		if kernelTokenMatches(binVer, upstream) || kernelTokenMatches(srcVer, upstream) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseDPKGQueryOutput parses tab-separated output from:
 // dpkg-query -W -f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n
 // filtering to installed ("ii" and held "hi") packages, querying by source package/version for OSV.dev accuracy,
+// matching kernel packages against the running kernel ABI, keeping the highest version per source package,
 // counting unique source packages toward maxInventoryPackages, and merging Exposure across binary packages.
 func parseDPKGQueryOutput(out []byte, detectedEco string, ports []core.PortExposure, add func(PackageRef)) {
 	dpkgParseQueryWithOwners(out, detectedEco, ports, nil, add)
 }
 
 func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
+	dpkgParseQueryWithKernel(out, detectedEco, ports, ownerPkgs, currentRunningKernelRelease(), add)
+}
+
+func dpkgParseQueryWithKernel(out []byte, detectedEco string, ports []core.PortExposure, ownerPkgs map[string]string, runningKernel string, add func(PackageRef)) {
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	seenSources := make(map[string]struct{})
+	entries := make([]PackageRef, 0)
+	idxBySource := make(map[string]int)
 	skipped := 0
 	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), "\t")
@@ -764,6 +1022,10 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 		if qVer == "" {
 			qVer = binVer
 		}
+		if runningKernel != "" && isLinuxKernelPackage(binName, qName) &&
+			!matchesRunningKernel(binName, qName, binVer, qVer, runningKernel, false) {
+			continue
+		}
 		eco := detectedEco
 		if eco == "" {
 			if strings.Contains(strings.ToLower(qVer), "ubuntu") {
@@ -774,14 +1036,6 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 		}
 		if strings.Contains(strings.ToLower(qVer), "+esm") || strings.Contains(strings.ToLower(binVer), "+esm") {
 			eco = vulnPromoteUbuntuProEcosystem(eco)
-		}
-		srcKey := eco + ":" + qName + "@" + qVer
-		if _, exists := seenSources[srcKey]; !exists {
-			if len(seenSources) >= maxInventoryPackages {
-				skipped++
-				continue
-			}
-			seenSources[srcKey] = struct{}{}
 		}
 		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, binName, qName)
 		if s2, e2 := correlatePackageExposure(binName, ports); e2 {
@@ -794,7 +1048,33 @@ func dpkgParseQueryWithOwners(out []byte, detectedEco string, ports []core.PortE
 				svc = mergeServiceNames(svc, s2)
 			}
 		}
-		add(PackageRef{Name: qName, Version: qVer, Ecosystem: eco, Service: svc, Exposed: exposed})
+		srcKey := strings.ToLower(qName)
+		if idx, exists := idxBySource[srcKey]; exists {
+			cur := &entries[idx]
+			cmp := dpkgCompareVersion(qVer, cur.Version)
+			if cmp > 0 {
+				cur.Version = qVer
+				cur.Ecosystem = eco
+			} else if cmp == 0 && strings.Contains(strings.ToLower(eco), ":pro:") && !strings.Contains(strings.ToLower(cur.Ecosystem), ":pro:") {
+				cur.Ecosystem = eco
+			}
+			if exposed {
+				cur.Exposed = true
+			}
+			if svc != "" {
+				cur.Service = mergeServiceNames(cur.Service, svc)
+			}
+			continue
+		}
+		if len(entries) >= maxInventoryPackages {
+			skipped++
+			continue
+		}
+		idxBySource[srcKey] = len(entries)
+		entries = append(entries, PackageRef{Name: qName, Version: qVer, Ecosystem: eco, Service: svc, Exposed: exposed})
+	}
+	for _, p := range entries {
+		add(p)
 	}
 	if skipped > 0 {
 		slog.Warn("dpkg package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
@@ -807,12 +1087,17 @@ func parseAPKInfoOutput(out []byte, alpineEco string, ports []core.PortExposure,
 }
 
 func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
+	apkParseInfoWithKernel(out, alpineEco, ports, ownerPkgs, currentRunningKernelRelease(), add)
+}
+
+func apkParseInfoWithKernel(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, runningKernel string, add func(PackageRef)) {
 	if alpineEco == "" {
 		alpineEco = "Alpine"
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	count := 0
+	entries := make([]PackageRef, 0)
+	idxByPkg := make(map[string]int)
 	skipped := 0
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -820,18 +1105,39 @@ func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExpos
 		if len(m) != 3 {
 			continue
 		}
-		if count >= maxInventoryPackages {
-			skipped++
+		pkgName, pkgVer := m[1], m[2]
+		if runningKernel != "" && isLinuxKernelPackage(pkgName, pkgName) &&
+			!matchesRunningKernel(pkgName, pkgName, pkgVer, pkgVer, runningKernel, true) {
 			continue
 		}
-		pkgName, pkgVer := m[1], m[2]
 		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, pkgName)
 		if s2, e2 := correlatePackageExposure(pkgName, ports); e2 {
 			exposed = true
 			svc = mergeServiceNames(svc, s2)
 		}
-		add(PackageRef{Name: pkgName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
-		count++
+		pkgKey := strings.ToLower(pkgName)
+		if idx, exists := idxByPkg[pkgKey]; exists {
+			cur := &entries[idx]
+			if apkCompareVersion(pkgVer, cur.Version) > 0 {
+				cur.Version = pkgVer
+			}
+			if exposed {
+				cur.Exposed = true
+			}
+			if svc != "" {
+				cur.Service = mergeServiceNames(cur.Service, svc)
+			}
+			continue
+		}
+		if len(entries) >= maxInventoryPackages {
+			skipped++
+			continue
+		}
+		idxByPkg[pkgKey] = len(entries)
+		entries = append(entries, PackageRef{Name: pkgName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
+	}
+	for _, p := range entries {
+		add(p)
 	}
 	if skipped > 0 {
 		slog.Warn("apk package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
@@ -841,12 +1147,17 @@ func apkParseInfoWithOwners(out []byte, alpineEco string, ports []core.PortExpos
 // apkParseInstalledDB parses /lib/apk/db/installed stanzas, querying by APK origin (`o:`)
 // falling back to binary package (`P:`) for OSV.dev Alpine SecDB accuracy.
 func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
+	apkParseInstalledDBWithKernel(out, alpineEco, ports, ownerPkgs, currentRunningKernelRelease(), add)
+}
+
+func apkParseInstalledDBWithKernel(out []byte, alpineEco string, ports []core.PortExposure, ownerPkgs map[string]string, runningKernel string, add func(PackageRef)) {
 	if alpineEco == "" {
 		alpineEco = "Alpine"
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	seenOrigins := make(map[string]struct{})
+	entries := make([]PackageRef, 0)
+	idxByOrigin := make(map[string]int)
 	skipped := 0
 	var pkgName, pkgVer, origin string
 
@@ -861,13 +1172,9 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 		if qName == "" {
 			qName = pkgName
 		}
-		key := alpineEco + ":" + qName + "@" + pkgVer
-		if _, exists := seenOrigins[key]; !exists {
-			if len(seenOrigins) >= maxInventoryPackages {
-				skipped++
-				return
-			}
-			seenOrigins[key] = struct{}{}
+		if runningKernel != "" && isLinuxKernelPackage(pkgName, qName) &&
+			!matchesRunningKernel(pkgName, qName, pkgVer, pkgVer, runningKernel, true) {
+			return
 		}
 		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, pkgName, qName)
 		if s2, e2 := correlatePackageExposure(pkgName, ports); e2 {
@@ -880,7 +1187,26 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 				svc = mergeServiceNames(svc, s2)
 			}
 		}
-		add(PackageRef{Name: qName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
+		originKey := strings.ToLower(qName)
+		if idx, exists := idxByOrigin[originKey]; exists {
+			cur := &entries[idx]
+			if apkCompareVersion(pkgVer, cur.Version) > 0 {
+				cur.Version = pkgVer
+			}
+			if exposed {
+				cur.Exposed = true
+			}
+			if svc != "" {
+				cur.Service = mergeServiceNames(cur.Service, svc)
+			}
+			return
+		}
+		if len(entries) >= maxInventoryPackages {
+			skipped++
+			return
+		}
+		idxByOrigin[originKey] = len(entries)
+		entries = append(entries, PackageRef{Name: qName, Version: pkgVer, Ecosystem: alpineEco, Service: svc, Exposed: exposed})
 	}
 
 	for scanner.Scan() {
@@ -903,6 +1229,9 @@ func apkParseInstalledDB(out []byte, alpineEco string, ports []core.PortExposure
 		}
 	}
 	flush()
+	for _, p := range entries {
+		add(p)
+	}
 	if skipped > 0 {
 		slog.Warn("apk installed DB inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
 	}
@@ -1011,12 +1340,17 @@ func parseRPMQueryOutput(out []byte, rpmEco string, ports []core.PortExposure, a
 }
 
 func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposure, ownerPkgs map[string]string, add func(PackageRef)) {
+	rpmParseQueryWithKernel(out, rpmEco, ports, ownerPkgs, currentRunningKernelRelease(), add)
+}
+
+func rpmParseQueryWithKernel(out []byte, rpmEco string, ports []core.PortExposure, ownerPkgs map[string]string, runningKernel string, add func(PackageRef)) {
 	if rpmEco == "" {
 		rpmEco = "Red Hat"
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	count := 0
+	entries := make([]PackageRef, 0)
+	idxByBin := make(map[string]int)
 	skipped := 0
 	for scanner.Scan() {
 		parts := strings.Split(scanner.Text(), "\t")
@@ -1039,16 +1373,16 @@ func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposur
 		if binName == "" || verRel == "" || binName == "gpg-pubkey" {
 			continue
 		}
-		if count >= maxInventoryPackages {
-			skipped++
-			continue
-		}
 		srcName := extractRPMSourceName(srcRPM, verRel)
 		version := verRel
 		if epoch != "" && !strings.EqualFold(epoch, "(none)") && !strings.Contains(verRel, ":") {
 			if ep, err := strconv.Atoi(epoch); err == nil && ep > 0 {
 				version = strconv.Itoa(ep) + ":" + verRel
 			}
+		}
+		if runningKernel != "" && isLinuxKernelPackage(binName, srcName) &&
+			!matchesRunningKernel(binName, srcName, version, verRel, runningKernel, false) {
+			continue
 		}
 		svc, exposed := pkgLookupOwnerExposure(ownerPkgs, binName, srcName)
 		if s2, e2 := correlatePackageExposure(binName, ports); e2 {
@@ -1061,8 +1395,29 @@ func rpmParseQueryWithOwners(out []byte, rpmEco string, ports []core.PortExposur
 				svc = mergeServiceNames(svc, s2)
 			}
 		}
-		add(PackageRef{Name: binName, Version: version, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
-		count++
+		binKey := strings.ToLower(binName)
+		if idx, exists := idxByBin[binKey]; exists {
+			cur := &entries[idx]
+			if rpmCompareVersion(version, cur.Version) > 0 {
+				cur.Version = version
+			}
+			if exposed {
+				cur.Exposed = true
+			}
+			if svc != "" {
+				cur.Service = mergeServiceNames(cur.Service, svc)
+			}
+			continue
+		}
+		if len(entries) >= maxInventoryPackages {
+			skipped++
+			continue
+		}
+		idxByBin[binKey] = len(entries)
+		entries = append(entries, PackageRef{Name: binName, Version: version, Ecosystem: rpmEco, Service: svc, Exposed: exposed})
+	}
+	for _, p := range entries {
+		add(p)
 	}
 	if skipped > 0 {
 		slog.Warn("rpm package inventory exceeded maxInventoryPackages cap; truncating", "cap", maxInventoryPackages, "skipped_packages", skipped)
@@ -1432,6 +1787,7 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	uaStatusPath := c.ubuntuProStatusPath
 	exeOwnerFn := c.exeOwnerFn
 	goInspectFn := c.goInspectFn
+	kernelFn := c.runningKernelReleaseFn
 	c.mu.RUnlock()
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -1447,6 +1803,14 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	}
 	if goInspectFn == nil {
 		goInspectFn = InspectGoBinary
+	}
+	var runningKernel string
+	if kernelFn != nil {
+		runningKernel = strings.TrimSpace(kernelFn())
+	} else if filepath.Clean(procRoot) != "/proc" {
+		runningKernel = readKernelReleaseFromProc(procRoot)
+	} else {
+		runningKernel = currentRunningKernelRelease()
 	}
 
 	var ports []core.PortExposure
@@ -1536,7 +1900,7 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		out, err := exec.CommandContext(cmdCtx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
 		cancel()
 		if err == nil {
-			dpkgParseQueryWithOwners(out, detectedEco, ports, exposedOwners, add)
+			dpkgParseQueryWithKernel(out, detectedEco, ports, exposedOwners, runningKernel, add)
 		}
 	}
 
@@ -1544,13 +1908,13 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	// falling back to `apk info -v`.
 	alpineEco := detectAlpineEcosystem(osReleasePath)
 	if apkData, err := os.ReadFile(apkDBPath); err == nil && len(apkData) > 0 {
-		apkParseInstalledDB(apkData, alpineEco, ports, exposedOwners, add)
+		apkParseInstalledDBWithKernel(apkData, alpineEco, ports, exposedOwners, runningKernel, add)
 	} else if _, err := exec.LookPath("apk"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
 		out, err := exec.CommandContext(cmdCtx, "apk", "info", "-v").Output()
 		cancel()
 		if err == nil {
-			apkParseInfoWithOwners(out, alpineEco, ports, exposedOwners, add)
+			apkParseInfoWithKernel(out, alpineEco, ports, exposedOwners, runningKernel, add)
 		}
 	}
 
@@ -1561,7 +1925,7 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		out, err := exec.CommandContext(cmdCtx, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
 		cancel()
 		if err == nil {
-			rpmParseQueryWithOwners(out, rpmEco, ports, exposedOwners, add)
+			rpmParseQueryWithKernel(out, rpmEco, ports, exposedOwners, runningKernel, add)
 		}
 	}
 

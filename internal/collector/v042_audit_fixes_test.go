@@ -555,8 +555,8 @@ func TestV042High13LogIntegrityFailClosedMiddleScrubAndZstXzDecompress(t *testin
 		ic.mu.Lock()
 		st := ic.logStates[logPath]
 		ic.mu.Unlock()
-		if st.FullHash != "" || len(st.MidCheckpoints) != 3 {
-			t.Fatalf("expected 3 middle checkpoints and empty FullHash above threshold, got full=%q checkpoints=%+v", st.FullHash, st.MidCheckpoints)
+		if st.FullHash != "" || len(st.MidCheckpoints) < 3 {
+			t.Fatalf("expected dense stride middle checkpoints (>=3) and empty FullHash above threshold, got full=%q checkpoints=%+v", st.FullHash, st.MidCheckpoints)
 		}
 
 		// Test scrubbing each checkpoint offset (25%, 50%, 75%)!

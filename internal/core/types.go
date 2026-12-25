@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
 	"time"
 )
 
@@ -514,11 +517,26 @@ type ProviderStatus struct {
 	Message        string  `json:"message"`
 }
 
-// NodeSnapshot captures the latest collected services and listening ports for a node.
+// CronJob describes a scheduled cron entry or systemd timer discovered on a node.
+type CronJob struct {
+	NodeID     string `json:"node_id"`
+	Kind       string `json:"kind"` // "cron" or "timer"
+	Source     string `json:"source"`
+	Schedule   string `json:"schedule"`
+	User       string `json:"user"`
+	Command    string `json:"command"`
+	FilePath   string `json:"file_path,omitempty"`
+	NextRun    string `json:"next_run,omitempty"`
+	Suspicious bool   `json:"suspicious"`
+	RiskReason string `json:"risk_reason,omitempty"`
+}
+
+// NodeSnapshot captures the latest collected services, listening ports, and scheduled jobs for a node.
 type NodeSnapshot struct {
 	NodeID      string          `json:"node_id"`
 	Services    []ServiceStatus `json:"services"`
 	Ports       []PortExposure  `json:"ports"`
+	CronJobs    []CronJob       `json:"cron_jobs,omitempty"`
 	CollectedAt time.Time       `json:"collected_at"`
 }
 
@@ -752,4 +770,49 @@ type HeartbeatTouchStore interface {
 // prior FirewallLock using the saved pre-lock snapshot JSON.
 type CloudUnlocker interface {
 	FirewallUnlock(ctx context.Context, instanceID, snapshotJSON string) error
+}
+
+// TrustRuleAtomicStore is an optional Store extension that atomically persists
+// a TrustRule and updates the corresponding incident or vulnerability status
+// inside a single database transaction.
+type TrustRuleAtomicStore interface {
+	SaveTrustRuleAndUpdateIncident(ctx context.Context, rule *TrustRule, incidentID, newStatus string) error
+	SaveTrustRuleAndUpdateVuln(ctx context.Context, rule *TrustRule, vulnID, newStatus string) error
+}
+
+// ValidateTrustRuleMatchExpr rejects empty, universal-CIDR ("0.0.0.0/0", "::/0"),
+// or overly broad wildcard expressions (such as "*", "a*", "?a", "*.*", "/*")
+// that could silently suppress broad classes of security alerts.
+func ValidateTrustRuleMatchExpr(expr string) error {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return fmt.Errorf("match_expr cannot be empty")
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Bits() == 0 {
+		return fmt.Errorf("match_expr cannot match universal CIDR %q", trimmed)
+	}
+	if strings.ContainsAny(trimmed, "*?[") {
+		alnum := 0
+		inClass := false
+		for _, r := range trimmed {
+			if r == '[' {
+				inClass = true
+				continue
+			}
+			if r == ']' && inClass {
+				inClass = false
+				continue
+			}
+			if inClass {
+				continue
+			}
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				alnum++
+			}
+		}
+		if alnum < 4 {
+			return fmt.Errorf("match_expr %q is too broad: wildcard patterns require at least 4 literal alphanumeric characters", trimmed)
+		}
+	}
+	return nil
 }

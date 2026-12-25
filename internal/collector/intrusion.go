@@ -34,17 +34,19 @@ import (
 )
 
 const (
-	maxPersistenceFileBytes          = 16 << 20 // 16 MiB streaming SHA-256 ceiling
-	maxSystemMetaFileBytes           = 2 * 1024 * 1024
-	logHashSampleBytes               = 4096
-	externalDecompressTimeout        = 2 * time.Second
-	maydayQueueCap                   = 64
-	persistenceBaselineSchemaKey     = "__vigil_persistence_schema__"
-	currentPersistenceBaselineSchema = "v3"
+	maxPersistenceFileBytes                = 16 << 20  // 16 MiB streaming SHA-256 ceiling
+	maxFullHashLogBytes              int64 = 256 << 20 // 256 MiB O(1)-memory streaming SHA-256 ceiling for tracked logs
+	maxSystemMetaFileBytes                 = 2 * 1024 * 1024
+	logHashSampleBytes                     = 4096
+	logDenseStrideCount                    = 64
+	externalDecompressTimeout              = 2 * time.Second
+	maydayQueueCap                         = 64
+	persistenceBaselineSchemaKey           = "__vigil_persistence_schema__"
+	currentPersistenceBaselineSchema       = "v3"
 )
 
 var (
-	logFullHashMaxBytes int64 = 16 << 20 // Full streaming SHA-256 up to 16 MiB; 25/50/75% checkpoints above.
+	logFullHashMaxBytes int64 = maxFullHashLogBytes // Full streaming SHA-256 up to 256 MiB; dense stride checkpoints above.
 
 	// Raised AuditIsolation walk budgets with per-directory caps to prevent single-dir starvation.
 	maxEnvWalkDepth    = 6
@@ -111,7 +113,7 @@ func defaultSelfExeIdentity() selfExeIdentity {
 	return cachedSelfExe
 }
 
-// LogHashCheckpoint stores a fixed-offset sample hash inside a large (>16 MiB) log file.
+// LogHashCheckpoint stores a fixed-offset sample hash inside a large (>256 MiB) log file.
 type LogHashCheckpoint struct {
 	Offset int64  `json:"offset"`
 	Len    int64  `json:"len"`
@@ -808,14 +810,19 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 
 			oldH, existed := prev[p]
 			if existed && oldH != symHash {
-				prevHashes[p] = oldH
-				drifted[p] = symHash
-				findings = append(findings, AuditFinding{
-					Rule:     "persistence_symlink",
-					File:     p,
-					Detail:   fmt.Sprintf("persistence path is a symlink -> %s (%s -> %s)", target, oldH, symHash),
-					Severity: core.SeverityHigh,
-				})
+				if schemaUpgrading && !strings.HasPrefix(oldH, "symlink:") {
+					updates[p] = symHash
+					schemaAdded++
+				} else {
+					prevHashes[p] = oldH
+					drifted[p] = symHash
+					findings = append(findings, AuditFinding{
+						Rule:     "persistence_symlink",
+						File:     p,
+						Detail:   fmt.Sprintf("persistence path is a symlink -> %s (%s -> %s)", target, oldH, symHash),
+						Severity: core.SeverityHigh,
+					})
+				}
 			} else if !existed && hasBaseline {
 				if schemaUpgrading {
 					updates[p] = symHash
@@ -1570,7 +1577,8 @@ func snapshotLogHashes(path string, size int64) (
 		return
 	}
 
-	// Large log (> 16 MiB): hash prefix 4 KiB, tail 4 KiB, and middle checkpoints at 25%, 50%, 75%.
+	// Very large log (> 256 MiB): hash prefix 4 KiB, tail 4 KiB, and dense stride checkpoints
+	// across the interior so mid-file tampering faces dense coverage with bounded I/O.
 	pBuf := make([]byte, logHashSampleBytes)
 	if n, rerr := f.ReadAt(pBuf, 0); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
 		prefixHash = hashSliceHex16(pBuf[:n])
@@ -1588,16 +1596,20 @@ func snapshotLogHashes(path string, size int64) (
 		tailLen = int64(n)
 	}
 
-	for _, off := range []int64{size / 4, size / 2, (size * 3) / 4} {
+	step := size / logDenseStrideCount
+	if step < logHashSampleBytes {
+		step = logHashSampleBytes
+	}
+	cpBuf := make([]byte, logHashSampleBytes)
+	for off := step; off < tOff; off += step {
 		want := int64(logHashSampleBytes)
-		if off+want > size {
-			want = size - off
+		if off+want > tOff {
+			want = tOff - off
 		}
-		if off < 0 || want <= 0 {
+		if off < logHashSampleBytes || want <= 0 {
 			continue
 		}
-		cpBuf := make([]byte, want)
-		if n, rerr := f.ReadAt(cpBuf, off); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
+		if n, rerr := f.ReadAt(cpBuf[:want], off); n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
 			midCheckpoints = append(midCheckpoints, LogHashCheckpoint{
 				Offset: off,
 				Len:    int64(n),
@@ -1644,7 +1656,8 @@ func verifyLogStateContinuity(path string, prev LogState) bool {
 			return false
 		}
 		h := sha256.New()
-		n, cerr := io.CopyN(h, f, prev.FullLen)
+		streamBuf := make([]byte, 32*1024)
+		n, cerr := io.CopyBuffer(h, io.LimitReader(f, prev.FullLen), streamBuf)
 		if cerr != nil || n < prev.FullLen {
 			return false
 		}
@@ -1860,93 +1873,12 @@ func hasValidBzip2SiblingContinuity(path string, prevSize int64, prefixHash stri
 	return readMinUncompressedBytesWithPrefix(bz, minGzipUncompressedBytes(prevSize), prefixHash, prefixLen)
 }
 
-const (
-	compressedEntropySampleBytes = 65536
-	minCompressedPayloadEntropy  = 5.0
-	maxCompressedPayloadZeroRate = 0.50
-)
-
-// shannonEntropyAndZeroRatio computes the Shannon entropy (in bits/byte, 0..8) and zero-byte
-// fraction (0..1) of payload.
-func shannonEntropyAndZeroRatio(payload []byte) (entropy float64, zeroRatio float64) {
-	n := len(payload)
-	if n == 0 {
-		return 0, 1
-	}
-	var freq [256]int
-	for _, b := range payload {
-		freq[b]++
-	}
-	nf := float64(n)
-	zeroRatio = float64(freq[0]) / nf
-	for _, count := range freq {
-		if count == 0 {
-			continue
-		}
-		p := float64(count) / nf
-		entropy -= p * math.Log2(p)
-	}
-	return entropy, zeroRatio
-}
-
-// hasValidHighEntropyCompressedSibling verifies magic bytes for .zst/.xz rotated siblings
-// and checks up to 64 KiB of compressed payload past the header for realistic Shannon entropy
-// (>= 5.0 bits/byte) and zero-byte ratio (<= 50%), defeating magic+zeros / repeated-byte stubs.
-func hasValidHighEntropyCompressedSibling(path string) bool {
-	f, err := openRegularReadOnly(path)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-
-	var hdr [6]byte
-	n, err := io.ReadFull(f, hdr[:])
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return false
-	}
-	lower := strings.ToLower(path)
-	var magicLen int
-	switch {
-	case strings.HasSuffix(lower, ".xz"):
-		if n < 6 || !bytes.Equal(hdr[:6], []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00}) {
-			return false
-		}
-		magicLen = 6
-	case strings.HasSuffix(lower, ".zst"):
-		if n < 4 || !bytes.Equal(hdr[:4], []byte{0x28, 0xb5, 0x2f, 0xfd}) {
-			return false
-		}
-		magicLen = 4
-	default:
-		return false
-	}
-
-	payload := make([]byte, 0, compressedEntropySampleBytes)
-	if n > magicLen {
-		payload = append(payload, hdr[magicLen:n]...)
-	}
-	rest := make([]byte, compressedEntropySampleBytes-len(payload))
-	nr, rerr := io.ReadFull(f, rest)
-	if nr > 0 {
-		payload = append(payload, rest[:nr]...)
-	}
-	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return false
-	}
-	if len(payload) == 0 {
-		return false
-	}
-
-	entropy, zeroRatio := shannonEntropyAndZeroRatio(payload)
-	return zeroRatio <= maxCompressedPayloadZeroRate && entropy >= minCompressedPayloadEntropy
-}
-
 // hasValidExternalCompressedSiblingContinuity invokes `<bin> -dc` (zstd or xz) with a
 // bounded 2s timeout when installed, feeding the regular file over stdin (no path flag
 // injection or symlink TOCTOU) and reading at most 4 KiB via io.LimitReader to verify
 // actual prefix hash continuity against prev.PrefixHash. Returns handled=false only when
 // the binary is not installed on PATH; when installed, fails closed on any decompression
-// error or prefix hash mismatch (defeating magic+random-bytes decoys).
+// error, non-zero exit status, or prefix hash mismatch (defeating magic+random-bytes decoys).
 func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int64, prefixHash string, prefixLen int64) (handled bool, valid bool) {
 	binPath, err := exec.LookPath(bin)
 	if err != nil {
@@ -1958,8 +1890,9 @@ func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int6
 	}
 	defer func() { _ = f.Close() }()
 
+	hasPrefix := prefixHash != "" && prefixLen > 0
 	want := prefixLen
-	if prefixHash == "" || want <= 0 {
+	if !hasPrefix {
 		want = minGzipUncompressedBytes(prevSize)
 	}
 	if want > logHashSampleBytes {
@@ -1984,42 +1917,46 @@ func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int6
 
 	buf := make([]byte, want)
 	n, readErr := io.ReadFull(io.LimitReader(stdout, want), buf)
-	// Stop the decompressor once the prefix sample has been read so huge rotated logs return immediately.
-	cancel()
-	waitErr := cmd.Wait()
 
-	if int64(n) < want {
-		return true, false
-	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return true, false
-	}
-	if prefixHash != "" && prefixLen > 0 {
-		cmpLen := prefixLen
-		if cmpLen > int64(n) {
+	if hasPrefix {
+		// If the decompressor already reached EOF while filling the prefix sample, wait
+		// cleanly without cancelling so corrupt trailers/checksums fail closed on waitErr.
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+			waitErr := cmd.Wait()
+			if waitErr != nil || int64(n) < want || prefixLen > int64(n) {
+				return true, false
+			}
+			return true, hashSliceHex16(buf[:prefixLen]) == prefixHash
+		}
+		// Stop the decompressor once the verified prefix sample has been read so huge
+		// rotated logs return immediately without decompressing gigabytes.
+		cancel()
+		_ = cmd.Wait()
+		if int64(n) < want {
 			return true, false
 		}
-		return true, hashSliceHex16(buf[:cmpLen]) == prefixHash
+		if readErr != nil {
+			return true, false
+		}
+		if prefixLen > int64(n) {
+			return true, false
+		}
+		return true, hashSliceHex16(buf[:prefixLen]) == prefixHash
 	}
-	// When no prefix hash was recorded, require clean decompression or sufficient decompressed output.
-	_ = waitErr
-	return true, true
-}
 
-// minCompressedSiblingSize computes the minimum on-disk compressed byte floor for
-// non-gzip rotated siblings (.zst/.xz) so tiny header-only stubs are rejected.
-func minCompressedSiblingSize(prevSize int64) int64 {
-	req := int64(128)
-	if prevSize > 4096 {
-		scaled := prevSize / 64
-		if scaled > 4096 {
-			scaled = 4096
-		}
-		if scaled > req {
-			req = scaled
-		}
+	// When no prefix hash was recorded, drain the decompressed stream under the bounded
+	// timeout and ALWAYS require a clean exit status (waitErr == nil) fail-closed.
+	if int64(n) < want || (readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF)) {
+		cancel()
+		_ = cmd.Wait()
+		return true, false
 	}
-	return req
+	_, drainErr := io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+	if drainErr != nil || waitErr != nil {
+		return true, false
+	}
+	return true, true
 }
 
 func hasRotatedSiblingWithinChecked(
@@ -2089,27 +2026,19 @@ func hasRotatedSiblingWithinChecked(
 				}
 				return true, sid
 			case strings.HasSuffix(lowerCand, ".zst"):
-				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "zstd", prevSize, prev.PrefixHash, prev.PrefixLen); handled {
-					if !ok {
-						continue
-					}
+				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "zstd", prevSize, prev.PrefixHash, prev.PrefixLen); handled && ok {
 					return true, sid
 				}
-				if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidHighEntropyCompressedSibling(cand) {
-					continue
-				}
-				return true, sid
+				// Fail closed when zstd is unavailable or fails decompression/prefix verification;
+				// never accept unverified magic+random-byte decoys.
+				continue
 			default: // .xz
-				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "xz", prevSize, prev.PrefixHash, prev.PrefixLen); handled {
-					if !ok {
-						continue
-					}
+				if handled, ok := hasValidExternalCompressedSiblingContinuity(cand, "xz", prevSize, prev.PrefixHash, prev.PrefixLen); handled && ok {
 					return true, sid
 				}
-				if fi.Size() < minCompressedSiblingSize(prevSize) || !hasValidHighEntropyCompressedSibling(cand) {
-					continue
-				}
-				return true, sid
+				// Fail closed when xz is unavailable or fails decompression/prefix verification;
+				// never accept unverified magic+random-byte decoys.
+				continue
 			}
 		}
 		if fi.Size() < minUncompressed {
