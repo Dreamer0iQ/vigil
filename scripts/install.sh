@@ -6,6 +6,7 @@ INSTALL_DIR="/usr/local/bin"
 BIN_PATH="${INSTALL_DIR}/vigil"
 VIGIL_VERSION="${VIGIL_VERSION:-}"
 VIGIL_COMMIT_SHA="${VIGIL_COMMIT_SHA:-}"
+VIGIL_EXPECTED_SHA256="${VIGIL_EXPECTED_SHA256:-}"
 if [ -n "${VIGIL_VERSION}" ]; then
   RELEASE_BASE="https://github.com/${REPO}/releases/download/${VIGIL_VERSION}"
 else
@@ -16,14 +17,16 @@ NO_RESTART=0
 AUTO_RESTART=0
 FROM_SOURCE=0
 REQUIRE_SIGNATURE=0
+EXPECTED_SHA256_SET=0
 CONFIG_PATH="/etc/vigil/config.yaml"
 SETUP_ARG_COUNT=0
 
 # Filter installer-only flags (--skip-setup, --no-restart, --auto-restart, --from-source,
-# --require-signature) while preserving remaining args verbatim for vigil setup.
+# --require-signature, --expected-sha256) while preserving remaining args verbatim for vigil setup.
 # Exclude --config/-c from SETUP_ARG_COUNT so upgrades passing --config <path>
 # do not accidentally re-run interactive setup while the daemon is live.
 NEXT_IS_CONFIG=0
+NEXT_IS_SHA256=0
 ARG_COUNT=$#
 i=0
 while [ "${i}" -lt "${ARG_COUNT}" ]; do
@@ -33,6 +36,10 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
     CONFIG_PATH="${arg}"
     NEXT_IS_CONFIG=0
     set -- "$@" "${arg}"
+  elif [ "${NEXT_IS_SHA256}" -eq 1 ]; then
+    VIGIL_EXPECTED_SHA256="${arg}"
+    EXPECTED_SHA256_SET=1
+    NEXT_IS_SHA256=0
   else
     case "${arg}" in
       --skip-setup)
@@ -49,6 +56,13 @@ while [ "${i}" -lt "${ARG_COUNT}" ]; do
         ;;
       --require-signature)
         REQUIRE_SIGNATURE=1
+        ;;
+      --expected-sha256)
+        NEXT_IS_SHA256=1
+        ;;
+      --expected-sha256=*)
+        VIGIL_EXPECTED_SHA256="${arg#--expected-sha256=}"
+        EXPECTED_SHA256_SET=1
         ;;
       --config|-c)
         NEXT_IS_CONFIG=1
@@ -76,8 +90,23 @@ if [ "${NEXT_IS_CONFIG}" -eq 1 ]; then
   exit 1
 fi
 
+if [ "${NEXT_IS_SHA256}" -eq 1 ]; then
+  printf '✕ --expected-sha256 requires a 64-character hex SHA-256 digest\n' >&2
+  exit 1
+fi
+
+if [ "${EXPECTED_SHA256_SET}" -eq 1 ] && [ -z "${VIGIL_EXPECTED_SHA256}" ]; then
+  printf '✕ --expected-sha256 requires a non-empty 64-character hex SHA-256 digest\n' >&2
+  exit 1
+fi
+
 if [ "${FROM_SOURCE}" -eq 1 ] && [ "${REQUIRE_SIGNATURE}" = "1" ]; then
   printf '✕ --require-signature cannot be combined with --from-source\n' >&2
+  exit 1
+fi
+
+if [ "${FROM_SOURCE}" -eq 1 ] && [ -n "${VIGIL_EXPECTED_SHA256}" ]; then
+  printf '✕ VIGIL_EXPECTED_SHA256 / --expected-sha256 cannot be combined with --from-source (use VIGIL_COMMIT_SHA instead)\n' >&2
   exit 1
 fi
 
@@ -220,9 +249,9 @@ detect_installed_identity() {
 file_sha256() {
   _target="$1"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${_target}" | awk '{print $1}'
+    sha256sum "${_target}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "${_target}" | awk '{print $1}'
+    shasum -a 256 "${_target}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
   else
     return 1
   fi
@@ -251,22 +280,57 @@ is_valid_commit_sha() {
   [ "${_len}" -eq 40 ] || [ "${_len}" -eq 64 ]
 }
 
+is_valid_sha256() {
+  _sha="$1"
+  case "${_sha}" in
+    *[!0-9a-fA-F]*|"") return 1 ;;
+  esac
+  [ "${#_sha}" -eq 64 ]
+}
+
 validate_tarball_entries() {
   _archive="$1"
   _list_file="${WORK_DIR}/tar-entries.txt"
+  _verbose_file="${WORK_DIR}/tar-entries-verbose.txt"
   if ! tar -tzf "${_archive}" >"${_list_file}" 2>/dev/null; then
     return 1
   fi
   if [ ! -s "${_list_file}" ]; then
     return 1
   fi
+  _list_count=0
   while IFS= read -r _entry; do
+    _list_count=$((_list_count + 1))
     case "${_entry}" in
-      /*|*..*)
+      ""|/*|*..*)
         return 1
         ;;
     esac
   done <"${_list_file}"
+
+  # Inspect entry mode strings BEFORE tar -xzf ever runs so symlinks (l),
+  # hardlinks (h), devices (c/b), FIFOs (p), and sockets (s) are blocked pre-extract.
+  if ! tar -tvzf "${_archive}" >"${_verbose_file}" 2>/dev/null; then
+    return 1
+  fi
+  if [ ! -s "${_verbose_file}" ]; then
+    return 1
+  fi
+  _verbose_count=0
+  while IFS= read -r _line; do
+    _verbose_count=$((_verbose_count + 1))
+    case "${_line}" in
+      [-d][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]*)
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  done <"${_verbose_file}"
+
+  if [ "${_verbose_count}" -ne "${_list_count}" ]; then
+    return 1
+  fi
   return 0
 }
 
@@ -330,6 +394,14 @@ if [ "${FROM_SOURCE}" -eq 1 ]; then
   )
   printf '✓ built from source (%s)\n' "${BUILD_VERSION}"
 else
+  if [ -n "${VIGIL_EXPECTED_SHA256}" ]; then
+    VIGIL_EXPECTED_SHA256="$(printf '%s' "${VIGIL_EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]')"
+    if ! is_valid_sha256 "${VIGIL_EXPECTED_SHA256}"; then
+      printf '✕ invalid VIGIL_EXPECTED_SHA256 %s (expected 64-character hex SHA-256 digest)\n' "${VIGIL_EXPECTED_SHA256}" >&2
+      exit 1
+    fi
+  fi
+
   printf '● downloading release binary (%s/%s)\n' "${OS}" "${ARCH}"
   if ! fetch_https "${RELEASE_BASE}/${TARBALL}" "${WORK_DIR}/${TARBALL}" 2>/dev/null; then
     printf '✕ failed to download %s from %s\n' "${TARBALL}" "${RELEASE_BASE}" >&2
@@ -337,46 +409,66 @@ else
     printf '  (e.g. gh release download) or opt in explicitly to a source build with --from-source\n' >&2
     exit 1
   fi
-  if ! fetch_https "${RELEASE_BASE}/checksums.txt" "${WORK_DIR}/checksums.txt" 2>/dev/null; then
-    printf '✕ failed to download checksums.txt from %s; refusing to install unverified binary\n' "${RELEASE_BASE}" >&2
-    printf '  Re-run once checksums.txt is reachable, or opt in explicitly to a source build with --from-source\n' >&2
-    exit 1
-  fi
-  EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${WORK_DIR}/checksums.txt")"
-  if [ -z "${EXPECTED}" ]; then
-    printf '✕ checksum entry missing for %s in checksums.txt\n' "${TARBALL}" >&2
-    exit 1
-  fi
   ACTUAL="$(file_sha256 "${WORK_DIR}/${TARBALL}" || true)"
   if [ -z "${ACTUAL}" ]; then
     printf '✕ cannot verify SHA256 checksum: neither sha256sum nor shasum is available\n' >&2
     exit 1
   fi
-  if [ "${ACTUAL}" != "${EXPECTED}" ]; then
-    printf '✕ checksum mismatch for %s (expected %s, got %s)\n' "${TARBALL}" "${EXPECTED}" "${ACTUAL}" >&2
-    exit 1
-  fi
-  printf '✓ checksum verified\n'
 
-  BUNDLE_FETCHED=0
-  if fetch_https "${RELEASE_BASE}/checksums.txt.bundle" "${WORK_DIR}/checksums.txt.bundle" 2>/dev/null; then
-    if [ -s "${WORK_DIR}/checksums.txt.bundle" ]; then
-      BUNDLE_FETCHED=1
-    else
-      rm -f "${WORK_DIR}/checksums.txt.bundle"
+  if [ -n "${VIGIL_EXPECTED_SHA256}" ]; then
+    if [ "${ACTUAL}" != "${VIGIL_EXPECTED_SHA256}" ]; then
+      printf '✕ pinned SHA-256 mismatch for %s (expected %s, got %s)\n' "${TARBALL}" "${VIGIL_EXPECTED_SHA256}" "${ACTUAL}" >&2
+      exit 1
     fi
+    printf '✓ verified tarball against operator-pinned SHA-256\n'
   else
-    rm -f "${WORK_DIR}/checksums.txt.bundle"
+    if ! fetch_https "${RELEASE_BASE}/checksums.txt" "${WORK_DIR}/checksums.txt" 2>/dev/null; then
+      printf '✕ failed to download checksums.txt from %s; refusing to install unverified binary\n' "${RELEASE_BASE}" >&2
+      printf '  Re-run once checksums.txt is reachable, pin VIGIL_EXPECTED_SHA256=<64-hex>, or opt in to --from-source\n' >&2
+      exit 1
+    fi
+    EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${WORK_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+    if [ -z "${EXPECTED}" ]; then
+      printf '✕ checksum entry missing for %s in checksums.txt\n' "${TARBALL}" >&2
+      exit 1
+    fi
+    if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+      printf '✕ checksum mismatch for %s (expected %s, got %s)\n' "${TARBALL}" "${EXPECTED}" "${ACTUAL}" >&2
+      exit 1
+    fi
+    printf '✓ checksum verified\n'
   fi
 
   if command -v cosign >/dev/null 2>&1; then
+    if [ ! -s "${WORK_DIR}/checksums.txt" ]; then
+      if ! fetch_https "${RELEASE_BASE}/checksums.txt" "${WORK_DIR}/checksums.txt" 2>/dev/null; then
+        printf '✕ failed to download checksums.txt from %s for Cosign verification; refusing to install unverified release\n' "${RELEASE_BASE}" >&2
+        exit 1
+      fi
+      EXPECTED="$(awk -v f="${TARBALL}" '$2 == f || $2 == "*"f {print $1; exit}' "${WORK_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+      if [ -z "${EXPECTED}" ] || [ "${ACTUAL}" != "${EXPECTED}" ]; then
+        printf '✕ checksums.txt entry for %s does not match downloaded tarball; aborting install\n' "${TARBALL}" >&2
+        exit 1
+      fi
+    fi
+    BUNDLE_FETCHED=0
+    if fetch_https "${RELEASE_BASE}/checksums.txt.bundle" "${WORK_DIR}/checksums.txt.bundle" 2>/dev/null; then
+      if [ -s "${WORK_DIR}/checksums.txt.bundle" ]; then
+        BUNDLE_FETCHED=1
+      else
+        rm -f "${WORK_DIR}/checksums.txt.bundle"
+      fi
+    else
+      rm -f "${WORK_DIR}/checksums.txt.bundle"
+    fi
     if [ "${BUNDLE_FETCHED}" -ne 1 ] || [ ! -s "${WORK_DIR}/checksums.txt.bundle" ]; then
       printf '✕ failed to download checksums.txt.bundle from %s; refusing to install unverified release\n' "${RELEASE_BASE}" >&2
       exit 1
     fi
+    REPO_REGEX="$(printf '%s' "${REPO}" | sed 's/\./\\./g')"
     if ! cosign verify-blob \
       --bundle "${WORK_DIR}/checksums.txt.bundle" \
-      --certificate-identity-regexp "^https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/" \
+      --certificate-identity-regexp "^https://github\\.com/${REPO_REGEX}/\\.github/workflows/release\\.yml@refs/tags/" \
       --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
       "${WORK_DIR}/checksums.txt" >"${WORK_DIR}/verify.log" 2>&1; then
       printf '✕ Sigstore Cosign signature verification failed for checksums.txt; aborting install\n' >&2
@@ -387,7 +479,10 @@ else
     fi
     printf '✓ verified Sigstore Cosign signature for checksums.txt\n'
   elif command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
-    if ! gh attestation verify "${WORK_DIR}/${TARBALL}" --repo "${REPO}" >"${WORK_DIR}/verify.log" 2>&1; then
+    if ! gh attestation verify "${WORK_DIR}/${TARBALL}" \
+      --repo "${REPO}" \
+      --signer-workflow "${REPO}/.github/workflows/release.yml" \
+      >"${WORK_DIR}/verify.log" 2>&1; then
       printf '✕ GitHub build provenance attestation verification failed for %s; aborting install\n' "${TARBALL}" >&2
       if [ -s "${WORK_DIR}/verify.log" ]; then
         cat "${WORK_DIR}/verify.log" >&2 || true
@@ -398,8 +493,12 @@ else
   elif [ "${REQUIRE_SIGNATURE}" = "1" ]; then
     printf '✕ --require-signature specified, but neither cosign nor gh (with attestation support) is installed\n' >&2
     exit 1
+  elif [ -n "${VIGIL_EXPECTED_SHA256}" ]; then
+    :
   else
-    printf 'ℹ SHA-256 verified (install cosign or pass --require-signature to verify Sigstore bundle)\n'
+    printf '▲ WARNING: cryptographic signature verification was skipped because neither cosign nor gh is installed.\n' >&2
+    printf '  Only checksums.txt SHA-256 over HTTPS was checked (release signatures were NOT verified).\n' >&2
+    printf '  Recommend installing cosign or gh and passing --require-signature, or pinning VIGIL_EXPECTED_SHA256=<hex>.\n' >&2
   fi
 
   if ! validate_tarball_entries "${WORK_DIR}/${TARBALL}"; then

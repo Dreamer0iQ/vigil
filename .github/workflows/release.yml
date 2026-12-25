@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -205,9 +207,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cosign sign-blob --yes --bundle dist/checksums.txt.bundle dist/checksums.txt
+          REPO_REGEX="$(printf '%s' "${GITHUB_REPOSITORY}" | sed 's/\./\\./g')"
           cosign verify-blob \
             --bundle dist/checksums.txt.bundle \
-            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/" \
+            --certificate-identity-regexp "^https://github\\.com/${REPO_REGEX}/\\.github/workflows/release\\.yml@refs/tags/" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             dist/checksums.txt
 

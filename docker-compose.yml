@@ -22,14 +22,14 @@ services:
     networks:
       - vigil_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigil} -d ${POSTGRES_DB:-vigil}"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 5s
 
   vigil:
-    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.2}
+    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.5.0}${VIGIL_IMAGE_DIGEST:-}
     container_name: vigil
     profiles: ["app"]
     restart: unless-stopped
@@ -46,8 +46,14 @@ services:
     environment:
       VIGIL_ROLE: hub
       VIGIL_WEB_LISTEN: 0.0.0.0:9090
+      # Component DB env vars are safely percent-encoded via url.UserPassword (safe for @ : / # % ? in passwords).
       # sslmode=disable is only for the isolated local vigil_net bridge; set POSTGRES_SSLMODE=require for external Postgres.
-      VIGIL_DATABASE_URL: postgres://${POSTGRES_USER:-vigil}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-vigil}?sslmode=${POSTGRES_SSLMODE:-disable}
+      VIGIL_DATABASE_HOST: postgres
+      VIGIL_DATABASE_PORT: "5432"
+      VIGIL_DATABASE_USER: ${POSTGRES_USER:-vigil}
+      VIGIL_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      VIGIL_DATABASE_NAME: ${POSTGRES_DB:-vigil}
+      VIGIL_DATABASE_SSLMODE: ${POSTGRES_SSLMODE:-disable}
       VIGIL_API_KEY: ${VIGIL_API_KEY:-}
       VIGIL_TG_TOKEN: ${VIGIL_TG_TOKEN:-}
       VIGIL_WEB_TOKEN: ${VIGIL_WEB_TOKEN:-}
