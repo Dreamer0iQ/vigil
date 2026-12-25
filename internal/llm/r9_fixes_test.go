@@ -143,8 +143,11 @@ func TestPresetlessLoopbackYAMLRouterNoOpenRouterHeadersOrThinking(t *testing.T)
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
-	if cfg.Provider.Preset != "local" {
-		t.Fatalf("cfg.Provider.Preset = %q, want local", cfg.Provider.Preset)
+	// Ephemeral loopback port (not Ollama/vLLM 11434/8000/1234/8080) must NOT default
+	// to $0 local preset, while still clearing OpenRouter preset so no OpenRouter headers
+	// or thinking probes are sent.
+	if cfg.Provider.Preset != "custom" {
+		t.Fatalf("cfg.Provider.Preset = %q, want custom", cfg.Provider.Preset)
 	}
 
 	router := NewRouter(cfg.Provider, nil)

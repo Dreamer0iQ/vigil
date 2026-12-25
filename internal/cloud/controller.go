@@ -158,7 +158,7 @@ func parseSHA256Fingerprint(raw string) ([]byte, error) {
 }
 
 func verifyCloudCertPin(certs []*x509.Certificate, wantFP []byte, now time.Time) error {
-	if len(certs) == 0 {
+	if len(certs) == 0 || certs[0] == nil {
 		return errors.New("cloud TLS peer presented no certificates")
 	}
 	leaf := certs[0]
@@ -166,14 +166,11 @@ func verifyCloudCertPin(certs []*x509.Certificate, wantFP []byte, now time.Time)
 		return fmt.Errorf("cloud TLS leaf certificate expired or not yet valid (valid %s to %s)",
 			leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
-	for _, cert := range certs {
-		sum := sha256.Sum256(cert.Raw)
-		if subtle.ConstantTimeCompare(sum[:], wantFP) == 1 {
-			return nil
-		}
-	}
 	leafSum := sha256.Sum256(leaf.Raw)
-	return fmt.Errorf("cloud TLS certificate fingerprint mismatch: got sha256:%s", hex.EncodeToString(leafSum[:]))
+	if subtle.ConstantTimeCompare(leafSum[:], wantFP) != 1 {
+		return fmt.Errorf("cloud TLS leaf certificate fingerprint mismatch: got sha256:%s", hex.EncodeToString(leafSum[:]))
+	}
+	return nil
 }
 
 func buildCloudTLSConfig(base *tls.Config, caFile, certFP string) (*tls.Config, error) {
@@ -208,6 +205,7 @@ func buildCloudTLSConfig(base *tls.Config, caFile, certFP string) (*tls.Config, 
 		if !pool.AppendCertsFromPEM(pemData) {
 			return nil, fmt.Errorf("cloud tls_ca_file %q contains no valid PEM certificates", caFile)
 		}
+		tlsCfg.InsecureSkipVerify = false
 		tlsCfg.RootCAs = pool
 		if len(wantFP) > 0 {
 			prevVerify := tlsCfg.VerifyConnection
@@ -224,7 +222,8 @@ func buildCloudTLSConfig(base *tls.Config, caFile, certFP string) (*tls.Config, 
 	}
 
 	// Self-signed pin-only mode (e.g. Proxmox VE :8006 without copying /etc/pve/pve-root-ca.pem):
-	// certificate identity and validity are enforced strictly via VerifyConnection SHA-256 pin.
+	// certificate identity and validity are enforced strictly against the leaf cert (certs[0])
+	// via VerifyConnection SHA-256 pin; non-leaf certs in PeerCertificates are never accepted.
 	tlsCfg.InsecureSkipVerify = true // #nosec G402 -- self-signed pin-only mode strictly enforces SHA-256 leaf pin + validity in VerifyConnection
 	prevVerify := tlsCfg.VerifyConnection
 	tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -763,10 +762,14 @@ func (h *hetznerController) FirewallLock(ctx context.Context, node core.NodeInfo
 	return err
 }
 
-// FirewallLockWithSnapshot isolates a Hetzner Cloud server by detaching all existing
-// server-applied firewalls and private networks, then applying a deterministic
-// vigil-lock-<serverID> firewall enforcing inbound AND outbound default-deny (IPv4+IPv6).
-// Returns the serialized pre-lock state JSON suitable for FirewallUnlock.
+// FirewallLockWithSnapshot isolates a Hetzner Cloud server by creating/verifying
+// a deterministic vigil-lock-<serverID> firewall enforcing inbound AND outbound
+// default-deny (IPv4+IPv6), applying it FIRST whenever a firewall slot is available
+// (or after freeing a single slot when 5 firewalls are attached so the server is
+// never left firewall-less), then detaching all pre-existing server-applied
+// firewalls and private networks. On any failure after a mutation has occurred,
+// the partial snapshot is persisted into lastSnapshots and returned alongside the
+// error so FirewallUnlock can always recover.
 func (h *hetznerController) FirewallLockWithSnapshot(ctx context.Context, node core.NodeInfo) (string, error) {
 	id, err := h.instanceID(node)
 	if err != nil {
@@ -812,16 +815,18 @@ func (h *hetznerController) FirewallLockWithSnapshot(ctx context.Context, node c
 	}
 
 	var (
-		lockFWID           int64
-		lockAlreadyApplied bool
+		lockFWID              int64
+		lockAlreadyApplied    bool
+		existingAttachedCount int
+		detachableFWIDs       []int64
 	)
 
-	// 2. Detach EVERY pre-existing server-applied firewall (additive Hetzner rules would
-	//    otherwise keep all previously permitted ports open). Warn on label-selected firewalls.
+	// 2. Inspect ALL currently attached firewalls (read-only) before performing any mutation.
 	for _, fw := range srvResp.Server.PublicNet.Firewalls {
 		if fw.ID <= 0 {
 			continue
 		}
+		existingAttachedCount++
 		detail, detErr := h.getFirewall(ctx, fw.ID)
 		if detErr != nil {
 			return "", fmt.Errorf("hetzner: inspect attached firewall %d: %w", fw.ID, detErr)
@@ -852,28 +857,160 @@ func (h *hetznerController) FirewallLockWithSnapshot(ctx context.Context, node c
 			snap.LabelSelectedFirewalls = append(snap.LabelSelectedFirewalls, fw.ID)
 		}
 		if hasServerRef || (!hasLabelSelector && len(detail.ApplyTo) == 0) {
-			rmBody, rmErr := h.doJSON(ctx, http.MethodPost,
-				fmt.Sprintf("/firewalls/%d/actions/remove_from_resources", fw.ID),
-				map[string]any{
-					"remove_from": []map[string]any{
-						{
-							"type":   "server",
-							"server": map[string]any{"id": serverID},
-						},
-					},
-				},
-			)
-			if rmErr != nil {
-				return "", fmt.Errorf("hetzner: detach firewall %d from server %s: %w", fw.ID, id, rmErr)
-			}
-			if err := h.waitResponseActions(ctx, rmBody); err != nil {
-				return "", fmt.Errorf("hetzner: wait detach firewall %d: %w", fw.ID, err)
-			}
-			snap.DetachedFirewallIDs = append(snap.DetachedFirewallIDs, fw.ID)
+			detachableFWIDs = append(detachableFWIDs, fw.ID)
 		}
 	}
 
-	// 3. Detach all private networks (Hetzner firewalls never filter Private Network traffic).
+	mutated := false
+	persistPartial := func(opErr error) (string, error) {
+		if !mutated {
+			return "", opErr
+		}
+		b, _ := json.Marshal(snap)
+		snapJSON := string(b)
+		h.saveSnapshot(id, snapJSON)
+		return snapJSON, opErr
+	}
+
+	applyLockToServer := func(fwID int64) error {
+		if lockAlreadyApplied {
+			return nil
+		}
+		appBody, appErr := h.doJSON(ctx, http.MethodPost, fmt.Sprintf("/firewalls/%d/actions/apply_to_resources", fwID), map[string]any{
+			"apply_to": []map[string]any{
+				{
+					"type":   "server",
+					"server": map[string]any{"id": serverID},
+				},
+			},
+		})
+		if appErr != nil {
+			return appErr
+		}
+		mutated = true
+		lockAlreadyApplied = true
+		return h.waitResponseActions(ctx, appBody)
+	}
+
+	applyExisting := func(fwID int64, applyNow bool) error {
+		setBody, setErr := h.doJSON(ctx, http.MethodPost, fmt.Sprintf("/firewalls/%d/actions/set_rules", fwID), map[string]any{
+			"rules": hetznerLockdownRules,
+		})
+		if setErr != nil {
+			return setErr
+		}
+		lockFWID = fwID
+		snap.LockFirewallID = fwID
+		mutated = true
+		if err := h.waitResponseActions(ctx, setBody); err != nil {
+			return err
+		}
+		if applyNow {
+			return applyLockToServer(fwID)
+		}
+		return nil
+	}
+
+	ensureLockFirewall := func(applyNow bool) error {
+		if lockFWID == 0 {
+			if existing, findErr := h.findFirewallByName(ctx, lockName); findErr == nil && existing != nil && existing.ID > 0 {
+				lockFWID = existing.ID
+			}
+		}
+		if lockFWID != 0 {
+			return applyExisting(lockFWID, applyNow)
+		}
+		payload := map[string]any{
+			"name":  lockName,
+			"rules": hetznerLockdownRules,
+		}
+		if applyNow {
+			payload["apply_to"] = []map[string]any{
+				{
+					"type":   "server",
+					"server": map[string]any{"id": serverID},
+				},
+			}
+		}
+		statusCode, createBody, createErr := h.doJSONWithStatus(ctx, http.MethodPost, "/firewalls", payload)
+		if createErr != nil {
+			// Handle concurrent creation race (409 uniqueness_error) by reusing the existing firewall.
+			if statusCode == http.StatusConflict && bytes.Contains(bytes.ToLower(createBody), []byte("uniqueness_error")) {
+				existing, findErr := h.findFirewallByName(ctx, lockName)
+				if findErr != nil || existing == nil || existing.ID <= 0 {
+					return createErr
+				}
+				return applyExisting(existing.ID, applyNow)
+			}
+			return createErr
+		}
+		var created struct {
+			Firewall struct {
+				ID int64 `json:"id"`
+			} `json:"firewall"`
+		}
+		_ = json.Unmarshal(createBody, &created)
+		lockFWID = created.Firewall.ID
+		snap.LockFirewallID = lockFWID
+		mutated = true
+		if applyNow {
+			lockAlreadyApplied = true
+		}
+		return h.waitResponseActions(ctx, createBody)
+	}
+
+	detachFW := func(fwID int64) error {
+		rmBody, rmErr := h.doJSON(ctx, http.MethodPost,
+			fmt.Sprintf("/firewalls/%d/actions/remove_from_resources", fwID),
+			map[string]any{
+				"remove_from": []map[string]any{
+					{
+						"type":   "server",
+						"server": map[string]any{"id": serverID},
+					},
+				},
+			},
+		)
+		if rmErr != nil {
+			return fmt.Errorf("hetzner: detach firewall %d from server %s: %w", fwID, id, rmErr)
+		}
+		mutated = true
+		snap.DetachedFirewallIDs = append(snap.DetachedFirewallIDs, fwID)
+		if err := h.waitResponseActions(ctx, rmBody); err != nil {
+			return fmt.Errorf("hetzner: wait detach firewall %d: %w", fwID, err)
+		}
+		return nil
+	}
+
+	// 3. Create/verify vigil-lock-<serverID> FIRST, applying it immediately whenever
+	//    fewer than 5 firewalls are currently attached so the server is never left
+	//    firewall-less during detachment of old firewalls.
+	canApplyFirst := lockAlreadyApplied || existingAttachedCount < hetznerMaxFirewallsPerSrv
+	if err := ensureLockFirewall(canApplyFirst); err != nil {
+		return persistPartial(err)
+	}
+
+	// 4. Detach EVERY pre-existing server-applied firewall (additive Hetzner rules would
+	//    otherwise keep previously permitted ports open). When 5 firewalls were already
+	//    attached, detach just the first firewall to free 1 slot, immediately apply
+	//    vigil-lock-<serverID>, and then detach the rest so the server is never firewall-less.
+	for _, fwID := range detachableFWIDs {
+		if err := detachFW(fwID); err != nil {
+			return persistPartial(err)
+		}
+		if !lockAlreadyApplied {
+			if err := applyLockToServer(lockFWID); err != nil {
+				return persistPartial(err)
+			}
+		}
+	}
+	if !lockAlreadyApplied {
+		if err := applyLockToServer(lockFWID); err != nil {
+			return persistPartial(err)
+		}
+	}
+
+	// 5. Detach all private networks (Hetzner firewalls never filter Private Network traffic).
 	for _, pn := range srvResp.Server.PrivateNet {
 		if pn.Network <= 0 {
 			continue
@@ -882,91 +1019,12 @@ func (h *hetznerController) FirewallLockWithSnapshot(ctx context.Context, node c
 			"network": pn.Network,
 		})
 		if dnErr != nil {
-			return "", fmt.Errorf("hetzner: detach private network %d from server %s: %w", pn.Network, id, dnErr)
+			return persistPartial(fmt.Errorf("hetzner: detach private network %d from server %s: %w", pn.Network, id, dnErr))
 		}
-		if err := h.waitResponseActions(ctx, dnBody); err != nil {
-			return "", fmt.Errorf("hetzner: wait detach private network %d: %w", pn.Network, err)
-		}
+		mutated = true
 		snap.DetachedNetworkIDs = append(snap.DetachedNetworkIDs, pn.Network)
-	}
-
-	// 4. Create or reuse deterministic vigil-lock-<serverID> firewall with outbound default-deny rule.
-	if lockFWID == 0 {
-		if existing, findErr := h.findFirewallByName(ctx, lockName); findErr == nil && existing != nil && existing.ID > 0 {
-			lockFWID = existing.ID
-		}
-	}
-
-	applyExisting := func(fwID int64) error {
-		setBody, setErr := h.doJSON(ctx, http.MethodPost, fmt.Sprintf("/firewalls/%d/actions/set_rules", fwID), map[string]any{
-			"rules": hetznerLockdownRules,
-		})
-		if setErr != nil {
-			return setErr
-		}
-		if err := h.waitResponseActions(ctx, setBody); err != nil {
-			return err
-		}
-		if !lockAlreadyApplied {
-			appBody, appErr := h.doJSON(ctx, http.MethodPost, fmt.Sprintf("/firewalls/%d/actions/apply_to_resources", fwID), map[string]any{
-				"apply_to": []map[string]any{
-					{
-						"type":   "server",
-						"server": map[string]any{"id": serverID},
-					},
-				},
-			})
-			if appErr != nil {
-				return appErr
-			}
-			if err := h.waitResponseActions(ctx, appBody); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	if lockFWID != 0 {
-		if err := applyExisting(lockFWID); err != nil {
-			return "", err
-		}
-		snap.LockFirewallID = lockFWID
-	} else {
-		statusCode, createBody, createErr := h.doJSONWithStatus(ctx, http.MethodPost, "/firewalls", map[string]any{
-			"name":  lockName,
-			"rules": hetznerLockdownRules,
-			"apply_to": []map[string]any{
-				{
-					"type":   "server",
-					"server": map[string]any{"id": serverID},
-				},
-			},
-		})
-		if createErr != nil {
-			// Handle concurrent creation race (409 uniqueness_error) by reusing the existing firewall.
-			if statusCode == http.StatusConflict && bytes.Contains(bytes.ToLower(createBody), []byte("uniqueness_error")) {
-				existing, findErr := h.findFirewallByName(ctx, lockName)
-				if findErr != nil || existing == nil || existing.ID <= 0 {
-					return "", createErr
-				}
-				if err := applyExisting(existing.ID); err != nil {
-					return "", err
-				}
-				snap.LockFirewallID = existing.ID
-			} else {
-				return "", createErr
-			}
-		} else {
-			var created struct {
-				Firewall struct {
-					ID int64 `json:"id"`
-				} `json:"firewall"`
-			}
-			_ = json.Unmarshal(createBody, &created)
-			snap.LockFirewallID = created.Firewall.ID
-			if err := h.waitResponseActions(ctx, createBody); err != nil {
-				return "", err
-			}
+		if err := h.waitResponseActions(ctx, dnBody); err != nil {
+			return persistPartial(fmt.Errorf("hetzner: wait detach private network %d: %w", pn.Network, err))
 		}
 	}
 
@@ -1041,7 +1099,12 @@ func (h *hetznerController) FirewallUnlock(ctx context.Context, instanceID, snap
 			},
 		)
 		if rmErr != nil && rmStatus != http.StatusNotFound {
-			return fmt.Errorf("hetzner: detach lock firewall %d: %w", lockFWID, rmErr)
+			lowerBody := strings.ToLower(string(rmBody))
+			alreadyDetached := rmStatus == http.StatusUnprocessableEntity &&
+				(strings.Contains(lowerBody, "firewall_resource_not_found") || strings.Contains(lowerBody, "not applied"))
+			if !alreadyDetached {
+				return fmt.Errorf("hetzner: detach lock firewall %d: %w", lockFWID, rmErr)
+			}
 		}
 		if rmErr == nil {
 			if err := h.waitResponseActions(ctx, rmBody); err != nil {
@@ -1056,16 +1119,31 @@ func (h *hetznerController) FirewallUnlock(ctx context.Context, instanceID, snap
 	}
 
 	// Re-attach original firewalls before removing the lockdown firewall so the server is
-	// never briefly exposed firewall-less; if >= 5 firewalls were originally attached,
-	// re-attach the first one, remove the lockdown firewall (freeing the 5th slot), then re-attach the rest.
-	if len(snap.DetachedFirewallIDs) >= hetznerMaxFirewallsPerSrv {
-		if err := reattachFW(snap.DetachedFirewallIDs[0]); err != nil {
-			return err
+	// never briefly exposed firewall-less. Account for BOTH LabelSelectedFirewalls (which
+	// remain attached and consume Hetzner's 5-firewall-per-server quota) and the lock firewall
+	// slot so re-attachment never trips firewall_resource_limit_exceeded.
+	lockSlots := 0
+	if lockFWID > 0 {
+		lockSlots = 1
+	}
+	totalWithLock := len(snap.LabelSelectedFirewalls) + lockSlots + len(snap.DetachedFirewallIDs)
+	if totalWithLock > hetznerMaxFirewallsPerSrv && lockFWID > 0 {
+		freeBeforeLock := hetznerMaxFirewallsPerSrv - len(snap.LabelSelectedFirewalls) - lockSlots
+		if freeBeforeLock < 0 {
+			freeBeforeLock = 0
+		}
+		if freeBeforeLock > len(snap.DetachedFirewallIDs) {
+			freeBeforeLock = len(snap.DetachedFirewallIDs)
+		}
+		for _, fwID := range snap.DetachedFirewallIDs[:freeBeforeLock] {
+			if err := reattachFW(fwID); err != nil {
+				return err
+			}
 		}
 		if err := detachAndDeleteLock(); err != nil {
 			return err
 		}
-		for _, fwID := range snap.DetachedFirewallIDs[1:] {
+		for _, fwID := range snap.DetachedFirewallIDs[freeBeforeLock:] {
 			if err := reattachFW(fwID); err != nil {
 				return err
 			}
@@ -1438,13 +1516,21 @@ func (p *proxmoxController) FirewallLock(ctx context.Context, node core.NodeInfo
 //     (true L2 disconnect killing established TCP sessions regardless of cluster firewall).
 //   - For LXC containers: verifies Datacenter firewall is enabled, ensures firewall=1 on every
 //     net<N> NIC, sets DROP policies, and inserts top-priority (pos:0) IN DROP & OUT DROP rules.
+//
+// On any error after a mutation has occurred (e.g. partial LXC lock failure), the partial
+// snapshot is still stored in lastSnapshots and returned alongside the error so
+// FirewallUnlock can always recover cleanly.
 func (p *proxmoxController) FirewallLockWithSnapshot(ctx context.Context, node core.NodeInfo) (string, error) {
 	pveNode, kind, vmid, err := p.parseTarget(node)
 	if err != nil {
 		return "", err
 	}
-	var snap proxmoxLockSnapshot
+	var (
+		snap    proxmoxLockSnapshot
+		mutated bool
+	)
 	resolvedNode, err := p.withMigrationFallback(ctx, pveNode, kind, vmid, func(curNode string) error {
+		mutated = false
 		snap = proxmoxLockSnapshot{
 			Provider: "proxmox",
 			PVENode:  curNode,
@@ -1453,11 +1539,21 @@ func (p *proxmoxController) FirewallLockWithSnapshot(ctx context.Context, node c
 			PrevNICs: make(map[string]string),
 		}
 		if kind == "qemu" {
-			return p.lockQEMU(ctx, curNode, vmid, &snap)
+			return p.lockQEMU(ctx, curNode, vmid, &snap, &mutated)
 		}
-		return p.lockLXC(ctx, curNode, vmid, &snap)
+		return p.lockLXC(ctx, curNode, vmid, &snap, &mutated)
 	})
 	if err != nil {
+		if mutated {
+			snap.PVENode = resolvedNode
+			b, _ := json.Marshal(snap)
+			snapJSON := string(b)
+			p.saveSnapshot(fmt.Sprintf("%s/%s/%s", pveNode, kind, vmid), snapJSON)
+			if resolvedNode != pveNode {
+				p.saveSnapshot(fmt.Sprintf("%s/%s/%s", resolvedNode, kind, vmid), snapJSON)
+			}
+			return snapJSON, err
+		}
 		return "", err
 	}
 	snap.PVENode = resolvedNode
@@ -1470,7 +1566,7 @@ func (p *proxmoxController) FirewallLockWithSnapshot(ctx context.Context, node c
 	return snapJSON, nil
 }
 
-func (p *proxmoxController) lockQEMU(ctx context.Context, pveNode, vmid string, snap *proxmoxLockSnapshot) error {
+func (p *proxmoxController) lockQEMU(ctx context.Context, pveNode, vmid string, snap *proxmoxLockSnapshot, mutated *bool) error {
 	cfgPath := fmt.Sprintf("/api2/json/nodes/%s/qemu/%s/config", pveNode, vmid)
 	body, err := p.doJSON(ctx, http.MethodGet, cfgPath, nil)
 	if err != nil {
@@ -1497,11 +1593,16 @@ func (p *proxmoxController) lockQEMU(ctx context.Context, pveNode, vmid string, 
 	if len(updates) == 0 {
 		return fmt.Errorf("proxmox qemu %s/%s: no net<N> interfaces found to disconnect", pveNode, vmid)
 	}
-	_, err = p.doJSON(ctx, http.MethodPut, cfgPath, updates)
-	return err
+	if _, err = p.doJSON(ctx, http.MethodPut, cfgPath, updates); err != nil {
+		return err
+	}
+	if mutated != nil {
+		*mutated = true
+	}
+	return nil
 }
 
-func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, snap *proxmoxLockSnapshot) error {
+func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, snap *proxmoxLockSnapshot, mutated *bool) error {
 	// 1. Verify Datacenter firewall is enabled (disabled by default on Proxmox VE).
 	dcBody, err := p.doJSON(ctx, http.MethodGet, "/api2/json/cluster/firewall/options", nil)
 	if err != nil {
@@ -1517,7 +1618,8 @@ func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, s
 		return fmt.Errorf("proxmox lxc %s/%s: datacenter firewall is disabled (/cluster/firewall/options enable=0); LXC firewall lock would not be enforced", pveNode, vmid)
 	}
 
-	// 2. Ensure firewall=1 on every net<N> interface in container config.
+	// 2. Read container config and prior firewall options BEFORE mutating state so
+	//    partial snapshots always contain complete pre-lock recovery metadata.
 	cfgPath := fmt.Sprintf("/api2/json/nodes/%s/lxc/%s/config", pveNode, vmid)
 	cfgBody, err := p.doJSON(ctx, http.MethodGet, cfgPath, nil)
 	if err != nil {
@@ -1544,13 +1646,7 @@ func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, s
 			nicUpdates[k] = updated
 		}
 	}
-	if len(nicUpdates) > 0 {
-		if _, err := p.doJSON(ctx, http.MethodPut, cfgPath, nicUpdates); err != nil {
-			return fmt.Errorf("proxmox lxc %s/%s: enable per-NIC firewall: %w", pveNode, vmid, err)
-		}
-	}
 
-	// 3. Snapshot prior firewall options (best effort) and set DROP policies.
 	fwOptsPath := fmt.Sprintf("/api2/json/nodes/%s/lxc/%s/firewall/options", pveNode, vmid)
 	if prevBody, prevErr := p.doJSON(ctx, http.MethodGet, fwOptsPath, nil); prevErr == nil {
 		var prevParsed struct {
@@ -1560,6 +1656,18 @@ func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, s
 			snap.PrevFWOptions = prevParsed.Data
 		}
 	}
+
+	// 3. Ensure firewall=1 on every net<N> interface in container config.
+	if len(nicUpdates) > 0 {
+		if _, err := p.doJSON(ctx, http.MethodPut, cfgPath, nicUpdates); err != nil {
+			return fmt.Errorf("proxmox lxc %s/%s: enable per-NIC firewall: %w", pveNode, vmid, err)
+		}
+		if mutated != nil {
+			*mutated = true
+		}
+	}
+
+	// 4. Enable LXC firewall and set DROP policies.
 	if _, err := p.doJSON(ctx, http.MethodPut, fwOptsPath, map[string]any{
 		"enable":     1,
 		"policy_in":  "DROP",
@@ -1567,8 +1675,13 @@ func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, s
 	}); err != nil {
 		return err
 	}
+	if mutated != nil {
+		*mutated = true
+	}
 
-	// 4. Insert top-priority (pos:0) OUT DROP and IN DROP rules ahead of any pre-existing rules/security groups.
+	// 5. Insert top-priority (pos:0) OUT DROP and IN DROP rules ahead of any pre-existing rules/security groups.
+	//    Record each comment immediately upon insertion so a failure on the second rule still preserves
+	//    the exact rules that must be removed on FirewallUnlock.
 	rulesPath := fmt.Sprintf("/api2/json/nodes/%s/lxc/%s/firewall/rules", pveNode, vmid)
 	for _, rule := range []map[string]any{
 		{"type": "out", "action": "DROP", "enable": 1, "pos": 0, "comment": "vigil-lock-out"},
@@ -1577,8 +1690,13 @@ func (p *proxmoxController) lockLXC(ctx context.Context, pveNode, vmid string, s
 		if _, err := p.doJSON(ctx, http.MethodPost, rulesPath, rule); err != nil {
 			return fmt.Errorf("proxmox lxc %s/%s: insert %s DROP rule: %w", pveNode, vmid, rule["type"], err)
 		}
+		if mutated != nil {
+			*mutated = true
+		}
+		if comment, ok := rule["comment"].(string); ok && comment != "" {
+			snap.AddedRuleComments = append(snap.AddedRuleComments, comment)
+		}
 	}
-	snap.AddedRuleComments = []string{"vigil-lock-in", "vigil-lock-out"}
 	return nil
 }
 
@@ -1611,8 +1729,16 @@ func (p *proxmoxController) FirewallUnlock(ctx context.Context, instanceID, snap
 			return err
 		}
 	}
+	canonicalKey := fmt.Sprintf("%s/%s/%s", pveNode, kind, vmid)
+	if rawSnap == "" {
+		if cached := p.LastLockSnapshot(canonicalKey); cached != "" {
+			if err := json.Unmarshal([]byte(cached), &snap); err != nil {
+				return fmt.Errorf("proxmox: invalid unlock snapshot JSON: %w", err)
+			}
+		}
+	}
 
-	_, err = p.withMigrationFallback(ctx, pveNode, kind, vmid, func(curNode string) error {
+	resolvedNode, err := p.withMigrationFallback(ctx, pveNode, kind, vmid, func(curNode string) error {
 		if kind == "qemu" {
 			return p.unlockQEMU(ctx, curNode, vmid, snap)
 		}
@@ -1622,7 +1748,10 @@ func (p *proxmoxController) FirewallUnlock(ctx context.Context, instanceID, snap
 		return err
 	}
 	p.snapMu.Lock()
-	delete(p.lastSnapshots, fmt.Sprintf("%s/%s/%s", pveNode, kind, vmid))
+	delete(p.lastSnapshots, canonicalKey)
+	if resolvedNode != pveNode {
+		delete(p.lastSnapshots, fmt.Sprintf("%s/%s/%s", resolvedNode, kind, vmid))
+	}
 	p.snapMu.Unlock()
 	return nil
 }
@@ -1882,7 +2011,8 @@ func (w *webhookController) allSecrets() []string {
 func isReservedWebhookHeader(k string) bool {
 	return strings.EqualFold(k, "Content-Type") ||
 		strings.EqualFold(k, "X-Vigil-Timestamp") ||
-		strings.EqualFold(k, "X-Vigil-Signature-256")
+		strings.EqualFold(k, "X-Vigil-Signature-256") ||
+		strings.EqualFold(k, "Idempotency-Key")
 }
 
 func (w *webhookController) post(ctx context.Context, action string, node core.NodeInfo) ([]byte, error) {
@@ -1900,6 +2030,8 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 		return nil, fmt.Errorf("webhook: marshal payload: %w", err)
 	}
 	ts := strconv.FormatInt(now.Unix(), 10)
+	keySum := sha256.Sum256(b)
+	idempotencyKey := "vigil-" + hex.EncodeToString(keySum[:16])
 	var sig string
 	if w.webhookSecret != "" {
 		mac := hmac.New(sha256.New, []byte(w.webhookSecret))
@@ -1915,7 +2047,7 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 			return nil, fmt.Errorf("webhook: build request: %w", reqErr)
 		}
 		// Apply user WebhookHeaders FIRST (skipping reserved headers) so Content-Type,
-		// X-Vigil-Timestamp, and X-Vigil-Signature-256 can never be overwritten.
+		// X-Vigil-Timestamp, X-Vigil-Signature-256, and Idempotency-Key can never be overwritten.
 		hasAuth := false
 		for k, v := range w.cfg.WebhookHeaders {
 			if isReservedWebhookHeader(k) {
@@ -1931,6 +2063,7 @@ func (w *webhookController) post(ctx context.Context, action string, node core.N
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Vigil-Timestamp", ts)
+		req.Header.Set("Idempotency-Key", idempotencyKey)
 		if sig != "" {
 			req.Header.Set("X-Vigil-Signature-256", sig)
 		}

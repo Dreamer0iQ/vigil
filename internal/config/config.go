@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -393,11 +394,15 @@ func (d DatabaseConfig) EffectiveDSN() string {
 var (
 	rePGURI          = regexp.MustCompile(`(?i)^postgres(?:ql)?://`)
 	rePGURIUserPass  = regexp.MustCompile(`(?i)^(postgres(?:ql)?://[^/?#@\r\n]+:)([^/?#\r\n]*)(@)`)
-	rePGURIQueryPass = regexp.MustCompile(`(?i)([?&]password=)([^&#\r\n]*)`)
-	reRawQueryPass   = regexp.MustCompile(`(?i)(^|[&;])(password=)([^&#;\r\n]*)`)
+	rePGURIQueryPass = regexp.MustCompile(`(?i)([?&](?:ssl)?password=)([^&#\r\n]*)`)
+	reRawQueryPass   = regexp.MustCompile(`(?i)(^|[&;])((?:ssl)?password=)([^&#;\r\n]*)`)
 )
 
-// RedactedDSN returns EffectiveDSN with any password replaced by "***".
+func isDSNPasswordKey(key string) bool {
+	return strings.EqualFold(key, "password") || strings.EqualFold(key, "sslpassword")
+}
+
+// RedactedDSN returns EffectiveDSN with any password or sslpassword replaced by "***".
 func (d DatabaseConfig) RedactedDSN() string {
 	raw := d.EffectiveDSN()
 	u, err := url.Parse(raw)
@@ -414,7 +419,7 @@ func (d DatabaseConfig) RedactedDSN() string {
 			q, qErr := url.ParseQuery(u.RawQuery)
 			if qErr != nil {
 				// Fallback when RawQuery contains invalid percent-escapes that
-				// url.ParseQuery drops; redact password=... directly on RawQuery.
+				// url.ParseQuery drops; redact password=/sslpassword= directly on RawQuery.
 				newRawQuery := reRawQueryPass.ReplaceAllString(u.RawQuery, "${1}${2}"+placeholder)
 				if newRawQuery != u.RawQuery {
 					u.RawQuery = newRawQuery
@@ -423,7 +428,7 @@ func (d DatabaseConfig) RedactedDSN() string {
 			} else {
 				queryModified := false
 				for k := range q {
-					if strings.EqualFold(k, "password") {
+					if isDSNPasswordKey(k) {
 						q.Set(k, placeholder)
 						queryModified = true
 						redacted = true
@@ -461,7 +466,7 @@ func dsnHasPassword(raw string) bool {
 		if u.RawQuery != "" {
 			q, qErr := url.ParseQuery(u.RawQuery)
 			for k, vals := range q {
-				if strings.EqualFold(k, "password") {
+				if isDSNPasswordKey(k) {
 					for _, v := range vals {
 						if strings.TrimSpace(v) != "" {
 							return true
@@ -470,8 +475,10 @@ func dsnHasPassword(raw string) bool {
 				}
 			}
 			if qErr != nil {
-				if m := reRawQueryPass.FindStringSubmatch(u.RawQuery); len(m) >= 4 && strings.TrimSpace(m[3]) != "" {
-					return true
+				for _, m := range reRawQueryPass.FindAllStringSubmatch(u.RawQuery, -1) {
+					if len(m) >= 4 && strings.TrimSpace(m[3]) != "" {
+						return true
+					}
 				}
 			}
 		}
@@ -481,8 +488,10 @@ func dsnHasPassword(raw string) bool {
 		if m := rePGURIUserPass.FindStringSubmatch(s); len(m) >= 3 && m[2] != "" {
 			return true
 		}
-		if m := rePGURIQueryPass.FindStringSubmatch(s); len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
-			return true
+		for _, m := range rePGURIQueryPass.FindAllStringSubmatch(s, -1) {
+			if len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
+				return true
+			}
 		}
 		return false
 	}
@@ -543,7 +552,7 @@ func libpqDSNHasPassword(raw string) bool {
 			}
 			val = raw[valStart:i]
 		}
-		if strings.EqualFold(key, "password") && val != "" {
+		if isDSNPasswordKey(key) && val != "" {
 			return true
 		}
 	}
@@ -608,7 +617,7 @@ func redactLibpqDSN(raw string) string {
 			}
 		}
 
-		if strings.EqualFold(key, "password") {
+		if isDSNPasswordKey(key) {
 			b.WriteString(key)
 			b.WriteString("=***")
 		} else {
@@ -820,6 +829,31 @@ func isLoopbackBaseURL(rawURL string) bool {
 	return false
 }
 
+func isLocalInferenceLoopbackURL(rawURL string) bool {
+	if !isLoopbackBaseURL(rawURL) {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	switch u.Port() {
+	case "11434", "8000", "1234", "8080":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenRouterURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(u.Hostname())), ".")
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
 // ApplyPreset updates Provider settings from a named preset (openrouter, deepseek,
 // opencode, ollama, vllm, lmstudio, local, custom). Unknown presets return an error.
 func (c *Config) ApplyPreset(preset string) error {
@@ -830,7 +864,7 @@ func (c *Config) ApplyPreset(preset string) error {
 	}
 	c.Provider.Preset = name
 	if name == "custom" {
-		if isLoopbackBaseURL(c.Provider.BaseURL) {
+		if isLocalInferenceLoopbackURL(c.Provider.BaseURL) {
 			openrouterDef := Presets["openrouter"]
 			if c.Provider.InputCostPerM == openrouterDef.InputCostPerM &&
 				c.Provider.OutputCostPerM == openrouterDef.OutputCostPerM &&
@@ -1068,7 +1102,7 @@ func Load(path string) (*Config, error) {
 			if explicitPreset.Provider.CachedInputCostPerM == nil {
 				cfg.Provider.CachedInputCostPerM = def.CachedInputCostPerM
 			}
-		} else if preset == "custom" && isLoopbackBaseURL(cfg.Provider.BaseURL) {
+		} else if preset == "custom" && isLocalInferenceLoopbackURL(cfg.Provider.BaseURL) {
 			if explicitPreset.Provider.InputCostPerM == nil {
 				cfg.Provider.InputCostPerM = 0
 			}
@@ -1081,7 +1115,7 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Provider.Preset = preset
 	} else if explicitBaseURL := strings.TrimSpace(explicitPreset.Provider.BaseURL); explicitBaseURL != "" {
-		if isLoopbackBaseURL(cfg.Provider.BaseURL) {
+		if isLocalInferenceLoopbackURL(cfg.Provider.BaseURL) {
 			cfg.Provider.Preset = "local"
 			if explicitPreset.Provider.InputCostPerM == nil {
 				cfg.Provider.InputCostPerM = 0
@@ -1092,7 +1126,7 @@ func Load(path string) (*Config, error) {
 			if explicitPreset.Provider.CachedInputCostPerM == nil {
 				cfg.Provider.CachedInputCostPerM = 0
 			}
-		} else if !strings.Contains(strings.ToLower(explicitBaseURL), "openrouter.ai") {
+		} else if !isOpenRouterURL(explicitBaseURL) {
 			cfg.Provider.Preset = "custom"
 		}
 	}
@@ -1216,6 +1250,38 @@ func validateCloudURL(field, raw string, strictEndpoint bool) error {
 	return nil
 }
 
+func validateHTTPURLNoUserinfo(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s: URL must not be whitespace-only", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return fmt.Errorf("%s %q: invalid URL: %w", field, raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("%s %q: unsupported scheme %q (expected https)", field, raw, u.Scheme)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("%s %q: missing host", field, raw)
+	}
+	if scheme == "http" && !isLoopbackBaseURL(trimmed) {
+		return fmt.Errorf("%s %q: non-loopback URL must use https://", field, raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: URL must not contain embedded userinfo", field)
+	}
+	return nil
+}
+
+func validateNonNegativeFinite(field string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%s: must be a finite non-negative number", field)
+	}
+	return nil
+}
+
 func validateTLSCAFile(field, raw string) error {
 	for _, r := range raw {
 		if r < 0x20 || r == 0x7f {
@@ -1252,7 +1318,8 @@ func validateCertFingerprintSHA256(field, raw string) error {
 }
 
 // Validate checks configuration values for structural correctness, including
-// role, database driver, web.trusted_proxies, cloud settings, and hub cloud bindings.
+// role, database driver, provider URLs/budgets/costs, alerting webhook URL,
+// web.trusted_proxies, cloud settings, and hub cloud bindings.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("config is nil")
@@ -1267,6 +1334,45 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+
+	// Provider URLs, budgets, and per-million-token pricing validation.
+	for _, u := range []struct {
+		field string
+		val   string
+	}{
+		{"provider.base_url", c.Provider.BaseURL},
+		{"provider.tier2_base_url", c.Provider.Tier2BaseURL},
+		{"provider.fallback_base_url", c.Provider.FallbackBaseURL},
+	} {
+		if u.val != "" {
+			if err := validateHTTPURLNoUserinfo(u.field, u.val); err != nil {
+				return err
+			}
+		}
+	}
+	for _, f := range []struct {
+		field string
+		val   float64
+	}{
+		{"provider.daily_budget_usd", c.Provider.DailyBudgetUSD},
+		{"provider.input_cost_per_m", c.Provider.InputCostPerM},
+		{"provider.output_cost_per_m", c.Provider.OutputCostPerM},
+		{"provider.cached_input_cost_per_m", c.Provider.CachedInputCostPerM},
+		{"provider.tier2_input_cost_per_m", c.Provider.Tier2InputCostPerM},
+		{"provider.tier2_output_cost_per_m", c.Provider.Tier2OutputCostPerM},
+		{"provider.tier2_cached_input_cost_per_m", c.Provider.Tier2CachedInputCostPerM},
+	} {
+		if err := validateNonNegativeFinite(f.field, f.val); err != nil {
+			return err
+		}
+	}
+
+	if c.Alerting.AlertWebhookURL != "" {
+		if err := validateHTTPURLNoUserinfo("alerting.alert_webhook_url", c.Alerting.AlertWebhookURL); err != nil {
+			return err
+		}
+	}
+
 	for i, raw := range c.Web.TrustedProxies {
 		entry := strings.TrimSpace(raw)
 		if entry == "" {
@@ -1289,6 +1395,11 @@ func (c *Config) Validate() error {
 	case "", "none", "noop", "hetzner", "proxmox", "webhook":
 	default:
 		return fmt.Errorf("cloud.provider %q: unsupported provider (expected hetzner, proxmox, webhook, or none)", c.Cloud.Provider)
+	}
+	if (cloudProv == "hetzner" || cloudProv == "proxmox" || cloudProv == "webhook") && c.Cloud.InstanceID != "" {
+		if err := ValidateCloudInstanceID(cloudProv, c.Cloud.InstanceID); err != nil {
+			return fmt.Errorf("cloud.instance_id: %w", err)
+		}
 	}
 	if c.Cloud.Endpoint != "" {
 		if err := validateCloudURL("cloud.endpoint", c.Cloud.Endpoint, true); err != nil {

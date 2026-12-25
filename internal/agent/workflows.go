@@ -162,6 +162,8 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Summary = e.redactText(verdict.Summary)
+	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 
 	applyVerdictToIncident(inc, verdict)
 	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
@@ -171,15 +173,16 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelSave()
 	}
+	// Never call full-row SaveIncident on an existing incident row when evidenceChanged;
+	// use optional narrow evidence updater if supported and always persist triage via
+	// narrow SaveTriageResult so concurrent Resolve/Mute/TGMessageID/Severity writes are preserved.
 	if evidenceChanged && e.store != nil {
-		if existing, getErr := e.store.GetIncident(saveCtx, inc.ID); getErr == nil && existing != nil &&
-			(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
-			inc.Status = existing.Status
-			if existing.TGMessageID != 0 {
-				inc.TGMessageID = existing.TGMessageID
+		if evUpdater, ok := e.store.(interface {
+			UpdateActiveIncidentEvidence(ctx context.Context, id, evidence string) error
+		}); ok {
+			if err := evUpdater.UpdateActiveIncidentEvidence(saveCtx, inc.ID, inc.Evidence); err != nil {
+				slog.Warn("agent: narrow incident evidence update failed", "incident_id", inc.ID, "err", err)
 			}
-			e.saveAndPublishIncident(saveCtx, inc)
-			return inc, nil
 		}
 	}
 	e.saveTriageAndPublishIncident(saveCtx, inc)
@@ -295,6 +298,8 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Summary = e.redactText(verdict.Summary)
+	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 	if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", planned); ev != "" {
 		inc.Evidence = ev
 	}
@@ -387,6 +392,8 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Summary = e.redactText(verdict.Summary)
+	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 	if ev := evidenceAcc.EncodeFilteredJSON("disk_hygiene", planned); ev != "" {
 		inc.Evidence = ev
 	}
@@ -592,6 +599,8 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, vulns)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Summary = e.redactText(verdict.Summary)
+	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 
 	applyVerdictToIncident(inc, verdict)
 	e.saveAndPublishIncident(ctx, inc)
@@ -644,6 +653,37 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 	allowedActionTools := allowedActionToolsFor(approvedAction)
 	targetScope := buildActionTargetScope(inc, sanitized, approvedAction)
+	// When a survival incident has approved clean_cache PlannedActions persisted via narrow
+	// SaveTriageResult (which preserves the original DB evidence row), refresh collector-verified
+	// safe_cache_targets directly from read-only inspect_disk_usage before rebuilding targetScope.
+	if strings.EqualFold(strings.TrimSpace(inc.Source), "survival") &&
+		approvedAction == core.ActionResolve &&
+		len(targetScope.cacheTargets) == 0 &&
+		e.tools != nil {
+		wantsCleanCache := false
+		for _, pa := range inc.PlannedActions {
+			if strings.EqualFold(strings.TrimSpace(pa.Tool), "clean_cache") {
+				wantsCleanCache = true
+				break
+			}
+		}
+		if wantsCleanCache {
+			if _, hasDiskTool := e.tools.Get("inspect_disk_usage"); hasDiskTool {
+				if diskRes := e.tools.Execute(runCtx, core.ToolCall{
+					ID:        "resolve-disk-verify",
+					Name:      "inspect_disk_usage",
+					Arguments: "{}",
+				}, false); !diskRes.IsError {
+					diskAcc := newDiskOnlyEvidenceAccumulator()
+					diskAcc.ObserveToolOutput("inspect_disk_usage", diskRes.Content)
+					if merged := mergeSafeCacheTargetsIntoEvidence(inc.Evidence, diskAcc); merged != inc.Evidence {
+						inc.Evidence = merged
+						targetScope = buildActionTargetScope(inc, sanitized, approvedAction)
+					}
+				}
+			}
+		}
+	}
 	hostPrefix := e.buildHostContextPrefix(runCtx, inc.NodeID)
 	var resolveContextJSON string
 	if len(sanitized.InjectionSignals) > 0 {
@@ -692,6 +732,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		revertOpen()
 		return inc, err
 	}
+	resolveText = e.redactText(resolveText)
 
 	// Never mark an incident resolved/contained if zero mutating action tools actually succeeded.
 	if mutatingActions.Load() == 0 {
@@ -742,6 +783,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	vr := parseVerifyResult(verifyText)
+	vr.Summary = e.redactText(vr.Summary)
 	if vr.Verified && verifyReadOnlyTools.Load() == 0 {
 		vr.Verified = false
 		vr.Summary = "verification skipped: no read-only tool call executed"
@@ -765,7 +807,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 // AskChat answers an operator question using read-only server tools while maintaining
 // a bounded rolling per-node, per-operator conversation history (last 6 exchanges, 30m TTL).
-// Replies that invoked untrustedContentTools are NOT replayed as trusted assistant history.
+// Replies that invoked untrustedContentTools or partialUntrustedTools are NOT replayed as trusted assistant history.
 func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, error) {
 	router := e.Router()
 	if router == nil {
@@ -777,13 +819,7 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	}
 	defer cleanup()
 
-	redactedPrompt := prompt
-	if e.redactor != nil {
-		redactedPrompt, _ = e.redactor.Redact(prompt)
-	} else {
-		redactedPrompt, _ = policy.Redact(prompt)
-	}
-	redactedPrompt = truncateString(redactedPrompt, maxAskChatPromptBytes)
+	redactedPrompt := truncateString(e.redactText(prompt), maxAskChatPromptBytes)
 
 	stepNum := 0
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
@@ -808,12 +844,13 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 		}
 		return "", err
 	}
-	// Do NOT replay assistant replies derived from untrustedContentTools (read_logs, http_probe,
-	// read_config_snippet, inspect_process) as trusted role="assistant" turns in chatHistory.
+	redactedResp := e.redactText(respText)
+	// Do NOT replay assistant replies derived from untrustedContentTools or partialUntrustedTools
+	// as trusted role="assistant" turns in chatHistory.
 	if !usedUntrusted.Load() {
-		e.appendChatExchange(historyKey, redactedPrompt, respText)
+		e.appendChatExchange(historyKey, redactedPrompt, redactedResp)
 	}
-	return respText, nil
+	return redactedResp, nil
 }
 
 func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} {
