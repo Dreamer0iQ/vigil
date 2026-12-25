@@ -1909,7 +1909,7 @@ func GetFirewallStatus(ctx context.Context) string {
 	}
 	if len(sections) == 0 {
 		if _, err := exec.LookPath("iptables"); err == nil {
-			if out, err := exec.CommandContext(ctx, "iptables", "-S").CombinedOutput(); err == nil {
+			if out, err := exec.CommandContext(ctx, "iptables", "-w", "5", "-S").CombinedOutput(); err == nil {
 				sections = append(sections, "=== iptables ===\n"+summarizeIptablesRules(string(out)))
 			}
 		}

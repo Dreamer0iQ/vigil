@@ -86,9 +86,13 @@ func isUrgentForceImmediateSignal(sig core.Signal) bool {
 	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
 	if strings.HasPrefix(fp, "mayday:") || strings.HasPrefix(fp, "canary:") ||
 		strings.HasPrefix(fp, "log_integrity:") || strings.HasPrefix(fp, "syn_flood:") ||
+		strings.HasPrefix(fp, "http_flood:") ||
 		strings.HasPrefix(fp, "path_traversal:") || strings.HasPrefix(fp, "persistence:") ||
 		strings.HasPrefix(fp, "open_proxy:") || strings.HasPrefix(fp, "unauth_redis:") ||
 		strings.HasPrefix(fp, "unauth_docker:") {
+		return true
+	}
+	if strings.HasSuffix(fp, ":syn_flood") {
 		return true
 	}
 	if strings.HasPrefix(fp, "survival:") && (strings.HasSuffix(fp, ":oom") || strings.Contains(fp, ":oom:")) {
@@ -457,8 +461,9 @@ func (m *Manager) Accept(ctx context.Context, sig core.Signal) bool {
 	// Deduplicate by fingerprint:
 	// - New fingerprints and severity escalations (info < warn < high < critical) or state
 	//   transitions bypass dedup immediately.
-	// - Explicit urgent ForceImmediate security events (mayday/canary/tamper/syn_flood/2xx traversal/
-	//   persistence/open_proxy/unauth_redis/unauth_docker/survival:...:oom) use a bounded 2m cooldown.
+	// - Explicit urgent ForceImmediate security events (mayday/canary/tamper/syn_flood/http_flood/
+	//   2xx traversal/persistence/open_proxy/unauth_redis/unauth_docker/survival:...:oom/syn_flood)
+	//   use a bounded 2m cooldown.
 	// - Unchanged persistent fingerprints (same severity & state) rate-limit re-emission to a 6h
 	//   heartbeat to avoid flooding append-only event_chain.
 	var now time.Time

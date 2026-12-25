@@ -69,16 +69,30 @@ type StatfsResult struct {
 }
 
 const (
-	defaultInitialCPUSampleDelay   = 120 * time.Millisecond
-	defaultSurvivalTrendRetention  = 30 * time.Minute
-	maxSurvivalRingSamples         = 600
-	maxSurvivalTrackedMountHistory = 64
+	defaultInitialCPUSampleDelay       = 120 * time.Millisecond
+	defaultSurvivalTrendRetention      = 30 * time.Minute
+	maxSurvivalRingSamples             = 600
+	maxSurvivalTrackedMountHistory     = 64
+	maxSurvivalProcNetTCPBytes         = 8 << 20
+	maxSurvivalProcNetstatBytes        = 512 << 10
+	survivalSYNRecvHighThreshold       = 128
+	survivalSYNRecvCriticalThreshold   = 512
+	survivalListenDropsHighDelta       = 100
+	survivalListenDropsCriticalWithSYN = 50
 )
+
+type survivalSYNFloodStats struct {
+	synRecv              int
+	listenDropsDelta     uint64
+	listenOverflowsDelta uint64
+	listenDropsTotal     uint64
+	listenOverflowsTotal uint64
+}
 
 var defaultDiskPaths = []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"}
 
 // SurvivalCollector gathers PSI, CPU/iowait/steal, memory/swap, disk/inodes,
-// file-nr, conntrack, leak trends, and top-5 offenders with zero LLM tokens.
+// file-nr, conntrack, leak trends, L4 TCP SYN-flood stats, and top-5 offenders with zero LLM tokens.
 type SurvivalCollector struct {
 	collectMu         sync.Mutex
 	mu                sync.RWMutex
@@ -94,13 +108,16 @@ type SurvivalCollector struct {
 	nowFn             func() time.Time
 	initialCPUDelay   time.Duration
 
-	prevCPU   cpuTotals
-	hasCPU    bool
-	prevSwap  [2]uint64
-	prevSwapT time.Time
-	prevOOM   uint64
-	hasOOM    bool
-	prevProcs map[procKey]procIOSample
+	prevCPU             cpuTotals
+	hasCPU              bool
+	prevSwap            [2]uint64
+	prevSwapT           time.Time
+	prevOOM             uint64
+	hasOOM              bool
+	prevListenDrops     uint64
+	prevListenOverflows uint64
+	hasNetstat          bool
+	prevProcs           map[procKey]procIOSample
 
 	ring              []samplePoint
 	ringMax           int
@@ -279,17 +296,18 @@ func computeCPUPercentages(prev, cur cpuTotals) (cpuPct, ioWaitPct, stealPct flo
 }
 
 // Snapshot reads fresh kernel survival metrics without mutating internal collector delta state
-// (prevOOM, prevCPU, prevSwap, prevProcs, ring, diskHistory, or hysteresis counters). Safe for
-// out-of-band read-only queries such as get_survival without swallowing /proc/vmstat OOM deltas.
+// (prevOOM, prevCPU, prevSwap, prevListenDrops, prevProcs, ring, diskHistory, or hysteresis counters).
+// Safe for out-of-band read-only queries such as get_survival without swallowing kernel counter deltas.
 func (c *SurvivalCollector) Snapshot(ctx context.Context) (core.SurvivalMetrics, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	m, _, _, _ := c.sampleMetrics(ctx, false)
+	m, _, _, _, _ := c.sampleMetrics(ctx, false)
 	return m, nil
 }
 
-// Collect reads kernel metrics, updates trend estimators, and emits per-resource pressure/critical signals.
+// Collect reads kernel metrics, updates trend estimators, and emits per-resource pressure/critical
+// and L4 TCP SYN-flood signals.
 func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -297,7 +315,7 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	c.collectMu.Lock()
 	defer c.collectMu.Unlock()
 
-	m, diskMount, inodeMount, mounts := c.sampleMetrics(ctx, true)
+	m, diskMount, inodeMount, mounts, synStats := c.sampleMetrics(ctx, true)
 
 	c.mu.Lock()
 	c.latest = m
@@ -314,28 +332,30 @@ func (c *SurvivalCollector) Collect(ctx context.Context) ([]core.Signal, error) 
 	consec := c.consecNonOK
 	c.mu.Unlock()
 
-	if m.Status == core.SurvivalOK {
-		return nil, nil
-	}
-	instant := isInstantCriticalSurvival(m)
-	if !instant && consec < reqSamples {
-		return nil, nil
-	}
-	sigs := buildSurvivalSignalsWithMounts(m, diskMount, inodeMount, mounts)
-	if consec < reqSamples {
-		// Before hysteresis is satisfied, emit only instant-critical signals.
-		var criticalOnly []core.Signal
-		for _, s := range sigs {
-			if s.Severity == core.SeverityCritical && s.ForceImmediate {
-				criticalOnly = append(criticalOnly, s)
+	var sigs []core.Signal
+	if m.Status != core.SurvivalOK {
+		instant := isInstantCriticalSurvival(m)
+		if instant || consec >= reqSamples {
+			resSigs := buildSurvivalSignalsWithMounts(m, diskMount, inodeMount, mounts)
+			if consec < reqSamples {
+				// Before hysteresis is satisfied, emit only instant-critical signals.
+				for _, s := range resSigs {
+					if s.Severity == core.SeverityCritical && s.ForceImmediate {
+						sigs = append(sigs, s)
+					}
+				}
+			} else {
+				sigs = append(sigs, resSigs...)
 			}
 		}
-		return criticalOnly, nil
+	}
+	if synSig := buildSurvivalSYNFloodSignal(c.nodeID, m.Timestamp, synStats); synSig != nil {
+		sigs = append(sigs, *synSig)
 	}
 	return sigs, nil
 }
 
-func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m core.SurvivalMetrics, diskMount string, inodeMount string, mounts []diskMountSample) {
+func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m core.SurvivalMetrics, diskMount string, inodeMount string, mounts []diskMountSample, synStats survivalSYNFloodStats) {
 	c.mu.RLock()
 	procRoot := c.procRoot
 	procMountsPath := c.procMountsPath
@@ -640,12 +660,49 @@ func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m c
 		m.DiskETAFullDays = round2(float64(m.DiskFreeBytes) / diskSlopeBDay)
 	}
 
+	// L4 TCP SYN-flood counters from /proc/net/tcp, /proc/net/tcp6, and /proc/net/netstat (TcpExt)
+	synStats.synRecv = countProcNetSYNRecv(filepath.Join(procRoot, "net", "tcp")) +
+		countProcNetSYNRecv(filepath.Join(procRoot, "net", "tcp6"))
+	if curDrops, curOverflows, okNS := parseProcNetstatTCPExt(filepath.Join(procRoot, "net", "netstat")); okNS {
+		synStats.listenDropsTotal = curDrops
+		synStats.listenOverflowsTotal = curOverflows
+		if mutate {
+			c.mu.Lock()
+			if c.hasNetstat {
+				if curDrops >= c.prevListenDrops {
+					synStats.listenDropsDelta = curDrops - c.prevListenDrops
+				}
+				if curOverflows >= c.prevListenOverflows {
+					synStats.listenOverflowsDelta = curOverflows - c.prevListenOverflows
+				}
+			}
+			c.prevListenDrops = curDrops
+			c.prevListenOverflows = curOverflows
+			c.hasNetstat = true
+			c.mu.Unlock()
+		} else {
+			c.mu.RLock()
+			hasNS := c.hasNetstat
+			prevDrops := c.prevListenDrops
+			prevOverflows := c.prevListenOverflows
+			c.mu.RUnlock()
+			if hasNS {
+				if curDrops >= prevDrops {
+					synStats.listenDropsDelta = curDrops - prevDrops
+				}
+				if curOverflows >= prevOverflows {
+					synStats.listenOverflowsDelta = curOverflows - prevOverflows
+				}
+			}
+		}
+	}
+
 	// Top-5 Offenders from /proc/<pid>
 	m.TopCPU, m.TopMem, m.TopIO = c.collectTopProcesses(procRoot, now, m.NProc, guard, mutate)
 
 	// Overall survival status
 	m.Status = ComputeSurvivalStatus(m)
-	return m, diskMount, inodeMount, mounts
+	return m, diskMount, inodeMount, mounts, synStats
 }
 
 func trimSampleRing(ring []samplePoint, now time.Time, ringMax int) []samplePoint {
@@ -1817,4 +1874,120 @@ func clampPct(v float64) float64 {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// countProcNetSYNRecv performs a bounded streaming count of TCP_SYN_RECV (state "03")
+// sockets in /proc/net/tcp or /proc/net/tcp6 without allocating full connection slices.
+func countProcNetSYNRecv(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(io.LimitReader(f, maxSurvivalProcNetTCPBytes))
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	count := 0
+	first := true
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if first {
+			first = false
+			lower := strings.ToLower(line)
+			if strings.HasPrefix(lower, "sl") || strings.Contains(lower, "local_address") {
+				continue
+			}
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && strings.EqualFold(fields[3], tcpStateSynRecv) {
+			count++
+		}
+	}
+	return count
+}
+
+// parseProcNetstatTCPExt extracts ListenDrops and ListenOverflows from the TcpExt:
+// header/value line pair in /proc/net/netstat.
+func parseProcNetstatTCPExt(path string) (listenDrops, listenOverflows uint64, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(io.LimitReader(f, maxSurvivalProcNetstatBytes))
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	var headerFields []string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "TcpExt:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if headerFields == nil {
+			headerFields = fields[1:]
+			continue
+		}
+		vals := fields[1:]
+		foundAny := false
+		for i, name := range headerFields {
+			if i >= len(vals) {
+				break
+			}
+			switch name {
+			case "ListenDrops":
+				if v, err := strconv.ParseUint(vals[i], 10, 64); err == nil {
+					listenDrops = v
+					foundAny = true
+				}
+			case "ListenOverflows":
+				if v, err := strconv.ParseUint(vals[i], 10, 64); err == nil {
+					listenOverflows = v
+					foundAny = true
+				}
+			}
+		}
+		return listenDrops, listenOverflows, foundAny
+	}
+	return 0, 0, false
+}
+
+func buildSurvivalSYNFloodSignal(nodeID string, ts time.Time, st survivalSYNFloodStats) *core.Signal {
+	isCritical := st.synRecv >= survivalSYNRecvCriticalThreshold ||
+		(st.synRecv >= survivalSYNRecvHighThreshold && st.listenDropsDelta >= survivalListenDropsCriticalWithSYN)
+	isHigh := st.synRecv >= survivalSYNRecvHighThreshold ||
+		st.listenDropsDelta >= survivalListenDropsHighDelta
+	if !isCritical && !isHigh {
+		return nil
+	}
+	sev := core.SeverityHigh
+	status := core.SurvivalPressure
+	force := false
+	if isCritical {
+		sev = core.SeverityCritical
+		status = core.SurvivalCritical
+		force = true
+	}
+	return &core.Signal{
+		Source:         "survival",
+		NodeID:         nodeID,
+		Fingerprint:    fmt.Sprintf("survival:%s:syn_flood", nodeID),
+		Title:          fmt.Sprintf("TCP SYN flood on %s (SYN_RECV=%d, ListenDrops=+%d)", nodeID, st.synRecv, st.listenDropsDelta),
+		Severity:       sev,
+		ForceImmediate: force,
+		RawData: map[string]any{
+			"resource":               "syn_flood",
+			"status":                 status,
+			"syn_recv":               st.synRecv,
+			"listen_drops_delta":     st.listenDropsDelta,
+			"listen_overflows_delta": st.listenOverflowsDelta,
+			"listen_drops_total":     st.listenDropsTotal,
+			"listen_overflows_total": st.listenOverflowsTotal,
+		},
+		TS: ts,
+	}
 }

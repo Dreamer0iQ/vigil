@@ -25,6 +25,14 @@ import (
 const (
 	defaultSlidingWindow       = 5 * time.Minute
 	defaultHTTPFailThreshold   = 30
+	defaultHTTPFloodWindow     = 10 * time.Second
+	defaultHTTPFloodWindowSec  = 10
+	defaultHTTPFloodIPHits     = 120
+	defaultHTTPFloodGlobalHits = 500
+	defaultHTTPFloodGlobalCrit = 1000
+	defaultHTTPFloodGlobalIPs  = 5
+	defaultHTTPFloodErrorPct   = 30
+	maxHTTPFloodPathsPerIP     = 32
 	maxTrackedWindowIPs        = 4096
 	maxWindowEventsPerIP       = 512
 	maxJournalSeenLines        = 4096
@@ -54,6 +62,22 @@ type timedBytes struct {
 	bytes int64
 }
 
+type httpReqBucket struct {
+	ts        time.Time
+	hits      int
+	status5xx int
+	status499 int
+	topPath   string
+	topPathN  int
+}
+
+type httpGlobalReqBucket struct {
+	ts        time.Time
+	hits      int
+	errHits   int
+	uniqueIPs int
+}
+
 // OwnerLoginEvent is produced when an SSH login matches a configured owner fingerprint.
 type OwnerLoginEvent struct {
 	IP      string    `json:"ip"`
@@ -72,8 +96,9 @@ type ddosOwnerFPChecker interface {
 }
 
 // DDOSLogsCollector detects SYN_RECV surges, SSH brute-force attacks, owner/non-owner SSH logins,
-// and web access-log enumeration/traversal/exfiltration/auth-brute spikes across a 5-minute sliding window,
-// with automatic journald fallback when flat auth log files are absent, empty, or stale.
+// L7 HTTP/API floods (10s window), and web access-log enumeration/traversal/exfiltration/auth-brute spikes
+// across a 5-minute sliding window, with automatic journald fallback when flat auth log files are absent,
+// empty, or stale.
 type DDOSLogsCollector struct {
 	mu                sync.Mutex
 	tailMu            sync.Mutex
@@ -98,6 +123,8 @@ type DDOSLogsCollector struct {
 	httpTraversalSuccessWindow map[string][]time.Time
 	httpSeqWindow              map[string][]timedSeqID
 	httpBytesWindow            map[string][]timedBytes
+	httpReqWindow              map[string][]httpReqBucket
+	httpGlobalWindow           []httpGlobalReqBucket
 	journalCmdFn               func(ctx context.Context) ([]byte, error)
 	journalLastTS              time.Time
 	journalSeenLines           map[string]time.Time
@@ -110,22 +137,31 @@ const ddosSSHDLinePrefix = `^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\
 var (
 	// Strict end-anchored SSH failure patterns (one per real OpenSSH / pam_unix log format).
 	// OpenSSH patterns anchor to end-of-line so usernames containing spaces or spoofed
-	// "from <IP>" text cannot hijack the peer IP capture. The PAM pattern matches non-greedily
-	// before rhost= and rejects any prefix containing user=/rhost= so attacker-controlled user=
-	// payloads can never spoof rhost=.
-	reSSHFailedPasswordOrKbdSSH2 = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+ ssh2\s*$`)
-	reSSHFailedPasswordOrKbdBare = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+\s*$`)
-	reSSHFailedPublicKeySSH2     = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?.+ from (\S+) port \d+ ssh2(?::[^\n]*)?\s*$`)
-	reSSHFailedPublicKeyBare     = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?.+ from (\S+) port \d+\s*$`)
-	reSSHInvalidUser             = regexp.MustCompile(ddosSSHDLinePrefix + `Invalid user .* from (\S+)(?: port \d+)?\s*$`)
-	reSSHConnClosedPreauth       = regexp.MustCompile(ddosSSHDLinePrefix + `Connection closed by (?:authenticating|invalid) user .+ (\S+) port \d+ \[preauth\]\s*$`)
-	reSSHMaxAuthExceeded         = regexp.MustCompile(ddosSSHDLinePrefix + `error:\s+maximum authentication attempts exceeded for (?:invalid user )?.+ from (\S+) port \d+(?:\s+ssh\d?)?(?:\s+\[preauth\])?\s*$`)
-	reSSHFailedPAM               = regexp.MustCompile(ddosSSHDLinePrefix + `pam_unix\(sshd(?:-session)?:auth\):\s+authentication failure;([^\n]*?)\brhost=([^\s;]+)(?:\s+user=[^\n]*)?\s*$`)
-	reSSHPAMForbiddenPrefix      = regexp.MustCompile(`(?:^|[\s;])(?:user|rhost)=`)
+	// "from <IP>" text cannot hijack the peer IP capture. Publickey patterns separate valid-user
+	// (\S+), strict fingerprint-anchored non-cert, and -CERT auth lines so trailing text after
+	// "ssh2:" containing "from <victim> port <N> ssh2" can never hijack the captured IP.
+	// The PAM pattern matches non-greedily before rhost= and rejects any prefix containing
+	// user=/rhost= so attacker-controlled user= payloads can never spoof rhost=.
+	reSSHFailedPasswordOrKbdSSH2          = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+ ssh2\s*$`)
+	reSSHFailedPasswordOrKbdBare          = regexp.MustCompile(ddosSSHDLinePrefix + `Failed (?:password|keyboard-interactive(?:/\S+)?) for (?:invalid user )?.+ from (\S+) port \d+\s*$`)
+	reSSHFailedPublicKeyValidUserSSH2     = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for \S+ from (\S+) port \d+ ssh2: [A-Za-z0-9@._+-]+ (?:SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+)\b[^\n]*$`)
+	reSSHFailedPublicKeySSH2              = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?.+ from (\S+) port \d+ ssh2: [A-Za-z0-9@._+-]+ (?:SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+)\s*$`)
+	reSSHFailedPublicKeyCertSSH2          = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user )?\S+ from (\S+) port \d+ ssh2: [A-Za-z0-9@._+-]+-CERT (?:SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+)\b[^\n]*$`)
+	reSSHFailedPublicKeyInvalidSingleTail = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for invalid user \S+ from (\S+) port \d+ ssh2: [A-Za-z0-9@._+-]+ (?:SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+)\b[^\n]*$`)
+	reSSHFailedPublicKeyNoFPSHH2          = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user .+|\S+) from (\S+) port \d+ ssh2\s*$`)
+	reSSHFailedPublicKeyBare              = regexp.MustCompile(ddosSSHDLinePrefix + `Failed publickey for (?:invalid user .+|\S+) from (\S+) port \d+\s*$`)
+	reSSHInvalidUser                      = regexp.MustCompile(ddosSSHDLinePrefix + `Invalid user .* from (\S+)(?: port \d+)?\s*$`)
+	reSSHConnClosedPreauth                = regexp.MustCompile(ddosSSHDLinePrefix + `Connection closed by (?:authenticating|invalid) user .+ (\S+) port \d+ \[preauth\]\s*$`)
+	reSSHMaxAuthExceeded                  = regexp.MustCompile(ddosSSHDLinePrefix + `error:\s+maximum authentication attempts exceeded for (?:invalid user )?.+ from (\S+) port \d+(?:\s+ssh\d?)?(?:\s+\[preauth\])?\s*$`)
+	reSSHFailedPAM                        = regexp.MustCompile(ddosSSHDLinePrefix + `pam_unix\(sshd(?:-session)?:auth\):\s+authentication failure;([^\n]*?)\brhost=([^\s;]+)(?:\s+user=[^\n]*)?\s*$`)
+	reSSHPAMForbiddenPrefix               = regexp.MustCompile(`(?:^|[\s;])(?:user|rhost)=`)
 
 	reSSHFailedOpenSSHPatterns = []*regexp.Regexp{
 		reSSHFailedPasswordOrKbdSSH2,
+		reSSHFailedPublicKeyValidUserSSH2,
 		reSSHFailedPublicKeySSH2,
+		reSSHFailedPublicKeyCertSSH2,
+		reSSHFailedPublicKeyInvalidSingleTail,
 		reSSHInvalidUser,
 		reSSHConnClosedPreauth,
 		reSSHMaxAuthExceeded,
@@ -138,7 +174,7 @@ var (
 	ddosReSSHAcceptedPublicKey = regexp.MustCompile(ddosSSHDLinePrefix + `Accepted\s+publickey\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?(?::\s+[^\s:]+\s+(SHA256:[A-Za-z0-9+/=]+|MD5:[0-9a-fA-F:]+))?\s*$`)
 	ddosReSSHAcceptedPassword  = regexp.MustCompile(ddosSSHDLinePrefix + `Accepted\s+(?:password|keyboard-interactive(?:/\S+)?)\s+for\s+([^\s:]+)\s+from\s+([0-9a-fA-F.:]+)\s+port\s+\d+\s+ssh\d?\s*$`)
 
-	reAccessLog  = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+)`)
+	reAccessLog  = regexp.MustCompile(`^([0-9a-fA-F.:]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[A-Z]+\s+([^\s"]+)\s+HTTP/[^"]+"\s+(\d{3})\s+(\d+|-)`)
 	reSeqIDPath  = regexp.MustCompile(`/[a-zA-Z0-9_-]+/(\d+)(?:\b|/|\?)`)
 	reSeqIDQuery = regexp.MustCompile(`(?i)[?&]([a-zA-Z0-9_-]*id)=(\d+)(?:\b|&|$)`)
 )
@@ -146,6 +182,13 @@ var (
 func extractSSHFailedIP(line string) (string, bool) {
 	for _, re := range reSSHFailedOpenSSHPatterns {
 		if m := re.FindStringSubmatch(line); len(m) >= 2 && m[1] != "" {
+			return m[1], true
+		}
+	}
+	// Legacy OpenSSH "Failed publickey ... ssh2" without key fingerprint is only matched
+	// when the line has no " ssh2:" section, preventing greedy crossing past a real key tail.
+	if !strings.Contains(line, " ssh2:") {
+		if m := reSSHFailedPublicKeyNoFPSHH2.FindStringSubmatch(line); len(m) >= 2 && m[1] != "" {
 			return m[1], true
 		}
 	}
@@ -199,6 +242,7 @@ func NewDDOSLogsCollector(nodeID string, interval time.Duration, guard core.Poli
 		httpTraversalSuccessWindow: make(map[string][]time.Time),
 		httpSeqWindow:              make(map[string][]timedSeqID),
 		httpBytesWindow:            make(map[string][]timedBytes),
+		httpReqWindow:              make(map[string][]httpReqBucket),
 		journalCmdFn:               defaultJournaldSSHCommand,
 		journalSeenLines:           make(map[string]time.Time),
 	}
@@ -1172,18 +1216,110 @@ func ddosPruneAndEvictSeqWindow(m map[string][]timedSeqID, key string, cutoff ti
 	}
 }
 
-// AnalyzeAccessLogLines detects sequential & strided ID enumeration (path or query param),
-// path traversal, HTTP 401/403 auth brute-force, Caddy JSON access logs,
-// and high 200/206 bytes_sent across a bounded 5-minute sliding window (IPv6 aggregated by /64).
+func ddosNormalizeFloodPath(uri string) string {
+	p := strings.TrimSpace(uri)
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	if p == "" {
+		return "/"
+	}
+	if len(p) > 128 {
+		p = p[:128]
+	}
+	return p
+}
+
+func ddosIsFloodErrorStatus(statusStr string) bool {
+	switch statusStr {
+	case "429", "499", "502", "503", "504":
+		return true
+	default:
+		return false
+	}
+}
+
+func ddosPruneReqBuckets(list []httpReqBucket, cutoff time.Time) []httpReqBucket {
+	keep := 0
+	for keep < len(list) && list[keep].ts.Before(cutoff) {
+		keep++
+	}
+	if keep == 0 {
+		return list
+	}
+	if keep >= len(list) {
+		return list[:0]
+	}
+	return append(list[:0], list[keep:]...)
+}
+
+func ddosPruneExpiredReqWindow(m map[string][]httpReqBucket, cutoff time.Time) {
+	for k, list := range m {
+		pruned := ddosPruneReqBuckets(list, cutoff)
+		if len(pruned) == 0 {
+			delete(m, k)
+		} else {
+			m[k] = pruned
+		}
+	}
+}
+
+func ddosEvictReqWindowBatch(m map[string][]httpReqBucket, targetLen int) {
+	if len(m) <= targetLen {
+		return
+	}
+	type evictCand struct {
+		key  string
+		last time.Time
+		hits int
+	}
+	cands := make([]evictCand, 0, len(m))
+	for k, list := range m {
+		var last time.Time
+		hits := 0
+		for _, b := range list {
+			hits += b.hits
+			last = b.ts
+		}
+		cands = append(cands, evictCand{key: k, last: last, hits: hits})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].last.Equal(cands[j].last) {
+			return cands[i].last.Before(cands[j].last)
+		}
+		if cands[i].hits != cands[j].hits {
+			return cands[i].hits < cands[j].hits
+		}
+		return cands[i].key < cands[j].key
+	})
+	toEvict := len(m) - targetLen
+	for i := 0; i < toEvict && i < len(cands); i++ {
+		delete(m, cands[i].key)
+	}
+}
+
+// AnalyzeAccessLogLines detects L7 HTTP/API floods (10s window, per-IP and distributed),
+// sequential & strided ID enumeration (path or query param), path traversal, HTTP 401/403 auth
+// brute-force, Caddy JSON access logs, and high 200/206 bytes_sent across a bounded 5-minute
+// sliding window (IPv6 aggregated by /64).
 func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time) []core.Signal {
 	type idHit struct {
 		prefix string
 		id     int
 	}
+	type batchIPReq struct {
+		hits      int
+		status5xx int
+		status499 int
+		paths     map[string]int
+	}
 	var traversalHitIPs []string
 	var traversalSuccessIPs []string
 	batchBytes200ByIP := make(map[string]int64)
 	batchSeqIDsByIP := make(map[string][]idHit)
+	batchReqByIP := make(map[string]*batchIPReq)
+	batchGlobalHits := 0
+	batchGlobalErrHits := 0
 	var httpFailIPs []string
 	cdnMisconfigHits := make(map[string]int)
 
@@ -1225,6 +1361,31 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 		}
 
 		winKey := ddosWindowKey(normIP, addr)
+		if !addr.IsLoopback() {
+			batchGlobalHits++
+			if ddosIsFloodErrorStatus(statusStr) {
+				batchGlobalErrHits++
+			}
+			br := batchReqByIP[winKey]
+			if br == nil {
+				br = &batchIPReq{}
+				batchReqByIP[winKey] = br
+			}
+			br.hits++
+			if strings.HasPrefix(statusStr, "5") {
+				br.status5xx++
+			}
+			if statusStr == "499" {
+				br.status499++
+			}
+			normPath := ddosNormalizeFloodPath(uri)
+			if br.paths == nil {
+				br.paths = make(map[string]int, 4)
+			}
+			if _, exists := br.paths[normPath]; exists || len(br.paths) < maxHTTPFloodPathsPerIP {
+				br.paths[normPath]++
+			}
+		}
 		if isTraversal {
 			traversalHitIPs = append(traversalHitIPs, winKey)
 			if strings.HasPrefix(statusStr, "2") && statusStr != "204" && bytesSent > 0 {
@@ -1266,7 +1427,11 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 	if c.httpBytesWindow == nil {
 		c.httpBytesWindow = make(map[string][]timedBytes)
 	}
+	if c.httpReqWindow == nil {
+		c.httpReqWindow = make(map[string][]httpReqBucket)
+	}
 	cutoff := now.Add(-window)
+	floodCutoff := now.Add(-defaultHTTPFloodWindow)
 
 	touchedTraversal := make(map[string]int)
 	for _, ip := range traversalHitIPs {
@@ -1366,9 +1531,234 @@ func (c *DDOSLogsCollector) AnalyzeAccessLogLines(lines []string, now time.Time)
 			topPrefix:     topPrefix,
 		}
 	}
+
+	type perIPFloodSummary struct {
+		ip        string
+		hits      int
+		status5xx int
+		status499 int
+		topPath   string
+	}
+	type globalFloodSummary struct {
+		totalHits int
+		errHits   int
+		uniqueIPs int
+		topIPs    []map[string]any
+	}
+	var perIPFloods []perIPFloodSummary
+	var globalFlood *globalFloodSummary
+
+	if batchGlobalHits > 0 {
+		// Prune expired global 10s buckets and append this batch.
+		gKeep := 0
+		for gKeep < len(c.httpGlobalWindow) && c.httpGlobalWindow[gKeep].ts.Before(floodCutoff) {
+			gKeep++
+		}
+		if gKeep > 0 {
+			c.httpGlobalWindow = append(c.httpGlobalWindow[:0], c.httpGlobalWindow[gKeep:]...)
+		}
+		c.httpGlobalWindow = append(c.httpGlobalWindow, httpGlobalReqBucket{
+			ts:        now,
+			hits:      batchGlobalHits,
+			errHits:   batchGlobalErrHits,
+			uniqueIPs: len(batchReqByIP),
+		})
+		if len(c.httpGlobalWindow) > maxWindowEventsPerIP {
+			c.httpGlobalWindow = c.httpGlobalWindow[len(c.httpGlobalWindow)-maxWindowEventsPerIP:]
+		}
+
+		// Expired-first prune once per batch when approaching/exceeding map cap.
+		if len(c.httpReqWindow)+len(batchReqByIP) > maxTrackedWindowIPs {
+			ddosPruneExpiredReqWindow(c.httpReqWindow, floodCutoff)
+		}
+
+		type batchKV struct {
+			ip string
+			br *batchIPReq
+		}
+		batchList := make([]batchKV, 0, len(batchReqByIP))
+		for ip, br := range batchReqByIP {
+			batchList = append(batchList, batchKV{ip: ip, br: br})
+		}
+		// Under a massive botnet (>4096 distinct IPs in one poll), prioritize highest-volume IPs
+		// so heavy hitters are never lost and map size stays strictly bounded.
+		if len(batchList) > maxTrackedWindowIPs {
+			sort.Slice(batchList, func(i, j int) bool {
+				if batchList[i].br.hits != batchList[j].br.hits {
+					return batchList[i].br.hits > batchList[j].br.hits
+				}
+				return batchList[i].ip < batchList[j].ip
+			})
+			batchList = batchList[:maxTrackedWindowIPs]
+		}
+
+		evictBatchTarget := maxTrackedWindowIPs - max(1, maxTrackedWindowIPs/8)
+		for _, item := range batchList {
+			ip := item.ip
+			br := item.br
+			if _, exists := c.httpReqWindow[ip]; !exists && len(c.httpReqWindow) >= maxTrackedWindowIPs {
+				ddosEvictReqWindowBatch(c.httpReqWindow, evictBatchTarget)
+			}
+
+			topPath := "/"
+			topPathN := 0
+			for p, cnt := range br.paths {
+				if cnt > topPathN || (cnt == topPathN && p < topPath) {
+					topPath = p
+					topPathN = cnt
+				}
+			}
+
+			list := ddosPruneReqBuckets(c.httpReqWindow[ip], floodCutoff)
+			list = append(list, httpReqBucket{
+				ts:        now,
+				hits:      br.hits,
+				status5xx: br.status5xx,
+				status499: br.status499,
+				topPath:   topPath,
+				topPathN:  topPathN,
+			})
+			if len(list) > maxWindowEventsPerIP {
+				list = list[len(list)-maxWindowEventsPerIP:]
+			}
+			c.httpReqWindow[ip] = list
+
+			totalHits := 0
+			total5xx := 0
+			total499 := 0
+			pathCounts := make(map[string]int, len(list))
+			for _, b := range list {
+				totalHits += b.hits
+				total5xx += b.status5xx
+				total499 += b.status499
+				if b.topPath != "" {
+					pathCounts[b.topPath] += b.topPathN
+				}
+			}
+			if totalHits >= defaultHTTPFloodIPHits {
+				winTopPath := "/"
+				winTopPathN := 0
+				for p, cnt := range pathCounts {
+					if cnt > winTopPathN || (cnt == winTopPathN && p < winTopPath) {
+						winTopPath = p
+						winTopPathN = cnt
+					}
+				}
+				perIPFloods = append(perIPFloods, perIPFloodSummary{
+					ip:        ip,
+					hits:      totalHits,
+					status5xx: total5xx,
+					status499: total499,
+					topPath:   winTopPath,
+				})
+			}
+		}
+
+		// Evaluate host-wide / distributed L7 DDoS over the 10-second sliding window.
+		globalHits := 0
+		globalErrHits := 0
+		maxBatchUniqueIPs := 0
+		for _, gb := range c.httpGlobalWindow {
+			globalHits += gb.hits
+			globalErrHits += gb.errHits
+			if gb.uniqueIPs > maxBatchUniqueIPs {
+				maxBatchUniqueIPs = gb.uniqueIPs
+			}
+		}
+		if globalHits >= defaultHTTPFloodGlobalHits {
+			type ipHitRank struct {
+				ip   string
+				hits int
+			}
+			ranked := make([]ipHitRank, 0, len(c.httpReqWindow))
+			for ip, list := range c.httpReqWindow {
+				pruned := ddosPruneReqBuckets(list, floodCutoff)
+				if len(pruned) == 0 {
+					delete(c.httpReqWindow, ip)
+					continue
+				}
+				c.httpReqWindow[ip] = pruned
+				sum := 0
+				for _, b := range pruned {
+					sum += b.hits
+				}
+				if sum > 0 {
+					ranked = append(ranked, ipHitRank{ip: ip, hits: sum})
+				}
+			}
+			uniqueIPs := len(ranked)
+			if maxBatchUniqueIPs > uniqueIPs {
+				uniqueIPs = maxBatchUniqueIPs
+			}
+			if uniqueIPs >= defaultHTTPFloodGlobalIPs &&
+				(globalHits >= defaultHTTPFloodGlobalCrit || globalErrHits*100 >= globalHits*defaultHTTPFloodErrorPct) {
+				sort.Slice(ranked, func(i, j int) bool {
+					if ranked[i].hits != ranked[j].hits {
+						return ranked[i].hits > ranked[j].hits
+					}
+					return ranked[i].ip < ranked[j].ip
+				})
+				if len(ranked) > 5 {
+					ranked = ranked[:5]
+				}
+				topIPs := make([]map[string]any, 0, len(ranked))
+				for _, r := range ranked {
+					topIPs = append(topIPs, map[string]any{
+						"ip":   r.ip,
+						"hits": r.hits,
+					})
+				}
+				globalFlood = &globalFloodSummary{
+					totalHits: globalHits,
+					errHits:   globalErrHits,
+					uniqueIPs: uniqueIPs,
+					topIPs:    topIPs,
+				}
+			}
+		}
+	}
 	c.mu.Unlock()
 
 	var signals []core.Signal
+	sort.Slice(perIPFloods, func(i, j int) bool { return perIPFloods[i].ip < perIPFloods[j].ip })
+	for _, pf := range perIPFloods {
+		signals = append(signals, core.Signal{
+			Source:         "ddos_logs",
+			NodeID:         c.nodeID,
+			Fingerprint:    fmt.Sprintf("http_flood:%s:%s", c.nodeID, pf.ip),
+			Title:          fmt.Sprintf("L7 HTTP flood from %s (%d req/10s)", pf.ip, pf.hits),
+			Severity:       core.SeverityHigh,
+			ForceImmediate: true,
+			RawData: map[string]any{
+				"ip":         pf.ip,
+				"rps":        round2(float64(pf.hits) / float64(defaultHTTPFloodWindowSec)),
+				"hits":       pf.hits,
+				"window_sec": defaultHTTPFloodWindowSec,
+				"status_5xx": pf.status5xx,
+				"status_499": pf.status499,
+				"top_path":   pf.topPath,
+			},
+			TS: now,
+		})
+	}
+	if globalFlood != nil {
+		signals = append(signals, core.Signal{
+			Source:         "ddos_logs",
+			NodeID:         c.nodeID,
+			Fingerprint:    fmt.Sprintf("http_flood:%s:global", c.nodeID),
+			Title:          fmt.Sprintf("Distributed L7 HTTP flood on %s (%d req/10s, %d IPs)", c.nodeID, globalFlood.totalHits, globalFlood.uniqueIPs),
+			Severity:       core.SeverityCritical,
+			ForceImmediate: true,
+			RawData: map[string]any{
+				"total_hits": globalFlood.totalHits,
+				"unique_ips": globalFlood.uniqueIPs,
+				"error_pct":  round2(float64(globalFlood.errHits) * 100.0 / float64(globalFlood.totalHits)),
+				"top_ips":    globalFlood.topIPs,
+				"window_sec": defaultHTTPFloodWindowSec,
+			},
+			TS: now,
+		})
+	}
 	for ip, cnt := range touchedTraversal {
 		successHits := touchedTraversalSuccess[ip]
 		sev := core.SeverityInfo
