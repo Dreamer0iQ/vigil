@@ -952,6 +952,7 @@ func TestMetricsResponseCache5sCoalescingAndExpiry(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Web.AuthToken = "metrics-cache-tok"
 	cfg.Web.MetricsPublic = true
+	cfg.Web.TrustedProxies = []string{"127.0.0.1"}
 
 	srv := New(Deps{
 		Config: cfg,
@@ -967,8 +968,17 @@ func TestMetricsResponseCache5sCoalescingAndExpiry(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Fire 12 concurrent public /metrics scrapes while the first render is in flight.
-	// Singleflight MUST coalesce all 12 into exactly ONE DB query cycle.
+	scrapeFrom := func(ip string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/metrics", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Forwarded-For", ip)
+		return http.DefaultClient.Do(req)
+	}
+
+	// 1. Fire 12 concurrent public /metrics scrapes from distinct scraper IPs while the first
+	// render is in flight. Singleflight MUST coalesce all 12 into exactly ONE DB query cycle.
 	const concurrency = 12
 	var wg sync.WaitGroup
 	bodies := make([]string, concurrency)
@@ -978,7 +988,7 @@ func TestMetricsResponseCache5sCoalescingAndExpiry(t *testing.T) {
 		i := i
 		go func() {
 			defer wg.Done()
-			resp, err := http.Get(ts.URL + "/metrics")
+			resp, err := scrapeFrom(fmt.Sprintf("198.51.100.%d", i+1))
 			if err != nil {
 				t.Errorf("GET /metrics #%d: %v", i, err)
 				return
@@ -1011,7 +1021,7 @@ func TestMetricsResponseCache5sCoalescingAndExpiry(t *testing.T) {
 
 	// 2. Rapid sequential scrapes within 5s window MUST serve from cache (still 1 DB query each).
 	for i := 0; i < 10; i++ {
-		resp, err := http.Get(ts.URL + "/metrics")
+		resp, err := scrapeFrom(fmt.Sprintf("198.51.100.%d", 50+i))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1044,7 +1054,7 @@ func TestMetricsResponseCache5sCoalescingAndExpiry(t *testing.T) {
 	srv.metricsCacheAt = time.Now().Add(-50 * time.Millisecond)
 	srv.metricsCacheMu.Unlock()
 
-	resp, err := http.Get(ts.URL + "/metrics")
+	resp, err := scrapeFrom("198.51.100.200")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1193,7 +1203,7 @@ func TestTrustRejectsWildcardOnlyMatchExpr(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	badExprs := []string{"*", "**", "***", "*.*", "*:*", "*/*", "/*", "?", "?*", "0.0.0.0/0", "::/0", " * "}
+	badExprs := []string{"*", "**", "***", "*.*", "*:*", "*/*", "/*", "?", "?*", "a*", "?a", "[a-z]*", "[0-9]*", "ab*", "0.0.0.0/0", "::/0", " * "}
 	for _, expr := range badExprs {
 		r1 := doReq(t, http.MethodPost, ts.URL+"/api/trust", "wc-trust-tok", map[string]any{
 			"scope": "ip", "match_expr": expr, "ttl_days": 30,
@@ -1262,6 +1272,38 @@ func (s *failingMutationStore) UpdateIncidentStatus(ctx context.Context, id, sta
 func (s *failingMutationStore) SaveTrustRule(ctx context.Context, rule *core.TrustRule) error {
 	if s.failSaveTrust.Load() {
 		return errors.New("simulated SaveTrustRule db failure")
+	}
+	return s.MemoryStore.SaveTrustRule(ctx, rule)
+}
+
+func (s *failingMutationStore) SaveTrustRuleAndUpdateIncident(ctx context.Context, rule *core.TrustRule, incidentID, newStatus string) error {
+	if s.failUpdateInc.Load() {
+		return errors.New("simulated UpdateIncidentStatus db failure")
+	}
+	if s.failSaveTrust.Load() {
+		return errors.New("simulated SaveTrustRule db failure")
+	}
+	if atomicStore, ok := any(s.MemoryStore).(core.TrustRuleAtomicStore); ok {
+		return atomicStore.SaveTrustRuleAndUpdateIncident(ctx, rule, incidentID, newStatus)
+	}
+	if err := s.MemoryStore.UpdateIncidentStatus(ctx, incidentID, newStatus); err != nil {
+		return err
+	}
+	return s.MemoryStore.SaveTrustRule(ctx, rule)
+}
+
+func (s *failingMutationStore) SaveTrustRuleAndUpdateVuln(ctx context.Context, rule *core.TrustRule, vulnID, newStatus string) error {
+	if s.failUpdateVuln.Load() {
+		return errors.New("simulated UpdateVulnStatus db failure")
+	}
+	if s.failSaveTrust.Load() {
+		return errors.New("simulated SaveTrustRule db failure")
+	}
+	if atomicStore, ok := any(s.MemoryStore).(core.TrustRuleAtomicStore); ok {
+		return atomicStore.SaveTrustRuleAndUpdateVuln(ctx, rule, vulnID, newStatus)
+	}
+	if err := s.MemoryStore.UpdateVulnStatus(ctx, vulnID, newStatus); err != nil {
+		return err
 	}
 	return s.MemoryStore.SaveTrustRule(ctx, rule)
 }

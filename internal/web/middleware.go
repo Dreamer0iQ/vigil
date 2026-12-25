@@ -526,6 +526,7 @@ func writeDeadlineForPath(urlPath string) (time.Duration, bool) {
 		return longRunningWriteDeadline, true
 	}
 	if matchSingleSegmentPath(urlPath, "/api/incidents/", "/resolve") ||
+		matchSingleSegmentPath(urlPath, "/api/incidents/", "/analyze") ||
 		matchSingleSegmentPath(urlPath, "/api/nodes/", "/cloud") {
 		return longRunningWriteDeadline, true
 	}

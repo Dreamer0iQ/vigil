@@ -1,0 +1,1134 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vigil/internal/bus"
+	"vigil/internal/config"
+	"vigil/internal/core"
+	"vigil/internal/policy"
+	"vigil/internal/store"
+	"vigil/internal/tools"
+	"vigil/internal/web"
+)
+
+type v050TestAgentEngine struct {
+	mu       sync.Mutex
+	paused   bool
+	triageFn func(ctx context.Context, inc *core.Incident) (*core.Incident, error)
+}
+
+func (e *v050TestAgentEngine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.Incident, error) {
+	if e.triageFn != nil {
+		return e.triageFn(ctx, inc)
+	}
+	return inc, nil
+}
+func (e *v050TestAgentEngine) RunThreatHunt(context.Context, string) (*core.Incident, error) {
+	return nil, nil
+}
+func (e *v050TestAgentEngine) AnalyzeDiskHygiene(context.Context, string) (*core.Incident, error) {
+	return nil, nil
+}
+func (e *v050TestAgentEngine) AssessVulns(context.Context, string, []core.VulnFinding) (*core.Incident, error) {
+	return nil, nil
+}
+func (e *v050TestAgentEngine) ExecuteResolve(_ context.Context, inc *core.Incident, _ core.RecommendedAction) (*core.Incident, error) {
+	return inc, nil
+}
+func (e *v050TestAgentEngine) AskChat(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (e *v050TestAgentEngine) CancelAll() {}
+func (e *v050TestAgentEngine) SetPaused(p bool) {
+	e.mu.Lock()
+	e.paused = p
+	e.mu.Unlock()
+}
+func (e *v050TestAgentEngine) IsPaused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.paused
+}
+
+type v050StubTool struct {
+	spec core.ToolSpec
+	fn   func(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+func (s *v050StubTool) Spec() core.ToolSpec { return s.spec }
+func (s *v050StubTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	if s.fn != nil {
+		return s.fn(ctx, args)
+	}
+	return `{"ok":true}`, nil
+}
+
+type v050StubRegistry struct {
+	mu    sync.Mutex
+	tools map[string]core.Tool
+	calls []core.ToolCall
+}
+
+func newV050StubRegistry(ts ...core.Tool) *v050StubRegistry {
+	r := &v050StubRegistry{tools: make(map[string]core.Tool)}
+	for _, t := range ts {
+		r.tools[t.Spec().Name] = t
+	}
+	return r
+}
+
+func (r *v050StubRegistry) Register(t core.Tool) {
+	r.mu.Lock()
+	r.tools[t.Spec().Name] = t
+	r.mu.Unlock()
+}
+func (r *v050StubRegistry) Get(name string) (core.Tool, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tools[name]
+	return t, ok
+}
+func (r *v050StubRegistry) List(mode core.ToolMode) []core.ToolSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []core.ToolSpec
+	for _, t := range r.tools {
+		if t.Spec().Mode == mode {
+			out = append(out, t.Spec())
+		}
+	}
+	return out
+}
+func (r *v050StubRegistry) ListAll() []core.ToolSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []core.ToolSpec
+	for _, t := range r.tools {
+		out = append(out, t.Spec())
+	}
+	return out
+}
+func (r *v050StubRegistry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+	r.mu.Lock()
+	r.calls = append(r.calls, call)
+	t, ok := r.tools[call.Name]
+	r.mu.Unlock()
+	if !ok {
+		return core.ToolResult{CallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool %q", call.Name), IsError: true}
+	}
+	if t.Spec().Mode == core.ToolModeAction && !allowAction {
+		return core.ToolResult{CallID: call.ID, Name: call.Name, Content: "action denied in read-only mode", IsError: true}
+	}
+	out, err := t.Execute(ctx, json.RawMessage(call.Arguments))
+	if err != nil {
+		return core.ToolResult{CallID: call.ID, Name: call.Name, Content: err.Error(), IsError: true}
+	}
+	return core.ToolResult{CallID: call.ID, Name: call.Name, Content: out, IsError: false}
+}
+
+type v050RemoteDispatcher struct {
+	mu   sync.Mutex
+	reqs []core.CommandRequest
+	fn   func(ctx context.Context, nodeID string, req core.CommandRequest) (*core.CommandResponse, error)
+}
+
+func (d *v050RemoteDispatcher) DispatchCommand(ctx context.Context, nodeID string, req core.CommandRequest) (*core.CommandResponse, error) {
+	d.mu.Lock()
+	d.reqs = append(d.reqs, req)
+	d.mu.Unlock()
+	if d.fn != nil {
+		return d.fn(ctx, nodeID, req)
+	}
+	return &core.CommandResponse{ID: req.ID, OK: true, Output: `{"ok":true}`}, nil
+}
+
+func newV050BanTools(csFn, fwFn func(ctx context.Context, args json.RawMessage) (string, error)) *v050StubRegistry {
+	return newV050StubRegistry(
+		&v050StubTool{
+			spec: core.ToolSpec{Name: "crowdsec_ban", Mode: core.ToolModeAction},
+			fn:   csFn,
+		},
+		&v050StubTool{
+			spec: core.ToolSpec{Name: "firewall_action", Mode: core.ToolModeAction},
+			fn:   fwFn,
+		},
+	)
+}
+
+func TestAppAnalyzeIncidentWiredThroughWebAPI(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemoryStore()
+	evBus := bus.New()
+	subCh, unsub := evBus.Subscribe(16)
+	defer unsub()
+
+	now := time.Now().UTC()
+	openInc := &core.Incident{
+		ID:          "inc-analyze-open",
+		NodeID:      "hub-1",
+		Source:      "ddos_logs",
+		Title:       "SSH brute-force from 203.0.113.10",
+		Severity:    core.SeverityHigh,
+		Status:      core.IncidentStatusOpen,
+		TGMessageID: 4242,
+		Fingerprint: "ssh_brute:hub-1:203.0.113.10",
+		Evidence:    `{"ip":"203.0.113.10","failures":33}`,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	resolvedInc := &core.Incident{
+		ID:          "inc-analyze-resolved",
+		NodeID:      "hub-1",
+		Source:      "services",
+		Title:       "nginx down",
+		Severity:    core.SeverityHigh,
+		Status:      core.IncidentStatusResolved,
+		Fingerprint: "service_down:hub-1:systemd:nginx.service",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	for _, inc := range []*core.Incident{openInc, resolvedInc} {
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident %s: %v", inc.ID, err)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-1"
+	cfg.Web.AuthToken = "tok-app-analyze"
+	cfg.Provider.Preset = "opencode"
+	cfg.Provider.Model = "deepseek-v4.1-flash-fast"
+	cfg.Provider.APIKey = "sk-test-key"
+
+	innerEng := &v050TestAgentEngine{
+		triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+			cp := *inc
+			cp.Verdict = core.VerdictAttack
+			cp.RecommendedAction = core.ActionContain
+			cp.Summary = "LLM verified SSH brute-force from 203.0.113.10"
+			cp.ProposedPlan = "Block 203.0.113.10 using firewall_action"
+			cp.PlannedActions = []core.PlannedAction{
+				{Tool: "firewall_action", Op: "block_ip", Target: "203.0.113.10"},
+			}
+			cp.RiskLevel = "high"
+			cp.UpdatedAt = time.Now().UTC()
+			return &cp, nil
+		},
+	}
+
+	a := &App{
+		cfg: cfg,
+		sub: &Subsystems{
+			Config:   cfg,
+			Store:    mem,
+			Bus:      evBus,
+			Redactor: policy.NewRedactor(),
+		},
+		routedEngine: &hubRoutingEngine{
+			inner:     innerEng,
+			localNode: "hub-1",
+			store:     mem,
+			bus:       evBus,
+		},
+	}
+
+	deps := web.Deps{
+		Config:            a.cfg,
+		ConfigMu:          &a.cfgMu,
+		Store:             a.sub.Store,
+		EventBus:          a.sub.Bus,
+		AgentEngine:       a.routedEngine,
+		AnalyzeIncidentFn: a.AnalyzeIncident,
+	}
+	srv := web.New(deps)
+	defer srv.Close()
+
+	// 1. 200 OK on open incident: persists triage/plan via SaveTriageResult (preserving TGMessageID) and publishes incident_updated.
+	req := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-analyze-open/analyze", nil)
+	req.Header.Set("Authorization", "Bearer tok-app-analyze")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /analyze status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		OK       bool          `json:"ok"`
+		Incident core.Incident `json:"incident"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.OK || resp.Incident.Verdict != core.VerdictAttack ||
+		resp.Incident.ProposedPlan != "Block 203.0.113.10 using firewall_action" ||
+		len(resp.Incident.PlannedActions) != 1 || resp.Incident.TGMessageID != 4242 {
+		t.Fatalf("unexpected analyzed incident: %+v", resp.Incident)
+	}
+
+	stored, err := mem.GetIncident(ctx, "inc-analyze-open")
+	if err != nil {
+		t.Fatalf("GetIncident: %v", err)
+	}
+	if stored.TGMessageID != 4242 || stored.ProposedPlan != resp.Incident.ProposedPlan || len(stored.PlannedActions) != 1 {
+		t.Fatalf("SaveTriageResult did not preserve expected fields: %+v", stored)
+	}
+	select {
+	case ev := <-subCh:
+		if ev.Type != "incident_updated" || ev.IncidentID != "inc-analyze-open" {
+			t.Fatalf("unexpected bus event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected incident_updated bus event from App.AnalyzeIncident")
+	}
+
+	// 2. 404 unknown incident.
+	req404 := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-missing/analyze", nil)
+	req404.Header.Set("Authorization", "Bearer tok-app-analyze")
+	rr404 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr404, req404)
+	if rr404.Code != http.StatusNotFound {
+		t.Fatalf("unknown ID status = %d, want 404", rr404.Code)
+	}
+
+	// 3. 409 already resolved.
+	req409 := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-analyze-resolved/analyze", nil)
+	req409.Header.Set("Authorization", "Bearer tok-app-analyze")
+	rr409 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr409, req409)
+	if rr409.Code != http.StatusConflict {
+		t.Fatalf("resolved incident status = %d, want 409", rr409.Code)
+	}
+
+	// 4. 503 when paused.
+	a.routedEngine.SetPaused(true)
+	reqPaused := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-analyze-open/analyze", nil)
+	reqPaused.Header.Set("Authorization", "Bearer tok-app-analyze")
+	rrPaused := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrPaused, reqPaused)
+	if rrPaused.Code != http.StatusServiceUnavailable {
+		t.Fatalf("paused status = %d, want 503", rrPaused.Code)
+	}
+	a.routedEngine.SetPaused(false)
+
+	// 5. 503 when LLM unconfigured.
+	a.cfgMu.Lock()
+	a.cfg.Provider.APIKey = ""
+	a.cfg.Provider.Preset = "openrouter"
+	a.cfg.Provider.BaseURL = "https://openrouter.ai/api/v1"
+	a.cfgMu.Unlock()
+	reqUnconf := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-analyze-open/analyze", nil)
+	reqUnconf.Header.Set("Authorization", "Bearer tok-app-analyze")
+	rrUnconf := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrUnconf, reqUnconf)
+	if rrUnconf.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured LLM status = %d, want 503", rrUnconf.Code)
+	}
+}
+
+func TestAutoBanSSHBruteConfirmedPublicIPAndSafeguards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("prefers crowdsec_ban for confirmed Tier-0 ssh_brute >= 10 failures", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		evBus := bus.New()
+		subCh, unsub := evBus.Subscribe(8)
+		defer unsub()
+
+		cfg := config.DefaultConfig()
+		cfg.NodeName = "vps-1"
+		guard := policy.NewGuard(cfg)
+		guard.SetActiveSSHIPsFunc(func() []string { return nil })
+
+		var csCalled, fwCalled atomic.Int32
+		var csGotArgs map[string]any
+		reg := newV050BanTools(
+			func(_ context.Context, args json.RawMessage) (string, error) {
+				csCalled.Add(1)
+				_ = json.Unmarshal(args, &csGotArgs)
+				return `{"action_id":"act-cs-1","ip":"203.0.113.45","duration":"4h"}`, nil
+			},
+			func(_ context.Context, _ json.RawMessage) (string, error) {
+				fwCalled.Add(1)
+				return `{"ok":true}`, nil
+			},
+		)
+
+		var notifiedInc *core.Incident
+		var notifyCount atomic.Int32
+		a := &App{
+			cfg: cfg,
+			sub: &Subsystems{
+				Config: cfg,
+				Store:  mem,
+				Bus:    evBus,
+				Guard:  guard,
+			},
+			routedEngine: &hubRoutingEngine{
+				baseTools: reg,
+				localNode: "vps-1",
+				store:     mem,
+				bus:       evBus,
+			},
+			notifierFn: func(_ context.Context, inc *core.Incident) {
+				notifyCount.Add(1)
+				cp := *inc
+				notifiedInc = &cp
+			},
+		}
+
+		inc := &core.Incident{
+			ID:          "inc-ssh-cs-1",
+			NodeID:      "vps-1",
+			Source:      "ddos_logs",
+			Title:       "SSH brute-force from 203.0.113.45 (18 failed attempts)",
+			Severity:    core.SeverityWarn,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "ssh_brute:vps-1:203.0.113.45",
+			Evidence:    `{"ip":"203.0.113.45","failures":18,"window_sec":300}`,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageDeterministic(ctx, inc)
+
+		if csCalled.Load() != 1 || fwCalled.Load() != 0 {
+			t.Fatalf("expected crowdsec_ban=1 firewall_action=0, got %d / %d", csCalled.Load(), fwCalled.Load())
+		}
+		if csGotArgs["ip"] != "203.0.113.45" || csGotArgs["duration"] != "4h" {
+			t.Fatalf("unexpected crowdsec_ban args: %+v", csGotArgs)
+		}
+		stored, err := mem.GetIncident(ctx, inc.ID)
+		if err != nil {
+			t.Fatalf("GetIncident: %v", err)
+		}
+		if stored.Status != core.IncidentStatusContained {
+			t.Fatalf("stored status = %q, want contained", stored.Status)
+		}
+		if !strings.Contains(stored.Summary, "[auto-banned 203.0.113.45 via crowdsec_ban]") {
+			t.Fatalf("stored summary missing auto-ban note: %q", stored.Summary)
+		}
+		if notifyCount.Load() != 1 || notifiedInc == nil || notifiedInc.Status != core.IncidentStatusContained {
+			t.Fatalf("expected 1 concise notification with contained status, got count=%d inc=%+v", notifyCount.Load(), notifiedInc)
+		}
+		select {
+		case ev := <-subCh:
+			if ev.Type != "incident_updated" || ev.IncidentID != inc.ID {
+				t.Fatalf("unexpected bus event: %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected incident_updated event on Bus")
+		}
+	})
+
+	t.Run("falls back to firewall_action when cscli is unavailable", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.NodeName = "vps-1"
+		guard := policy.NewGuard(cfg)
+		guard.SetActiveSSHIPsFunc(func() []string { return nil })
+
+		var fwGotArgs map[string]any
+		reg := newV050BanTools(
+			func(context.Context, json.RawMessage) (string, error) {
+				return "", errors.New("cscli not installed")
+			},
+			func(_ context.Context, args json.RawMessage) (string, error) {
+				_ = json.Unmarshal(args, &fwGotArgs)
+				return `{"action_id":"act-fw-1","op":"block_ip","ip":"203.0.113.46"}`, nil
+			},
+		)
+
+		a := &App{
+			cfg: cfg,
+			sub: &Subsystems{Config: cfg, Store: mem, Bus: bus.New(), Guard: guard},
+			routedEngine: &hubRoutingEngine{
+				baseTools: reg,
+				localNode: "vps-1",
+				store:     mem,
+			},
+		}
+
+		inc := &core.Incident{
+			ID:          "inc-ssh-fw-1",
+			NodeID:      "vps-1",
+			Source:      "ddos_logs",
+			Title:       "SSH brute-force from 203.0.113.46 (14 failed attempts)",
+			Severity:    core.SeverityWarn,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "ssh_brute:vps-1:203.0.113.46",
+			Evidence:    `{"ip":"203.0.113.46","failures":14}`,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageDeterministic(ctx, inc)
+
+		if fwGotArgs["op"] != "block_ip" || fwGotArgs["ip"] != "203.0.113.46" {
+			t.Fatalf("unexpected firewall_action args: %+v", fwGotArgs)
+		}
+		stored, _ := mem.GetIncident(ctx, inc.ID)
+		if stored.Status != core.IncidentStatusContained || !strings.Contains(stored.Summary, "[auto-banned 203.0.113.46 via firewall_action]") {
+			t.Fatalf("expected contained + firewall_action note, got status=%q summary=%q", stored.Status, stored.Summary)
+		}
+	})
+
+	t.Run("routes remote node ssh_brute auto-ban via hubRoutingEngine and mirrors ActionRecord", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.NodeName = "hub-de-1"
+		guard := policy.NewGuard(cfg)
+		guard.SetActiveSSHIPsFunc(func() []string { return nil })
+
+		baseReg := newV050BanTools(nil, nil)
+		disp := &v050RemoteDispatcher{
+			fn: func(_ context.Context, nodeID string, req core.CommandRequest) (*core.CommandResponse, error) {
+				if nodeID != "msk-node-1" {
+					return nil, fmt.Errorf("unexpected node %s", nodeID)
+				}
+				rec := &core.ActionRecord{
+					ID:         "act-remote-ban-1",
+					IncidentID: "inc-ssh-rem-1",
+					NodeID:     nodeID,
+					ActionType: "crowdsec_ban",
+					Target:     "198.51.100.77",
+					Status:     core.ActionStatusApplied,
+					CreatedAt:  time.Now().UTC(),
+				}
+				return &core.CommandResponse{
+					ID:           req.ID,
+					OK:           true,
+					Output:       `{"action_id":"act-remote-ban-1","ip":"198.51.100.77"}`,
+					ActionRecord: rec,
+				}, nil
+			},
+		}
+
+		a := &App{
+			cfg: cfg,
+			sub: &Subsystems{Config: cfg, Store: mem, Bus: bus.New(), Guard: guard},
+			routedEngine: &hubRoutingEngine{
+				baseTools:   baseReg,
+				localNode:   "hub-de-1",
+				hub:         disp,
+				store:       mem,
+				actionStore: mem,
+			},
+		}
+
+		inc := &core.Incident{
+			ID:          "inc-ssh-rem-1",
+			NodeID:      "msk-node-1",
+			Source:      "ddos_logs",
+			Title:       "SSH brute-force from 198.51.100.77 (25 failed attempts)",
+			Severity:    core.SeverityWarn,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "ssh_brute:msk-node-1:198.51.100.77",
+			Evidence:    `{"ip":"198.51.100.77","failures":25}`,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageDeterministic(ctx, inc)
+
+		stored, _ := mem.GetIncident(ctx, inc.ID)
+		if stored.Status != core.IncidentStatusContained {
+			t.Fatalf("remote auto-ban status = %q, want contained", stored.Status)
+		}
+		act, err := mem.GetAction(ctx, "act-remote-ban-1")
+		if err != nil || act == nil || act.NodeID != "msk-node-1" {
+			t.Fatalf("expected mirrored remote ActionRecord, got act=%+v err=%v", act, err)
+		}
+	})
+
+	t.Run("LLM triage confirmed VerdictAttack auto-bans public IP", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.NodeName = "vps-1"
+		cfg.Provider.APIKey = "sk-test"
+		guard := policy.NewGuard(cfg)
+		guard.SetActiveSSHIPsFunc(func() []string { return nil })
+
+		reg := newV050BanTools(
+			func(context.Context, json.RawMessage) (string, error) {
+				return `{"action_id":"act-llm-cs","ip":"198.51.100.88"}`, nil
+			},
+			nil,
+		)
+		innerEng := &v050TestAgentEngine{
+			triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+				cp := *inc
+				cp.Verdict = core.VerdictAttack
+				cp.RecommendedAction = core.ActionContain
+				cp.Summary = "Confirmed SSH brute-force attack"
+				return &cp, nil
+			},
+		}
+
+		a := &App{
+			cfg: cfg,
+			sub: &Subsystems{Config: cfg, Store: mem, Bus: bus.New(), Guard: guard},
+			routedEngine: &hubRoutingEngine{
+				inner:     innerEng,
+				baseTools: reg,
+				localNode: "vps-1",
+				store:     mem,
+			},
+		}
+		inc := &core.Incident{
+			ID:          "inc-ssh-llm-1",
+			NodeID:      "vps-1",
+			Source:      "ddos_logs",
+			Title:       "SSH brute-force from 198.51.100.88 (40 failed attempts)",
+			Severity:    core.SeverityHigh,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "ssh_brute:vps-1:198.51.100.88",
+			Evidence:    `{"ip":"198.51.100.88","failures":40}`,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageIncident(ctx, inc)
+
+		stored, _ := mem.GetIncident(ctx, inc.ID)
+		if stored.Status != core.IncidentStatusContained || !strings.Contains(stored.Summary, "[auto-banned 198.51.100.88 via crowdsec_ban]") {
+			t.Fatalf("expected LLM-confirmed ssh_brute to auto-ban, got status=%q summary=%q", stored.Status, stored.Summary)
+		}
+	})
+
+	t.Run("NEVER auto-bans owner IP, CDN IP, private/loopback/CGNAT IP, opt-out false, paused, or low failures", func(t *testing.T) {
+		falseVal := false
+		cases := []struct {
+			name         string
+			ip           string
+			failures     int
+			ownerIP      string
+			optOut       bool
+			paused       bool
+			policyDenied bool
+		}{
+			{name: "owner IP", ip: "203.0.113.100", failures: 25, ownerIP: "203.0.113.100"},
+			{name: "CDN Cloudflare IP", ip: "104.16.10.20", failures: 25},
+			{name: "private RFC1918 10/8", ip: "10.0.0.5", failures: 25},
+			{name: "private RFC1918 192.168/16", ip: "192.168.1.50", failures: 25},
+			{name: "loopback", ip: "127.0.0.1", failures: 25},
+			{name: "link-local", ip: "169.254.1.2", failures: 25},
+			{name: "CGNAT/Tailscale", ip: "100.64.0.12", failures: 25},
+			{name: "policy opt-out false", ip: "203.0.113.101", failures: 25, optOut: true},
+			{name: "agent paused", ip: "203.0.113.102", failures: 25, paused: true},
+			{name: "Tier-0 failures < 10", ip: "203.0.113.103", failures: 5},
+			{name: "PolicyGuard denied inside crowdsec_ban does not fall back to firewall", ip: "203.0.113.104", failures: 25, policyDenied: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mem := store.NewMemoryStore()
+				cfg := config.DefaultConfig()
+				cfg.NodeName = "vps-1"
+				if tc.optOut {
+					cfg.Policy.AutoBanSSHBrute = &falseVal
+				}
+				guard := policy.NewGuard(cfg)
+				guard.SetActiveSSHIPsFunc(func() []string { return nil })
+				if tc.ownerIP != "" {
+					guard.WhitelistOwnerIP(tc.ownerIP, time.Hour, "test owner")
+				}
+
+				var csCalls, fwCalls atomic.Int32
+				reg := newV050BanTools(
+					func(context.Context, json.RawMessage) (string, error) {
+						csCalls.Add(1)
+						if tc.policyDenied {
+							return "", fmt.Errorf("policy denied: %w", policy.ErrAntiLockout)
+						}
+						return `{"ok":true}`, nil
+					},
+					func(context.Context, json.RawMessage) (string, error) {
+						fwCalls.Add(1)
+						return `{"ok":true}`, nil
+					},
+				)
+				innerEng := &v050TestAgentEngine{}
+				innerEng.SetPaused(tc.paused)
+
+				a := &App{
+					cfg: cfg,
+					sub: &Subsystems{Config: cfg, Store: mem, Bus: bus.New(), Guard: guard},
+					routedEngine: &hubRoutingEngine{
+						inner:     innerEng,
+						baseTools: reg,
+						localNode: "vps-1",
+						store:     mem,
+					},
+				}
+
+				inc := &core.Incident{
+					ID:          "inc-safe-" + strings.ReplaceAll(tc.name, " ", "_"),
+					NodeID:      "vps-1",
+					Source:      "ddos_logs",
+					Title:       fmt.Sprintf("SSH brute-force from %s (%d failed attempts)", tc.ip, tc.failures),
+					Severity:    core.SeverityWarn,
+					Status:      core.IncidentStatusOpen,
+					Fingerprint: fmt.Sprintf("ssh_brute:vps-1:%s", tc.ip),
+					Evidence:    fmt.Sprintf(`{"ip":%q,"failures":%d}`, tc.ip, tc.failures),
+					CreatedAt:   time.Now().UTC(),
+					UpdatedAt:   time.Now().UTC(),
+				}
+				if err := mem.SaveIncident(ctx, inc); err != nil {
+					t.Fatalf("SaveIncident: %v", err)
+				}
+
+				a.triageDeterministic(ctx, inc)
+
+				stored, _ := mem.GetIncident(ctx, inc.ID)
+				if stored.Status != core.IncidentStatusOpen {
+					t.Fatalf("case %q: status = %q, want open (summary=%q)", tc.name, stored.Status, stored.Summary)
+				}
+				if tc.policyDenied {
+					if fwCalls.Load() != 0 {
+						t.Fatalf("PolicyGuard denial on crowdsec_ban must NEVER fall back to firewall_action (fwCalls=%d)", fwCalls.Load())
+					}
+				} else if csCalls.Load() != 0 || fwCalls.Load() != 0 {
+					t.Fatalf("case %q: expected 0 ban tool calls, got crowdsec=%d firewall=%d", tc.name, csCalls.Load(), fwCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("exec failure on both tools leaves incident open cleanly", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.NodeName = "vps-1"
+		guard := policy.NewGuard(cfg)
+		guard.SetActiveSSHIPsFunc(func() []string { return nil })
+
+		reg := newV050BanTools(
+			func(context.Context, json.RawMessage) (string, error) { return "", errors.New("cscli not installed") },
+			func(context.Context, json.RawMessage) (string, error) {
+				return "", errors.New("nft failed: permission denied")
+			},
+		)
+		a := &App{
+			cfg: cfg,
+			sub: &Subsystems{Config: cfg, Store: mem, Bus: bus.New(), Guard: guard},
+			routedEngine: &hubRoutingEngine{
+				baseTools: reg,
+				localNode: "vps-1",
+				store:     mem,
+			},
+		}
+
+		inc := &core.Incident{
+			ID:          "inc-ssh-fail-1",
+			NodeID:      "vps-1",
+			Source:      "ddos_logs",
+			Title:       "SSH brute-force from 203.0.113.50 (20 failed attempts)",
+			Severity:    core.SeverityWarn,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "ssh_brute:vps-1:203.0.113.50",
+			Evidence:    `{"ip":"203.0.113.50","failures":20}`,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageDeterministic(ctx, inc)
+
+		stored, _ := mem.GetIncident(ctx, inc.ID)
+		if stored.Status != core.IncidentStatusOpen {
+			t.Fatalf("failed ban must revert claim and leave incident open, got %q", stored.Status)
+		}
+		if strings.Contains(stored.Summary, "[auto-banned") {
+			t.Fatalf("failed ban must not append auto-banned summary note: %q", stored.Summary)
+		}
+	})
+}
+
+func TestAutoDismissBenignNoiseAndProtections(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("non-critical benign_noise with ActionNone transitions to ignored and skips push notification", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		evBus := bus.New()
+		subCh, unsub := evBus.Subscribe(8)
+		defer unsub()
+
+		cfg := config.DefaultConfig()
+		cfg.Provider.APIKey = "sk-test"
+
+		var notified atomic.Int32
+		eng := &v050TestAgentEngine{
+			triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+				cp := *inc
+				cp.Verdict = core.VerdictBenignNoise
+				cp.RecommendedAction = core.ActionNone
+				cp.Summary = "Routine healthcheck scanner noise"
+				cp.RiskLevel = "low"
+				return &cp, nil
+			},
+		}
+
+		a := &App{
+			cfg:          cfg,
+			sub:          &Subsystems{Config: cfg, Store: mem, Bus: evBus},
+			routedEngine: &hubRoutingEngine{inner: eng, store: mem, bus: evBus},
+			notifierFn:   func(context.Context, *core.Incident) { notified.Add(1) },
+		}
+
+		inc := &core.Incident{
+			ID:          "inc-noise-1",
+			NodeID:      "node-1",
+			Source:      "exposure",
+			Title:       "Benign local socket jitter",
+			Severity:    core.SeverityWarn,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "exposure:node-1:jitter",
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if err := mem.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+
+		a.triageIncident(ctx, inc)
+
+		stored, _ := mem.GetIncident(ctx, inc.ID)
+		if stored.Status != core.IncidentStatusIgnored {
+			t.Fatalf("benign_noise status = %q, want ignored", stored.Status)
+		}
+		if stored.Verdict != core.VerdictBenignNoise {
+			t.Fatalf("verdict = %q, want benign_noise", stored.Verdict)
+		}
+		if notified.Load() != 0 {
+			t.Fatalf("expected 0 push notifications for auto-dismissed benign_noise, got %d", notified.Load())
+		}
+		select {
+		case ev := <-subCh:
+			if ev.Type != "incident_updated" || ev.IncidentID != inc.ID {
+				t.Fatalf("unexpected bus event: %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected incident_updated bus event for auto-dismissed incident")
+		}
+	})
+
+	t.Run("NEVER auto-dismisses SeverityCritical, mayday, canary, tamper, or already resolved incidents", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			severity    core.Severity
+			fingerprint string
+			title       string
+			action      core.RecommendedAction
+			initStatus  string
+			wantStatus  string
+		}{
+			{
+				name:        "SeverityCritical",
+				severity:    core.SeverityCritical,
+				fingerprint: "survival:node-1:oom",
+				title:       "OOM kill",
+				action:      core.ActionNone,
+				initStatus:  core.IncidentStatusOpen,
+				wantStatus:  core.IncidentStatusOpen,
+			},
+			{
+				name:        "mayday fingerprint",
+				severity:    core.SeverityHigh,
+				fingerprint: "mayday:node-1:canary",
+				title:       "MAYDAY: canary read",
+				action:      core.ActionNone,
+				initStatus:  core.IncidentStatusOpen,
+				wantStatus:  core.IncidentStatusOpen,
+			},
+			{
+				name:        "canary fingerprint",
+				severity:    core.SeverityHigh,
+				fingerprint: "canary:node-1:/etc/shadow.canary",
+				title:       "Canary file touched",
+				action:      core.ActionNone,
+				initStatus:  core.IncidentStatusOpen,
+				wantStatus:  core.IncidentStatusOpen,
+			},
+			{
+				name:        "tamper fingerprint",
+				severity:    core.SeverityHigh,
+				fingerprint: "log_tampering:node-1:auth.log",
+				title:       "Log tampering detected",
+				action:      core.ActionNone,
+				initStatus:  core.IncidentStatusOpen,
+				wantStatus:  core.IncidentStatusOpen,
+			},
+			{
+				name:        "non-none action",
+				severity:    core.SeverityWarn,
+				fingerprint: "services:node-1:app",
+				title:       "Minor warning with manual follow-up",
+				action:      core.ActionManual,
+				initStatus:  core.IncidentStatusOpen,
+				wantStatus:  core.IncidentStatusOpen,
+			},
+			{
+				name:        "already resolved never overwritten to ignored",
+				severity:    core.SeverityWarn,
+				fingerprint: "exposure:node-1:closed",
+				title:       "Already resolved alert",
+				action:      core.ActionNone,
+				initStatus:  core.IncidentStatusResolved,
+				wantStatus:  core.IncidentStatusResolved,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mem := store.NewMemoryStore()
+				cfg := config.DefaultConfig()
+				cfg.Provider.APIKey = "sk-test"
+
+				var notified atomic.Int32
+				eng := &v050TestAgentEngine{
+					triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+						cp := *inc
+						cp.Verdict = core.VerdictBenignNoise
+						cp.RecommendedAction = tc.action
+						cp.Summary = "LLM guessed benign"
+						return &cp, nil
+					},
+				}
+
+				a := &App{
+					cfg:          cfg,
+					sub:          &Subsystems{Config: cfg, Store: mem, Bus: bus.New()},
+					routedEngine: &hubRoutingEngine{inner: eng, store: mem},
+					notifierFn:   func(context.Context, *core.Incident) { notified.Add(1) },
+				}
+
+				inc := &core.Incident{
+					ID:          "inc-prot-" + strings.ReplaceAll(tc.name, " ", "_"),
+					NodeID:      "node-1",
+					Source:      "intrusion",
+					Title:       tc.title,
+					Severity:    tc.severity,
+					Status:      tc.initStatus,
+					Fingerprint: tc.fingerprint,
+					CreatedAt:   time.Now().UTC(),
+					UpdatedAt:   time.Now().UTC(),
+				}
+				if err := mem.SaveIncident(ctx, inc); err != nil {
+					t.Fatalf("SaveIncident: %v", err)
+				}
+
+				// Simulate stale in-memory copy with open status when DB row is already resolved.
+				triageCopy := *inc
+				if tc.initStatus == core.IncidentStatusResolved {
+					triageCopy.Status = core.IncidentStatusOpen
+				}
+
+				a.triageIncident(ctx, &triageCopy)
+
+				stored, _ := mem.GetIncident(ctx, inc.ID)
+				if stored.Status != tc.wantStatus {
+					t.Fatalf("case %q: stored status = %q, want %q", tc.name, stored.Status, tc.wantStatus)
+				}
+				if notified.Load() != 1 {
+					t.Fatalf("case %q: expected notification=1 when not auto-dismissed, got %d", tc.name, notified.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestTier0AndBuildRemoteActionForHTTPFloodAndSYNFlood(t *testing.T) {
+	// 1. Per-IP http_flood -> VerdictAttack + ActionContain + BuildRemoteActionRequest block_ip + LLM rate-limited.
+	perIPFlood := &core.Incident{
+		ID:          "inc-http-flood-ip",
+		NodeID:      "edge-1",
+		Source:      "ddos_logs",
+		Title:       "L7 HTTP flood from 203.0.113.200 (240 req/10s)",
+		Severity:    core.SeverityHigh,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: "http_flood:edge-1:203.0.113.200",
+		Evidence:    `{"ip":"203.0.113.200","hits":240,"window_sec":10}`,
+	}
+	applyDeterministicTriage(perIPFlood)
+	if perIPFlood.Verdict != core.VerdictAttack || perIPFlood.RecommendedAction != core.ActionContain {
+		t.Fatalf("per-IP http_flood triage = (%q, %q), want (attack, contain)", perIPFlood.Verdict, perIPFlood.RecommendedAction)
+	}
+	req, status, err := BuildRemoteActionRequest(perIPFlood, core.ActionContain)
+	if err != nil {
+		t.Fatalf("BuildRemoteActionRequest per-IP http_flood: %v", err)
+	}
+	if status != core.IncidentStatusContained || req.Action != "firewall_action" || req.Params["op"] != "block_ip" || req.Params["ip"] != "203.0.113.200" {
+		t.Fatalf("unexpected BuildRemoteActionRequest for http_flood: req=%+v status=%q", req, status)
+	}
+	if !isPerIPDDOSSignal(core.Signal{Source: "ddos_logs", Fingerprint: "http_flood:edge-1:203.0.113.200"}) {
+		t.Fatal("per-IP http_flood signal must be treated as per-IP DDOS for LLM rate limiting")
+	}
+
+	// 2. Per-IP attack fingerprints with IP ONLY in fingerprint (empty evidence) still resolve cleanly & reject CDN.
+	for _, fp := range []string{
+		"ssh_brute:edge-1:198.51.100.11",
+		"path_traversal:edge-1:198.51.100.12",
+		"http_brute:edge-1:198.51.100.13",
+		"http_flood:edge-1:198.51.100.14",
+	} {
+		inc := &core.Incident{
+			ID:          "inc-fp-" + fp,
+			NodeID:      "edge-1",
+			Source:      "ddos_logs",
+			Fingerprint: fp,
+		}
+		r, st, bErr := BuildRemoteActionRequest(inc, core.ActionContain)
+		if bErr != nil {
+			t.Fatalf("BuildRemoteActionRequest(%s): %v", fp, bErr)
+		}
+		wantIP := fp[strings.LastIndexByte(fp, ':')+1:]
+		if st != core.IncidentStatusContained || r.Action != "firewall_action" || r.Params["op"] != "block_ip" || r.Params["ip"] != wantIP {
+			t.Fatalf("BuildRemoteActionRequest(%s) = (%+v, %q), want firewall_action block_ip %s", fp, r, st, wantIP)
+		}
+	}
+	cdnFP := &core.Incident{
+		ID:          "inc-fp-cdn",
+		NodeID:      "edge-1",
+		Source:      "ddos_logs",
+		Fingerprint: "http_flood:edge-1:104.16.1.1",
+		Evidence:    `{"port":443}`,
+	}
+	if r, _, bErr := BuildRemoteActionRequest(cdnFP, core.ActionContain); bErr == nil {
+		t.Fatalf("CDN IP in http_flood fingerprint must be refused, got %+v", r)
+	}
+
+	// 3. Distributed global http_flood -> VerdictAttack + ActionNone, NOT per-IP rate-limited, refuses blind single-IP block.
+	globalFlood := &core.Incident{
+		ID:          "inc-http-flood-global",
+		NodeID:      "edge-1",
+		Source:      "ddos_logs",
+		Title:       "Distributed L7 HTTP flood on edge-1 (1200 req/10s, 45 IPs)",
+		Severity:    core.SeverityCritical,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: "http_flood:edge-1:global",
+		Evidence:    `{"total_hits":1200,"unique_ips":45,"error_pct":65,"top_ips":["203.0.113.1","203.0.113.2"],"ips":["203.0.113.1"]}`,
+	}
+	applyDeterministicTriage(globalFlood)
+	if globalFlood.Verdict != core.VerdictAttack || globalFlood.RecommendedAction != core.ActionNone || globalFlood.CanResolve {
+		t.Fatalf("global http_flood triage = (%q, %q, canResolve=%v), want (attack, none, false)", globalFlood.Verdict, globalFlood.RecommendedAction, globalFlood.CanResolve)
+	}
+	if !strings.Contains(strings.ToLower(globalFlood.Summary), "limit_req") && !strings.Contains(strings.ToLower(globalFlood.ProposedPlan), "limit_req") {
+		t.Fatalf("global http_flood should recommend CDN/nginx limit_req: summary=%q plan=%q", globalFlood.Summary, globalFlood.ProposedPlan)
+	}
+	if isPerIPDDOSSignal(core.Signal{Source: "ddos_logs", Fingerprint: "http_flood:edge-1:global"}) {
+		t.Fatal("global http_flood signal must NOT be classified as per-IP DDOS")
+	}
+	if r, _, bErr := BuildRemoteActionRequest(globalFlood, core.ActionContain); bErr == nil {
+		t.Fatalf("global http_flood ActionContain must refuse blind single-IP block, got %+v", r)
+	}
+
+	// 4. L4 TCP SYN flood -> VerdictAttack + ActionNone + tcp_syncookies guidance + refuses blind single-IP contain.
+	synFlood := &core.Incident{
+		ID:          "inc-syn-flood",
+		NodeID:      "edge-1",
+		Source:      "survival",
+		Title:       "TCP SYN flood on edge-1 (SYN_RECV=600, ListenDrops=+150)",
+		Severity:    core.SeverityCritical,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: "survival:edge-1:syn_flood",
+		Evidence:    `{"syn_recv":600,"listen_drops_delta":150}`,
+	}
+	applyDeterministicTriage(synFlood)
+	if synFlood.Verdict != core.VerdictAttack || synFlood.RecommendedAction != core.ActionNone || synFlood.CanResolve {
+		t.Fatalf("syn_flood triage = (%q, %q, canResolve=%v), want (attack, none, false)", synFlood.Verdict, synFlood.RecommendedAction, synFlood.CanResolve)
+	}
+	if !strings.Contains(synFlood.Summary, "tcp_syncookies=1") || !strings.Contains(synFlood.ProposedPlan, "tcp_syncookies=1") {
+		t.Fatalf("syn_flood should recommend tcp_syncookies=1: summary=%q plan=%q", synFlood.Summary, synFlood.ProposedPlan)
+	}
+	if r, _, bErr := BuildRemoteActionRequest(synFlood, core.ActionContain); bErr == nil {
+		t.Fatalf("syn_flood ActionContain must fail closed, got %+v", r)
+	}
+
+	// Verify real tools.Registry compile-time compatibility with ExecTool.
+	_ = tools.NewRegistry(tools.Deps{})
+}
+
+func TestHTTPFloodPerIPRateLimitedAgainstLLMBudgetBurn(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.Provider.APIKey = "sk-test"
+
+	pool := newTriagePool(1, 32)
+	pool.ddosLLMLimit = 2
+	pool.ddosLLMGlobalLimit = 4
+
+	var llmTriages atomic.Int32
+	pool.start(ctx, func(_ context.Context, _ *core.Incident) {
+		llmTriages.Add(1)
+	})
+
+	a := &App{
+		cfg:    cfg,
+		sub:    &Subsystems{Config: cfg, Store: mem, Bus: bus.New()},
+		triage: pool,
+	}
+
+	// Send 5 distinct per-IP http_flood signals: only 2 should hit LLM pool; 3 must route to Tier-0.
+	for i := 1; i <= 5; i++ {
+		ip := fmt.Sprintf("203.0.113.%d", 10+i)
+		a.ingestSignal(ctx, core.Signal{
+			Source:         "ddos_logs",
+			NodeID:         "edge-1",
+			Fingerprint:    "http_flood:edge-1:" + ip,
+			Title:          fmt.Sprintf("L7 HTTP flood from %s (200 req/10s)", ip),
+			Severity:       core.SeverityHigh,
+			ForceImmediate: true,
+			RawData:        map[string]any{"ip": ip, "hits": 200, "window_sec": 10},
+		}, false)
+	}
+
+	// Global http_flood must NOT be blocked by per-IP rate limit and should still enter LLM pool.
+	a.ingestSignal(ctx, core.Signal{
+		Source:         "ddos_logs",
+		NodeID:         "edge-1",
+		Fingerprint:    "http_flood:edge-1:global",
+		Title:          "Distributed L7 HTTP flood on edge-1 (1500 req/10s, 30 IPs)",
+		Severity:       core.SeverityCritical,
+		ForceImmediate: true,
+		RawData:        map[string]any{"total_hits": 1500, "unique_ips": 30, "error_pct": 50},
+	}, false)
+
+	close(pool.ch)
+	pool.wait()
+
+	if llmTriages.Load() != 3 {
+		t.Fatalf("expected 3 LLM triages (2 rate-limited per-IP + 1 global), got %d", llmTriages.Load())
+	}
+	// Verify one of the Tier-0 overflow per-IP floods was still deterministically triaged as VerdictAttack + ActionContain.
+	inc5, err := mem.GetIncidentByFingerprint(ctx, "edge-1", "http_flood:edge-1:203.0.113.15")
+	if err != nil || inc5 == nil {
+		t.Fatalf("expected persisted overflow http_flood incident, err=%v", err)
+	}
+	if inc5.Verdict != core.VerdictAttack || inc5.RecommendedAction != core.ActionContain {
+		t.Fatalf("overflow http_flood Tier-0 triage = (%q, %q), want (attack, contain)", inc5.Verdict, inc5.RecommendedAction)
+	}
+}

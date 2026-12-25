@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,6 +94,29 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		defer unsub()
 	}
 
+	rc := http.NewResponseController(w)
+	writeDeadline := s.sseWriteTimeout
+	if writeDeadline <= 0 {
+		writeDeadline = defaultSSEWriteDeadline
+	}
+	writeAndFlush := func(payload string) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
+		if _, err := io.WriteString(w, payload); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			if errors.Is(err, http.ErrNotSupported) {
+				flusher.Flush()
+			} else {
+				return err
+			}
+		}
+		// Clear the write deadline while idle between events so long quiet intervals
+		// never trip an expired deadline before the next event write begins.
+		_ = rc.SetWriteDeadline(time.Time{})
+		return nil
+	}
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -100,8 +124,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	_, _ = io.WriteString(w, "event: ready\ndata: {\"ok\":true}\n\n")
-	flusher.Flush()
+	if err := writeAndFlush("event: ready\ndata: {\"ok\":true}\n\n"); err != nil {
+		return
+	}
 
 	interval := s.keepaliveEvery
 	if interval <= 0 {
@@ -128,10 +153,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if sessionHash != "" && !s.sessions.validateByHash(sessionHash, s.currentAuthToken(), time.Now()) {
 				return
 			}
-			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+			if err := writeAndFlush(": keepalive\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		case ev, open := <-ch:
 			if !open {
 				return
@@ -150,10 +174,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			redacted := s.redact(string(data))
 			redacted = strings.ReplaceAll(redacted, "\r", "")
 			redacted = strings.ReplaceAll(redacted, "\n", " ")
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", sanitizeEventName(evType), redacted); err != nil {
+			if err := writeAndFlush(fmt.Sprintf("event: %s\ndata: %s\n\n", sanitizeEventName(evType), redacted)); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

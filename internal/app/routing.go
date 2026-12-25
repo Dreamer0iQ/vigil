@@ -1248,6 +1248,68 @@ func (e *hubRoutingEngine) IsPaused() bool {
 	return e.inner.IsPaused()
 }
 
+// ExecTool executes toolName on nodeID (locally via baseTools or remotely via
+// signed Hub->Node dispatch through remoteNodeRegistry, mirroring ActionRecords
+// so Dead-Man's Switch and 24h Undo audit records remain intact).
+func (e *hubRoutingEngine) ExecTool(ctx context.Context, nodeID, toolName string, args map[string]any, allowAction bool) (string, error) {
+	if e == nil {
+		return "", errors.New("routing engine unavailable")
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return "", err
+	}
+	call := core.ToolCall{
+		ID:        newActionID(),
+		Name:      toolName,
+		Arguments: string(raw),
+	}
+	if e.isRemote(nodeID) {
+		if e.baseTools != nil {
+			remReg := newRemoteNodeRegistry(e.baseTools, nodeID, e.hub, e.effectiveActionStore())
+			res := remReg.Execute(tools.WithScrubCmdline(ctx), call, allowAction)
+			if res.IsError {
+				return res.Content, errors.New(res.Content)
+			}
+			return res.Content, nil
+		}
+		if e.hub == nil {
+			return "", fmt.Errorf("hub dispatcher unavailable for remote node %q", nodeID)
+		}
+		resp, dErr := e.hub.DispatchCommand(ctx, nodeID, core.CommandRequest{
+			ID:     call.ID,
+			NodeID: nodeID,
+			Action: toolName,
+			Params: args,
+		})
+		if dErr != nil {
+			return "", fmt.Errorf("remote %s on %s: %w", toolName, nodeID, dErr)
+		}
+		if resp == nil {
+			return "", fmt.Errorf("empty response for remote %s on %s", toolName, nodeID)
+		}
+		if !resp.OK {
+			msg := firstNonEmpty(resp.Error, resp.Output)
+			if msg == "" {
+				msg = "remote execution failed"
+			}
+			return resp.Output, fmt.Errorf("remote %s on %s failed: %s", toolName, nodeID, msg)
+		}
+		if allowAction && toolName != "confirm_action" && toolName != "undo_action" {
+			mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), nodeID, resp)
+		}
+		return resp.Output, nil
+	}
+	if e.baseTools == nil {
+		return "", errors.New("tool registry unavailable")
+	}
+	res := e.baseTools.Execute(tools.WithScrubCmdline(ctx), call, allowAction)
+	if res.IsError {
+		return res.Content, errors.New(res.Content)
+	}
+	return res.Content, nil
+}
+
 func (e *hubRoutingEngine) notifyResolved(inc *core.Incident) {
 	if e.onIncidentResolved == nil || inc == nil {
 		return
@@ -1480,6 +1542,9 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 			}
 		}
 		return resp.Output, nil
+	}
+	if a.sub == nil || a.sub.Registry == nil {
+		return "", errors.New("tool registry unavailable")
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -2111,13 +2176,22 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 		req.Params = map[string]any{"op": "freeze", "pid": pid, "incident_id": inc.ID}
 		return req, core.IncidentStatusContained, nil
 	case core.ActionContain:
+		if isGlobalHTTPFloodFingerprint(inc.Fingerprint) {
+			return req, "", fmt.Errorf("refusing to block a single IP for distributed global HTTP flood on node %s (enable CDN Under Attack Mode or nginx limit_req)", inc.NodeID)
+		}
+		if isSYNFloodFingerprint(inc.Fingerprint) {
+			return req, "", fmt.Errorf("refusing blind single-IP containment for TCP SYN flood on node %s (verify tcp_syncookies=1 and upstream L3/L4 filtering)", inc.NodeID)
+		}
 		if ip := extractBlockableTargetIP(inc); ip != "" {
 			req.Action = "firewall_action"
 			req.Params = map[string]any{"op": "block_ip", "ip": ip, "incident_id": inc.ID}
 			return req, core.IncidentStatusContained, nil
 		}
-		if rawIP := extractTargetIP(inc); rawIP != "" && policy.IsKnownCDNIP(rawIP) && strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") {
+		if rawIP := extractTargetIP(inc); rawIP != "" && policy.IsKnownCDNIP(rawIP) && (strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") || isPerIPAttackFingerprint(inc.Fingerprint)) {
 			return req, "", fmt.Errorf("refusing to block known CDN/proxy IP %s on node %s (configure real-IP headers instead)", rawIP, inc.NodeID)
+		}
+		if isPerIPAttackFingerprint(inc.Fingerprint) {
+			return req, "", fmt.Errorf("cannot contain %s on node %s: no valid non-CDN attacker IP found in incident %s", inc.Fingerprint, inc.NodeID, inc.ID)
 		}
 		if port, proto := extractTargetPort(inc); port > 0 && isExposureOrPortIncident(inc) {
 			req.Action = "firewall_action"
@@ -2149,6 +2223,12 @@ func BuildRemoteActionRequest(inc *core.Incident, action core.RecommendedAction)
 		}
 		return req, "", fmt.Errorf("cannot contain on node %s: no target IP, port, PID, container, or systemd unit found in incident %s", inc.NodeID, inc.ID)
 	case core.ActionResolve:
+		if isGlobalHTTPFloodFingerprint(inc.Fingerprint) {
+			return req, "", fmt.Errorf("refusing blind single-IP resolve for distributed global HTTP flood on node %s (enable CDN Under Attack Mode or nginx limit_req)", inc.NodeID)
+		}
+		if isSYNFloodFingerprint(inc.Fingerprint) {
+			return req, "", fmt.Errorf("refusing blind resolve for TCP SYN flood on node %s (verify tcp_syncookies=1 and upstream L3/L4 filtering)", inc.NodeID)
+		}
 		if container := extractTargetContainer(inc); container != "" {
 			req.Action = "docker_action"
 			req.Params = map[string]any{"op": "restart", "container": container, "incident_id": inc.ID}
@@ -2591,6 +2671,34 @@ func parseIPCandidate(raw string) string {
 	return ""
 }
 
+func isGlobalHTTPFloodFingerprint(fp string) bool {
+	fpLower := strings.ToLower(strings.TrimSpace(fp))
+	return strings.HasPrefix(fpLower, "http_flood:") && strings.HasSuffix(fpLower, ":global")
+}
+
+func isPerIPHTTPFloodFingerprint(fp string) bool {
+	fpLower := strings.ToLower(strings.TrimSpace(fp))
+	return strings.HasPrefix(fpLower, "http_flood:") && !strings.HasSuffix(fpLower, ":global")
+}
+
+func isSYNFloodFingerprint(fp string) bool {
+	fpLower := strings.ToLower(strings.TrimSpace(fp))
+	return strings.HasSuffix(fpLower, ":syn_flood") || strings.HasPrefix(fpLower, "syn_flood:")
+}
+
+func isPerIPAttackFingerprint(fp string) bool {
+	fpLower := strings.ToLower(strings.TrimSpace(fp))
+	if isGlobalHTTPFloodFingerprint(fpLower) {
+		return false
+	}
+	for _, pfx := range []string{"ssh_brute:", "path_traversal:", "http_brute:", "http_flood:"} {
+		if strings.HasPrefix(fpLower, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractTargetIP(inc *core.Incident) string {
 	return extractTargetIPFiltered(inc, false)
 }
@@ -2601,6 +2709,9 @@ func extractBlockableTargetIP(inc *core.Incident) string {
 
 func extractTargetIPFiltered(inc *core.Incident, skipCDN bool) string {
 	if inc == nil {
+		return ""
+	}
+	if isGlobalHTTPFloodFingerprint(inc.Fingerprint) {
 		return ""
 	}
 	accept := func(raw string) string {
@@ -2648,6 +2759,20 @@ func extractTargetIPFiltered(inc *core.Incident, skipCDN bool) string {
 					}
 				}
 			}
+		}
+	}
+
+	// Immutable collector fingerprints: <kind>:<node>:<ip>
+	fp := strings.TrimSpace(inc.Fingerprint)
+	fpLower := strings.ToLower(fp)
+	for _, pfx := range []string{"ssh_brute:", "path_traversal:", "http_brute:", "http_flood:", "id_enum:"} {
+		if strings.HasPrefix(fpLower, pfx) {
+			if parts := strings.SplitN(fp, ":", 3); len(parts) == 3 {
+				if ip := accept(parts[2]); ip != "" {
+					return ip
+				}
+			}
+			break
 		}
 	}
 	return ""
