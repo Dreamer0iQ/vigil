@@ -33,6 +33,7 @@ import {
   Wrench,
 } from "@phosphor-icons/react";
 import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, isIncidentResolutionDisabled, sevColor } from "../api";
+import { GroupedIncident, groupIncidents } from "../utils/v050";
 
 interface IncidentsViewProps {
   incidents: any[];
@@ -47,13 +48,6 @@ interface IncidentsViewProps {
   onAction: (action: string, incident: any) => void | Promise<void>;
   resolvingIds?: Set<string>;
   resolvingActionById?: Record<string, string>;
-}
-
-interface GroupedIncident {
-  key: string;
-  latest: any;
-  count: number;
-  latestTs: number;
 }
 
 const PAGE_SIZE = 25;
@@ -171,31 +165,12 @@ export function IncidentsView({
         String(inc.title || "").toLowerCase().includes(q) ||
         String(inc.source || "").toLowerCase().includes(q) ||
         String(inc.node_id || "").toLowerCase().includes(q) ||
-        String(inc.id || "").toLowerCase().includes(q)
+        String(inc.id || "").toLowerCase().includes(q) ||
+        String(inc.fingerprint || "").toLowerCase().includes(q)
       );
     });
 
-    const map = new Map<string, GroupedIncident>();
-    for (const inc of filtered) {
-      const node = inc.node_id || "local";
-      const title = String(inc.title || "").trim();
-      const status = String(inc.status || "open").toLowerCase();
-      const key = `${node}||${title}||${status}`;
-      const ts = Date.parse(inc.updated_at || inc.created_at || "") || 0;
-
-      const existing = map.get(key);
-      if (!existing) {
-        map.set(key, { key, latest: inc, count: 1, latestTs: ts });
-      } else {
-        existing.count += 1;
-        if (ts >= existing.latestTs) {
-          existing.latest = inc;
-          existing.latestTs = ts;
-        }
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) => b.latestTs - a.latestTs);
+    return groupIncidents(filtered);
   }, [incidents, search]);
 
   const totalPages = Math.max(1, Math.ceil(groupedRows.length / PAGE_SIZE));
@@ -291,10 +266,14 @@ export function IncidentsView({
                   </Table.Td>
                 </Table.Tr>
               ) : (
-                pagedRows.map(({ key, latest: row, count }) => {
+                pagedRows.map(({ key, latest: row, count, ids }) => {
                   const vColor = verdictTextColor(row.verdict);
                   const rowResolveDisabled = isIncidentResolutionDisabled(row.status, row.id, resolvingIds);
                   const rowResolving = Boolean(row.id && resolvingIds.has(String(row.id)));
+                  const groupSummary =
+                    count > 1
+                      ? `${count} historical rows with same fingerprint (${row.fingerprint || "—"}) — latest ${row.id || "—"}`
+                      : undefined;
                   return (
                     <Table.Tr
                       key={key}
@@ -333,13 +312,21 @@ export function IncidentsView({
                             {row.title}
                           </Text>
                           {count > 1 && (
-                            <span className="vigil-count-chip" title={`${count} matching incidents collapsed`}>
+                            <span
+                              className="vigil-count-chip"
+                              title={
+                                ids.length > 1
+                                  ? `${groupSummary} (${ids.join(", ")})`
+                                  : groupSummary
+                              }
+                            >
                               ×{count}
                             </span>
                           )}
                         </Group>
                         <Text size="xs" c="dimmed" className="mono" truncate>
                           {row.source || "detector"}
+                          {count > 1 && row.id ? ` · ${row.id}` : ""}
                           {row.recommended_action && row.recommended_action !== "none"
                             ? ` · ${humanizeActionLabel(row.recommended_action)}`
                             : ""}
@@ -387,13 +374,21 @@ export function IncidentsView({
                         style={{ textAlign: "right" }}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <Menu position="bottom-end" width={175}>
+                        <Menu position="bottom-end" width={200}>
                           <Menu.Target>
                             <ActionIcon variant="subtle" color="gray" size="sm" loading={rowResolving} aria-label="Incident actions">
                               <DotsThree size={16} weight="bold" />
                             </ActionIcon>
                           </Menu.Target>
                           <Menu.Dropdown>
+                            {count > 1 && row.id && (
+                              <>
+                                <Menu.Label className="mono">
+                                  {row.id} (latest of {count})
+                                </Menu.Label>
+                                <Menu.Divider />
+                              </>
+                            )}
                             <Menu.Item
                               leftSection={<Eye size={14} />}
                               onClick={() => onOpenIncident(row.id)}

@@ -40,6 +40,13 @@ import {
 } from "@phosphor-icons/react";
 import { api, ApiError, humanizeActionLabel, SSE_EVENTS } from "./api";
 import { buildUrlHash, formatTabCount, parseUrlHash, SettingsSubTab, VALID_TABS } from "./routes";
+import {
+  computeSSEBackoffMs,
+  formatBulkVulnToast,
+  incidentGroupKey,
+  runSequentialBulkAction,
+  shouldBackoffAfterSSEProbe,
+} from "./utils/v050";
 import { SentinelLogo } from "./components/SentinelLogo";
 import { MarkdownLite } from "./components/MarkdownLite";
 import { OverviewView } from "./views/OverviewView";
@@ -145,7 +152,10 @@ export function App() {
 
   const toast = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToastMsg({ text, kind });
-    setTimeout(() => setToastMsg((cur) => (cur?.text === text ? null : cur)), 3200);
+    setTimeout(
+      () => setToastMsg((cur) => (cur?.text === text ? null : cur)),
+      kind === "err" ? 6000 : 3200
+    );
   }, []);
 
   const graphNodeAbortRef = useRef<AbortController | null>(null);
@@ -534,6 +544,7 @@ export function App() {
 
     const scheduleReconnect = (delayMs: number) => {
       if (disposed) return;
+      openedOnce = false;
       if (es) {
         es.close();
         es = null;
@@ -545,10 +556,21 @@ export function App() {
       }, delayMs);
     };
 
-    const probeStreamError = async () => {
-      if (disposed || probeInFlight) return;
+    const probeStreamError = async (streamClosed: boolean) => {
+      if (disposed) return;
+      if (probeInFlight) {
+        if (streamClosed && !openedOnce) {
+          scheduleReconnect(computeSSEBackoffMs(consecutiveErrors));
+        }
+        return;
+      }
       const now = Date.now();
-      if (now - lastProbeAt < 3000) return;
+      if (now - lastProbeAt < 3000) {
+        if (streamClosed && !openedOnce) {
+          scheduleReconnect(computeSSEBackoffMs(consecutiveErrors));
+        }
+        return;
+      }
       lastProbeAt = now;
       probeInFlight = true;
       try {
@@ -559,7 +581,7 @@ export function App() {
               ? AbortSignal.timeout(10000)
               : undefined,
         });
-        if (disposed) return;
+        if (disposed || openedOnce) return;
         if (resp.status === 401) {
           if (es) {
             es.close();
@@ -577,12 +599,14 @@ export function App() {
         }
         // If /api/overview succeeded (200) while /api/stream repeatedly failed
         // before opening (e.g. per-IP 429 SSE stream cap), back off cleanly.
-        if (!openedOnce && consecutiveErrors >= 2) {
-          const backoffMs = Math.min(30000, 5000 * Math.pow(2, Math.min(3, consecutiveErrors - 2)));
-          scheduleReconnect(backoffMs);
+        if (shouldBackoffAfterSSEProbe({ openedOnce, consecutiveErrors }, streamClosed)) {
+          scheduleReconnect(computeSSEBackoffMs(consecutiveErrors));
         }
       } catch {
-        // Network offline — let EventSource / backoff handle reconnection.
+        // Network offline — let EventSource retry, or schedule backoff if closed.
+        if (!disposed && !openedOnce && streamClosed) {
+          scheduleReconnect(computeSSEBackoffMs(consecutiveErrors));
+        }
       } finally {
         probeInFlight = false;
       }
@@ -656,9 +680,14 @@ export function App() {
       };
       nextEs.onerror = () => {
         if (disposed || es !== nextEs) return;
+        // Reset openedOnce whenever an SSE error/drop occurs so subsequent
+        // reconnect failures (e.g. per-IP 429 stream cap) engage backoff.
+        openedOnce = false;
         consecutiveErrors += 1;
         setSseState("down");
-        void probeStreamError();
+        const streamClosed =
+          typeof EventSource !== "undefined" && nextEs.readyState === EventSource.CLOSED;
+        void probeStreamError(streamClosed);
       };
       SSE_EVENTS.forEach((ev) => nextEs.addEventListener(ev, onEv(ev)));
     };
@@ -676,9 +705,10 @@ export function App() {
   const incidentTabCount = useMemo(() => {
     if (incidentsLoaded && incidentFilter === "all") {
       const uniqueOpen = new Set<string>();
-      for (const inc of incidents) {
+      for (let idx = 0; idx < incidents.length; idx++) {
+        const inc = incidents[idx];
         if (inc.status === "open" || inc.status === "resolving") {
-          uniqueOpen.add(`${inc.node_id || "local"}||${inc.title || ""}||${inc.status || ""}`);
+          uniqueOpen.add(incidentGroupKey(inc, idx));
         }
       }
       return uniqueOpen.size;
@@ -1240,36 +1270,44 @@ export function App() {
               }}
               onAction={async (id, act) => {
                 try {
-                  await api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" });
+                  const res = await api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" });
                   const past =
                     act === "accept"
                       ? "Vulnerability accepted"
                       : act === "quarantine"
                       ? "Vulnerability quarantined"
                       : "Vulnerability restored";
-                  toast(past, "ok");
+                  const auditWarn =
+                    typeof res?.audit_warning === "string" ? res.audit_warning.trim() : "";
+                  if (auditWarn) {
+                    toast(`${past} (audit warning: ${auditWarn})`, "err");
+                  } else {
+                    toast(past, "ok");
+                  }
                   await Promise.all([loadVulns(), loadOverview()]);
                 } catch (err) {
                   handleApiError(err, "Vulnerability update failed");
                 }
               }}
               onBulkAction={async (ids, act) => {
-                let completed = 0;
+                let authAborted = false;
                 try {
-                  for (let i = 0; i < ids.length; i += 6) {
-                    const chunk = ids.slice(i, i + 6);
-                    await Promise.all(
-                      chunk.map((id) =>
-                        api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" })
-                      )
-                    );
-                    completed += chunk.length;
+                  const res = await runSequentialBulkAction(ids, (id) =>
+                    api(`/api/vulns/${encodeURIComponent(id)}/${act}`, { method: "POST" })
+                  );
+                  if (res.authError) {
+                    authAborted = true;
+                    handleApiError(res.authError, "Session expired");
+                    return;
                   }
-                  toast(`Updated ${completed} ${completed === 1 ? "finding" : "findings"}`, "ok");
+                  const msg = formatBulkVulnToast(act, res);
+                  toast(msg.text, msg.kind);
                 } catch (err) {
                   handleApiError(err, "Bulk vulnerability update failed");
                 } finally {
-                  await Promise.all([loadVulns(), loadOverview()]);
+                  if (!authAborted) {
+                    await Promise.all([loadVulns(), loadOverview()]);
+                  }
                 }
               }}
             />
