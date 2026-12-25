@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -534,14 +535,12 @@ func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
 			if snap.StartTime == 0 {
 				return fmt.Errorf("%w: freeze_process snapshot for pid %d missing starttime; refusing SIGCONT", policy.ErrActionNotUndoable, snap.PID)
 			}
-			curST, err := readProcStartTime(procRootForGuard(guard), snap.PID)
-			if err != nil {
-				return fmt.Errorf("%w: cannot verify pid %d starttime before SIGCONT: %v", policy.ErrActionNotUndoable, snap.PID, err)
+			if err := sendVerifiedSignalWithProcRoot(procRootForGuard(guard), snap.PID, snap.StartTime, syscall.SIGCONT); err != nil {
+				if errors.Is(err, errPIDVerificationFailed) || errors.Is(err, errPIDReused) {
+					return fmt.Errorf("%w: %v", policy.ErrActionNotUndoable, err)
+				}
+				return err
 			}
-			if curST != snap.StartTime {
-				return fmt.Errorf("%w: pid %d was reused (recorded starttime=%d, current=%d); refusing SIGCONT", policy.ErrActionNotUndoable, snap.PID, snap.StartTime, curST)
-			}
-			return killFn(snap.PID, syscall.SIGCONT)
 		}
 		return nil
 	})

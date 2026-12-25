@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -29,6 +30,9 @@ const (
 )
 
 var (
+	errPIDVerificationFailed = errors.New("pid verification failed")
+	errPIDReused             = errors.New("pid reused")
+
 	lookPathFn = exec.LookPath
 	runCmdFn   = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -453,22 +457,15 @@ func registerActionTools(r *Registry, deps Deps) {
 					return "", fmt.Errorf("record action journal (refusing freeze_process without rollback protection): %w", jErr)
 				}
 			}
-			curST, curErr := readProcStartTime(procRoot, p.PID)
-			if curErr != nil || curST != startTime {
-				if deps.Journal != nil && rec != nil {
-					_ = deps.Journal.MarkFailed(ctx, rec.ID)
-				} else if deps.Store != nil && rec != nil {
-					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
-				}
-				return "", fmt.Errorf("pid %d exited or was reused before signal (expected starttime=%d current=%d err=%v)", p.PID, startTime, curST, curErr)
-			}
 			sig := syscall.SIGSTOP
 			if p.Op == "resume" {
 				sig = syscall.SIGCONT
 			}
-			if err := killFn(p.PID, sig); err != nil {
+			if err := sendVerifiedSignalWithProcRoot(procRoot, p.PID, startTime, sig); err != nil {
 				if deps.Journal != nil && rec != nil {
 					_ = deps.Journal.MarkFailed(ctx, rec.ID)
+				} else if deps.Store != nil && rec != nil {
+					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
 				}
 				return "", err
 			}
@@ -542,16 +539,7 @@ func registerActionTools(r *Registry, deps Deps) {
 					return "", fmt.Errorf("record action journal (refusing kill_process without audit trail): %w", jErr)
 				}
 			}
-			curST, curErr := readProcStartTime(procRoot, p.PID)
-			if curErr != nil || curST != startTime {
-				if deps.Journal != nil && rec != nil {
-					_ = deps.Journal.MarkFailed(ctx, rec.ID)
-				} else if deps.Store != nil && rec != nil {
-					_ = deps.Store.UpdateActionStatus(ctx, rec.ID, core.ActionStatusFailed)
-				}
-				return "", fmt.Errorf("pid %d exited or was reused before kill (expected starttime=%d current=%d err=%v)", p.PID, startTime, curST, curErr)
-			}
-			if err := killFn(p.PID, sig); err != nil {
+			if err := sendVerifiedSignalWithProcRoot(procRoot, p.PID, startTime, sig); err != nil {
 				if deps.Journal != nil && rec != nil {
 					_ = deps.Journal.MarkFailed(ctx, rec.ID)
 				} else if deps.Store != nil && rec != nil {

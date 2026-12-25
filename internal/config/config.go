@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -96,6 +97,7 @@ type Config struct {
 	Web       WebConfig       `yaml:"web" json:"web"`
 	Hub       HubConfig       `yaml:"hub" json:"hub"`
 	Security  SecurityConfig  `yaml:"security" json:"security"`
+	Policy    PolicyConfig    `yaml:"policy,omitempty" json:"policy,omitempty"`
 	Cloud     CloudConfig     `yaml:"cloud" json:"cloud"`
 	Alerting  AlertingConfig  `yaml:"alerting,omitempty" json:"alerting,omitempty"`
 	Intervals IntervalsConfig `yaml:"intervals" json:"intervals"`
@@ -717,6 +719,22 @@ type SecurityConfig struct {
 	WatchLogPaths        []string `yaml:"watch_log_paths" json:"watch_log_paths"`
 }
 
+// PolicyConfig configures automated containment policies (always bounded by PolicyGuard invariants).
+type PolicyConfig struct {
+	AutoBanSSHBrute *bool `yaml:"auto_ban_ssh_brute,omitempty" json:"auto_ban_ssh_brute,omitempty"`
+}
+
+// AutoBanSSHBruteEnabled reports whether automatic IP banning for confirmed SSH
+// brute-force attacks is enabled. Defaults to true when AutoBanSSHBrute is nil
+// so existing configs get safe auto-ban out-of-the-box and users can opt out
+// via policy.auto_ban_ssh_brute: false.
+func (p PolicyConfig) AutoBanSSHBruteEnabled() bool {
+	if p.AutoBanSSHBrute == nil {
+		return true
+	}
+	return *p.AutoBanSSHBrute
+}
+
 // CloudConfig configures out-of-band cloud provider kill/firewall/snapshot controls.
 type CloudConfig struct {
 	Provider               string            `yaml:"provider" json:"provider"`
@@ -829,22 +847,6 @@ func isLoopbackBaseURL(rawURL string) bool {
 	return false
 }
 
-func isLocalInferenceLoopbackURL(rawURL string) bool {
-	if !isLoopbackBaseURL(rawURL) {
-		return false
-	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u == nil {
-		return false
-	}
-	switch u.Port() {
-	case "11434", "8000", "1234", "8080":
-		return true
-	default:
-		return false
-	}
-}
-
 func isOpenRouterURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u == nil {
@@ -862,13 +864,16 @@ func (c *Config) ApplyPreset(preset string) error {
 	if !ok {
 		return fmt.Errorf("unknown provider preset %q", preset)
 	}
+	prevPreset := strings.ToLower(strings.TrimSpace(c.Provider.Preset))
 	c.Provider.Preset = name
 	if name == "custom" {
-		if isLocalInferenceLoopbackURL(c.Provider.BaseURL) {
-			openrouterDef := Presets["openrouter"]
-			if c.Provider.InputCostPerM == openrouterDef.InputCostPerM &&
-				c.Provider.OutputCostPerM == openrouterDef.OutputCostPerM &&
-				c.Provider.CachedInputCostPerM == openrouterDef.CachedInputCostPerM {
+		// Clear inherited built-in preset rates (such as DefaultConfig's OpenRouter
+		// flash pricing) so llm.Router maps custom+{0,0,0} to defaultPricingForModel
+		// instead of under-billing at the previous preset's rates.
+		if prevDef, hasPrev := Presets[prevPreset]; hasPrev && prevPreset != "custom" {
+			if c.Provider.InputCostPerM == prevDef.InputCostPerM &&
+				c.Provider.OutputCostPerM == prevDef.OutputCostPerM &&
+				c.Provider.CachedInputCostPerM == prevDef.CachedInputCostPerM {
 				c.Provider.InputCostPerM = 0
 				c.Provider.OutputCostPerM = 0
 				c.Provider.CachedInputCostPerM = 0
@@ -924,6 +929,54 @@ func (c *Config) ApplyEnvOverrides() {
 		}
 		c.Database.DSN = v
 		c.env.appliedDatabaseDSN = v
+	} else if host := strings.TrimSpace(os.Getenv("VIGIL_DATABASE_HOST")); host != "" {
+		host = strings.Trim(host, "[]")
+		port := strings.TrimSpace(os.Getenv("VIGIL_DATABASE_PORT"))
+		if port == "" {
+			port = "5432"
+		}
+		user := strings.TrimSpace(os.Getenv("VIGIL_DATABASE_USER"))
+		if user == "" {
+			user = "vigil"
+		}
+		pass := os.Getenv("VIGIL_DATABASE_PASSWORD")
+		if pass == "" {
+			pass = os.Getenv("VIGIL_DB_PASSWORD")
+		}
+		dbName := strings.TrimSpace(os.Getenv("VIGIL_DATABASE_NAME"))
+		if dbName == "" {
+			dbName = "vigil"
+		}
+		sslmode := strings.TrimSpace(os.Getenv("VIGIL_DATABASE_SSLMODE"))
+		if sslmode == "" {
+			sslmode = "prefer"
+		}
+		q := url.Values{}
+		q.Set("sslmode", sslmode)
+		u := url.URL{
+			Scheme:   "postgres",
+			Host:     net.JoinHostPort(host, port),
+			Path:     "/" + strings.TrimPrefix(dbName, "/"),
+			RawQuery: q.Encode(),
+		}
+		if pass != "" {
+			u.User = url.UserPassword(user, pass)
+		} else {
+			u.User = url.User(user)
+		}
+		dsn := u.String()
+		if !c.env.hasDatabaseDSN {
+			c.env.hasDatabaseDSN = true
+			c.env.origDatabaseDSN = c.Database.DSN
+		}
+		c.Database.DSN = dsn
+		c.env.appliedDatabaseDSN = dsn
+		if !c.env.hasDatabaseDriver {
+			c.env.hasDatabaseDriver = true
+			c.env.origDatabaseDriver = c.Database.Driver
+		}
+		c.Database.Driver = "postgres"
+		c.env.appliedDatabaseDriver = "postgres"
 	}
 	if v := os.Getenv("VIGIL_DB_PASSWORD"); v != "" {
 		if !c.env.hasDatabasePassword {
@@ -1065,9 +1118,15 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg := DefaultConfig()
-	// Track explicitly configured provider fields before unmarshaling so preset
-	// URLs, models, and pricing (including $0 local presets and loopback custom
-	// endpoints) override DefaultConfig's OpenRouter defaults cleanly.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	// Track explicitly configured provider fields after strict decode succeeds so
+	// preset URLs, models, and pricing override DefaultConfig's OpenRouter defaults
+	// cleanly without failing on known non-provider top-level fields.
 	explicitPreset := struct {
 		Provider struct {
 			Preset              string   `yaml:"preset"`
@@ -1080,12 +1139,7 @@ func Load(path string) (*Config, error) {
 	}{}
 	_ = yaml.Unmarshal(data, &explicitPreset)
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
-	}
-
-	if explicitPreset.Provider.Preset != "" {
-		preset := strings.ToLower(strings.TrimSpace(explicitPreset.Provider.Preset))
+	if preset := strings.ToLower(strings.TrimSpace(explicitPreset.Provider.Preset)); preset != "" {
 		if def, ok := Presets[preset]; ok && preset != "custom" {
 			if explicitPreset.Provider.BaseURL == "" {
 				cfg.Provider.BaseURL = def.BaseURL
@@ -1102,7 +1156,10 @@ func Load(path string) (*Config, error) {
 			if explicitPreset.Provider.CachedInputCostPerM == nil {
 				cfg.Provider.CachedInputCostPerM = def.CachedInputCostPerM
 			}
-		} else if preset == "custom" && isLocalInferenceLoopbackURL(cfg.Provider.BaseURL) {
+		} else if preset == "custom" {
+			// Clear DefaultConfig's OpenRouter flash prices when omitted so
+			// llm.Router's tier1PricingFor maps custom+{0,0,0} to non-zero
+			// defaultPricingForModel(cfg.Model) instead of under-billing at flash rates.
 			if explicitPreset.Provider.InputCostPerM == nil {
 				cfg.Provider.InputCostPerM = 0
 			}
@@ -1114,20 +1171,20 @@ func Load(path string) (*Config, error) {
 			}
 		}
 		cfg.Provider.Preset = preset
-	} else if explicitBaseURL := strings.TrimSpace(explicitPreset.Provider.BaseURL); explicitBaseURL != "" {
-		if isLocalInferenceLoopbackURL(cfg.Provider.BaseURL) {
-			cfg.Provider.Preset = "local"
-			if explicitPreset.Provider.InputCostPerM == nil {
-				cfg.Provider.InputCostPerM = 0
-			}
-			if explicitPreset.Provider.OutputCostPerM == nil {
-				cfg.Provider.OutputCostPerM = 0
-			}
-			if explicitPreset.Provider.CachedInputCostPerM == nil {
-				cfg.Provider.CachedInputCostPerM = 0
-			}
-		} else if !isOpenRouterURL(explicitBaseURL) {
-			cfg.Provider.Preset = "custom"
+	} else if explicitBaseURL := strings.TrimSpace(explicitPreset.Provider.BaseURL); explicitBaseURL != "" && !isOpenRouterURL(explicitBaseURL) {
+		// Never auto-rewrite loopback base_url to Preset="local": a paid proxy
+		// (e.g. LiteLLM on 127.0.0.1:8080) must load as "custom" with omitted
+		// costs zeroed only to avoid inheriting OpenRouter flash rates, allowing
+		// llm.Router's tier1PricingFor to apply defaultPricingForModel(cfg.Model).
+		cfg.Provider.Preset = "custom"
+		if explicitPreset.Provider.InputCostPerM == nil {
+			cfg.Provider.InputCostPerM = 0
+		}
+		if explicitPreset.Provider.OutputCostPerM == nil {
+			cfg.Provider.OutputCostPerM = 0
+		}
+		if explicitPreset.Provider.CachedInputCostPerM == nil {
+			cfg.Provider.CachedInputCostPerM = 0
 		}
 	}
 	if cfg.Provider.Tier2Preset != "" {

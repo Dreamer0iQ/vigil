@@ -20,6 +20,16 @@ const (
 	maxVulnBatchIDs          = 5000
 	vulnChunkBatchTTL        = 5 * time.Minute
 	maxFutureEventSkew       = 5 * time.Minute
+
+	maxSnapshotCronJobs    = 500
+	maxCronKindBytes       = 32
+	maxCronSourceBytes     = 256
+	maxCronScheduleBytes   = 128
+	maxCronUserBytes       = 64
+	maxCronCommandBytes    = 2048
+	maxCronFilePathBytes   = 512
+	maxCronNextRunBytes    = 64
+	maxCronRiskReasonBytes = 512
 )
 
 type vulnReconciler interface {
@@ -265,6 +275,21 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 		tp.Snapshot.NodeID = sess.nodeID
 		if tp.Snapshot.CollectedAt.IsZero() {
 			tp.Snapshot.CollectedAt = tp.TS.UTC()
+		}
+		if len(tp.Snapshot.CronJobs) > maxSnapshotCronJobs {
+			tp.Snapshot.CronJobs = tp.Snapshot.CronJobs[:maxSnapshotCronJobs]
+		}
+		for i := range tp.Snapshot.CronJobs {
+			cj := &tp.Snapshot.CronJobs[i]
+			cj.NodeID = sess.nodeID
+			cj.Kind = trimValidUTF8Prefix(cj.Kind, maxCronKindBytes)
+			cj.Source = trimValidUTF8Prefix(cj.Source, maxCronSourceBytes)
+			cj.Schedule = trimValidUTF8Prefix(cj.Schedule, maxCronScheduleBytes)
+			cj.User = trimValidUTF8Prefix(cj.User, maxCronUserBytes)
+			cj.Command = trimValidUTF8Prefix(cj.Command, maxCronCommandBytes)
+			cj.FilePath = trimValidUTF8Prefix(cj.FilePath, maxCronFilePathBytes)
+			cj.NextRun = trimValidUTF8Prefix(cj.NextRun, maxCronNextRunBytes)
+			cj.RiskReason = trimValidUTF8Prefix(cj.RiskReason, maxCronRiskReasonBytes)
 		}
 	}
 	if tp.Metrics != nil {
@@ -641,6 +666,9 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 	// far-future timestamps cannot evade retention pruning while keeping chain hashes intact.
 	// Close the WS session cleanly afterward so subsequent pipelined events from the node
 	// cannot create a seq gap and trigger a false LOG_TAMPERING quarantine.
+	if checkNow := time.Now().UTC(); checkNow.After(now) {
+		now = checkNow
+	}
 	if ev.TS.After(now.Add(maxFutureEventSkew)) {
 		lock.Unlock()
 		dbCancel()

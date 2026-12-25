@@ -722,7 +722,8 @@ func TestKeylessLocalPresetsAndCustomLoopbackPricing(t *testing.T) {
 		t.Fatalf("explicit non-zero costs on custom loopback should be preserved, got %+v", loadedExplicit.Provider)
 	}
 
-	// Custom preset with a remote URL retains DefaultConfig pricing when costs are omitted.
+	// Custom preset with a remote URL clears inherited OpenRouter flash pricing when costs are omitted
+	// so llm.Router maps custom+{0,0,0} to model-aware non-zero pricing via defaultPricingForModel.
 	pRemote := filepath.Join(dir, "custom-remote.yaml")
 	if err := os.WriteFile(pRemote, []byte("provider:\n  preset: custom\n  base_url: https://llm.example.com/v1\n  model: prod-model\n"), 0o600); err != nil {
 		t.Fatalf("write remote custom yaml: %v", err)
@@ -731,8 +732,11 @@ func TestKeylessLocalPresetsAndCustomLoopbackPricing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load remote custom: %v", err)
 	}
-	if loadedRemote.Provider.InputCostPerM != 0.15 || loadedRemote.Provider.OutputCostPerM != 0.60 {
-		t.Fatalf("remote custom URL should preserve default pricing, got %+v", loadedRemote.Provider)
+	if loadedRemote.Provider.Preset != "custom" {
+		t.Fatalf("remote custom URL Preset = %q, want custom", loadedRemote.Provider.Preset)
+	}
+	if loadedRemote.Provider.InputCostPerM != 0 || loadedRemote.Provider.OutputCostPerM != 0 || loadedRemote.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("remote custom URL should clear OpenRouter default pricing to 0 so router applies defaultPricingForModel, got %+v", loadedRemote.Provider)
 	}
 }
 
@@ -788,12 +792,14 @@ hub:
 func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) {
 	dir := t.TempDir()
 
-	// 1. Loopback provider.base_url without an explicit provider.preset must default
-	//    pricing to $0 instead of inheriting DefaultConfig's OpenRouter $0.15/$0.60 rates.
+	// 1. Loopback provider.base_url without an explicit provider.preset MUST set Preset="custom"
+	//    (never auto-rewritten to "local", which would falsely bill a paid loopback proxy at $0)
+	//    and clear OpenRouter flash prices so llm.Router resolves defaultPricingForModel(cfg.Model).
 	for i, rawURL := range []string{
 		"http://127.0.0.1:11434/v1",
 		"http://localhost:8000/v1",
 		"http://[::1]:1234/v1",
+		"http://127.0.0.1:8080/v1",
 	} {
 		p := filepath.Join(dir, "loopback-nopreset-"+string(rune('a'+i))+".yaml")
 		body := "provider:\n  base_url: " + rawURL + "\n  model: qwen2.5:7b\n"
@@ -804,16 +810,16 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Load(%s): %v", rawURL, err)
 		}
-		if loaded.Provider.Preset != "local" {
-			t.Fatalf("loopback %s without preset should set Preset=\"local\", got %q", rawURL, loaded.Provider.Preset)
+		if loaded.Provider.Preset != "custom" {
+			t.Fatalf("loopback %s without preset should set Preset=\"custom\", got %q", rawURL, loaded.Provider.Preset)
 		}
 		if loaded.Provider.InputCostPerM != 0 || loaded.Provider.OutputCostPerM != 0 || loaded.Provider.CachedInputCostPerM != 0 {
-			t.Fatalf("loopback %s without preset should default to $0 pricing, got %+v", rawURL, loaded.Provider)
+			t.Fatalf("loopback %s without preset should clear OpenRouter flash pricing, got %+v", rawURL, loaded.Provider)
 		}
 	}
 
 	// Explicit non-zero pricing on loopback base_url without preset must still be honored
-	// while still clearing the stale "openrouter" preset to "local".
+	// while setting Preset="custom" (never "local").
 	pExplicit := filepath.Join(dir, "loopback-nopreset-explicit.yaml")
 	if err := os.WriteFile(pExplicit, []byte("provider:\n  base_url: http://127.0.0.1:11434/v1\n  model: billed\n  input_cost_per_m: 0.5\n  output_cost_per_m: 1.5\n"), 0o600); err != nil {
 		t.Fatalf("write explicit yaml: %v", err)
@@ -822,14 +828,15 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Load explicit: %v", err)
 	}
-	if loadedExplicit.Provider.Preset != "local" {
-		t.Fatalf("preset-less loopback with explicit costs should set Preset=\"local\", got %q", loadedExplicit.Provider.Preset)
+	if loadedExplicit.Provider.Preset != "custom" {
+		t.Fatalf("preset-less loopback with explicit costs should set Preset=\"custom\", got %q", loadedExplicit.Provider.Preset)
 	}
 	if loadedExplicit.Provider.InputCostPerM != 0.5 || loadedExplicit.Provider.OutputCostPerM != 1.5 || loadedExplicit.Provider.CachedInputCostPerM != 0 {
 		t.Fatalf("explicit costs on preset-less loopback should be preserved, got %+v", loadedExplicit.Provider)
 	}
 
-	// Remote base_url without preset preserves default OpenRouter pricing.
+	// Remote base_url without preset sets Preset="custom" and clears OpenRouter flash pricing
+	// so llm.Router resolves non-zero defaultPricingForModel(cfg.Model).
 	pRemote := filepath.Join(dir, "remote-nopreset.yaml")
 	if err := os.WriteFile(pRemote, []byte("provider:\n  base_url: https://api.example.com/v1\n  model: remote-m\n"), 0o600); err != nil {
 		t.Fatalf("write remote yaml: %v", err)
@@ -838,8 +845,11 @@ func TestLoopbackBaseURLWithoutPresetDefaultsToZeroAndTier2Preset(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Load remote: %v", err)
 	}
-	if loadedRemote.Provider.InputCostPerM != 0.15 || loadedRemote.Provider.OutputCostPerM != 0.60 {
-		t.Fatalf("remote base_url without preset should keep default pricing, got %+v", loadedRemote.Provider)
+	if loadedRemote.Provider.Preset != "custom" {
+		t.Fatalf("remote base_url without preset Preset = %q, want custom", loadedRemote.Provider.Preset)
+	}
+	if loadedRemote.Provider.InputCostPerM != 0 || loadedRemote.Provider.OutputCostPerM != 0 || loadedRemote.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("remote base_url without preset should clear OpenRouter flash pricing, got %+v", loadedRemote.Provider)
 	}
 
 	// 2. Tier2Preset resolves defaults and round-trips via Save/Load.
@@ -900,9 +910,19 @@ func TestNonLoopbackBaseURLWithoutPresetDefaultsToCustom(t *testing.T) {
 			wantPreset: "openrouter",
 		},
 		{
-			name:       "loopback_no_preset_stays_local",
+			name:       "loopback_8000_no_preset_becomes_custom",
 			yaml:       "provider:\n  base_url: http://127.0.0.1:8000/v1\n  model: local-model\n",
-			wantPreset: "local",
+			wantPreset: "custom",
+		},
+		{
+			name:       "loopback_8080_no_preset_becomes_custom",
+			yaml:       "provider:\n  base_url: http://127.0.0.1:8080/v1\n  model: claude-3.7-sonnet\n",
+			wantPreset: "custom",
+		},
+		{
+			name:       "explicit_ollama_preset_stays_ollama",
+			yaml:       "provider:\n  preset: ollama\n  base_url: http://127.0.0.1:11434/v1\n  model: qwen2.5:7b\n",
+			wantPreset: "ollama",
 		},
 		{
 			name:       "explicit_preset_untouched",

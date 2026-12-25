@@ -107,6 +107,9 @@ type NodeClient struct {
 	replaying              bool
 	hasSyncedHub           bool
 	clampFutureOnReconnect bool
+	hasHubClock            bool
+	hubClockOffset         time.Duration
+	nowFn                  func() time.Time // nil uses time.Now; overridable in tests
 	lastSeq                int64
 	ackedSeq               int64
 	ackedHash              string
@@ -410,6 +413,57 @@ func (c *NodeClient) notifyRateLimitLocked() {
 	c.rateLimitCh = make(chan struct{})
 }
 
+func (c *NodeClient) localNowLocked() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// recordHubClockLocked updates the estimated Hub-vs-local clock offset (hub - local)
+// from an authenticated Hub timestamp so fast-clock nodes clamp timestamps to Hub time.
+// Caller must hold c.mu.
+func (c *NodeClient) recordHubClockLocked(hubTS time.Time) {
+	if hubTS.IsZero() {
+		return
+	}
+	offset := hubTS.UTC().Sub(c.localNowLocked())
+	if offset > -time.Second && offset < time.Second {
+		offset = 0
+	}
+	c.hubClockOffset = offset
+	c.hasHubClock = true
+}
+
+// syncedNowLocked returns the current UTC time adjusted to the Hub's clock when known.
+// Caller must hold c.mu.
+func (c *NodeClient) syncedNowLocked() time.Time {
+	now := c.localNowLocked()
+	if c.hasHubClock {
+		return now.Add(c.hubClockOffset)
+	}
+	return now
+}
+
+// syncedNowUTC returns the current UTC time adjusted to the Hub's clock when known.
+func (c *NodeClient) syncedNowUTC() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.syncedNowLocked()
+}
+
+// clampEventTSLocked clamps ts so it never exceeds the Hub-synced clock (or local clock
+// before handshake), truncated to microsecond precision for canonical event signing.
+// Caller must hold c.mu.
+func (c *NodeClient) clampEventTSLocked(ts time.Time) time.Time {
+	now := c.syncedNowLocked().UTC().Truncate(time.Microsecond)
+	ts = ts.UTC().Truncate(time.Microsecond)
+	if ts.IsZero() || ts.After(now) {
+		return now
+	}
+	return ts
+}
+
 // Run connects to the hub and automatically reconnects with exponential backoff + jitter
 // until ctx is canceled. Backoff resets after any healthy authenticated session.
 func (c *NodeClient) Run(ctx context.Context) error {
@@ -703,6 +757,9 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 						c.sessionNonce = ""
 						c.connected = false
 					}
+					if !env.TS.IsZero() {
+						c.recordHubClockLocked(env.TS)
+					}
 					c.hasSyncedHub = false
 					c.clampFutureOnReconnect = true
 					c.notifyAckLocked()
@@ -762,6 +819,9 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 	c.mu.Lock()
 	c.hubPubKey = hubPub
 	c.lastAck = ack
+	if !ackEnv.TS.IsZero() {
+		c.recordHubClockLocked(ackEnv.TS)
+	}
 	// Persist Ed25519 TOFU pin on first successful authenticated handshake.
 	if c.cfg.PinnedHubFP == "" && hubFP != "" {
 		c.cfg.PinnedHubFP = hubFP
@@ -942,9 +1002,9 @@ func (c *NodeClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn, se
 		case <-ticker.C:
 			c.mu.Lock()
 			lastSeq := c.lastSeq
+			now := c.syncedNowLocked()
 			c.mu.Unlock()
 
-			now := time.Now().UTC()
 			if !lastTS.IsZero() && !now.After(lastTS) {
 				now = lastTS.Add(time.Nanosecond)
 			}
@@ -996,13 +1056,13 @@ func (c *NodeClient) SendTelemetryWithVulnComplete(ctx context.Context, snap *co
 	conn := c.conn
 	connected := c.connected
 	sessionNonce := c.sessionNonce
+	now := c.syncedNowLocked()
 	c.mu.Unlock()
 
 	if !connected || conn == nil {
 		return ErrNotConnected
 	}
 
-	now := time.Now().UTC()
 	var sCopy *core.NodeSnapshot
 	var mCopy *core.SurvivalMetrics
 	if snap != nil {
@@ -1014,6 +1074,30 @@ func (c *NodeClient) SendTelemetryWithVulnComplete(ctx context.Context, snap *co
 			sc.CollectedAt = now
 		} else {
 			sc.CollectedAt = sc.CollectedAt.UTC()
+		}
+		if snap.Services != nil {
+			sc.Services = make([]core.ServiceStatus, len(snap.Services))
+			copy(sc.Services, snap.Services)
+		}
+		if snap.Ports != nil {
+			sc.Ports = make([]core.PortExposure, len(snap.Ports))
+			for i, p := range snap.Ports {
+				if p.Warnings != nil {
+					w := make([]string, len(p.Warnings))
+					copy(w, p.Warnings)
+					p.Warnings = w
+				}
+				sc.Ports[i] = p
+			}
+		}
+		if snap.CronJobs != nil {
+			sc.CronJobs = make([]core.CronJob, len(snap.CronJobs))
+			copy(sc.CronJobs, snap.CronJobs)
+			for i := range sc.CronJobs {
+				if sc.CronJobs[i].NodeID == "" {
+					sc.CronJobs[i].NodeID = sc.NodeID
+				}
+			}
 		}
 		sCopy = &sc
 	}

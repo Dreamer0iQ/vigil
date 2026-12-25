@@ -12,7 +12,7 @@ import (
 const (
 	// migrationAdvisoryLockID is a fixed key for pg_advisory_xact_lock ("VIGILMIG").
 	migrationAdvisoryLockID int64 = 0x564947494c4d4947
-	latestSchemaVersion     int   = 9
+	latestSchemaVersion     int   = 10
 	// migrationDisableTimeoutSQL disables the pool's 15s statement_timeout for the
 	// current migration transaction so DDL and index creation never abort mid-flight.
 	migrationDisableTimeoutSQL = `SET LOCAL statement_timeout = '0'`
@@ -352,6 +352,13 @@ var schemaMigrations = []schemaMigration{
 			// Prefix LIKE indexes usable under non-C UTF-8 database collations.
 			`CREATE INDEX IF NOT EXISTS idx_incidents_node_fp_pattern ON incidents (node_id, fingerprint text_pattern_ops)`,
 			`CREATE INDEX IF NOT EXISTS idx_baselines_key_pattern ON baselines (key text_pattern_ops)`,
+		},
+	},
+	{
+		version: 10,
+		stmts: []string{
+			// Persist discovered cron jobs and systemd timers on node_snapshots.
+			`ALTER TABLE node_snapshots ADD COLUMN IF NOT EXISTS cron_jobs_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
 		},
 	},
 }

@@ -516,7 +516,7 @@ func (s *PostgresStore) LatestMetricsAllNodes(ctx context.Context) (map[string]c
 
 // --- Node snapshots ---
 
-// SaveNodeSnapshot persists the latest services/ports snapshot for a node.
+// SaveNodeSnapshot persists the latest services/ports/cron snapshot for a node.
 func (s *PostgresStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSnapshot) error {
 	if snap == nil {
 		return fmt.Errorf("nil node snapshot")
@@ -538,6 +538,10 @@ func (s *PostgresStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSna
 	if ports == nil {
 		ports = []core.PortExposure{}
 	}
+	cronJobs := snap.CronJobs
+	if cronJobs == nil {
+		cronJobs = []core.CronJob{}
+	}
 
 	servicesJSON, err := json.Marshal(services)
 	if err != nil {
@@ -547,28 +551,33 @@ func (s *PostgresStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSna
 	if err != nil {
 		return fmt.Errorf("marshal node snapshot ports: %w", err)
 	}
+	cronJobsJSON, err := json.Marshal(cronJobs)
+	if err != nil {
+		return fmt.Errorf("marshal node snapshot cron jobs: %w", err)
+	}
 
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO node_snapshots (node_id, services_json, ports_json, collected_at, updated_at)
-		VALUES ($1, $2::jsonb, $3::jsonb, $4, $5)
+		INSERT INTO node_snapshots (node_id, services_json, ports_json, cron_jobs_json, collected_at, updated_at)
+		VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5, $6)
 		ON CONFLICT (node_id) DO UPDATE SET
 			services_json = EXCLUDED.services_json,
 			ports_json = EXCLUDED.ports_json,
+			cron_jobs_json = EXCLUDED.cron_jobs_json,
 			collected_at = EXCLUDED.collected_at,
 			updated_at = EXCLUDED.updated_at
-	`, nodeID, string(servicesJSON), string(portsJSON), snap.CollectedAt.UTC(), now)
+	`, nodeID, string(servicesJSON), string(portsJSON), string(cronJobsJSON), snap.CollectedAt.UTC(), now)
 	return err
 }
 
-// GetNodeSnapshot loads the latest services/ports snapshot for a node.
+// GetNodeSnapshot loads the latest services/ports/cron snapshot for a node.
 func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*core.NodeSnapshot, error) {
 	var snap core.NodeSnapshot
-	var servicesRaw, portsRaw []byte
+	var servicesRaw, portsRaw, cronJobsRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT node_id, services_json, ports_json, collected_at
+		SELECT node_id, services_json, ports_json, cron_jobs_json, collected_at
 		FROM node_snapshots
 		WHERE node_id = $1
-	`, nodeID).Scan(&snap.NodeID, &servicesRaw, &portsRaw, &snap.CollectedAt)
+	`, nodeID).Scan(&snap.NodeID, &servicesRaw, &portsRaw, &cronJobsRaw, &snap.CollectedAt)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -582,15 +591,20 @@ func (s *PostgresStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*co
 			return nil, fmt.Errorf("unmarshal node snapshot ports: %w", err)
 		}
 	}
+	if len(cronJobsRaw) > 0 {
+		if err := json.Unmarshal(cronJobsRaw, &snap.CronJobs); err != nil {
+			return nil, fmt.Errorf("unmarshal node snapshot cron jobs: %w", err)
+		}
+	}
 	snap.CollectedAt = utcTime(snap.CollectedAt)
 	return &snap, nil
 }
 
-// ListLatestNodeSnapshots loads the latest services/ports snapshot for every node
+// ListLatestNodeSnapshots loads the latest services/ports/cron snapshot for every node
 // in a single query, eliminating N+1 GetNodeSnapshot lookups.
 func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string]core.NodeSnapshot, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT node_id, services_json, ports_json, collected_at
+		SELECT node_id, services_json, ports_json, cron_jobs_json, collected_at
 		FROM node_snapshots
 	`)
 	if err != nil {
@@ -601,8 +615,8 @@ func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string
 	out := make(map[string]core.NodeSnapshot)
 	for rows.Next() {
 		var snap core.NodeSnapshot
-		var servicesRaw, portsRaw []byte
-		if err := rows.Scan(&snap.NodeID, &servicesRaw, &portsRaw, &snap.CollectedAt); err != nil {
+		var servicesRaw, portsRaw, cronJobsRaw []byte
+		if err := rows.Scan(&snap.NodeID, &servicesRaw, &portsRaw, &cronJobsRaw, &snap.CollectedAt); err != nil {
 			return nil, err
 		}
 		if len(servicesRaw) > 0 {
@@ -613,6 +627,11 @@ func (s *PostgresStore) ListLatestNodeSnapshots(ctx context.Context) (map[string
 		if len(portsRaw) > 0 {
 			if err := json.Unmarshal(portsRaw, &snap.Ports); err != nil {
 				return nil, fmt.Errorf("unmarshal node snapshot ports for %s: %w", snap.NodeID, err)
+			}
+		}
+		if len(cronJobsRaw) > 0 {
+			if err := json.Unmarshal(cronJobsRaw, &snap.CronJobs); err != nil {
+				return nil, fmt.Errorf("unmarshal node snapshot cron jobs for %s: %w", snap.NodeID, err)
 			}
 		}
 		snap.CollectedAt = utcTime(snap.CollectedAt)
@@ -718,7 +737,7 @@ const (
 				AND NOT EXISTS (
 					SELECT 1 FROM trust_rules tr
 					WHERE (tr.scope = 'cve' OR tr.scope = '*')
-					  AND (tr.match_expr = v.cve OR tr.match_expr = '*')
+					  AND tr.match_expr = v.cve
 					  AND (tr.expires_at IS NULL OR tr.expires_at > $3)
 				)
 			   )

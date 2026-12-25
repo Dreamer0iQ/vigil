@@ -411,28 +411,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	// Hydrate previously known nodes and pinned public keys from persistent store.
+	// Fail closed on store read errors so the Hub never starts with an empty
+	// identity/quarantine cache and admits tampered or spoofed nodes.
 	if cfg.Store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if storedNodes, err := cfg.Store.ListNodes(ctx); err != nil {
-			s.log.Warn("failed to hydrate nodes from store on hub startup", "err", err)
-		} else {
-			for _, n := range storedNodes {
-				s.nodes[n.ID] = n
-			}
+		defer cancel()
+		storedNodes, err := cfg.Store.ListNodes(ctx)
+		if err != nil {
+			s.log.Error("failed to hydrate nodes from store on hub startup", "err", err)
+			return nil, fmt.Errorf("hydrate nodes from store: %w", err)
 		}
-		if baselines, err := cfg.Store.ListBaselines(ctx, pubkeyBaselinePrefix); err != nil {
-			s.log.Warn("failed to hydrate pinned node public keys from store on hub startup", "err", err)
-		} else {
-			for _, b := range baselines {
-				nodeID := strings.TrimPrefix(b.Key, pubkeyBaselinePrefix)
-				if pk, err := DecodePublicKey(b.ValueJSON); err != nil {
-					s.log.Warn("ignoring corrupt pinned node pubkey baseline on hub startup", "node_id", nodeID, "err", err)
-				} else {
-					s.pinnedKeys[nodeID] = pk
-				}
-			}
+		for _, n := range storedNodes {
+			s.nodes[n.ID] = n
 		}
-		cancel()
+		baselines, err := cfg.Store.ListBaselines(ctx, pubkeyBaselinePrefix)
+		if err != nil {
+			s.log.Error("failed to hydrate pinned node public keys from store on hub startup", "err", err)
+			return nil, fmt.Errorf("hydrate pinned node public keys from store: %w", err)
+		}
+		for _, b := range baselines {
+			nodeID := strings.TrimPrefix(b.Key, pubkeyBaselinePrefix)
+			pk, err := DecodePublicKey(b.ValueJSON)
+			if err != nil {
+				s.log.Error("corrupt pinned node pubkey baseline on hub startup; node will fail closed until repaired", "node_id", nodeID, "err", err)
+				continue
+			}
+			s.pinnedKeys[nodeID] = pk
+		}
 	}
 
 	s.mux.HandleFunc("/ws", s.handleWS)

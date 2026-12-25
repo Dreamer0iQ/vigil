@@ -174,6 +174,12 @@ func (s *PostgresStore) UpdateActionStatus(ctx context.Context, id, status strin
 // --- Trust rules ---
 
 func (s *PostgresStore) SaveTrustRule(ctx context.Context, rule *core.TrustRule) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
 	if rule.CreatedAt.IsZero() {
 		rule.CreatedAt = time.Now().UTC()
 	}
@@ -187,6 +193,116 @@ func (s *PostgresStore) SaveTrustRule(ctx context.Context, rule *core.TrustRule)
 			expires_at = EXCLUDED.expires_at
 	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, utcTimePtr(rule.ExpiresAt), rule.CreatedAt.UTC())
 	return err
+}
+
+// SaveTrustRuleAndUpdateIncident validates rule, verifies incidentID exists, upserts rule,
+// and updates incident status atomically inside a single PostgreSQL transaction.
+func (s *PostgresStore) SaveTrustRuleAndUpdateIncident(ctx context.Context, rule *core.TrustRule, incidentID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin trust rule incident tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackPGXTx(tx)
+		}
+	}()
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE incidents SET status = $1, updated_at = $2 WHERE id = $3`,
+		newStatus, now, incidentID,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO trust_rules (id, scope, match_expr, note, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = EXCLUDED.scope,
+			match_expr = EXCLUDED.match_expr,
+			note = EXCLUDED.note,
+			expires_at = EXCLUDED.expires_at
+	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, utcTimePtr(rule.ExpiresAt), rule.CreatedAt.UTC()); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit trust rule incident tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// SaveTrustRuleAndUpdateVuln validates rule, verifies vulnID exists, upserts rule,
+// and updates vulnerability status atomically inside a single PostgreSQL transaction.
+func (s *PostgresStore) SaveTrustRuleAndUpdateVuln(ctx context.Context, rule *core.TrustRule, vulnID, newStatus string) error {
+	if rule == nil {
+		return fmt.Errorf("nil trust rule")
+	}
+	if err := core.ValidateTrustRuleMatchExpr(rule.MatchExpr); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin trust rule vuln tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackPGXTx(tx)
+		}
+	}()
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE vulns SET status = $1, updated_at = $2 WHERE id = $3`,
+		newStatus, now, vulnID,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO trust_rules (id, scope, match_expr, note, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = EXCLUDED.scope,
+			match_expr = EXCLUDED.match_expr,
+			note = EXCLUDED.note,
+			expires_at = EXCLUDED.expires_at
+	`, rule.ID, rule.Scope, rule.MatchExpr, rule.Note, utcTimePtr(rule.ExpiresAt), rule.CreatedAt.UTC()); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit trust rule vuln tx: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func scanTrustRule(row pgx.Row) (*core.TrustRule, error) {
@@ -281,7 +397,10 @@ func (s *PostgresStore) IsTrusted(ctx context.Context, scope, value string) (boo
 }
 
 func matchTrustExpr(expr, value string, valAddr netip.Addr, valIsIP bool) bool {
-	if expr == "*" || expr == value {
+	if core.ValidateTrustRuleMatchExpr(expr) != nil {
+		return false
+	}
+	if expr == value {
 		return true
 	}
 	if valIsIP {
@@ -304,7 +423,7 @@ func matchTrustExpr(expr, value string, valAddr netip.Addr, valIsIP bool) bool {
 	}
 	if strings.HasSuffix(expr, "*") {
 		prefix := strings.TrimSuffix(expr, "*")
-		if !strings.ContainsAny(prefix, "*?[") && strings.HasPrefix(value, prefix) {
+		if prefix != "" && !strings.ContainsAny(prefix, "*?[") && strings.HasPrefix(value, prefix) {
 			return true
 		}
 	}

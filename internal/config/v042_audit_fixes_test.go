@@ -9,24 +9,31 @@ import (
 )
 
 func TestHigh10ConfigValidateProviderAlertBudgetCloudIDAndSSLPassword(t *testing.T) {
-	// 1. Non-inference loopback port without preset MUST NOT default to $0 local pricing.
+	// 1. Loopback proxy without preset (including :8080 and :4000) MUST load as Preset="custom"
+	//    (NEVER auto-rewritten to "local") and clear OpenRouter flash prices so llm.Router maps
+	//    custom+{0,0,0} to non-zero defaultPricingForModel(cfg.Model).
 	dir := t.TempDir()
-	proxyPath := filepath.Join(dir, "litellm-proxy.yaml")
-	if err := os.WriteFile(proxyPath, []byte("provider:\n  base_url: http://127.0.0.1:4000/v1\n  model: claude-3.7-sonnet\n"), 0o600); err != nil {
-		t.Fatalf("write litellm-proxy.yaml: %v", err)
-	}
-	loadedProxy, err := Load(proxyPath)
-	if err != nil {
-		t.Fatalf("Load(litellm-proxy): %v", err)
-	}
-	if loadedProxy.Provider.Preset != "custom" {
-		t.Fatalf("non-inference loopback proxy preset = %q, want custom", loadedProxy.Provider.Preset)
-	}
-	if loadedProxy.Provider.InputCostPerM == 0 && loadedProxy.Provider.OutputCostPerM == 0 {
-		t.Fatalf("non-inference loopback proxy should NOT default to $0 local pricing: %+v", loadedProxy.Provider)
+	for name, rawURL := range map[string]string{
+		"litellm-proxy-4000.yaml": "http://127.0.0.1:4000/v1",
+		"litellm-proxy-8080.yaml": "http://127.0.0.1:8080/v1",
+	} {
+		proxyPath := filepath.Join(dir, name)
+		if err := os.WriteFile(proxyPath, []byte("provider:\n  base_url: "+rawURL+"\n  model: claude-3.7-sonnet\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		loadedProxy, err := Load(proxyPath)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", name, err)
+		}
+		if loadedProxy.Provider.Preset != "custom" {
+			t.Fatalf("%s preset = %q, want custom (never local)", name, loadedProxy.Provider.Preset)
+		}
+		if loadedProxy.Provider.InputCostPerM != 0 || loadedProxy.Provider.OutputCostPerM != 0 || loadedProxy.Provider.CachedInputCostPerM != 0 {
+			t.Fatalf("%s should clear OpenRouter flash defaults so router applies model-aware pricing: %+v", name, loadedProxy.Provider)
+		}
 	}
 
-	// Custom preset on non-inference loopback port also must NOT zero out OpenRouter defaults.
+	// Custom preset on loopback proxy also clears OpenRouter flash defaults so router resolves model pricing.
 	customProxyPath := filepath.Join(dir, "custom-litellm.yaml")
 	if err := os.WriteFile(customProxyPath, []byte("provider:\n  preset: custom\n  base_url: http://127.0.0.1:4000/v1\n  model: gpt-4o\n"), 0o600); err != nil {
 		t.Fatalf("write custom-litellm.yaml: %v", err)
@@ -35,8 +42,11 @@ func TestHigh10ConfigValidateProviderAlertBudgetCloudIDAndSSLPassword(t *testing
 	if err != nil {
 		t.Fatalf("Load(custom-litellm): %v", err)
 	}
-	if loadedCustomProxy.Provider.InputCostPerM == 0 && loadedCustomProxy.Provider.OutputCostPerM == 0 {
-		t.Fatalf("custom preset on non-inference loopback port should NOT default to $0 pricing: %+v", loadedCustomProxy.Provider)
+	if loadedCustomProxy.Provider.Preset != "custom" {
+		t.Fatalf("custom-litellm preset = %q, want custom", loadedCustomProxy.Provider.Preset)
+	}
+	if loadedCustomProxy.Provider.InputCostPerM != 0 || loadedCustomProxy.Provider.OutputCostPerM != 0 || loadedCustomProxy.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("custom preset without explicit costs should clear OpenRouter defaults so router resolves model pricing: %+v", loadedCustomProxy.Provider)
 	}
 
 	// 2. Validate() rejects invalid Provider URLs, AlertWebhookURL, NaN/Inf/negative budgets & costs, and invalid solo Cloud.InstanceID.

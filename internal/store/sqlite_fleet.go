@@ -560,6 +560,10 @@ func (s *SQLiteStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSnaps
 	if ports == nil {
 		ports = []core.PortExposure{}
 	}
+	cronJobs := snap.CronJobs
+	if cronJobs == nil {
+		cronJobs = []core.CronJob{}
+	}
 
 	servicesJSON, err := json.Marshal(services)
 	if err != nil {
@@ -569,27 +573,32 @@ func (s *SQLiteStore) SaveNodeSnapshot(ctx context.Context, snap *core.NodeSnaps
 	if err != nil {
 		return fmt.Errorf("marshal node snapshot ports: %w", err)
 	}
+	cronJobsJSON, err := json.Marshal(cronJobs)
+	if err != nil {
+		return fmt.Errorf("marshal node snapshot cron jobs: %w", err)
+	}
 
 	_, err = s.writeDB.ExecContext(ctx, `
-		INSERT INTO node_snapshots (node_id, services_json, ports_json, collected_at, updated_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO node_snapshots (node_id, services_json, ports_json, cron_jobs_json, collected_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (node_id) DO UPDATE SET
 			services_json = EXCLUDED.services_json,
 			ports_json = EXCLUDED.ports_json,
+			cron_jobs_json = EXCLUDED.cron_jobs_json,
 			collected_at = EXCLUDED.collected_at,
 			updated_at = EXCLUDED.updated_at
-	`, nodeID, string(servicesJSON), string(portsJSON), formatSQLiteTime(snap.CollectedAt), formatSQLiteTime(now))
+	`, nodeID, string(servicesJSON), string(portsJSON), string(cronJobsJSON), formatSQLiteTime(snap.CollectedAt), formatSQLiteTime(now))
 	return err
 }
 
 func (s *SQLiteStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*core.NodeSnapshot, error) {
 	var snap core.NodeSnapshot
-	var servicesRaw, portsRaw, collectedRaw string
+	var servicesRaw, portsRaw, cronJobsRaw, collectedRaw string
 	err := s.readDB.QueryRowContext(ctx, `
-		SELECT node_id, services_json, ports_json, collected_at
+		SELECT node_id, services_json, ports_json, cron_jobs_json, collected_at
 		FROM node_snapshots
 		WHERE node_id = ?
-	`, nodeID).Scan(&snap.NodeID, &servicesRaw, &portsRaw, &collectedRaw)
+	`, nodeID).Scan(&snap.NodeID, &servicesRaw, &portsRaw, &cronJobsRaw, &collectedRaw)
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
@@ -603,6 +612,11 @@ func (s *SQLiteStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*core
 			return nil, fmt.Errorf("unmarshal node snapshot ports: %w", err)
 		}
 	}
+	if len(cronJobsRaw) > 0 {
+		if err := json.Unmarshal([]byte(cronJobsRaw), &snap.CronJobs); err != nil {
+			return nil, fmt.Errorf("unmarshal node snapshot cron jobs: %w", err)
+		}
+	}
 	collectedAt, err := parseSQLiteTime(collectedRaw)
 	if err != nil {
 		return nil, err
@@ -613,7 +627,7 @@ func (s *SQLiteStore) GetNodeSnapshot(ctx context.Context, nodeID string) (*core
 
 func (s *SQLiteStore) ListLatestNodeSnapshots(ctx context.Context) (map[string]core.NodeSnapshot, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT node_id, services_json, ports_json, collected_at
+		SELECT node_id, services_json, ports_json, cron_jobs_json, collected_at
 		FROM node_snapshots
 	`)
 	if err != nil {
@@ -624,8 +638,8 @@ func (s *SQLiteStore) ListLatestNodeSnapshots(ctx context.Context) (map[string]c
 	out := make(map[string]core.NodeSnapshot)
 	for rows.Next() {
 		var snap core.NodeSnapshot
-		var servicesRaw, portsRaw, collectedRaw string
-		if err := rows.Scan(&snap.NodeID, &servicesRaw, &portsRaw, &collectedRaw); err != nil {
+		var servicesRaw, portsRaw, cronJobsRaw, collectedRaw string
+		if err := rows.Scan(&snap.NodeID, &servicesRaw, &portsRaw, &cronJobsRaw, &collectedRaw); err != nil {
 			return nil, err
 		}
 		if len(servicesRaw) > 0 {
@@ -636,6 +650,11 @@ func (s *SQLiteStore) ListLatestNodeSnapshots(ctx context.Context) (map[string]c
 		if len(portsRaw) > 0 {
 			if err := json.Unmarshal([]byte(portsRaw), &snap.Ports); err != nil {
 				return nil, fmt.Errorf("unmarshal node snapshot ports for %s: %w", snap.NodeID, err)
+			}
+		}
+		if len(cronJobsRaw) > 0 {
+			if err := json.Unmarshal([]byte(cronJobsRaw), &snap.CronJobs); err != nil {
+				return nil, fmt.Errorf("unmarshal node snapshot cron jobs for %s: %w", snap.NodeID, err)
 			}
 		}
 		collectedAt, err := parseSQLiteTime(collectedRaw)
@@ -735,7 +754,7 @@ const (
 				AND NOT EXISTS (
 					SELECT 1 FROM trust_rules tr
 					WHERE (tr.scope = 'cve' OR tr.scope = '*')
-					  AND (tr.match_expr = v.cve OR tr.match_expr = '*')
+					  AND tr.match_expr = v.cve
 					  AND (tr.expires_at IS NULL OR tr.expires_at > ?)
 				)
 			   )
