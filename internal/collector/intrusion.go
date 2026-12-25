@@ -33,13 +33,71 @@ import (
 )
 
 const (
-	maxPersistenceFileBytes = 256 * 1024
-	maxSystemMetaFileBytes  = 2 * 1024 * 1024
-	logHashSampleBytes      = 4096
-	maxSUIDWalkDepth        = 4
-	maxSUIDWalkEntries      = 5000
-	maydayQueueCap          = 64
+	maxPersistenceFileBytes          = 256 * 1024
+	maxSystemMetaFileBytes           = 2 * 1024 * 1024
+	logHashSampleBytes               = 4096
+	maxSUIDWalkDepth                 = 4
+	maxSUIDWalkEntries               = 5000
+	maydayQueueCap                   = 64
+	persistenceBaselineSchemaKey     = "__vigil_persistence_schema__"
+	currentPersistenceBaselineSchema = "v2"
 )
+
+// selfExeIdentity caches the daemon's own /proc/self/exe (dev, ino) and SHA-256 digest.
+type selfExeIdentity struct {
+	dev    uint64
+	ino    uint64
+	sha256 [32]byte
+	valid  bool
+}
+
+var (
+	cachedSelfExeOnce sync.Once
+	cachedSelfExe     selfExeIdentity
+)
+
+func computeExeIdentity(path string) (selfExeIdentity, error) {
+	if strings.TrimSpace(path) == "" {
+		return selfExeIdentity{}, errors.New("empty exe path")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return selfExeIdentity{}, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return selfExeIdentity{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return selfExeIdentity{}, errors.New("exe is not a regular file")
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return selfExeIdentity{}, errors.New("missing stat metadata")
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return selfExeIdentity{}, err
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return selfExeIdentity{
+		dev:    uint64(st.Dev),
+		ino:    st.Ino,
+		sha256: sum,
+		valid:  true,
+	}, nil
+}
+
+func defaultSelfExeIdentity() selfExeIdentity {
+	cachedSelfExeOnce.Do(func() {
+		if id, err := computeExeIdentity("/proc/self/exe"); err == nil {
+			cachedSelfExe = id
+		}
+	})
+	return cachedSelfExe
+}
 
 // LogState stores the last observed inode, size, and rolling prefix/tail hashes of a watched log file.
 type LogState struct {
@@ -119,6 +177,8 @@ type IntrusionCollector struct {
 	configSecretsCache       map[string]configSecretsCacheEntry
 	journaldCheckFn          func(ctx context.Context) bool
 	freezePIDFn              func(pid int) error
+	selfExeIdentityFn        func() selfExeIdentity
+	exeHashFn                func(path string) ([32]byte, error)
 }
 
 type configSecretsCacheEntry struct {
@@ -151,6 +211,7 @@ func NewIntrusionCollector(
 			"/var/log/nginx/access.log",
 		}
 	}
+	_ = defaultSelfExeIdentity()
 	return &IntrusionCollector{
 		nodeID:                   nodeID,
 		interval:                 interval,
@@ -176,6 +237,7 @@ func NewIntrusionCollector(
 		configSecretsCache:       make(map[string]configSecretsCacheEntry),
 		journaldCheckFn:          defaultJournaldActive,
 		freezePIDFn:              defaultFreezePID,
+		selfExeIdentityFn:        defaultSelfExeIdentity,
 	}
 }
 
@@ -272,6 +334,20 @@ func (c *IntrusionCollector) SetFreezePIDFunc(fn func(pid int) error) {
 	c.mu.Unlock()
 }
 
+// SetSelfExeIdentityFunc overrides cached self-binary identity lookup (for unit tests).
+func (c *IntrusionCollector) SetSelfExeIdentityFunc(fn func() selfExeIdentity) {
+	c.mu.Lock()
+	c.selfExeIdentityFn = fn
+	c.mu.Unlock()
+}
+
+// SetExeHashFunc overrides /proc/<pid>/exe SHA-256 digest computation (for unit tests).
+func (c *IntrusionCollector) SetExeHashFunc(fn func(path string) ([32]byte, error)) {
+	c.mu.Lock()
+	c.exeHashFn = fn
+	c.mu.Unlock()
+}
+
 // Name returns the collector identifier.
 func (c *IntrusionCollector) Name() string { return "intrusion" }
 
@@ -290,18 +366,24 @@ func (c *IntrusionCollector) OnSignalDelivery(sig core.Signal, accepted bool) {
 	}
 	file, _ := sig.RawData["file"].(string)
 	hash, _ := sig.RawData["hash"].(string)
-	if file == "" || hash == "" {
+	if file == "" || hash == "" || file == persistenceBaselineSchemaKey {
 		return
 	}
 	c.commitPersistenceHash(file, hash)
 }
 
 func (c *IntrusionCollector) commitPersistenceHash(file, hash string) {
+	if file == "" || hash == "" || file == persistenceBaselineSchemaKey {
+		return
+	}
 	c.mu.Lock()
 	if c.persistenceHashes == nil {
 		c.persistenceHashes = make(map[string]string)
 	}
 	c.persistenceHashes[file] = hash
+	if c.persistenceHashes[persistenceBaselineSchemaKey] == "" {
+		c.persistenceHashes[persistenceBaselineSchemaKey] = currentPersistenceBaselineSchema
+	}
 	delete(c.pendingPersistenceHashes, file)
 	bStore := c.baselineStore
 	var snapshot map[string]string
@@ -554,13 +636,26 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 	}
 	c.mu.Unlock()
 
+	hasExistingPaths := false
+	for k := range prev {
+		if k != persistenceBaselineSchemaKey {
+			hasExistingPaths = true
+			break
+		}
+	}
+	hasBaseline := initialized || hasExistingPaths
+	schemaUpgrading := hasBaseline && prev[persistenceBaselineSchemaKey] != currentPersistenceBaselineSchema
+
 	var watchFiles []string
 	seenPath := make(map[string]struct{})
 	addWatch := func(p string) {
-		if p == "" {
+		if p == "" || p == persistenceBaselineSchemaKey {
 			return
 		}
 		clean := filepath.Clean(p)
+		if clean == persistenceBaselineSchemaKey {
+			return
+		}
 		if _, dup := seenPath[clean]; dup {
 			return
 		}
@@ -594,7 +689,11 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 
 	updates := make(map[string]string)
 	drifted := make(map[string]string)
+	schemaAdded := 0
 	for _, p := range watchFiles {
+		if p == persistenceBaselineSchemaKey {
+			continue
+		}
 		data, err := readRegularFileLimited(p, maxPersistenceFileBytes)
 		if err != nil {
 			continue
@@ -613,14 +712,19 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 				Detail:   fmt.Sprintf("file modified (%s -> %s)", oldH, h),
 				Severity: core.SeverityHigh,
 			})
-		} else if !existed && initialized {
-			drifted[p] = h
-			findings = append(findings, AuditFinding{
-				Rule:     "persistence_drift",
-				File:     p,
-				Detail:   fmt.Sprintf("new persistence file detected (%s)", h),
-				Severity: core.SeverityHigh,
-			})
+		} else if !existed && hasBaseline {
+			if schemaUpgrading {
+				updates[p] = h
+				schemaAdded++
+			} else {
+				drifted[p] = h
+				findings = append(findings, AuditFinding{
+					Rule:     "persistence_drift",
+					File:     p,
+					Detail:   fmt.Sprintf("new persistence file detected (%s)", h),
+					Severity: core.SeverityHigh,
+				})
+			}
 		} else {
 			updates[p] = h
 		}
@@ -629,6 +733,9 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 	var snapshot map[string]string
 	changed := !initialized && len(updates) > 0
 	c.mu.Lock()
+	if c.persistenceHashes == nil {
+		c.persistenceHashes = make(map[string]string)
+	}
 	for k, v := range updates {
 		if c.persistenceHashes[k] != v {
 			changed = true
@@ -650,6 +757,10 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 			c.persistenceHashes[k] = v
 		}
 	}
+	if c.persistenceHashes[persistenceBaselineSchemaKey] != currentPersistenceBaselineSchema {
+		c.persistenceHashes[persistenceBaselineSchemaKey] = currentPersistenceBaselineSchema
+		changed = true
+	}
 	c.persistenceInitialized = true
 	if bStore != nil && changed && len(c.persistenceHashes) > 0 {
 		snapshot = make(map[string]string, len(c.persistenceHashes))
@@ -658,6 +769,10 @@ func (c *IntrusionCollector) auditPersistenceInternal(deferDriftCommit bool) ([]
 		}
 	}
 	c.mu.Unlock()
+
+	if schemaUpgrading {
+		slog.Info("seeded expanded default persistence paths on schema upgrade", "added", schemaAdded)
+	}
 
 	if bStore != nil && len(snapshot) > 0 {
 		if encoded, err := json.Marshal(snapshot); err == nil {
@@ -1839,10 +1954,22 @@ func (q *asyncMaydayQueue) closeAndWait() {
 
 // Linux fanotify constants (from <linux/fanotify.h>).
 const (
-	fanModify        = 0x00000002
-	fanOpen          = 0x00000020
-	fanQOverflow     = 0x00004000
-	fanEventOnChild  = 0x08000000
+	fanAccess          = 0x00000001
+	fanModify          = 0x00000002
+	fanAttrib          = 0x00000004
+	fanCloseWrite      = 0x00000008
+	fanCloseNoWrite    = 0x00000010
+	fanOpen            = 0x00000020
+	fanMovedFrom       = 0x00000040
+	fanMovedTo         = 0x00000080
+	fanCreate          = 0x00000100
+	fanDelete          = 0x00000200
+	fanDeleteSelf      = 0x00000400
+	fanMoveSelf        = 0x00000800
+	fanQOverflow       = 0x00004000
+	fanEventOnChild    = 0x08000000
+	fanWriteOrMetaMask = fanModify | fanCloseWrite | fanAttrib |
+		fanMovedFrom | fanMovedTo | fanCreate | fanDelete | fanDeleteSelf | fanMoveSelf
 	fanCloexec       = 0x00000001
 	fanNonblock      = 0x00000002
 	fanClassNotif    = 0x00000000
@@ -1853,6 +1980,10 @@ const (
 	fanMetadataVer   = 3
 	fanEventMetaSize = 24
 )
+
+func fanotifyMaskIsReadOnly(mask uint64) bool {
+	return mask&fanWriteOrMetaMask == 0 && mask&(fanOpen|fanAccess|fanCloseNoWrite) != 0
+}
 
 type fanotifyEventMetadata struct {
 	EventLen    uint32
@@ -2105,11 +2236,180 @@ func isDefaultPublicTLSCertPath(p string) bool {
 	return strings.HasSuffix(strings.ToLower(clean), ".crt") && pathWithinDir(clean, "/var/lib/vigil/tls")
 }
 
+func procStatusIsRootUID(statusData []byte) bool {
+	scanner := bufio.NewScanner(bytes.NewReader(statusData))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+		if len(fields) < 2 {
+			return false
+		}
+		if fields[0] != "0" || fields[1] != "0" {
+			return false
+		}
+		if len(fields) >= 4 && fields[3] != "0" {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func isDefaultCLIReadableConfigOrTokenPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	base := strings.ToLower(filepath.Base(clean))
+	if strings.Contains(base, ".key") || strings.Contains(base, ".pem") || isSensitiveEnvFileName(base) {
+		return false
+	}
+	switch clean {
+	case "/etc/vigil/config.yaml", "/var/lib/vigil/ephemeral_web_token", "/etc/vigil/ephemeral_web_token":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *IntrusionCollector) isCLIReadableConfigOrTokenPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	base := strings.ToLower(filepath.Base(clean))
+	if strings.Contains(base, ".key") || strings.Contains(base, ".pem") || isSensitiveEnvFileName(base) {
+		return false
+	}
+	if base != "config.yaml" && base != "ephemeral_web_token" {
+		return false
+	}
+	if isDefaultCLIReadableConfigOrTokenPath(clean) {
+		return true
+	}
+
+	c.mu.Lock()
+	vigilDir := c.vigilConfigDir
+	defaultDataDir := c.defaultDataDir
+	c.mu.Unlock()
+
+	if base == "config.yaml" {
+		return vigilDir != "" && clean == filepath.Join(filepath.Clean(vigilDir), "config.yaml")
+	}
+	if defaultDataDir != "" && clean == filepath.Join(filepath.Clean(defaultDataDir), "ephemeral_web_token") {
+		return true
+	}
+	return vigilDir != "" && clean == filepath.Join(filepath.Clean(vigilDir), "ephemeral_web_token")
+}
+
+func verifySelfBinaryPID(procRoot string, evPID int, selfID selfExeIdentity, hashFn func(string) ([32]byte, error)) bool {
+	if !selfID.valid || evPID <= 0 {
+		return false
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	pidDir := filepath.Join(procRoot, strconv.Itoa(evPID))
+	statusData, err := os.ReadFile(filepath.Join(pidDir, "status"))
+	if err != nil || !procStatusIsRootUID(statusData) {
+		return false
+	}
+
+	exeLink := filepath.Join(pidDir, "exe")
+	target, err := os.Readlink(exeLink)
+	if err != nil || target == "" || strings.HasSuffix(target, " (deleted)") {
+		return false
+	}
+
+	fi, err := os.Stat(exeLink)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || uint64(st.Dev) != selfID.dev || st.Ino != selfID.ino {
+		return false
+	}
+
+	if hashFn != nil {
+		sum, herr := hashFn(exeLink)
+		return herr == nil && sum == selfID.sha256
+	}
+
+	f, err := os.Open(exeLink)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	openFI, err := f.Stat()
+	if err != nil || !openFI.Mode().IsRegular() {
+		return false
+	}
+	openST, ok := openFI.Sys().(*syscall.Stat_t)
+	if !ok || uint64(openST.Dev) != selfID.dev || openST.Ino != selfID.ino {
+		return false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum == selfID.sha256
+}
+
+func (c *IntrusionCollector) resolveSelfExeIdentity(selfExePath string) selfExeIdentity {
+	c.mu.Lock()
+	fn := c.selfExeIdentityFn
+	c.mu.Unlock()
+	if selfExePath != "" && selfExePath != "/proc/self/exe" {
+		if id, err := computeExeIdentity(selfExePath); err == nil {
+			return id
+		}
+		return selfExeIdentity{}
+	}
+	if fn != nil {
+		return fn()
+	}
+	return defaultSelfExeIdentity()
+}
+
+// isVerifiedSelfBinaryReadOnly returns true ONLY when evPID is a live uid=0 instance of the
+// exact same vigil binary (non-deleted /proc/<pid>/exe matching cached (dev, ino) AND SHA-256)
+// performing a read-only open on a CLI-readable config/token file (config.yaml or ephemeral_web_token).
+// Write/metadata events, non-root UIDs, modified/copied/deleted binaries, and private keys/env files
+// ALWAYS return false.
+func (c *IntrusionCollector) isVerifiedSelfBinaryReadOnly(evPID int, path string, isReadOnly bool) bool {
+	c.mu.Lock()
+	procRoot := c.procRoot
+	c.mu.Unlock()
+	return c.isVerifiedSelfBinaryReadOnlyWithProc(procRoot, "/proc/self/exe", evPID, path, isReadOnly)
+}
+
+func (c *IntrusionCollector) isVerifiedSelfBinaryReadOnlyWithProc(procRoot, selfExePath string, evPID int, path string, isReadOnly bool) bool {
+	if !isReadOnly || evPID <= 0 {
+		return false
+	}
+	if !c.isCLIReadableConfigOrTokenPath(path) {
+		return false
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	c.mu.Lock()
+	hashFn := c.exeHashFn
+	c.mu.Unlock()
+	selfID := c.resolveSelfExeIdentity(selfExePath)
+	return verifySelfBinaryPID(procRoot, evPID, selfID, hashFn)
+}
+
 // shouldIgnoreFanotifyEvent evaluates whether a fanotify event should be suppressed as a
 // verified self-access or public TLS certificate read.
-// Modifications (fanModify), canary files outside /etc/vigil, Ed25519 key files
-// (/var/lib/vigil/keys/*, /etc/vigil/keys/*, /etc/vigil/*.key, env), and short-lived
-// external PIDs whose /proc/<pid>/exe has already vanished are NEVER ignored.
+// Modifications (fanModify/fanCloseWrite/meta), canary files outside /etc/vigil, Ed25519 key files
+// (/var/lib/vigil/keys/*, /etc/vigil/keys/*, /etc/vigil/*.key, env), non-root UIDs, modified/copied
+// binaries, and short-lived external PIDs whose /proc/<pid>/exe has already vanished are NEVER ignored.
 func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, evPID, selfPID int) (ignore bool, comm string) {
 	if selfPID > 0 && evPID == selfPID {
 		return true, ""
@@ -2123,21 +2423,29 @@ func shouldIgnoreFanotifyEvent(procRoot, selfExePath, path string, mask uint64, 
 		}
 	}
 
-	if mask&fanModify == 0 && isDefaultPublicTLSCertPath(path) {
+	isReadOnly := fanotifyMaskIsReadOnly(mask)
+	if isReadOnly && isDefaultPublicTLSCertPath(path) {
 		return true, comm
 	}
 
-	if isVigilConfigReadSafePath(path) && mask&fanModify == 0 {
-		if evPID == 0 {
-			// When kernel/pid-ns cannot attribute a PID (evPID == 0), skip ONLY read-only
-			// opens of /etc/vigil or /etc/vigil/config.yaml; keys, env, and canaries ALWAYS alert.
+	if isReadOnly && evPID > 0 && isDefaultCLIReadableConfigOrTokenPath(path) {
+		var selfID selfExeIdentity
+		if selfExePath == "" || selfExePath == "/proc/self/exe" {
+			selfID = defaultSelfExeIdentity()
+		} else if id, err := computeExeIdentity(selfExePath); err == nil {
+			selfID = id
+		}
+		if verifySelfBinaryPID(procRoot, evPID, selfID, nil) {
+			slog.Debug("suppressed verified self-binary read-only config/token open", "path", path, "pid", evPID, "process", comm)
 			return true, comm
 		}
-		if evPID > 0 {
-			exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
-			if sameFileIdentity(selfExePath, exePath) {
-				return true, comm
-			}
+	}
+
+	if isReadOnly && isVigilConfigReadSafePath(path) {
+		if evPID == 0 {
+			// When kernel/pid-ns cannot attribute a PID (evPID == 0), skip ONLY read-only
+			// opens of /etc/vigil or secret-free /etc/vigil/config.yaml; keys, env, and canaries ALWAYS alert.
+			return true, comm
 		}
 	}
 
@@ -2157,21 +2465,55 @@ func (c *IntrusionCollector) shouldIgnoreFanotify(procRoot, selfExePath, path st
 			}
 		}
 	}
-	if mask&fanModify == 0 && c.isPublicTLSCertPath(path) {
+	isReadOnly := fanotifyMaskIsReadOnly(mask)
+	if isReadOnly && c.isPublicTLSCertPath(path) {
 		return true, comm
 	}
-	if c.isWatchedConfigReadSafePath(path) && mask&fanModify == 0 {
+	if isReadOnly && c.isVerifiedSelfBinaryReadOnlyWithProc(procRoot, selfExePath, evPID, path, isReadOnly) {
+		slog.Debug("suppressed verified self-binary read-only config/token open", "path", path, "pid", evPID, "process", comm)
+		return true, comm
+	}
+	if isReadOnly && c.isWatchedConfigReadSafePath(path) {
 		if evPID == 0 {
 			return true, comm
 		}
 		if evPID > 0 {
-			exePath := filepath.Join(procRoot, strconv.Itoa(evPID), "exe")
-			if sameFileIdentity(selfExePath, exePath) {
+			c.mu.Lock()
+			hashFn := c.exeHashFn
+			c.mu.Unlock()
+			if verifySelfBinaryPID(procRoot, evPID, c.resolveSelfExeIdentity(selfExePath), hashFn) {
+				slog.Debug("suppressed verified self-binary read-only config dir open", "path", path, "pid", evPID, "process", comm)
 				return true, comm
 			}
 		}
 	}
 	return false, comm
+}
+
+func (c *IntrusionCollector) handleFanotifyEvent(
+	procRoot, selfExePath, path string,
+	mask uint64,
+	evPID, selfPID int,
+	evNow time.Time,
+	asyncDispatch func(sig core.Signal, pid int, froze bool),
+) (core.Signal, bool) {
+	if path == "" {
+		return core.Signal{}, true
+	}
+	ignore, comm := c.shouldIgnoreFanotify(procRoot, selfExePath, path, mask, evPID, selfPID, evNow)
+	if ignore {
+		return core.Signal{}, true
+	}
+	isReadOnly := fanotifyMaskIsReadOnly(mask)
+	if c.isVerifiedSelfBinaryReadOnlyWithProc(procRoot, selfExePath, evPID, path, isReadOnly) {
+		slog.Debug("suppressed verified self-binary read-only config/token open", "path", path, "pid", evPID, "process", comm)
+		return core.Signal{}, true
+	}
+	sig := c.checkCanaryEventInternal(path, evPID, comm, !isReadOnly, asyncDispatch)
+	if sig.Severity == core.SeverityCritical {
+		c.recordFanotifyEvent(path, evNow)
+	}
+	return sig, false
 }
 
 type pollFD struct {
@@ -2406,7 +2748,7 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 		if serr != nil {
 			return serr
 		}
-		mask := uint64(fanOpen | fanModify)
+		mask := uint64(fanOpen | fanModify | fanCloseWrite)
 		if fi.IsDir() {
 			mask |= fanEventOnChild
 		}
@@ -2518,18 +2860,10 @@ func (c *IntrusionCollector) runFanotifyWatcher(ctx context.Context, existing []
 					}
 					_ = syscall.Close(evFD)
 				}
-				// Ignore vigil's own accesses (selfPID only, plus read-only opens of public TLS certs
-				// and secret-free config.yaml by verified same-binary CLI).
+				// Ignore vigil's own accesses (selfPID, public TLS cert reads, and verified
+				// uid=0 same-binary CLI read-only opens of config.yaml / ephemeral_web_token).
 				if meta.Vers == fanMetadataVer && path != "" {
-					evNow := time.Now()
-					ignore, comm := c.shouldIgnoreFanotify(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID, evNow)
-					if !ignore {
-						isWrite := meta.Mask&fanModify != 0
-						sig := c.checkCanaryEventInternal(path, evPID, comm, isWrite, maydayQ.dispatch)
-						if sig.Severity == core.SeverityCritical {
-							c.recordFanotifyEvent(path, evNow)
-						}
-					}
+					c.handleFanotifyEvent(procRoot, "/proc/self/exe", path, meta.Mask, evPID, selfPID, time.Now(), maydayQ.dispatch)
 				}
 				offset += evLen
 			}

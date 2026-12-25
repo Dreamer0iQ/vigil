@@ -715,11 +715,12 @@ func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
 	_ = os.WriteFile(selfBin, []byte("self"), 0o755)
 	_ = os.WriteFile(extBin, []byte("ext"), 0o755)
 
-	// PID 2001: live self CLI (exact same binary (dev, ino)).
+	// PID 2001: live self CLI (exact same binary (dev, ino), SHA-256, and uid=0).
 	pidSelfCLI := filepath.Join(procRoot, "2001")
 	_ = os.MkdirAll(pidSelfCLI, 0o755)
 	_ = os.Symlink(selfBin, filepath.Join(pidSelfCLI, "exe"))
 	_ = os.WriteFile(filepath.Join(pidSelfCLI, "comm"), []byte("vigil\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pidSelfCLI, "status"), []byte("Name:\tvigil\nUid:\t0\t0\t0\t0\n"), 0o644)
 
 	// PID 2002: live external process reading config.yaml.
 	pidExt := filepath.Join(procRoot, "2002")
