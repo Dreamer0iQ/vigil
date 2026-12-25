@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +21,26 @@ import (
 	"vigil/internal/llm"
 	"vigil/internal/netguard"
 )
+
+func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) {
+	if s.deps.Store == nil || rec == nil {
+		return
+	}
+	if err := s.deps.Store.SaveAction(ctx, rec); err != nil {
+		slog.Warn("web: failed to persist audit action",
+			"action_type", rec.ActionType,
+			"node_id", rec.NodeID,
+			"target", rec.Target,
+			"err", s.redact(netguard.SanitizeURLError(err).Error()),
+		)
+	}
+}
+
+func vulnServiceLockKey(nodeID, svc string) string {
+	normNode := strings.ToLower(strings.TrimSpace(nodeID))
+	normSvc := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(svc)), ".service")
+	return "svc:" + normNode + ":" + normSvc
+}
 
 func (s *Server) handleListVulns(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
@@ -85,28 +107,62 @@ func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "store not configured")
 		return
 	}
-	id := r.PathValue("id")
+	if s.deps.DisableServiceFn == nil {
+		writeError(w, http.StatusNotImplemented, "service quarantine not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability id is required")
+		return
+	}
+
+	unlockVuln := s.vulnLocks.lock("vuln:" + id)
+	defer unlockVuln()
+
 	v, err := s.deps.Store.GetVuln(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "vulnerability not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
-	if svc := strings.TrimSpace(v.Service); s.deps.DisableServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
+	svc := strings.TrimSpace(v.Service)
+	if svc == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability has no associated service to quarantine")
+		return
+	}
+	if !strings.EqualFold(svc, "system") {
+		if !isSafeServiceUnitName(svc) {
+			writeError(w, http.StatusBadRequest, "invalid service unit name")
+			return
+		}
+		unlockSvc := s.vulnLocks.lock(vulnServiceLockKey(v.NodeID, svc))
+		defer unlockSvc()
+
 		if err := s.deps.DisableServiceFn(r.Context(), v.NodeID, svc); err != nil {
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
 	}
 	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusQuarantined); err != nil {
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	v.Status = core.VulnStatusQuarantined
 	v.UpdatedAt = time.Now().UTC()
+	params, _ := json.Marshal(map[string]any{"vuln_id": v.ID, "cve": v.CVE, "service": svc})
+	s.saveAuditAction(r.Context(), &core.ActionRecord{
+		ID:         newID("act"),
+		NodeID:     v.NodeID,
+		ActionType: "vuln_quarantine",
+		Target:     svc,
+		ParamsJSON: string(params),
+		Status:     core.ActionStatusApplied,
+		CreatedAt:  v.UpdatedAt,
+	})
 	s.publish("vuln", v.NodeID, "", v)
 	writeJSON(w, http.StatusOK, v)
 }
@@ -116,28 +172,62 @@ func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotImplemented, "store not configured")
 		return
 	}
-	id := r.PathValue("id")
+	if s.deps.RestoreServiceFn == nil {
+		writeError(w, http.StatusNotImplemented, "service restore not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability id is required")
+		return
+	}
+
+	unlockVuln := s.vulnLocks.lock("vuln:" + id)
+	defer unlockVuln()
+
 	v, err := s.deps.Store.GetVuln(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "vulnerability not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
-	if svc := strings.TrimSpace(v.Service); s.deps.RestoreServiceFn != nil && svc != "" && !strings.EqualFold(svc, "system") {
+	svc := strings.TrimSpace(v.Service)
+	if svc == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability has no associated service to restore")
+		return
+	}
+	if !strings.EqualFold(svc, "system") {
+		if !isSafeServiceUnitName(svc) {
+			writeError(w, http.StatusBadRequest, "invalid service unit name")
+			return
+		}
+		unlockSvc := s.vulnLocks.lock(vulnServiceLockKey(v.NodeID, svc))
+		defer unlockSvc()
+
 		if err := s.deps.RestoreServiceFn(r.Context(), v.NodeID, svc); err != nil {
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
 	}
 	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusOpen); err != nil {
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
 	v.Status = core.VulnStatusOpen
 	v.UpdatedAt = time.Now().UTC()
+	params, _ := json.Marshal(map[string]any{"vuln_id": v.ID, "cve": v.CVE, "service": svc})
+	s.saveAuditAction(r.Context(), &core.ActionRecord{
+		ID:         newID("act"),
+		NodeID:     v.NodeID,
+		ActionType: "vuln_restore",
+		Target:     svc,
+		ParamsJSON: string(params),
+		Status:     core.ActionStatusApplied,
+		CreatedAt:  v.UpdatedAt,
+	})
 	s.publish("vuln", v.NodeID, "", v)
 	writeJSON(w, http.StatusOK, v)
 }
@@ -187,11 +277,21 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+	prevStatus := v.Status
+	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "vulnerability not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
-	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
+	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if revErr := s.deps.Store.UpdateVulnStatus(rCtx, id, prevStatus); revErr != nil {
+			slog.Warn("web: failed to revert vuln status after SaveTrustRule error", "vuln_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+		}
+		cancel()
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
@@ -252,11 +352,11 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) hubPort(cfg config.Config) string {
 	listen := strings.TrimSpace(cfg.Hub.Listen)
 	if listen != "" {
-		if _, port, err := net.SplitHostPort(listen); err == nil && port != "" {
+		if _, port, err := net.SplitHostPort(listen); err == nil && isValidNumericPort(port) {
 			return port
 		}
-		if strings.HasPrefix(listen, ":") && len(listen) > 1 {
-			return strings.TrimPrefix(listen, ":")
+		if port, ok := strings.CutPrefix(listen, ":"); ok && isValidNumericPort(port) {
+			return port
 		}
 	}
 	return "8443"
@@ -295,7 +395,10 @@ func (s *Server) hubTLSFingerprint(cfg config.Config) string {
 
 func isLoopbackHost(host string) bool {
 	h := strings.TrimSuffix(strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]")), ".")
-	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
@@ -304,7 +407,150 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-const installScriptURL = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
+func isValidJoinHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") || strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidNumericPort(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func extractValidatedRequestHost(rawHost string) (string, bool) {
+	raw := strings.TrimSpace(rawHost)
+	if raw == "" {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '\'' || c == '"' || c == '`' || c == '\\' {
+			return "", false
+		}
+	}
+	host := raw
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		if !isValidNumericPort(p) {
+			return "", false
+		}
+		host = h
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
+		if net.ParseIP(inner) == nil {
+			return "", false
+		}
+		host = inner
+	} else if strings.Contains(raw, ":") {
+		if net.ParseIP(raw) == nil {
+			return "", false
+		}
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if !isValidJoinHost(host) {
+		return "", false
+	}
+	return host, true
+}
+
+func extractNonWildcardListenHost(listenAddr string) (string, bool) {
+	raw := strings.TrimSpace(listenAddr)
+	if raw == "" {
+		return "", false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	} else if strings.HasPrefix(raw, ":") {
+		return "", false
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || host == "*" {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() {
+			return "", false
+		}
+		return host, true
+	}
+	if !isValidJoinHost(host) {
+		return "", false
+	}
+	return host, true
+}
+
+func joinHostsEqual(a, b string) bool {
+	ipA := net.ParseIP(a)
+	ipB := net.ParseIP(b)
+	if ipA != nil && ipB != nil {
+		return ipA.Equal(ipB)
+	}
+	if ipA != nil || ipB != nil {
+		return false
+	}
+	normA := strings.ToLower(strings.TrimSuffix(a, "."))
+	normB := strings.ToLower(strings.TrimSuffix(b, "."))
+	return normA != "" && normA == normB
+}
+
+func isTrustedJoinFallbackHost(host string, cfg config.Config) bool {
+	if !isValidJoinHost(host) {
+		return false
+	}
+	if isLoopbackHost(host) {
+		return true
+	}
+	for _, listenAddr := range []string{cfg.Hub.Listen, cfg.Web.Listen} {
+		if listenHost, ok := extractNonWildcardListenHost(listenAddr); ok {
+			if joinHostsEqual(host, listenHost) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const (
+	installScriptURL        = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
+	untrustedJoinHostErrMsg = "hub.url must be configured in config.yaml before generating remote node join commands (refusing untrusted Host header)"
+)
 
 func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	if s.deps.HubDispatcher == nil {
@@ -323,27 +569,29 @@ func (s *Server) handleCreateNodeToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "node name is required")
 		return
 	}
-	tok, err := s.deps.HubDispatcher.CreateJoinToken(name)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
-	}
 	cfg := s.snapshotConfig()
 	hubURL := strings.TrimSpace(cfg.Hub.URL)
 	var warning string
 	if hubURL == "" {
+		host, ok := extractValidatedRequestHost(r.Host)
+		if !ok || !isTrustedJoinFallbackHost(host, cfg) {
+			writeError(w, http.StatusBadRequest, untrustedJoinHostErrMsg)
+			return
+		}
 		scheme := "ws"
 		if s.isHTTPS(r) || cfg.Hub.AutoTLS || strings.TrimSpace(cfg.Hub.TLSCertPath) != "" {
 			scheme = "wss"
 		}
-		host := r.Host
-		if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
-			host = h
-		}
+		host = strings.Trim(host, "[]")
 		hubURL = fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, s.hubPort(cfg)))
 		if isLoopbackHost(host) {
 			warning = "hub.url is not configured and was derived from a loopback host; remote nodes cannot reach this URL. Configure hub.url (or run vigil setup --role hub --hub-url wss://<public-host>:8443) and update --join before running on a remote host."
 		}
+	}
+	tok, err := s.deps.HubDispatcher.CreateJoinToken(name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
 	}
 	hubFP := s.hubFingerprint()
 	tlsFP := s.hubTLSFingerprint(cfg)
@@ -483,7 +731,7 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 		"cloud_provider":    provider,
 		"cloud_instance_id": instanceID,
 	})
-	_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+	s.saveAuditAction(r.Context(), &core.ActionRecord{
 		ID:         newID("act"),
 		NodeID:     node.ID,
 		ActionType: "node_set_cloud",
@@ -591,7 +839,7 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store != nil {
 		params, _ := json.Marshal(map[string]any{"provider": ctrl.ProviderName(), "action": action})
 		snap, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
-		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+		s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:           newID("act"),
 			NodeID:       target.ID,
 			ActionType:   "cloud_" + action,
@@ -659,7 +907,7 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 
 	if s.deps.Store != nil {
 		params, _ := json.Marshal(map[string]any{"binary_sha256": node.BinarySHA256})
-		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+		s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:         newID("act"),
 			NodeID:     node.ID,
 			ActionType: "node_repin",
@@ -700,31 +948,49 @@ func resolveNodeTamperIncidents(ctx context.Context, st core.Store, nodeID strin
 			}
 			total += n
 		}
-		return total, nil
-	}
-	seen := make(map[string]struct{})
-	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
-		incs, err := st.ListIncidents(ctx, core.IncidentFilter{
-			NodeID: nodeID,
-			Status: status,
-		})
-		if err != nil {
-			return total, err
-		}
-		for _, inc := range incs {
-			if _, dup := seen[inc.ID]; dup {
-				continue
+	} else {
+		seen := make(map[string]struct{})
+		for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+			incs, err := st.ListIncidents(ctx, core.IncidentFilter{
+				NodeID: nodeID,
+				Status: status,
+			})
+			if err != nil {
+				return total, err
 			}
-			for _, prefix := range tamperIncidentPrefixes {
-				if strings.HasPrefix(inc.Fingerprint, prefix) {
-					if err := st.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); err != nil {
-						return total, err
+			for _, inc := range incs {
+				if _, dup := seen[inc.ID]; dup {
+					continue
+				}
+				for _, prefix := range tamperIncidentPrefixes {
+					if strings.HasPrefix(inc.Fingerprint, prefix) {
+						if err := st.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); err != nil {
+							return total, err
+						}
+						seen[inc.ID] = struct{}{}
+						total++
+						break
 					}
-					seen[inc.ID] = struct{}{}
-					total++
-					break
 				}
 			}
+		}
+	}
+
+	// Also resolve any muted/ignored tamper incidents matching exact tamper fingerprints
+	// so RePinNode / reconnect checks never see lingering non-resolved tamper records.
+	for _, prefix := range tamperIncidentPrefixes {
+		existing, gErr := st.GetIncidentByFingerprint(ctx, nodeID, prefix+nodeID)
+		if gErr != nil {
+			if errors.Is(gErr, core.ErrNotFound) {
+				continue
+			}
+			return total, fmt.Errorf("lookup tamper incident %s%s: %w", prefix, nodeID, gErr)
+		}
+		if existing != nil && existing.Status != core.IncidentStatusResolved {
+			if uErr := st.UpdateIncidentStatus(ctx, existing.ID, core.IncidentStatusResolved); uErr != nil {
+				return total, fmt.Errorf("resolve tamper incident %s for node %s: %w", existing.ID, nodeID, uErr)
+			}
+			total++
 		}
 	}
 	return total, nil
@@ -808,7 +1074,7 @@ func (s *Server) handleNodeUnquarantine(w http.ResponseWriter, r *http.Request) 
 		if target == "" {
 			target = nodeID
 		}
-		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+		s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:         newID("act"),
 			NodeID:     nodeID,
 			ActionType: "node_unquarantine",
@@ -868,6 +1134,10 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isAllowedTrustScope(scope) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid trust scope %q", req.Scope))
+		return
+	}
+	if isOverlyBroadTrustMatchExpr(matchExpr) {
+		writeError(w, http.StatusBadRequest, "wildcard-only match_expr is not allowed")
 		return
 	}
 

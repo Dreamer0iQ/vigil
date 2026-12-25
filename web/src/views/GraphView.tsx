@@ -375,7 +375,7 @@ const HubNodeCard = memo(({ data }: NodeProps) => {
             {d.name || "vigil-hub"}
           </Text>
           <Text size="xs" c="dimmed" className="mono" truncate>
-            {d.role || "hub"} · {d.dbEngine || "PostgreSQL 16"}
+            {d.role || "hub"}{d.dbEngine ? ` · ${d.dbEngine}` : ""}
           </Text>
         </div>
       </Group>
@@ -956,7 +956,7 @@ export function GraphView({
         b.rawRiskCount - a.rawRiskCount ||
         b.outcomes.length - a.outcomes.length ||
         Number(Boolean(b.sv.exposed)) - Number(Boolean(a.sv.exposed)) ||
-        a.sv.name.localeCompare(b.sv.name)
+        String(a.sv?.name || "").localeCompare(String(b.sv?.name || ""))
     );
     quietServices.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
 

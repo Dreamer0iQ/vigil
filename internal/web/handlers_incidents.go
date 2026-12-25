@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -97,6 +99,28 @@ func isAllowedTrustScope(scope string) bool {
 	default:
 		return false
 	}
+}
+
+// isOverlyBroadTrustMatchExpr rejects global wildcard expressions (e.g. "*", "**",
+// "*.*", "*:*", "*/*", "/*", "?", "0.0.0.0/0", "::/0") that would silently suppress
+// every alert across a trust scope.
+func isOverlyBroadTrustMatchExpr(expr string) bool {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return true
+	}
+	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Bits() == 0 {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "*?") {
+		for _, r := range trimmed {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func validateTrustTTLDays(ttlDays, days *int, defaultDays int) (int, error) {
@@ -386,6 +410,10 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 	if matchExpr == "" {
 		matchExpr = inc.ID
 	}
+	if isOverlyBroadTrustMatchExpr(matchExpr) {
+		writeError(w, http.StatusBadRequest, "wildcard-only match_expr is not allowed")
+		return
+	}
 	ttlDays, ttlErr := validateTrustTTLDays(req.TTLDays, req.Days, cfg.Security.TrustTTLDays)
 	if ttlErr != nil {
 		writeError(w, http.StatusBadRequest, ttlErr.Error())
@@ -406,11 +434,21 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+	prevStatus := inc.Status
+	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
-	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
+	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
+			slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+		}
+		cancel()
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
@@ -473,11 +511,21 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+	prevStatus := inc.Status
+	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
-	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
+	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
+			slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+		}
+		cancel()
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}

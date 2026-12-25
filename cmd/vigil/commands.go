@@ -2132,6 +2132,7 @@ type unquarantineStore interface {
 	GetNode(ctx context.Context, id string) (*core.NodeInfo, error)
 	UpsertNode(ctx context.Context, node *core.NodeInfo) error
 	ListIncidents(ctx context.Context, filter core.IncidentFilter) ([]core.Incident, error)
+	GetIncidentByFingerprint(ctx context.Context, nodeID, fingerprint string) (*core.Incident, error)
 	UpdateIncidentStatus(ctx context.Context, id, status string) error
 	Close() error
 }
@@ -2195,6 +2196,24 @@ func unquarantineNodeOffline(ctx context.Context, dbStore unquarantineStore, nod
 					}
 				}
 			}
+		}
+	}
+
+	// Also resolve any muted/ignored tamper incidents matching exact tamper fingerprints
+	// so RePinNode / reconnect checks never see lingering non-resolved tamper records.
+	for _, prefix := range cliTamperIncidentPrefixes {
+		existing, gErr := dbStore.GetIncidentByFingerprint(ctx, nodeID, prefix+nodeID)
+		if gErr != nil {
+			if errors.Is(gErr, core.ErrNotFound) {
+				continue
+			}
+			return nil, resolved, fmt.Errorf("refusing to unquarantine node %s: lookup tamper incident %s%s: %w", nodeID, prefix, nodeID, gErr)
+		}
+		if existing != nil && existing.Status != core.IncidentStatusResolved {
+			if uErr := dbStore.UpdateIncidentStatus(ctx, existing.ID, core.IncidentStatusResolved); uErr != nil {
+				return nil, resolved, fmt.Errorf("refusing to unquarantine node %s: resolve tamper incident %s: %w", nodeID, existing.ID, uErr)
+			}
+			resolved++
 		}
 	}
 

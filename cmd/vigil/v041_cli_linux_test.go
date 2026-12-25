@@ -239,6 +239,84 @@ func TestNodesUnquarantineLiveHTTPAndOfflineSQLiteFallback(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("offline_sqlite_fallback_resolves_muted_and_ignored_tamper_incidents", func(t *testing.T) {
+		tmp := t.TempDir()
+		dbPath := filepath.Join(tmp, "hub-muted.db")
+		cfgPath := filepath.Join(tmp, "hub.yaml")
+
+		cfg := config.DefaultConfig()
+		cfg.Role = core.RoleHub
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.Database.Driver = "sqlite"
+		cfg.Database.Path = dbPath
+		cfg.Web.Listen = "127.0.0.1:1" // unreachable -> forces direct DB fallback
+		if err := cfg.Save(cfgPath); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.OpenSQLite(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		now := time.Now().UTC()
+		if err := st.UpsertNode(ctx, &core.NodeInfo{
+			ID:        "msk-muted-1",
+			Name:      "msk-muted-1",
+			Status:    core.NodeStatusTampered,
+			LastSeq:   9001,
+			UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		incs := []core.Incident{
+			{ID: "im-log", NodeID: "msk-muted-1", Source: "hub", Title: "CRITICAL: LOG_TAMPERING", Severity: core.SeverityCritical, Status: core.IncidentStatusMuted, Fingerprint: "log_tampering:msk-muted-1", CreatedAt: now, UpdatedAt: now},
+			{ID: "im-bin", NodeID: "msk-muted-1", Source: "hub", Title: "BINARY_SHA256_CHANGED", Severity: core.SeverityCritical, Status: core.IncidentStatusIgnored, Fingerprint: "binary_sha256:msk-muted-1", CreatedAt: now, UpdatedAt: now},
+			{ID: "im-bin2", NodeID: "msk-muted-1", Source: "hub", Title: "BINARY_SHA256_CHANGED", Severity: core.SeverityCritical, Status: core.IncidentStatusMuted, Fingerprint: "binary_sha256_changed:msk-muted-1", CreatedAt: now, UpdatedAt: now},
+			{ID: "im-id", NodeID: "msk-muted-1", Source: "hub", Title: "NODE_IDENTITY_TAMPERED", Severity: core.SeverityCritical, Status: core.IncidentStatusIgnored, Fingerprint: "node_identity_tampered:msk-muted-1", CreatedAt: now, UpdatedAt: now},
+			{ID: "im-disk", NodeID: "msk-muted-1", Source: "survival", Title: "Muted disk alert", Severity: core.SeverityWarn, Status: core.IncidentStatusMuted, Fingerprint: "survival:disk:/", CreatedAt: now, UpdatedAt: now},
+		}
+		for i := range incs {
+			inc := incs[i]
+			if err := st.SaveIncident(ctx, &inc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = st.Close()
+
+		out, err := captureStdout(t, func() error {
+			return run([]string{"-c", cfgPath, "nodes", "unquarantine", "msk-muted-1"})
+		})
+		if err != nil {
+			t.Fatalf("offline nodes unquarantine failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "status=offline") || !strings.Contains(out, "resolved 4 tamper incident(s)") {
+			t.Fatalf("unexpected offline unquarantine output:\n%s", out)
+		}
+
+		st2, err := store.OpenSQLite(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("reopen SQLite: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+
+		for _, id := range []string{"im-log", "im-bin", "im-bin2", "im-id"} {
+			inc, err := st2.GetIncident(ctx, id)
+			if err != nil {
+				t.Fatalf("GetIncident(%s): %v", id, err)
+			}
+			if inc.Status != core.IncidentStatusResolved {
+				t.Fatalf("muted/ignored tamper incident %s status = %q, want resolved", id, inc.Status)
+			}
+		}
+		diskInc, err := st2.GetIncident(ctx, "im-disk")
+		if err != nil {
+			t.Fatalf("GetIncident(im-disk): %v", err)
+		}
+		if diskInc.Status != core.IncidentStatusMuted {
+			t.Fatalf("unrelated muted disk incident status = %q, want muted", diskInc.Status)
+		}
+	})
 }
 
 // computeLegacyNanoEventHash emulates pre-v0.4.0 signing where nanosecond timestamps

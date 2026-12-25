@@ -6,15 +6,34 @@ export class ApiError extends Error {
   }
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 30000;
+
 export async function api<T = any>(
   path: string,
-  opts: { method?: string; body?: unknown } = {}
+  opts: { method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.timeout === "function" &&
+    timeoutMs > 0
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  let signal: AbortSignal | undefined = opts.signal;
+  if (signal && timeoutSignal) {
+    signal =
+      typeof AbortSignal.any === "function"
+        ? AbortSignal.any([signal, timeoutSignal])
+        : signal;
+  } else if (!signal) {
+    signal = timeoutSignal;
+  }
   const init: RequestInit = {
     method: opts.method || "GET",
     credentials: "same-origin",
     headers,
+    ...(signal ? { signal } : {}),
   };
   if (opts.body !== undefined) {
     headers["Content-Type"] = "application/json";

@@ -284,6 +284,20 @@ func TestLoopbackXFFSpoofingRejectedIPv6BucketingAndLoginBodyLimit(t *testing.T)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// Obtain a valid opaque session cookie before the unauthenticated login flood.
+	preLoginResp := doReq(t, http.MethodPost, ts.URL+"/api/login", "", map[string]string{"token": "loopback-sec-tok"})
+	var preSessionCookie *http.Cookie
+	for _, c := range preLoginResp.Cookies() {
+		if c.Name == authCookieName {
+			preSessionCookie = c
+			break
+		}
+	}
+	preLoginResp.Body.Close()
+	if preLoginResp.StatusCode != http.StatusOK || preSessionCookie == nil {
+		t.Fatalf("expected 200 and session cookie from pre-flood login, got status=%d cookie=%v", preLoginResp.StatusCode, preSessionCookie)
+	}
+
 	for i := 0; i < loginRateLimitMax; i++ {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/login", strings.NewReader(`{"token":"wrong"}`))
 		req.Header.Set("Content-Type", "application/json")
@@ -318,7 +332,7 @@ func TestLoopbackXFFSpoofingRejectedIPv6BucketingAndLoginBodyLimit(t *testing.T)
 		t.Fatalf("valid Bearer session locked out by local 429 flood: got %d, want 200", validBearer.StatusCode)
 	}
 	cookieReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
-	cookieReq.AddCookie(&http.Cookie{Name: authCookieName, Value: "loopback-sec-tok"})
+	cookieReq.AddCookie(preSessionCookie)
 	validCookie, err := http.DefaultClient.Do(cookieReq)
 	if err != nil {
 		t.Fatal(err)

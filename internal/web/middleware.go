@@ -2,8 +2,11 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +32,11 @@ const (
 	loginRateLimitMaxEntries = 4096
 	loginMaxBodyBytes        = 4 << 10 // 4 KiB
 	defaultBodyReadTimeout   = 10 * time.Second
+
+	maxWebSessions           = 512
+	webSessionTTL            = 7 * 24 * time.Hour
+	defaultWriteDeadline     = 30 * time.Second
+	longRunningWriteDeadline = 120 * time.Second
 )
 
 type authKind int
@@ -38,6 +46,268 @@ const (
 	authBearer
 	authCookie
 )
+
+type authSessionHashContextKey struct{}
+
+type webSession struct {
+	seq        uint64
+	tokenHash  string
+	createdAt  time.Time
+	expiresAt  time.Time
+	sseCancels map[uint64]context.CancelFunc
+}
+
+type sessionStore struct {
+	mu            sync.Mutex
+	maxSessions   int
+	ttl           time.Duration
+	nextSeq       uint64
+	nextCancelID  uint64
+	lastTokenHash string
+	sessions      map[string]*webSession
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func newSessionStore(maxSessions int, ttl time.Duration, initialToken string) *sessionStore {
+	if maxSessions <= 0 {
+		maxSessions = maxWebSessions
+	}
+	if ttl <= 0 {
+		ttl = webSessionTTL
+	}
+	ss := &sessionStore{
+		maxSessions: maxSessions,
+		ttl:         ttl,
+		sessions:    make(map[string]*webSession),
+	}
+	if initialToken != "" {
+		ss.lastTokenHash = sha256Hex(initialToken)
+	}
+	return ss
+}
+
+func collectCancelsLocked(sess *webSession, dst []context.CancelFunc) []context.CancelFunc {
+	if sess == nil || len(sess.sseCancels) == 0 {
+		return dst
+	}
+	for _, fn := range sess.sseCancels {
+		if fn != nil {
+			dst = append(dst, fn)
+		}
+	}
+	sess.sseCancels = nil
+	return dst
+}
+
+func (ss *sessionStore) pruneLocked(tokHash string, now time.Time) []context.CancelFunc {
+	var cancels []context.CancelFunc
+	for k, sess := range ss.sessions {
+		if sess == nil || !now.Before(sess.expiresAt) || (tokHash != "" && !constantTimeEqual(sess.tokenHash, tokHash)) {
+			cancels = collectCancelsLocked(sess, cancels)
+			delete(ss.sessions, k)
+		}
+	}
+	return cancels
+}
+
+func (ss *sessionStore) syncToken(expectedToken string, now time.Time) {
+	if ss == nil || expectedToken == "" {
+		return
+	}
+	tokHash := sha256Hex(expectedToken)
+	var cancels []context.CancelFunc
+	ss.mu.Lock()
+	if ss.lastTokenHash != tokHash {
+		cancels = ss.pruneLocked(tokHash, now)
+		ss.lastTokenHash = tokHash
+	}
+	ss.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (ss *sessionStore) create(expectedToken string, now time.Time) (string, error) {
+	if ss == nil {
+		return "", errors.New("session store unavailable")
+	}
+	var raw [32]byte
+	if _, err := cryptoRandRead(raw[:]); err != nil {
+		return "", fmt.Errorf("generate session id: %w", err)
+	}
+	sessionID := base64.RawURLEncoding.EncodeToString(raw[:])
+	sidHash := sha256Hex(sessionID)
+	tokHash := sha256Hex(expectedToken)
+
+	var cancels []context.CancelFunc
+	ss.mu.Lock()
+	cancels = ss.pruneLocked(tokHash, now)
+	ss.lastTokenHash = tokHash
+
+	for len(ss.sessions) >= ss.maxSessions {
+		var (
+			oldestKey string
+			oldestAt  time.Time
+			oldestSeq uint64
+		)
+		for k, sess := range ss.sessions {
+			if oldestKey == "" ||
+				sess.createdAt.Before(oldestAt) ||
+				(sess.createdAt.Equal(oldestAt) && sess.seq < oldestSeq) {
+				oldestKey = k
+				oldestAt = sess.createdAt
+				oldestSeq = sess.seq
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		cancels = collectCancelsLocked(ss.sessions[oldestKey], cancels)
+		delete(ss.sessions, oldestKey)
+	}
+
+	ss.nextSeq++
+	ss.sessions[sidHash] = &webSession{
+		seq:       ss.nextSeq,
+		tokenHash: tokHash,
+		createdAt: now,
+		expiresAt: now.Add(ss.ttl),
+	}
+	ss.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	return sessionID, nil
+}
+
+func (ss *sessionStore) validate(sessionID, expectedToken string, now time.Time) bool {
+	if ss == nil || sessionID == "" || expectedToken == "" {
+		return false
+	}
+	return ss.validateByHash(sha256Hex(sessionID), expectedToken, now)
+}
+
+func (ss *sessionStore) validateByHash(sidHash, expectedToken string, now time.Time) bool {
+	if ss == nil || sidHash == "" || expectedToken == "" {
+		return false
+	}
+	tokHash := sha256Hex(expectedToken)
+
+	var cancels []context.CancelFunc
+	valid := false
+	ss.mu.Lock()
+	if ss.lastTokenHash != tokHash {
+		cancels = ss.pruneLocked(tokHash, now)
+		ss.lastTokenHash = tokHash
+	}
+	if sess, ok := ss.sessions[sidHash]; ok {
+		if !now.Before(sess.expiresAt) || !constantTimeEqual(sess.tokenHash, tokHash) {
+			cancels = collectCancelsLocked(sess, cancels)
+			delete(ss.sessions, sidHash)
+		} else {
+			valid = true
+		}
+	}
+	ss.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	return valid
+}
+
+func (ss *sessionStore) revoke(sessionID string) {
+	if ss == nil || sessionID == "" {
+		return
+	}
+	sidHash := sha256Hex(sessionID)
+	var cancels []context.CancelFunc
+	ss.mu.Lock()
+	if sess, ok := ss.sessions[sidHash]; ok {
+		cancels = collectCancelsLocked(sess, cancels)
+		delete(ss.sessions, sidHash)
+	}
+	ss.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (ss *sessionStore) registerSSE(sessionID, expectedToken string, cancel context.CancelFunc, now time.Time) (uint64, bool) {
+	if ss == nil || sessionID == "" || expectedToken == "" || cancel == nil {
+		return 0, false
+	}
+	return ss.registerSSEByHash(sha256Hex(sessionID), expectedToken, cancel, now)
+}
+
+func (ss *sessionStore) registerSSEByHash(sidHash, expectedToken string, cancel context.CancelFunc, now time.Time) (uint64, bool) {
+	if ss == nil || sidHash == "" || expectedToken == "" || cancel == nil {
+		return 0, false
+	}
+	tokHash := sha256Hex(expectedToken)
+
+	var (
+		cancels  []context.CancelFunc
+		cancelID uint64
+		ok       bool
+	)
+	ss.mu.Lock()
+	if ss.lastTokenHash != tokHash {
+		cancels = ss.pruneLocked(tokHash, now)
+		ss.lastTokenHash = tokHash
+	}
+	if sess, exists := ss.sessions[sidHash]; exists {
+		if !now.Before(sess.expiresAt) || !constantTimeEqual(sess.tokenHash, tokHash) {
+			cancels = collectCancelsLocked(sess, cancels)
+			delete(ss.sessions, sidHash)
+		} else {
+			ss.nextCancelID++
+			cancelID = ss.nextCancelID
+			if sess.sseCancels == nil {
+				sess.sseCancels = make(map[uint64]context.CancelFunc)
+			}
+			sess.sseCancels[cancelID] = cancel
+			ok = true
+		}
+	}
+	ss.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	return cancelID, ok
+}
+
+func (ss *sessionStore) unregisterSSEByHash(sidHash string, cancelID uint64) {
+	if ss == nil || sidHash == "" || cancelID == 0 {
+		return
+	}
+	ss.mu.Lock()
+	if sess, exists := ss.sessions[sidHash]; exists && sess.sseCancels != nil {
+		delete(sess.sseCancels, cancelID)
+	}
+	ss.mu.Unlock()
+}
+
+func (ss *sessionStore) cancelAll() {
+	if ss == nil {
+		return
+	}
+	var cancels []context.CancelFunc
+	ss.mu.Lock()
+	for _, sess := range ss.sessions {
+		cancels = collectCancelsLocked(sess, cancels)
+	}
+	ss.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
 
 type loginRateLimiter struct {
 	mu         sync.Mutex
@@ -235,6 +505,45 @@ func (s *Server) clientIP(r *http.Request) string {
 	return clientIPWithTrustedProxies(r, trusted)
 }
 
+func matchSingleSegmentPath(urlPath, prefix, suffix string) bool {
+	rest, ok := strings.CutPrefix(urlPath, prefix)
+	if !ok {
+		return false
+	}
+	mid, ok := strings.CutSuffix(rest, suffix)
+	if !ok {
+		return false
+	}
+	return mid != "" && !strings.Contains(mid, "/")
+}
+
+func writeDeadlineForPath(urlPath string) (time.Duration, bool) {
+	if urlPath == "/api/stream" {
+		return 0, false
+	}
+	switch urlPath {
+	case "/api/ask", "/api/hunt", "/api/clean", "/api/vulns/scan":
+		return longRunningWriteDeadline, true
+	}
+	if matchSingleSegmentPath(urlPath, "/api/incidents/", "/resolve") ||
+		matchSingleSegmentPath(urlPath, "/api/nodes/", "/cloud") {
+		return longRunningWriteDeadline, true
+	}
+	return defaultWriteDeadline, true
+}
+
+func (s *Server) withWriteDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if d, hasDeadline := writeDeadlineForPath(r.URL.Path); hasDeadline {
+			_ = rc.SetWriteDeadline(time.Now().Add(d))
+		} else {
+			_ = rc.SetWriteDeadline(time.Time{})
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -256,10 +565,14 @@ func (s *Server) currentAuthToken() string {
 	s.cfgMu.RLock()
 	cfgTok := strings.TrimSpace(s.deps.Config.Web.AuthToken)
 	s.cfgMu.RUnlock()
-	if cfgTok != "" {
-		return cfgTok
+	tok := cfgTok
+	if tok == "" {
+		tok = s.authToken
 	}
-	return s.authToken
+	if tok != "" && s.sessions != nil {
+		s.sessions.syncToken(tok, time.Now())
+	}
+	return tok
 }
 
 func (s *Server) authMethod(r *http.Request) authKind {
@@ -279,7 +592,7 @@ func (s *Server) authMethod(r *http.Request) authKind {
 	}
 
 	if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" {
-		if constantTimeEqual(c.Value, expected) {
+		if s.sessions != nil && s.sessions.validate(c.Value, expected, time.Now()) {
 			return authCookie
 		}
 	}
@@ -390,18 +703,21 @@ func (s *Server) checkCookieCSRF(w http.ResponseWriter, r *http.Request) bool {
 	if !isMutatingMethod(r.Method) {
 		return true
 	}
-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" {
 		if sfs != "same-origin" && sfs != "none" {
 			writeError(w, http.StatusForbidden, "cross-origin or same-site request blocked")
 			return false
 		}
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	ref := strings.TrimSpace(r.Header.Get("Referer"))
+	if origin != "" {
 		if !s.originMatchesRequest(origin, r, false) {
 			writeError(w, http.StatusForbidden, "origin mismatch")
 			return false
 		}
-	} else if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+	} else if ref != "" {
 		if !s.originMatchesRequest(ref, r, true) {
 			writeError(w, http.StatusForbidden, "referer origin mismatch")
 			return false
@@ -414,6 +730,12 @@ func (s *Server) checkCookieCSRF(w http.ResponseWriter, r *http.Request) bool {
 			writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 			return false
 		}
+	}
+	// Reject bodiless cookie-authenticated mutations when Sec-Fetch-Site, Origin,
+	// Referer, and application/json Content-Type are all absent (legacy/form CSRF gap).
+	if sfs == "" && origin == "" && ref == "" && !isJSONContentType(ct) {
+		writeError(w, http.StatusForbidden, "missing same-origin header or application/json Content-Type")
+		return false
 	}
 	return true
 }
@@ -452,9 +774,14 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if kind == authCookie && isMutatingMethod(r.Method) {
-			if !s.checkCookieCSRF(w, r) {
-				return
+		if kind == authCookie {
+			if isMutatingMethod(r.Method) {
+				if !s.checkCookieCSRF(w, r) {
+					return
+				}
+			}
+			if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" {
+				r = r.WithContext(context.WithValue(r.Context(), authSessionHashContextKey{}, sha256Hex(c.Value)))
 			}
 		}
 		next(w, r)
@@ -546,16 +873,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid token")
 		return
 	}
+	sessionID, err := s.sessions.create(expected, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create session")
+		return
+	}
 	s.loginLimiter.reset(ip)
 	// #nosec G124 -- Secure is enabled dynamically via s.isHTTPS(r) so loopback HTTP dashboard login works
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
-		Value:    expected,
+		Value:    sessionID,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Secure:   s.isHTTPS(r),
-		MaxAge:   7 * 24 * 60 * 60,
+		MaxAge:   int(webSessionTTL / time.Second),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -564,6 +896,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" {
 		if !s.checkCookieCSRF(w, r) {
 			return
+		}
+		if s.sessions != nil {
+			s.sessions.revoke(c.Value)
 		}
 	}
 	// #nosec G124 -- Secure is enabled dynamically via s.isHTTPS(r) to match login cookie attributes

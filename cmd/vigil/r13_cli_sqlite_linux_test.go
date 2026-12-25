@@ -717,13 +717,14 @@ func TestDeadmanRevertCLIEnforcesAppliedOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	undoExp := time.Now().UTC().Add(1 * time.Hour)
+	childStartTime := readTestProcStartTime(t, cmd.Process.Pid)
 	appliedRec := &core.ActionRecord{
 		ID:            "act-dm-applied",
 		NodeID:        "dm-node-1",
 		ActionType:    "freeze_process",
 		Target:        fmt.Sprintf("pid:%d", cmd.Process.Pid),
 		ParamsJSON:    fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
-		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
+		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze","starttime":%d}`, cmd.Process.Pid, childStartTime),
 		Status:        core.ActionStatusApplied,
 		UndoExpiresAt: &undoExp,
 		CreatedAt:     time.Now().UTC(),
@@ -734,7 +735,7 @@ func TestDeadmanRevertCLIEnforcesAppliedOnly(t *testing.T) {
 		ActionType:    "freeze_process",
 		Target:        fmt.Sprintf("pid:%d", cmd.Process.Pid),
 		ParamsJSON:    fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
-		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
+		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze","starttime":%d}`, cmd.Process.Pid, childStartTime),
 		Status:        core.ActionStatusConfirmed,
 		UndoExpiresAt: &undoExp,
 		CreatedAt:     time.Now().UTC(),
