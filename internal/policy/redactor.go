@@ -40,8 +40,8 @@ var (
 	// Matches truncated PEM private key blocks missing their closing -----END marker.
 	rePEMTruncated = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?:\\r|\\n|\r|\n)+(?:(?:(?:Proc-Type|DEK-Info):[^\r\n"]+|(?:\.\.\.)?\[truncated\]|[ \t]*[A-Za-z0-9+/=]+[ \t]*)(?:(?:\\r|\\n|\r|\n)+|$))*(?:(?:\.\.\.)?\[truncated\]|[ \t]*[A-Za-z0-9+/=]{8,}[ \t]*)?|[ \t]+[A-Za-z0-9+/=]{8,})?`)
 
-	// Matches DSN URLs with user:password@host.
-	reDSN = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@([^\s"'` + "`" + `<>]+)`)
+	// Matches DSN URLs with user:password@host or password-only :password@host (e.g. redis://:pass@host).
+	reDSN = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]*):([^/\s@]+)@([^\s"'` + "`" + `<>]+)`)
 
 	// Matches OpenAI / Anthropic / DeepSeek style keys.
 	reOpenAI = regexp.MustCompile(`\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}\b`)
@@ -58,16 +58,23 @@ var (
 	// Matches JWTs (header.payload.signature).
 	reJWT = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 
-	// Matches Authorization: Bearer <token> and Authorization: Basic <credentials> headers,
-	// including JSON/YAML-quoted forms such as {"Authorization": "Bearer <token>"}.
-	reBearer = regexp.MustCompile(`(?i)\b(Authorization\\?["']?\s*:\s*\\?["']?(?:Bearer|Basic)\s+)([^\s"';,}{\\]{4,})`)
+	// Matches Authorization: Bearer|Basic|Token|ApiKey|Api-Key <credentials> headers,
+	// including JSON/YAML-quoted forms such as {"Authorization": "Token <token>"}.
+	reBearer = regexp.MustCompile(`(?i)\b(Authorization\\?["']?\s*:\s*\\?["']?(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+)([^\s"';,}{\\]{4,})`)
+
+	// Matches unquoted HTTP Cookie and Set-Cookie headers (JSON-quoted forms are handled by reKVSecret).
+	reCookieHeader = regexp.MustCompile(`(?im)(^|[ \t])((?:Set-)?Cookie[ \t]*:[ \t]*)([^\r\n"']{4,})`)
 
 	// Matches common key/value secret assignment prefixes for sensitive keys,
-	// including JSON-quoted keys ({"password": "..."}), escaped JSON (\"password\":\"...\"),
-	// and prefixed env vars such as POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
+	// including JSON-quoted keys ({"password": "..."}, {"Token": "..."}, {"ApiKey": "..."}),
+	// escaped JSON (\"password\":\"...\"), cookie/csrf headers, and prefixed env vars such as
+	// POSTGRES_PASSWORD, JWT_SECRET, STRIPE_API_KEY, VIGIL_AUTH_TOKEN.
 	// Value parsing (quoted with spaces/escapes, escaped JSON, or unquoted >= 8 chars) is
 	// performed linearly in scanKVSecretValue with zero regex backtracking.
-	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key))\b((?:\\?["'])?\s*[:=]\s*)`)
+	reKVSecret = regexp.MustCompile(`(?i)\b([A-Za-z0-9_-]*(?:api[_-]?(?:key|secret)|secret|token|password|passwd|db[_-]?pass(?:word)?|pgpassword|redis[_-]?pass(?:word)?|auth[_-]?token|private[_-]?key|client[_-]?secret|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|webhook[_-]?key|set[_-]?cookie|cookie|csrf(?:[_-]?token)?|xsrf(?:[_-]?token)?|session[_-]?(?:id|token|key|secret)))\b((?:\\?["'])?\s*[:=]\s*)`)
+
+	// Matches space-separated secret CLI flags (e.g. --password <val>, --token <val>, --api-key <val>).
+	reCLISecretFlag = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `])(--(?:[a-z0-9_-]*-)?(?:password|passwd|api[_-]?key|auth[_-]?token|access[_-]?key|client[_-]?secret|private[_-]?key|token|secret))([ \t]+)`)
 
 	// Matches 64-character (256-bit) pure-hex values in KV assignments (env, YAML, JSON, escaped JSON),
 	// filtered by isSafeHexHashKey to avoid redacting SHA256 fingerprints, digests, or hashes.
@@ -188,7 +195,7 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		return sub[1] + sub[2] + ":" + repl + "@" + sub[4]
 	})
 
-	// 2b. Authorization: Bearer / Basic <token> headers.
+	// 2b. Authorization: Bearer / Basic / Token / ApiKey <credentials> headers.
 	out = reBearer.ReplaceAllStringFunc(out, func(match string) string {
 		sub := reBearer.FindStringSubmatch(match)
 		if len(sub) < 3 {
@@ -198,9 +205,15 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		if strings.HasPrefix(tok, "[REDACTED:") {
 			return match
 		}
+		lowerPrefix := strings.ToLower(sub[1])
 		class := "bearer_token"
-		if strings.Contains(strings.ToLower(sub[1]), "basic") {
+		switch {
+		case strings.Contains(lowerPrefix, "basic"):
 			class = "basic_auth"
+		case strings.Contains(lowerPrefix, "apikey") || strings.Contains(lowerPrefix, "api-key"):
+			class = "api_key"
+		case strings.Contains(lowerPrefix, "token"):
+			class = "auth_token"
 		}
 		repl, h := formatRedaction(class, tok)
 		findings = append(findings, SecretFinding{
@@ -212,6 +225,79 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 		})
 		return sub[1] + repl
 	})
+
+	// 2c. Unquoted HTTP Cookie / Set-Cookie headers.
+	if matches := reCookieHeader.FindAllStringSubmatchIndex(out, -1); len(matches) > 0 {
+		var sb strings.Builder
+		last := 0
+		for _, loc := range matches {
+			mStart, mEnd := loc[0], loc[1]
+			if mStart < last {
+				continue
+			}
+			vStart, vEnd := loc[6], loc[7]
+			val := strings.TrimSpace(out[vStart:vEnd])
+			if val == "" || strings.HasPrefix(val, "[REDACTED:") {
+				continue
+			}
+			repl, h := formatRedaction("cookie", val)
+			findings = append(findings, SecretFinding{
+				Class:   "cookie",
+				Hash8:   h,
+				Offset:  strings.Index(text, val),
+				Length:  len(val),
+				Entropy: round2(ShannonEntropy(val)),
+			})
+			sb.WriteString(out[last:vStart])
+			sb.WriteString(repl)
+			last = mEnd
+		}
+		if last > 0 {
+			sb.WriteString(out[last:])
+			out = sb.String()
+		}
+	}
+
+	// 2d. Space-separated secret CLI flags (--password <val>, --token <val>, --api-key <val>, etc.).
+	if matches := reCLISecretFlag.FindAllStringSubmatchIndex(out, -1); len(matches) > 0 {
+		var sb strings.Builder
+		last := 0
+		const redPrefix = "[REDACTED:"
+		for _, loc := range matches {
+			mStart, prefixEnd := loc[0], loc[1]
+			if mStart < last {
+				continue
+			}
+			oStart, oEnd, vStart, vEnd, qStart, qEnd, matched := scanKVSecretValueWithMin(out, prefixEnd, 4)
+			if !matched {
+				continue
+			}
+			val := out[vStart:vEnd]
+			if len(val) < 4 || strings.TrimSpace(val) == "" || strings.HasPrefix(val, redPrefix) {
+				continue
+			}
+			// Do not redact another CLI flag immediately following an empty flag (e.g. `--password --help`).
+			if oStart == oEnd && strings.HasPrefix(val, "-") {
+				continue
+			}
+			repl, h := formatRedaction("cli_secret", val)
+			findings = append(findings, SecretFinding{
+				Class:   "cli_secret",
+				Hash8:   h,
+				Offset:  strings.Index(text, val),
+				Length:  len(val),
+				Entropy: round2(ShannonEntropy(val)),
+			})
+			sb.WriteString(out[last:oEnd])
+			sb.WriteString(repl)
+			sb.WriteString(out[qStart:qEnd])
+			last = qEnd
+		}
+		if last > 0 {
+			sb.WriteString(out[last:])
+			out = sb.String()
+		}
+	}
 
 	// 3. Key-value secret assignments (key name explicitly indicates sensitivity).
 	if matches := reKVSecret.FindAllStringSubmatchIndex(out, -1); len(matches) > 0 {
@@ -366,17 +452,16 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 	return out, findings
 }
 
-const (
-	maxKVQuotedValueLen         = 4096
-	maxKVUnclosedQuotedValueLen = 256
-)
-
 // scanKVSecretValue parses the value immediately following a reKVSecret key+separator match.
 // It supports escaped JSON quotes (\"...\" and \'...\'), plain double/single quotes with spaces
-// and backslash escapes ("..." and '...'), unclosed truncated quoted values (up to newline or
-// maxKVUnclosedQuotedValueLen), and unquoted values >= 8 chars, all in strict O(n) linear time
-// bounded by maxKVQuotedValueLen with zero regex backtracking.
+// and backslash escapes ("..." and '...') of arbitrary length (including >4096 bytes), unclosed
+// truncated quoted values up to newline/EOF, and unquoted values >= 8 chars, all in strict O(n)
+// linear time with zero regex backtracking.
 func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd, closeStart, closeEnd int, ok bool) {
+	return scanKVSecretValueWithMin(s, pos, 8)
+}
+
+func scanKVSecretValueWithMin(s string, pos, minLen int) (openStart, openEnd, valStart, valEnd, closeStart, closeEnd int, ok bool) {
 	if pos >= len(s) {
 		return 0, 0, 0, 0, 0, 0, false
 	}
@@ -385,18 +470,15 @@ func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd,
 	if pos+1 < len(s) && s[pos] == '\\' && (s[pos+1] == '"' || s[pos+1] == '\'') {
 		q := s[pos+1]
 		oEnd := pos + 2
-		limit := len(s)
-		if oEnd+maxKVQuotedValueLen < limit {
-			limit = oEnd + maxKVQuotedValueLen
-		}
-		for i := oEnd; i < limit; {
+		i := oEnd
+		for i < len(s) {
 			c := s[i]
 			if c == '\r' || c == '\n' || c == q {
 				break
 			}
 			if c == '\\' {
 				k := 0
-				for i+k < limit && s[i+k] == '\\' {
+				for i+k < len(s) && s[i+k] == '\\' {
 					k++
 				}
 				if i+k < len(s) && s[i+k] == q {
@@ -411,39 +493,36 @@ func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd,
 						continue
 					default:
 						// Even backslashes followed by raw quote terminates outer string (unclosed inner value).
-						i = limit
-						continue
+						return finalizeUnclosedQuotedKVSecretValue(s, pos, oEnd, i+k, minLen)
 					}
 				}
 				i += k
-				if i < limit && s[i] != '\r' && s[i] != '\n' {
+				if i < len(s) && s[i] != '\r' && s[i] != '\n' && s[i] != q {
 					i++
 				}
 				continue
 			}
 			i++
 		}
-		return scanUnclosedQuotedKVSecretValue(s, pos, oEnd, q)
+		return finalizeUnclosedQuotedKVSecretValue(s, pos, oEnd, i, minLen)
 	}
 
 	// 2. Plain double- or single-quoted values (e.g. password="my secret \"pass\" phrase").
 	if s[pos] == '"' || s[pos] == '\'' {
 		q := s[pos]
 		oEnd := pos + 1
-		limit := len(s)
-		if oEnd+maxKVQuotedValueLen < limit {
-			limit = oEnd + maxKVQuotedValueLen
-		}
-		for i := oEnd; i < limit; {
+		i := oEnd
+		for i < len(s) {
 			c := s[i]
 			if c == '\r' || c == '\n' {
 				break
 			}
 			if c == '\\' {
-				if i+1 < limit && s[i+1] != '\r' && s[i+1] != '\n' {
+				if i+1 < len(s) && s[i+1] != '\r' && s[i+1] != '\n' {
 					i += 2
 					continue
 				}
+				i++
 				break
 			}
 			if c == q {
@@ -451,41 +530,32 @@ func scanKVSecretValue(s string, pos int) (openStart, openEnd, valStart, valEnd,
 			}
 			i++
 		}
-		return scanUnclosedQuotedKVSecretValue(s, pos, oEnd, 0)
+		return finalizeUnclosedQuotedKVSecretValue(s, pos, oEnd, i, minLen)
 	}
 
 	// 3. Unquoted value.
-	return scanUnquotedKVSecretValue(s, pos, pos)
+	return scanUnquotedKVSecretValue(s, pos, pos, minLen)
 }
 
-func scanUnclosedQuotedKVSecretValue(s string, openStart, valStart int, stopQuote byte) (int, int, int, int, int, int, bool) {
-	limit := len(s)
-	if valStart+maxKVUnclosedQuotedValueLen < limit {
-		limit = valStart + maxKVUnclosedQuotedValueLen
+func finalizeUnclosedQuotedKVSecretValue(s string, openStart, valStart, end, minLen int) (int, int, int, int, int, int, bool) {
+	if end > len(s) {
+		end = len(s)
 	}
-	i := valStart
-	for i < limit {
-		c := s[i]
-		if c == '\r' || c == '\n' || (stopQuote != 0 && c == stopQuote) {
-			break
-		}
-		i++
+	for end > valStart && end < len(s) && !utf8.RuneStart(s[end]) {
+		end--
 	}
-	for i > valStart && i < len(s) && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	if i-valStart < 8 {
+	if end-valStart < minLen {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	return openStart, valStart, valStart, i, i, i, true
+	return openStart, valStart, valStart, end, end, end, true
 }
 
-func scanUnquotedKVSecretValue(s string, openStart, valStart int) (int, int, int, int, int, int, bool) {
+func scanUnquotedKVSecretValue(s string, openStart, valStart, minLen int) (int, int, int, int, int, int, bool) {
 	i := valStart
 	for i < len(s) && !isUnquotedKVStop(s[i]) {
 		i++
 	}
-	if i-valStart < 8 {
+	if i-valStart < minLen {
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	return openStart, valStart, valStart, i, i, i, true

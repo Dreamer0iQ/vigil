@@ -38,8 +38,8 @@ type survivalSnapshotter interface {
 	Snapshot(ctx context.Context) (core.SurvivalMetrics, error)
 }
 
-// limitedWriter captures up to max bytes into buf and silently discards any excess
-// so child processes writing large output to stdout/stderr never stall on a full pipe.
+// limitedWriter captures the trailing up to max bytes into buf (preserving the newest log tail)
+// and silently discards older overflow so child processes writing large output never stall on a pipe.
 type limitedWriter struct {
 	buf       bytes.Buffer
 	max       int
@@ -47,17 +47,24 @@ type limitedWriter struct {
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.buf.Len() < w.max {
-		rem := w.max - w.buf.Len()
-		if len(p) <= rem {
-			_, _ = w.buf.Write(p)
-		} else {
-			_, _ = w.buf.Write(p[:rem])
+	if w.max <= 0 {
+		if len(p) > 0 {
 			w.truncated = true
 		}
-	} else if len(p) > 0 {
+		return len(p), nil
+	}
+	if len(p) >= w.max {
+		w.buf.Reset()
+		_, _ = w.buf.Write(p[len(p)-w.max:])
+		w.truncated = true
+		return len(p), nil
+	}
+	if w.buf.Len()+len(p) > w.max {
+		excess := w.buf.Len() + len(p) - w.max
+		_ = w.buf.Next(excess)
 		w.truncated = true
 	}
+	_, _ = w.buf.Write(p)
 	return len(p), nil
 }
 
@@ -279,7 +286,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				if grep != "" {
 					return filterAndTailLogText(string(out), grep, p.Lines), nil
 				}
-				return string(out), nil
+				return tailCompactLogOutput(string(out)), nil
 			}
 			if p.Path != "" {
 				clean := filepath.Clean(p.Path)
@@ -1174,6 +1181,13 @@ func readTailLinesFilteredInRoot(rootDir, relPath string, n int, grep string) (s
 	return readTailLinesFromFile(f, n, grep)
 }
 
+func tailCompactLogOutput(s string) string {
+	if len(s) <= maxCompactToolOutputBytes {
+		return s
+	}
+	return "...[earlier log lines truncated]\n" + truncateTailUTF8(s, maxCompactToolOutputBytes)
+}
+
 func filterAndTailLogText(raw, grep string, n int) string {
 	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
 	if needle := strings.ToLower(strings.TrimSpace(grep)); needle != "" {
@@ -1191,7 +1205,7 @@ func filterAndTailLogText(raw, grep string, n int) string {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return strings.Join(lines, "\n")
+	return tailCompactLogOutput(strings.Join(lines, "\n"))
 }
 
 func readTailLinesFromFile(f *os.File, n int, grep string) (string, error) {
@@ -1225,14 +1239,14 @@ func isDeniedConfigName(path string) bool {
 	lower := strings.ToLower(path)
 	for _, denied := range []string{
 		"shadow", "_key", ".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx",
-		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "htpasswd", ".netrc", ".pgpass",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "htpasswd", ".htpasswd", ".netrc", ".pgpass",
 	} {
 		if strings.Contains(lower, denied) {
 			return true
 		}
 	}
 	base := strings.ToLower(filepath.Base(filepath.Clean(path)))
-	if base == ".env" || strings.HasPrefix(base, ".env.") {
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || strings.Contains(base, ".env.") {
 		return true
 	}
 	return false

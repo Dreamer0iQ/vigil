@@ -122,7 +122,7 @@ func NewRegistry(deps Deps) *Registry {
 	registerReadOnlyTools(r, deps)
 	registerActionTools(r, deps)
 	if r.journal != nil {
-		registerDefaultReverters(r.journal)
+		registerDefaultReverters(r.journal, deps.Guard)
 	}
 	return r
 }
@@ -272,7 +272,11 @@ func (r *Registry) Execute(ctx context.Context, call core.ToolCall, allowAction 
 		redacted = stripCmdlineFromOutput(redacted)
 	}
 	if len(redacted) > 16384 {
-		redacted = truncateUTF8(redacted, 16384) + "\n...[truncated]"
+		if call.Name == "read_logs" {
+			redacted = "...[earlier log lines truncated]\n" + truncateTailUTF8(redacted, 16384)
+		} else {
+			redacted = truncateUTF8(redacted, 16384) + "\n...[truncated]"
+		}
 	}
 	if err != nil {
 		errMsg, _ := r.redactor.Redact(err.Error())
@@ -311,6 +315,24 @@ func truncateUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func truncateTailUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	// Prefer starting cleanly at the next line boundary when available within the kept tail.
+	if nl := strings.IndexByte(s[start:], '\n'); nl >= 0 && nl < len(s)-start-1 {
+		start += nl + 1
+	}
+	return s[start:]
 }
 
 // stripCmdlineFromOutput recursively removes attacker-controlled "cmdline" keys from

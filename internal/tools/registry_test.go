@@ -310,6 +310,10 @@ func makeSyntheticProcRoot(t *testing.T, procs map[int]struct {
 		if err := os.WriteFile(filepath.Join(d, "status"), []byte(status), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		statLine := fmt.Sprintf("%d (%s) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, info.comm, 100000+pid)
+		if err := os.WriteFile(filepath.Join(d, "stat"), []byte(statLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		if info.exe != "" {
 			if err := os.Symlink(info.exe, filepath.Join(d, "exe")); err != nil {
 				t.Fatal(err)
@@ -317,6 +321,15 @@ func makeSyntheticProcRoot(t *testing.T, procs map[int]struct {
 		}
 	}
 	return procDir
+}
+
+func stripIPTablesWaitArgs(t *testing.T, name string, args []string) []string {
+	t.Helper()
+	if len(args) < 2 || args[0] != "-w" || args[1] != "5" {
+		t.Errorf("%s invocation missing -w 5 lock wait flag: %v", name, args)
+		return args
+	}
+	return args[2:]
 }
 
 func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
@@ -353,19 +366,21 @@ func TestFirewallBackendsUFWNftablesIP6TablesAndDockerUser(t *testing.T) {
 			return []byte(ufwStatusOut), nil
 		}
 		if name == "iptables" || name == "ip6tables" {
-			if joined == "-L DOCKER-USER -n" {
+			eff := stripIPTablesWaitArgs(t, name, args)
+			effJoined := strings.Join(eff, " ")
+			if effJoined == "-L DOCKER-USER -n" {
 				if !hasDockerUser {
 					return nil, fmt.Errorf("iptables: No chain/target/match by that name")
 				}
 				return []byte("Chain DOCKER-USER"), nil
 			}
-			if len(args) >= 2 {
-				ruleKey := name + ":" + strings.Join(args[1:], " ")
+			if len(eff) >= 2 {
+				ruleKey := name + ":" + strings.Join(eff[1:], " ")
 				// Normalize "-I DOCKER-USER 1 ..." -> "DOCKER-USER ..." for -C/-D state parity.
-				if args[0] == "-I" && len(args) >= 3 && args[1] == "DOCKER-USER" && args[2] == "1" {
-					ruleKey = name + ":DOCKER-USER " + strings.Join(args[3:], " ")
+				if eff[0] == "-I" && len(eff) >= 3 && eff[1] == "DOCKER-USER" && eff[2] == "1" {
+					ruleKey = name + ":DOCKER-USER " + strings.Join(eff[3:], " ")
 				}
-				switch args[0] {
+				switch eff[0] {
 				case "-C":
 					if iptRules[ruleKey] {
 						return []byte(""), nil
@@ -602,11 +617,18 @@ func TestKillProcessCrowdSecSystemdDockerAndFreezeAuditing(t *testing.T) {
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		line := name + " " + strings.Join(args, " ")
 		cmds = append(cmds, line)
+		if name == "systemctl" && len(args) > 0 && args[0] == "show" {
+			u := args[len(args)-1]
+			return []byte(u + "\n" + u + "\n"), nil
+		}
 		if name == "systemctl" && len(args) > 0 && args[0] == "is-active" {
 			return []byte("active\n"), nil
 		}
 		if name == "systemctl" && len(args) > 0 && args[0] == "is-enabled" {
 			return []byte("enabled\n"), nil
+		}
+		if name == "cscli" && len(args) >= 2 && args[0] == "decisions" && args[1] == "list" {
+			return []byte("null\n"), nil
 		}
 		if name == "docker" && len(args) > 0 && args[0] == "inspect" {
 			return []byte("/app-worker|myapp:latest|11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff|running\n"), nil
@@ -930,9 +952,16 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 	}
 	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
-		// Allow read-only pre-checks (systemctl is-active/is-enabled, ufw status, docker inspect, iptables -L/-C).
+		// Allow read-only pre-checks (systemctl show/is-active/is-enabled, ufw status, docker inspect, cscli decisions list, iptables -w 5 -L/-C).
+		if name == "systemctl" && len(args) > 0 && args[0] == "show" {
+			u := args[len(args)-1]
+			return []byte(u + "\n" + u + "\n"), nil
+		}
 		if name == "systemctl" && (joined == "is-active nginx.service" || joined == "is-enabled nginx.service") {
 			return []byte("active\n"), nil
+		}
+		if name == "cscli" && len(args) >= 2 && args[0] == "decisions" && args[1] == "list" {
+			return []byte("null\n"), nil
 		}
 		if name == "ufw" && joined == "status" {
 			return []byte("Status: active\n"), nil
@@ -940,11 +969,14 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 		if name == "docker" && len(args) > 0 && args[0] == "inspect" {
 			return []byte("/app-worker|myapp:latest|11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff|running\n"), nil
 		}
-		if (name == "iptables" || name == "ip6tables") && len(args) > 0 && (args[0] == "-L" || args[0] == "-C") {
-			if args[0] == "-L" {
-				return []byte("Chain DOCKER-USER"), nil
+		if name == "iptables" || name == "ip6tables" {
+			eff := stripIPTablesWaitArgs(t, name, args)
+			if len(eff) > 0 && (eff[0] == "-L" || eff[0] == "-C") {
+				if eff[0] == "-L" {
+					return []byte("Chain DOCKER-USER"), nil
+				}
+				return nil, fmt.Errorf("rule not present")
 			}
-			return nil, fmt.Errorf("rule not present")
 		}
 		mutatingCalls++
 		return []byte("ok"), nil
