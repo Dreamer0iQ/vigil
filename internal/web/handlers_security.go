@@ -22,18 +22,26 @@ import (
 	"vigil/internal/netguard"
 )
 
-func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) {
+func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) string {
 	if s.deps.Store == nil || rec == nil {
-		return
+		return ""
 	}
 	if err := s.deps.Store.SaveAction(ctx, rec); err != nil {
-		slog.Warn("web: failed to persist audit action",
+		safeErr := s.redact(netguard.SanitizeURLError(err).Error())
+		slog.Error("web: failed to persist audit action",
 			"action_type", rec.ActionType,
 			"node_id", rec.NodeID,
 			"target", rec.Target,
-			"err", s.redact(netguard.SanitizeURLError(err).Error()),
+			"err", safeErr,
 		)
+		return "audit log persistence failed: " + safeErr
 	}
+	return ""
+}
+
+type vulnActionResponse struct {
+	*core.VulnFinding
+	AuditWarning string `json:"audit_warning,omitempty"`
 }
 
 func vulnServiceLockKey(nodeID, svc string) string {
@@ -154,7 +162,7 @@ func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
 	v.Status = core.VulnStatusQuarantined
 	v.UpdatedAt = time.Now().UTC()
 	params, _ := json.Marshal(map[string]any{"vuln_id": v.ID, "cve": v.CVE, "service": svc})
-	s.saveAuditAction(r.Context(), &core.ActionRecord{
+	auditWarn := s.saveAuditAction(r.Context(), &core.ActionRecord{
 		ID:         newID("act"),
 		NodeID:     v.NodeID,
 		ActionType: "vuln_quarantine",
@@ -164,7 +172,10 @@ func (s *Server) handleQuarantineVuln(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:  v.UpdatedAt,
 	})
 	s.publish("vuln", v.NodeID, "", v)
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, vulnActionResponse{
+		VulnFinding:  v,
+		AuditWarning: auditWarn,
+	})
 }
 
 func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
@@ -219,7 +230,7 @@ func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
 	v.Status = core.VulnStatusOpen
 	v.UpdatedAt = time.Now().UTC()
 	params, _ := json.Marshal(map[string]any{"vuln_id": v.ID, "cve": v.CVE, "service": svc})
-	s.saveAuditAction(r.Context(), &core.ActionRecord{
+	auditWarn := s.saveAuditAction(r.Context(), &core.ActionRecord{
 		ID:         newID("act"),
 		NodeID:     v.NodeID,
 		ActionType: "vuln_restore",
@@ -229,7 +240,10 @@ func (s *Server) handleRestoreVuln(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:  v.UpdatedAt,
 	})
 	s.publish("vuln", v.NodeID, "", v)
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, vulnActionResponse{
+		VulnFinding:  v,
+		AuditWarning: auditWarn,
+	})
 }
 
 func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
@@ -263,6 +277,11 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 	if days > 365 {
 		days = 365
 	}
+	matchExpr := strings.TrimSpace(v.CVE)
+	if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	note := strings.TrimSpace(req.Note)
 	if note == "" {
 		note = fmt.Sprintf("accepted risk %dd for %s", days, v.CVE)
@@ -272,28 +291,39 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 	rule := &core.TrustRule{
 		ID:        newID("tr"),
 		Scope:     "cve",
-		MatchExpr: v.CVE,
+		MatchExpr: matchExpr,
 		Note:      note,
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	prevStatus := v.Status
-	if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "vulnerability not found")
+	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
+		if err := atomicStore.SaveTrustRuleAndUpdateVuln(r.Context(), rule, id, core.VulnStatusAccepted); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "vulnerability not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
-	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if revErr := s.deps.Store.UpdateVulnStatus(rCtx, id, prevStatus); revErr != nil {
-			slog.Warn("web: failed to revert vuln status after SaveTrustRule error", "vuln_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+	} else {
+		prevStatus := v.Status
+		if err := s.deps.Store.UpdateVulnStatus(r.Context(), id, core.VulnStatusAccepted); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "vulnerability not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
 		}
-		cancel()
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
+		if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if revErr := s.deps.Store.UpdateVulnStatus(rCtx, id, prevStatus); revErr != nil {
+				slog.Warn("web: failed to revert vuln status after SaveTrustRule error", "vuln_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+			}
+			cancel()
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
 	}
 	v.Status = core.VulnStatusAccepted
 	v.UpdatedAt = now
@@ -731,7 +761,7 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 		"cloud_provider":    provider,
 		"cloud_instance_id": instanceID,
 	})
-	s.saveAuditAction(r.Context(), &core.ActionRecord{
+	auditWarn := s.saveAuditAction(r.Context(), &core.ActionRecord{
 		ID:         newID("act"),
 		NodeID:     node.ID,
 		ActionType: "node_set_cloud",
@@ -742,10 +772,14 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 	})
 
 	s.publish("node_updated", node.ID, "", node)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":   true,
 		"node": node,
-	})
+	}
+	if auditWarn != "" {
+		resp["audit_warning"] = auditWarn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
@@ -836,10 +870,11 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status = core.ActionStatusFailed
 	}
+	var auditWarn string
 	if s.deps.Store != nil {
 		params, _ := json.Marshal(map[string]any{"provider": ctrl.ProviderName(), "action": action})
 		snap, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
-		s.saveAuditAction(r.Context(), &core.ActionRecord{
+		auditWarn = s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:           newID("act"),
 			NodeID:       target.ID,
 			ActionType:   "cloud_" + action,
@@ -861,6 +896,9 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 		"action":      action,
 		"provider":    ctrl.ProviderName(),
 		"snapshot_id": snapshotID,
+	}
+	if auditWarn != "" {
+		res["audit_warning"] = auditWarn
 	}
 	s.publish("cloud_action", target.ID, "", res)
 	writeJSON(w, http.StatusOK, res)
@@ -905,9 +943,10 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var auditWarn string
 	if s.deps.Store != nil {
 		params, _ := json.Marshal(map[string]any{"binary_sha256": node.BinarySHA256})
-		s.saveAuditAction(r.Context(), &core.ActionRecord{
+		auditWarn = s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:         newID("act"),
 			NodeID:     node.ID,
 			ActionType: "node_repin",
@@ -918,10 +957,14 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":   true,
 		"node": node,
-	})
+	}
+	if auditWarn != "" {
+		resp["audit_warning"] = auditWarn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type nodeUnquarantiner interface {
@@ -1069,12 +1112,13 @@ func (s *Server) handleNodeUnquarantine(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	var auditWarn string
 	if s.deps.Store != nil {
 		target := strings.TrimSpace(node.Name)
 		if target == "" {
 			target = nodeID
 		}
-		s.saveAuditAction(r.Context(), &core.ActionRecord{
+		auditWarn = s.saveAuditAction(r.Context(), &core.ActionRecord{
 			ID:         newID("act"),
 			NodeID:     nodeID,
 			ActionType: "node_unquarantine",
@@ -1086,11 +1130,15 @@ func (s *Server) handleNodeUnquarantine(w http.ResponseWriter, r *http.Request) 
 	}
 
 	s.publish("node_updated", nodeID, "", *node)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"node_id": nodeID,
 		"status":  status,
-	})
+	}
+	if auditWarn != "" {
+		resp["audit_warning"] = auditWarn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListTrust(w http.ResponseWriter, r *http.Request) {
@@ -1136,8 +1184,8 @@ func (s *Server) handleCreateTrust(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid trust scope %q", req.Scope))
 		return
 	}
-	if isOverlyBroadTrustMatchExpr(matchExpr) {
-		writeError(w, http.StatusBadRequest, "wildcard-only match_expr is not allowed")
+	if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1371,8 +1419,15 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfgMu.Lock()
+	// Serialize the full read -> validate -> OnConfigUpdate -> commit cycle via
+	// cfgUpdateMu so concurrent provider saves never interleave or clobber one
+	// another, and never speculatively mutate *s.deps.Config before OnConfigUpdate
+	// succeeds (avoiding both rollback races and cfgMu lock inversion/deadlock
+	// when OnConfigUpdate itself updates a.cfg under a.cfgMu).
+	s.cfgUpdateMu.Lock()
+	s.cfgMu.RLock()
 	prev := *s.deps.Config
+	s.cfgMu.RUnlock()
 	next := prev
 
 	if req.BaseURL != nil {
@@ -1380,7 +1435,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Preset != nil && strings.TrimSpace(*req.Preset) != "" {
 		if err := next.ApplyPreset(*req.Preset); err != nil {
-			s.cfgMu.Unlock()
+			s.cfgUpdateMu.Unlock()
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1413,7 +1468,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		fp := strings.ToLower(strings.TrimSpace(*req.FallbackPreset))
 		if fp != "" {
 			if _, ok := config.Presets[fp]; !ok {
-				s.cfgMu.Unlock()
+				s.cfgUpdateMu.Unlock()
 				writeError(w, http.StatusBadRequest, "unknown fallback_preset")
 				return
 			}
@@ -1449,7 +1504,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		{"fallback_base_url", next.Provider.FallbackBaseURL},
 	} {
 		if err := validateProviderURL(check.field, check.raw); err != nil {
-			s.cfgMu.Unlock()
+			s.cfgUpdateMu.Unlock()
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1514,19 +1569,19 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		next.Provider.FallbackAPIKey = ""
 	}
 
-	*s.deps.Config = next
 	cfgCopy := next
-	s.cfgMu.Unlock()
-
 	if s.deps.OnConfigUpdate != nil {
 		if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
-			s.cfgMu.Lock()
-			*s.deps.Config = prev
-			s.cfgMu.Unlock()
+			s.cfgUpdateMu.Unlock()
 			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
 	}
+
+	s.cfgMu.Lock()
+	*s.deps.Config = cfgCopy
+	s.cfgMu.Unlock()
+	s.cfgUpdateMu.Unlock()
 
 	s.publish("config_updated", cfgCopy.NodeName, "", map[string]any{
 		"preset": cfgCopy.Provider.Preset,

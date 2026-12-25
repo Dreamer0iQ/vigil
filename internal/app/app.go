@@ -403,6 +403,7 @@ type Subsystems struct {
 	Intrusion      *collector.IntrusionCollector
 	Vulns          *collector.VulnsCollector
 	DDOSLogs       *collector.DDOSLogsCollector
+	Cron           *collector.CronCollector
 	Registry       *tools.Registry
 	Manager        *collector.Manager
 }
@@ -509,6 +510,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
 	ddosLogs := collector.NewDDOSLogsCollector(nodeID, safeDuration(cfg.Intervals.DDOSec, 15*time.Second), guard, watchLogs, DefaultAccessLogs())
+	cronCollector := collector.NewCronCollector(nodeID, 5*time.Minute)
 
 	registry := tools.NewRegistry(tools.Deps{
 		NodeID:    nodeID,
@@ -531,6 +533,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	manager.Register(intrusion)
 	manager.Register(vulns)
 	manager.Register(ddosLogs)
+	manager.Register(cronCollector)
 
 	return &Subsystems{
 		Config:         cfg,
@@ -546,6 +549,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		Intrusion:      intrusion,
 		Vulns:          vulns,
 		DDOSLogs:       ddosLogs,
+		Cron:           cronCollector,
 		Registry:       registry,
 		Manager:        manager,
 	}, nil
@@ -969,6 +973,7 @@ func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server,
 		Addr:              webAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
@@ -1166,6 +1171,11 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	go func() {
 		defer wg.Done()
 		persistMetricsLoop(runCtx, sub.Survival, sub.Store)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		persistLocalSnapshotLoop(runCtx, cfg.NodeName, sub, 5*time.Second, 60*time.Second)
 	}()
 	wg.Add(1)
 	go func() {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"vigil/internal/core"
 	"vigil/internal/hub"
 	"vigil/internal/policy"
+	"vigil/internal/web"
 )
 
 const (
@@ -535,6 +537,96 @@ func (a *App) hasLLMKey() bool {
 	return configured
 }
 
+func (a *App) isPaused() bool {
+	if a == nil {
+		return false
+	}
+	if eng := a.activeEngine(); eng != nil {
+		return eng.IsPaused()
+	}
+	return false
+}
+
+func (a *App) autoBanSSHBruteEnabled() bool {
+	if a == nil {
+		return false
+	}
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.cfg == nil {
+		return false
+	}
+	return a.cfg.Policy.AutoBanSSHBruteEnabled()
+}
+
+// AnalyzeIncident runs on-demand read-only LLM triage and remediation planning
+// on an open incident (routing through hubRoutingEngine for local or remote
+// nodes), persists the updated triage via SaveTriageResult, and publishes
+// incident_updated on the EventBus.
+func (a *App) AnalyzeIncident(ctx context.Context, incidentID string) (*core.Incident, error) {
+	id := strings.TrimSpace(incidentID)
+	if id == "" {
+		return nil, core.ErrNotFound
+	}
+	if a == nil || a.sub == nil || a.sub.Store == nil {
+		return nil, errors.New("incident store unavailable")
+	}
+	inc, err := a.sub.Store.GetIncident(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if inc == nil {
+		return nil, core.ErrNotFound
+	}
+	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+		return nil, fmt.Errorf("%w: incident %s has status %q", web.ErrIncidentNotAnalyzable, inc.ID, inc.Status)
+	}
+	if a.isPaused() {
+		return nil, fmt.Errorf("%w: agent is paused; resume kill-switch to analyze incidents", web.ErrAnalysisUnavailable)
+	}
+	if !a.hasLLMKey() {
+		return nil, fmt.Errorf("%w: LLM provider not configured; set an API key or local provider first", web.ErrAnalysisUnavailable)
+	}
+	eng := a.activeEngine()
+	if eng == nil {
+		return nil, fmt.Errorf("%w: agent engine unavailable", web.ErrAnalysisUnavailable)
+	}
+
+	updated, err := eng.TriageIncident(ctx, inc)
+	if err != nil {
+		if errors.Is(err, agent.ErrPaused) {
+			return nil, fmt.Errorf("%w: agent is paused; resume kill-switch to analyze incidents", web.ErrAnalysisUnavailable)
+		}
+		return nil, err
+	}
+	if updated == nil {
+		updated = inc
+	}
+
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := saveIncidentTriage(saveCtx, a.sub.Store, updated); err != nil {
+		return nil, fmt.Errorf("persist analyzed incident %s: %w", inc.ID, err)
+	}
+	if fresh, getErr := a.sub.Store.GetIncident(saveCtx, id); getErr == nil && fresh != nil {
+		updated = fresh
+	}
+	if a.sub.Bus != nil {
+		ts := updated.UpdatedAt
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     updated.NodeID,
+			IncidentID: updated.ID,
+			Payload:    *updated,
+			TS:         ts,
+		})
+	}
+	return updated, nil
+}
+
 func saveIncidentTriage(ctx context.Context, st core.Store, inc *core.Incident) error {
 	if st == nil || inc == nil {
 		return nil
@@ -543,6 +635,349 @@ func saveIncidentTriage(ctx context.Context, st core.Store, inc *core.Incident) 
 		return atomicStore.SaveTriageResult(ctx, *inc)
 	}
 	return st.SaveIncident(ctx, inc)
+}
+
+var autoBanCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isAutoBannablePublicIP(ip string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return false
+	}
+	if autoBanCGNATPrefix.Contains(addr) {
+		return false
+	}
+	if policy.IsKnownCDNIP(addr.String()) {
+		return false
+	}
+	return true
+}
+
+func sshBruteFailures(inc *core.Incident) int {
+	if inc == nil {
+		return 0
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &raw); err != nil || raw == nil {
+		return 0
+	}
+	for _, k := range []string{"failures", "attempts", "hits", "count"} {
+		if v, ok := raw[k]; ok {
+			return int(numericJSONFloat(v))
+		}
+	}
+	return 0
+}
+
+func isPolicyBlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, policy.ErrAntiLockout) || errors.Is(err, policy.ErrDangerousAction) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "policy denied") ||
+		strings.Contains(lower, "anti-lockout") ||
+		strings.Contains(lower, "dangerous or raw-shell")
+}
+
+func isProtectedFromAutoDismiss(inc *core.Incident) bool {
+	if inc == nil {
+		return true
+	}
+	if inc.Severity == core.SeverityCritical || isHubTamperOrMaydayIncident(inc) {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	title := strings.ToLower(strings.TrimSpace(inc.Title))
+	for _, needle := range []string{"mayday", "canary", "tamper"} {
+		if strings.Contains(fp, needle) || strings.Contains(title, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldAutoDismissBenignNoise(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+		return false
+	}
+	if inc.Verdict != core.VerdictBenignNoise {
+		return false
+	}
+	if inc.RecommendedAction != core.ActionNone {
+		return false
+	}
+	if isProtectedFromAutoDismiss(inc) {
+		return false
+	}
+	return true
+}
+
+// tryAutoDismissBenignNoise transitions non-critical LLM-confirmed benign_noise
+// incidents (with ActionNone and non-mayday/canary/tamper fingerprints) to
+// IncidentStatusIgnored so they stay out of the open queue and suppress noisy
+// push alerts, without ever reopening or overwriting closed incidents.
+func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident) bool {
+	if a == nil || !shouldAutoDismissBenignNoise(inc) {
+		return false
+	}
+	now := time.Now().UTC()
+	inc.UpdatedAt = now
+
+	if a.sub != nil && a.sub.Store != nil {
+		sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		if cur, err := a.sub.Store.GetIncident(sCtx, inc.ID); err == nil && cur != nil {
+			if strings.ToLower(strings.TrimSpace(cur.Status)) != core.IncidentStatusOpen {
+				return false
+			}
+			if cur.Severity == core.SeverityCritical || isProtectedFromAutoDismiss(cur) {
+				return false
+			}
+		}
+		if err := saveIncidentTriage(sCtx, a.sub.Store, inc); err != nil {
+			slog.Warn("save benign_noise triage before auto-dismiss failed", "incident", inc.ID, "err", err)
+		}
+		claimed := false
+		if atomicStore, ok := a.sub.Store.(core.IncidentAtomicStore); ok {
+			var cErr error
+			claimed, cErr = atomicStore.ClaimIncidentForResolve(sCtx, inc.ID)
+			if cErr != nil {
+				slog.Warn("claim benign_noise incident for auto-dismiss failed", "incident", inc.ID, "err", cErr)
+				return false
+			}
+			if !claimed {
+				return false
+			}
+		}
+		if err := a.sub.Store.UpdateIncidentStatus(sCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
+			slog.Warn("auto-dismiss benign_noise UpdateIncidentStatus failed", "incident", inc.ID, "err", err)
+			if claimed {
+				_ = a.sub.Store.UpdateIncidentStatus(sCtx, inc.ID, core.IncidentStatusOpen)
+			}
+			return false
+		}
+	}
+
+	inc.Status = core.IncidentStatusIgnored
+	if a.sub != nil && a.sub.Manager != nil && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
+		a.sub.Manager.ClearFingerprint(inc.Fingerprint)
+	}
+	if a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         now,
+		})
+	}
+	slog.Info("auto-dismissed benign_noise incident", "incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint)
+	return true
+}
+
+func (a *App) canExecAutoBan(nodeID string) bool {
+	if a == nil {
+		return false
+	}
+	if a.routedEngine != nil {
+		if a.routedEngine.isRemote(nodeID) {
+			return a.routedEngine.hub != nil
+		}
+		return a.routedEngine.baseTools != nil
+	}
+	if a.isRemoteNode(nodeID) {
+		return a.hubSrv != nil
+	}
+	return a.sub != nil && a.sub.Registry != nil
+}
+
+func (a *App) execAutoBanTool(ctx context.Context, nodeID, toolName string, args map[string]any) (string, error) {
+	if a.routedEngine != nil {
+		return a.routedEngine.ExecTool(ctx, nodeID, toolName, args, true)
+	}
+	return a.execActionTool(ctx, nodeID, toolName, args)
+}
+
+// tryAutoBanSSHBrute automatically bans confirmed public SSH brute-force
+// attacker IPs on the target node (local or remote via hubRoutingEngine),
+// strictly respecting PolicyConfig.AutoBanSSHBruteEnabled, PolicyGuard
+// anti-lockout invariants, owner/CDN/private IP checks, and Action Journal
+// 24h Undo + Dead-Man's Switch safety.
+func (a *App) tryAutoBanSSHBrute(ctx context.Context, inc *core.Incident, usedTier0 bool) bool {
+	if a == nil || inc == nil {
+		return false
+	}
+	if !a.autoBanSSHBruteEnabled() || a.isPaused() {
+		return false
+	}
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if !strings.HasPrefix(fpLower, "ssh_brute:") {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+		return false
+	}
+	if inc.Verdict != core.VerdictAttack || inc.RecommendedAction != core.ActionContain {
+		return false
+	}
+	if usedTier0 && sshBruteFailures(inc) < 10 {
+		return false
+	}
+
+	targetIP := extractBlockableTargetIP(inc)
+	if !isAutoBannablePublicIP(targetIP) {
+		slog.Info("skipping ssh_brute auto-ban for non-public or CDN IP", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP)
+		return false
+	}
+	if a.sub != nil && a.sub.Guard != nil {
+		if a.sub.Guard.IsOwnerIP(targetIP) {
+			slog.Info("skipping ssh_brute auto-ban for owner IP", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP)
+			return false
+		}
+		if err := a.sub.Guard.CheckAction("firewall_action", targetIP, map[string]any{"op": "block_ip", "ip": targetIP}); err != nil {
+			slog.Info("skipping ssh_brute auto-ban: policy guard denied", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP, "err", err)
+			return false
+		}
+	}
+
+	targetNode := firstNonEmpty(strings.TrimSpace(inc.NodeID), a.localNodeName())
+	if !a.canExecAutoBan(targetNode) {
+		slog.Debug("skipping ssh_brute auto-ban: no tool executor configured for node", "incident", inc.ID, "node", targetNode, "ip", targetIP)
+		return false
+	}
+
+	sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	claimed := false
+	if a.sub != nil && a.sub.Store != nil {
+		if cur, err := a.sub.Store.GetIncident(sCtx, inc.ID); err == nil && cur != nil {
+			if strings.ToLower(strings.TrimSpace(cur.Status)) != core.IncidentStatusOpen {
+				sCancel()
+				return false
+			}
+		}
+		if atomicStore, ok := a.sub.Store.(core.IncidentAtomicStore); ok {
+			var cErr error
+			claimed, cErr = atomicStore.ClaimIncidentForResolve(sCtx, inc.ID)
+			if cErr != nil || !claimed {
+				sCancel()
+				if cErr != nil {
+					slog.Warn("ssh_brute auto-ban claim failed", "incident", inc.ID, "err", cErr)
+				}
+				return false
+			}
+		}
+	}
+	sCancel()
+
+	revertClaim := func() {
+		if !claimed || a.sub == nil || a.sub.Store == nil {
+			return
+		}
+		rCtx, rCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = a.sub.Store.UpdateIncidentStatus(rCtx, inc.ID, core.IncidentStatusOpen)
+		rCancel()
+	}
+
+	execCtx, execCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer execCancel()
+
+	csArgs := map[string]any{
+		"ip":          targetIP,
+		"duration":    "4h",
+		"reason":      fmt.Sprintf("auto-ban confirmed SSH brute-force (%s)", inc.ID),
+		"incident_id": inc.ID,
+	}
+	usedTool := "crowdsec_ban"
+	usedArgs := csArgs
+	out, err := a.execAutoBanTool(execCtx, targetNode, "crowdsec_ban", csArgs)
+	if err != nil {
+		if isPolicyBlockError(err) {
+			slog.Warn("ssh_brute auto-ban blocked by PolicyGuard", "incident", inc.ID, "node", targetNode, "ip", targetIP, "err", err)
+			revertClaim()
+			return false
+		}
+		fwArgs := map[string]any{
+			"op":          "block_ip",
+			"ip":          targetIP,
+			"incident_id": inc.ID,
+		}
+		usedTool = "firewall_action"
+		usedArgs = fwArgs
+		out, err = a.execAutoBanTool(execCtx, targetNode, "firewall_action", fwArgs)
+		if err != nil {
+			slog.Warn("ssh_brute auto-ban execution failed; leaving incident open", "incident", inc.ID, "node", targetNode, "ip", targetIP, "err", err)
+			revertClaim()
+			return false
+		}
+	}
+
+	now := time.Now().UTC()
+	note := fmt.Sprintf("[auto-banned %s via %s]", targetIP, usedTool)
+	if strings.TrimSpace(inc.Summary) == "" {
+		inc.Summary = note
+	} else if !strings.Contains(inc.Summary, note) {
+		inc.Summary = strings.TrimSpace(inc.Summary) + " " + note
+	}
+	inc.UpdatedAt = now
+
+	if a.sub != nil && a.sub.Store != nil {
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if err := saveIncidentTriage(pCtx, a.sub.Store, inc); err != nil {
+			slog.Warn("save auto-ban summary failed", "incident", inc.ID, "err", err)
+		}
+		if err := a.sub.Store.UpdateIncidentStatus(pCtx, inc.ID, core.IncidentStatusContained); err != nil {
+			slog.Warn("update auto-banned incident status to contained failed", "incident", inc.ID, "err", err)
+			revertClaim()
+			pCancel()
+			return false
+		}
+		_ = a.sub.Store.SaveAgentStep(pCtx, &core.AgentStep{
+			ID:         newIncidentID(),
+			IncidentID: inc.ID,
+			StepNum:    1,
+			Phase:      core.PhaseResolve,
+			ToolName:   usedTool,
+			ToolArgs:   mustMarshalJSON(usedArgs),
+			ToolOutput: truncateStr(out, 2048),
+			Reasoning:  fmt.Sprintf("auto-banned confirmed SSH brute-force IP %s on %s via %s", targetIP, targetNode, usedTool),
+			CreatedAt:  now,
+		})
+		pCancel()
+	}
+
+	inc.Status = core.IncidentStatusContained
+	if a.sub != nil && a.sub.Manager != nil && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
+		a.sub.Manager.ClearFingerprint(inc.Fingerprint)
+	}
+	if a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         now,
+		})
+	}
+	slog.Info("auto-banned confirmed SSH brute-force IP", "incident", inc.ID, "node", targetNode, "ip", targetIP, "tool", usedTool)
+	return true
 }
 
 func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
@@ -554,6 +989,7 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	defer cancel()
 
 	runDeterministic := false
+	usedLLM := false
 	eng := a.activeEngine()
 	if eng != nil && a.hasLLMKey() && !eng.IsPaused() {
 		if triaged, err := eng.TriageIncident(tCtx, inc); err == nil && triaged != nil {
@@ -566,6 +1002,8 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 				if inc.RecommendedAction != prevAction || inc.CanResolve != prevCanResolve {
 					runDeterministic = true
 				}
+			} else {
+				usedLLM = true
 			}
 		} else if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
@@ -599,15 +1037,27 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 			}
 			sCancel()
 		}
-		if a.sub != nil && a.sub.Bus != nil {
-			a.sub.Bus.Publish(core.BusEvent{
-				Type:       "incident_updated",
-				NodeID:     inc.NodeID,
-				IncidentID: inc.ID,
-				Payload:    *inc,
-				TS:         inc.UpdatedAt,
-			})
+	}
+
+	if usedLLM && inc != nil {
+		if a.tryAutoDismissBenignNoise(ctx, inc) {
+			return
 		}
+	}
+
+	autoBanned := false
+	if inc != nil {
+		autoBanned = a.tryAutoBanSSHBrute(ctx, inc, !usedLLM)
+	}
+
+	if runDeterministic && inc != nil && !autoBanned && a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:       "incident_updated",
+			NodeID:     inc.NodeID,
+			IncidentID: inc.ID,
+			Payload:    *inc,
+			TS:         inc.UpdatedAt,
+		})
 	}
 	if a.notifierFn != nil {
 		// Detach from expired triage context so operator alerts are never dropped on timeout.
@@ -698,7 +1148,10 @@ func isPerIPDDOSSignal(sig core.Signal) bool {
 		return false
 	}
 	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
-	for _, pfx := range []string{"id_enum:", "http_brute:", "ssh_brute:", "path_traversal:"} {
+	if isGlobalHTTPFloodFingerprint(fp) {
+		return false
+	}
+	for _, pfx := range []string{"id_enum:", "http_brute:", "ssh_brute:", "path_traversal:", "http_flood:"} {
 		if strings.HasPrefix(fp, pfx) {
 			return true
 		}
@@ -716,6 +1169,8 @@ func applyDeterministicTriage(inc *core.Incident) {
 	}
 	lower := strings.ToLower(inc.Title + " " + inc.Source + " " + inc.Evidence)
 	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	isGlobalFlood := isGlobalHTTPFloodFingerprint(fpLower)
+	isSYNFlood := isSYNFloodFingerprint(fpLower)
 	ip := extractTargetIP(inc)
 	isCDN := ip != "" && policy.IsKnownCDNIP(ip)
 
@@ -724,9 +1179,14 @@ func applyDeterministicTriage(inc *core.Incident) {
 		case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
 			inc.Severity = core.SeverityCritical
 			inc.Verdict = core.VerdictCompromise
+		case isGlobalFlood || isSYNFlood:
+			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+				inc.Severity = core.SeverityHigh
+			}
+			inc.Verdict = core.VerdictAttack
 		case strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") && (isCDN || strings.HasPrefix(fpLower, "cdn_realip_misconfig:") || strings.HasPrefix(fpLower, "high_egress:")):
 			inc.Verdict = core.VerdictMisconfig
-		case strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion") || strings.Contains(lower, "syn_recv") || strings.Contains(lower, "flood"):
+		case isPerIPHTTPFloodFingerprint(fpLower) || strings.Contains(lower, "ddos") || strings.Contains(lower, "brute") || strings.Contains(lower, "intrusion") || strings.Contains(lower, "syn_recv") || strings.Contains(lower, "flood"):
 			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 				inc.Severity = core.SeverityHigh
 			}
@@ -755,12 +1215,24 @@ func applyDeterministicTriage(inc *core.Incident) {
 	if strings.TrimSpace(inc.Summary) == "" {
 		base := strings.TrimSpace(inc.Title)
 		switch {
+		case isGlobalFlood:
+			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (distributed L7 flood: enable CDN/Cloudflare Under Attack Mode, WAF rate limits, or nginx limit_req; do not firewall-block a single IP blindly)", firstNonEmpty(base, "Distributed L7 HTTP flood"))
+		case isSYNFlood:
+			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (L4 TCP SYN flood: verify sysctl net.ipv4.tcp_syncookies=1 and engage upstream L3/L4 DDoS filtering)", firstNonEmpty(base, "TCP SYN flood"))
 		case strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") && isCDN:
 			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (source IP %s is a known CDN/proxy edge; configure real-IP headers instead of firewall-blocking)", base, ip)
 		case base != "":
 			inc.Summary = "[tier-0 deterministic triage] " + base
 		default:
 			inc.Summary = "[tier-0 deterministic triage]"
+		}
+	}
+	if strings.TrimSpace(inc.ProposedPlan) == "" {
+		switch {
+		case isGlobalFlood:
+			inc.ProposedPlan = "Enable CDN/Cloudflare Under Attack Mode or WAF rate limiting and apply nginx/caddy limit_req rules rather than blocking a single IP."
+		case isSYNFlood:
+			inc.ProposedPlan = "Verify sysctl net.ipv4.tcp_syncookies=1, check net.core.somaxconn / tcp_max_syn_backlog, and enable upstream L3/L4 SYN filtering."
 		}
 	}
 	inc.UpdatedAt = time.Now().UTC()
@@ -770,6 +1242,13 @@ func applyDeterministicAction(inc *core.Incident) {
 	if inc == nil {
 		return
 	}
+	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if isGlobalHTTPFloodFingerprint(fpLower) || isSYNFloodFingerprint(fpLower) {
+		inc.RecommendedAction = core.ActionNone
+		inc.CanResolve = false
+		return
+	}
+
 	ip := extractTargetIP(inc)
 	isCDN := ip != "" && policy.IsKnownCDNIP(ip)
 	hasIP := ip != "" && !isCDN
@@ -781,7 +1260,6 @@ func applyDeterministicAction(inc *core.Incident) {
 	hasUnit := unitErr == nil
 
 	if strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") {
-		fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
 		switch {
 		case isCDN || strings.HasPrefix(fpLower, "cdn_realip_misconfig:") || strings.HasPrefix(fpLower, "high_egress:"):
 			inc.RecommendedAction = core.ActionManual
@@ -998,7 +1476,8 @@ func (a *App) triageDeterministic(ctx context.Context, inc *core.Incident) {
 		}
 		sCancel()
 	}
-	if a.sub != nil && a.sub.Bus != nil {
+	autoBanned := a.tryAutoBanSSHBrute(ctx, inc, true)
+	if !autoBanned && a.sub != nil && a.sub.Bus != nil {
 		a.sub.Bus.Publish(core.BusEvent{
 			Type:       "incident_updated",
 			NodeID:     inc.NodeID,
@@ -1289,6 +1768,76 @@ func persistMetricsLoop(ctx context.Context, col *collector.SurvivalCollector, s
 			if !m.Timestamp.IsZero() {
 				_ = st.SaveMetrics(ctx, &m)
 			}
+		}
+	}
+}
+
+// collectNodeSnapshot assembles a point-in-time NodeSnapshot (services, listening
+// ports, and scheduled cron/timer entries) from the local collectors.
+func collectNodeSnapshot(ctx context.Context, nodeID string, sub *Subsystems) *core.NodeSnapshot {
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		id = "local"
+	}
+	snap := &core.NodeSnapshot{
+		NodeID:      id,
+		CollectedAt: time.Now().UTC(),
+	}
+	if sub == nil {
+		return snap
+	}
+	if sub.Services != nil {
+		snap.Services = sub.Services.LatestServices()
+	}
+	if sub.Exposure != nil {
+		snap.Ports = sub.Exposure.LatestPorts()
+	}
+	if sub.Cron != nil {
+		snap.CronJobs = sub.Cron.Snapshot(ctx)
+	}
+	return snap
+}
+
+// persistLocalSnapshotLoop runs on solo and hub roles to persist the local node's
+// latest NodeSnapshot (services, ports, and cron jobs) so fleet APIs such as
+// GET /api/cron see both local and remote nodes uniformly via Store.ListLatestNodeSnapshots.
+func persistLocalSnapshotLoop(ctx context.Context, nodeID string, sub *Subsystems, initialDelay, interval time.Duration) {
+	if sub == nil || sub.Store == nil {
+		return
+	}
+	if initialDelay <= 0 {
+		initialDelay = 5 * time.Second
+	}
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+
+	saveOnce := func() {
+		sCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		snap := collectNodeSnapshot(sCtx, nodeID, sub)
+		if err := sub.Store.SaveNodeSnapshot(sCtx, snap); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("local node snapshot save failed", "node", snap.NodeID, "err", err)
+		}
+	}
+
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		saveOnce()
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			saveOnce()
 		}
 	}
 }
@@ -1831,16 +2380,10 @@ func telemetrySyncLoop(ctx context.Context, nodeID string, sender telemetrySende
 
 	pushOnce := func() {
 		now := time.Now().UTC()
-		snap := &core.NodeSnapshot{
-			NodeID:      nodeID,
-			CollectedAt: now,
-		}
-		if sub.Services != nil {
-			snap.Services = sub.Services.LatestServices()
-		}
-		if sub.Exposure != nil {
-			snap.Ports = sub.Exposure.LatestPorts()
-		}
+		snapCtx, snapCancel := context.WithTimeout(ctx, telemetrySendTimeout)
+		snap := collectNodeSnapshot(snapCtx, nodeID, sub)
+		snapCancel()
+		snap.CollectedAt = now
 		var metrics *core.SurvivalMetrics
 		if sub.Survival != nil {
 			if m := sub.Survival.Latest(); !m.Timestamp.IsZero() {

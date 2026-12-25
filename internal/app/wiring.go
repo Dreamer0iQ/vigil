@@ -581,22 +581,33 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			if matchExpr == "" {
 				return errors.New("incident fingerprint or id required")
 			}
-			exp := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
-			if err := a.sub.Store.SaveTrustRule(tCtx, &core.TrustRule{
+			if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			exp := now.Add(time.Duration(days) * 24 * time.Hour)
+			rule := &core.TrustRule{
 				ID:        newIncidentID(),
 				Scope:     "fingerprint",
 				MatchExpr: matchExpr,
 				Note:      fmt.Sprintf("Trusted via Telegram for %dd", days),
 				ExpiresAt: &exp,
-				CreatedAt: time.Now().UTC(),
-			}); err != nil {
-				return err
+				CreatedAt: now,
+			}
+			if atomicStore, ok := a.sub.Store.(core.TrustRuleAtomicStore); ok {
+				if err := atomicStore.SaveTrustRuleAndUpdateIncident(tCtx, rule, inc.ID, core.IncidentStatusIgnored); err != nil {
+					return err
+				}
+			} else {
+				if err := a.sub.Store.SaveTrustRule(tCtx, rule); err != nil {
+					return err
+				}
+				if err := a.sub.Store.UpdateIncidentStatus(tCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
+					return err
+				}
 			}
 			inc.Status = core.IncidentStatusIgnored
-			inc.UpdatedAt = time.Now().UTC()
-			if err := a.sub.Store.UpdateIncidentStatus(tCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
-				return err
-			}
+			inc.UpdatedAt = now
 			if a.sub.Manager != nil && inc.Fingerprint != "" {
 				a.sub.Manager.ClearFingerprint(inc.Fingerprint)
 			}
@@ -805,6 +816,12 @@ func (a *App) buildWebDeps() web.Deps {
 		ServicesFn: func(_ context.Context) []core.ServiceStatus {
 			return a.sub.Services.LatestServices()
 		},
+		CronFn: func(cCtx context.Context) []core.CronJob {
+			if a.sub == nil || a.sub.Cron == nil {
+				return nil
+			}
+			return a.sub.Cron.Snapshot(cCtx)
+		},
 		ScanFn: func(sCtx context.Context) error {
 			a.sub.Manager.CollectOnce(sCtx)
 			return nil
@@ -838,9 +855,13 @@ func (a *App) buildWebDeps() web.Deps {
 			_, err := a.execActionTool(rCtx, nodeID, "systemd_action", map[string]any{"op": "enable", "unit": service})
 			return err
 		},
-		WorkWindowFn:  a.setWorkWindow,
-		DeployPhaseFn: a.getDeployPhase,
+		WorkWindowFn:      a.setWorkWindow,
+		DeployPhaseFn:     a.getDeployPhase,
+		AnalyzeIncidentFn: a.AnalyzeIncident,
 		RedactorFn: func(s string) string {
+			if a.sub == nil || a.sub.Redactor == nil {
+				return s
+			}
 			out, _ := a.sub.Redactor.Redact(s)
 			return out
 		},

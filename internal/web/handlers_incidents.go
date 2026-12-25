@@ -7,13 +7,20 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"regexp"
 	"strings"
 	"time"
 
+	"vigil/internal/agent"
 	"vigil/internal/core"
 	"vigil/internal/netguard"
+)
+
+var (
+	// ErrIncidentNotAnalyzable indicates an incident is closed or currently resolving and cannot be analyzed.
+	ErrIncidentNotAnalyzable = errors.New("incident is not open for analysis")
+	// ErrAnalysisUnavailable indicates LLM incident analysis cannot run because the provider is unconfigured or the agent is paused.
+	ErrAnalysisUnavailable = errors.New("LLM analysis unavailable")
 )
 
 const (
@@ -99,28 +106,6 @@ func isAllowedTrustScope(scope string) bool {
 	default:
 		return false
 	}
-}
-
-// isOverlyBroadTrustMatchExpr rejects global wildcard expressions (e.g. "*", "**",
-// "*.*", "*:*", "*/*", "/*", "?", "0.0.0.0/0", "::/0") that would silently suppress
-// every alert across a trust scope.
-func isOverlyBroadTrustMatchExpr(expr string) bool {
-	trimmed := strings.TrimSpace(expr)
-	if trimmed == "" {
-		return true
-	}
-	if pfx, err := netip.ParsePrefix(trimmed); err == nil && pfx.Bits() == 0 {
-		return true
-	}
-	if strings.ContainsAny(trimmed, "*?") {
-		for _, r := range trimmed {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-				return false
-			}
-		}
-		return true
-	}
-	return false
 }
 
 func validateTrustTTLDays(ttlDays, days *int, defaultDays int) (int, error) {
@@ -221,6 +206,144 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 		"incident":    inc,
 		"agent_steps": steps,
 		"evidence":    evidence,
+	})
+}
+
+func isKeylessLocalLLMConfig(preset, baseURL string) bool {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "ollama", "vllm", "lmstudio", "local":
+		return true
+	}
+	return strings.TrimSpace(baseURL) != "" && isLoopbackURL(baseURL)
+}
+
+func (s *Server) isLLMConfiguredForAnalysis(ctx context.Context) bool {
+	if s.deps.LLMStatusFn != nil {
+		st := s.deps.LLMStatusFn(ctx)
+		if st.HasAPIKey || isKeylessLocalLLMConfig(st.Preset, st.BaseURL) {
+			return true
+		}
+	}
+	cfg := s.snapshotConfig()
+	if strings.TrimSpace(cfg.Provider.APIKey) != "" {
+		return true
+	}
+	return isKeylessLocalLLMConfig(cfg.Provider.Preset, cfg.Provider.BaseURL)
+}
+
+func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := decodeOptionalJSON(w, r, &body); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "incident id is required")
+		return
+	}
+	if _, loaded := s.analyzingIncidents.LoadOrStore(id, struct{}{}); loaded {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being analyzed", id))
+		return
+	}
+	defer s.analyzingIncidents.Delete(id)
+
+	analyzeCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
+	defer cancel()
+
+	if s.deps.AnalyzeIncidentFn != nil {
+		if s.deps.AgentEngine == nil && s.localPaused.Load() {
+			writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
+			return
+		}
+		updated, err := s.deps.AnalyzeIncidentFn(analyzeCtx, id)
+		if err != nil {
+			switch {
+			case errors.Is(err, core.ErrNotFound):
+				writeError(w, http.StatusNotFound, "incident not found")
+			case errors.Is(err, ErrIncidentNotAnalyzable):
+				writeError(w, http.StatusConflict, s.redact(err.Error()))
+			case errors.Is(err, ErrAnalysisUnavailable), errors.Is(err, agent.ErrPaused):
+				writeError(w, http.StatusServiceUnavailable, s.redact(err.Error()))
+			default:
+				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			}
+			return
+		}
+		if updated == nil {
+			writeError(w, http.StatusInternalServerError, "incident analysis returned empty result")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"incident": updated,
+		})
+		return
+	}
+
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	inc, err := s.deps.Store.GetIncident(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
+	}
+	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s cannot be analyzed (status: %s)", id, inc.Status))
+		return
+	}
+	if s.isPaused() {
+		writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
+		return
+	}
+	if s.deps.AgentEngine == nil {
+		writeError(w, http.StatusServiceUnavailable, "LLM agent engine not configured")
+		return
+	}
+	if !s.isLLMConfiguredForAnalysis(r.Context()) {
+		writeError(w, http.StatusServiceUnavailable, "LLM provider not configured; set an API key or local provider first")
+		return
+	}
+
+	updated, err := s.deps.AgentEngine.TriageIncident(analyzeCtx, inc)
+	if err != nil {
+		if errors.Is(err, agent.ErrPaused) {
+			writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+		return
+	}
+	if updated == nil {
+		updated = inc
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer saveCancel()
+	if atomicStore, ok := s.deps.Store.(core.IncidentAtomicStore); ok {
+		if err := atomicStore.SaveTriageResult(saveCtx, *updated); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+	} else {
+		if err := s.deps.Store.SaveIncident(saveCtx, updated); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+	}
+	if fresh, getErr := s.deps.Store.GetIncident(saveCtx, id); getErr == nil && fresh != nil {
+		updated = fresh
+	}
+	s.publish("incident_updated", updated.NodeID, updated.ID, *updated)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"incident": updated,
 	})
 }
 
@@ -410,8 +533,8 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 	if matchExpr == "" {
 		matchExpr = inc.ID
 	}
-	if isOverlyBroadTrustMatchExpr(matchExpr) {
-		writeError(w, http.StatusBadRequest, "wildcard-only match_expr is not allowed")
+	if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ttlDays, ttlErr := validateTrustTTLDays(req.TTLDays, req.Days, cfg.Security.TrustTTLDays)
@@ -434,23 +557,34 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	prevStatus := inc.Status
-	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "incident not found")
+	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
+		if err := atomicStore.SaveTrustRuleAndUpdateIncident(r.Context(), rule, id, core.IncidentStatusIgnored); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
-	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
-			slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+	} else {
+		prevStatus := inc.Status
+		if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
 		}
-		cancel()
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
+		if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
+				slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+			}
+			cancel()
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
 	}
 	inc.Status = core.IncidentStatusIgnored
 	inc.UpdatedAt = now
@@ -492,9 +626,13 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 	if hours > 720 {
 		hours = 720
 	}
-	matchExpr := inc.Fingerprint
+	matchExpr := strings.TrimSpace(inc.Fingerprint)
 	if matchExpr == "" {
-		matchExpr = inc.ID
+		matchExpr = strings.TrimSpace(inc.ID)
+	}
+	if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	note := strings.TrimSpace(req.Note)
 	if note == "" {
@@ -511,23 +649,34 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	prevStatus := inc.Status
-	if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "incident not found")
+	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
+		if err := atomicStore.SaveTrustRuleAndUpdateIncident(r.Context(), rule, id, core.IncidentStatusMuted); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
-	}
-	if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
-			slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+	} else {
+		prevStatus := inc.Status
+		if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
 		}
-		cancel()
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
+		if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
+			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
+				slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+			}
+			cancel()
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
 	}
 	inc.Status = core.IncidentStatusMuted
 	inc.UpdatedAt = now

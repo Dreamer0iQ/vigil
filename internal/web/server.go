@@ -25,14 +25,18 @@ import (
 var staticFS embed.FS
 
 const (
-	authCookieName            = "vigil_token"
-	maskedSecretDisplay       = "••••••••"
-	defaultSSEKeepalive       = 15 * time.Second
-	defaultMaxSSEClients      = 64
-	defaultMaxSSEClientsPerIP = 8
-	maxRequestBodyBytes       = 1 << 20 // 1 MiB
-	defaultHealthPingCacheTTL = 2 * time.Second
-	defaultMetricsCacheTTL    = 5 * time.Second
+	authCookieName                 = "vigil_token"
+	maskedSecretDisplay            = "••••••••"
+	defaultSSEKeepalive            = 15 * time.Second
+	defaultSSEWriteDeadline        = 15 * time.Second
+	defaultMaxSSEClients           = 64
+	defaultMaxSSEClientsPerIP      = 8
+	maxRequestBodyBytes            = 1 << 20 // 1 MiB
+	defaultHealthPingCacheTTL      = 2 * time.Second
+	defaultMetricsCacheTTL         = 5 * time.Second
+	defaultMetricsPublicRatePerMin = 12
+	defaultMetricsPublicBurst      = 5
+	defaultMetricsPublicMaxEntries = 4096
 )
 
 var cryptoRandRead = rand.Read
@@ -95,6 +99,7 @@ type Deps struct {
 	SurvivalFn         func(ctx context.Context) core.SurvivalMetrics
 	PortsFn            func(ctx context.Context) []core.PortExposure
 	ServicesFn         func(ctx context.Context) []core.ServiceStatus
+	CronFn             func(ctx context.Context) []core.CronJob
 	ScanFn             func(ctx context.Context) error
 	VulnScanFn         func(ctx context.Context) ([]core.VulnFinding, error)
 	UndoFn             func(ctx context.Context, actionID string) error
@@ -103,28 +108,33 @@ type Deps struct {
 	RestoreServiceFn   func(ctx context.Context, nodeID, service string) error
 	WorkWindowFn       func(duration time.Duration) (core.DeployPhase, time.Time)
 	DeployPhaseFn      func() (core.DeployPhase, time.Time)
+	AnalyzeIncidentFn  func(ctx context.Context, incidentID string) (*core.Incident, error)
 	RedactorFn         func(s string) string
 }
 
 // Server serves the vigil REST API, SSE stream, and embedded dashboard UI.
 type Server struct {
-	deps      Deps
-	cfgMu     *sync.RWMutex
-	authToken string
-	handler   http.Handler
-	staticSub fs.FS
+	deps        Deps
+	cfgMu       *sync.RWMutex
+	cfgUpdateMu sync.Mutex
+	authToken   string
+	handler     http.Handler
+	staticSub   fs.FS
 
-	localPaused        atomic.Bool
-	keepaliveEvery     time.Duration
-	maxSSEClients      int
-	maxSSEClientsPerIP int
-	sseClients         atomic.Int32
-	sseIPMu            sync.Mutex
-	sseClientsByIP     map[string]int
-	loginLimiter       *loginRateLimiter
-	sessions           *sessionStore
-	resolvingIncidents sync.Map
-	vulnLocks          keyedLocker
+	localPaused          atomic.Bool
+	keepaliveEvery       time.Duration
+	sseWriteTimeout      time.Duration
+	maxSSEClients        int
+	maxSSEClientsPerIP   int
+	sseClients           atomic.Int32
+	sseIPMu              sync.Mutex
+	sseClientsByIP       map[string]int
+	loginLimiter         *loginRateLimiter
+	metricsPublicLimiter *metricsRateLimiter
+	sessions             *sessionStore
+	resolvingIncidents   sync.Map
+	analyzingIncidents   sync.Map
+	vulnLocks            keyedLocker
 
 	healthPingMu  sync.Mutex
 	healthPingAt  time.Time
@@ -172,20 +182,22 @@ func New(deps Deps) *Server {
 	}
 
 	s := &Server{
-		deps:               deps,
-		cfgMu:              cfgMu,
-		authToken:          token,
-		staticSub:          sub,
-		keepaliveEvery:     defaultSSEKeepalive,
-		maxSSEClients:      defaultMaxSSEClients,
-		maxSSEClientsPerIP: defaultMaxSSEClientsPerIP,
-		sseClientsByIP:     make(map[string]int),
-		loginLimiter:       newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
-		sessions:           newSessionStore(maxWebSessions, webSessionTTL, token),
-		healthPingTTL:      defaultHealthPingCacheTTL,
-		metricsCacheTTL:    defaultMetricsCacheTTL,
-		workPhase:          core.DeployNormal,
-		stopCh:             make(chan struct{}),
+		deps:                 deps,
+		cfgMu:                cfgMu,
+		authToken:            token,
+		staticSub:            sub,
+		keepaliveEvery:       defaultSSEKeepalive,
+		sseWriteTimeout:      defaultSSEWriteDeadline,
+		maxSSEClients:        defaultMaxSSEClients,
+		maxSSEClientsPerIP:   defaultMaxSSEClientsPerIP,
+		sseClientsByIP:       make(map[string]int),
+		loginLimiter:         newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
+		metricsPublicLimiter: newMetricsRateLimiter(defaultMetricsPublicRatePerMin, defaultMetricsPublicBurst, defaultMetricsPublicMaxEntries),
+		sessions:             newSessionStore(maxWebSessions, webSessionTTL, token),
+		healthPingTTL:        defaultHealthPingCacheTTL,
+		metricsCacheTTL:      defaultMetricsCacheTTL,
+		workPhase:            core.DeployNormal,
+		stopCh:               make(chan struct{}),
 	}
 	s.handler = s.buildHandler()
 	return s
@@ -265,23 +277,27 @@ func (s *Server) ListenAndServeWithTLS(httpSrv *http.Server) error {
 	return httpSrv.ListenAndServe()
 }
 
-// ListenAndServe starts a hardened HTTP/HTTPS server bound to addr using
-// cfg.Web.TLSCertPath/TLSKeyPath when configured.
-func (s *Server) ListenAndServe(addr string) error {
+func (s *Server) newHTTPServer(addr string) *http.Server {
 	if strings.TrimSpace(addr) == "" {
 		addr = s.snapshotConfig().Web.Listen
 	}
-	httpSrv := &http.Server{
+	return &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		// WriteTimeout is intentionally 0 so long-lived SSE streams are not terminated;
-		// per-request write deadlines are enforced by withWriteDeadline.
+		// per-request write deadlines are enforced by withWriteDeadline and per-event in SSE.
 		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 64 << 10,
 		ErrorLog:       newHTTPServerErrorLogger(slog.Default()),
 	}
-	return s.ListenAndServeWithTLS(httpSrv)
+}
+
+// ListenAndServe starts a hardened HTTP/HTTPS server bound to addr using
+// cfg.Web.TLSCertPath/TLSKeyPath when configured.
+func (s *Server) ListenAndServe(addr string) error {
+	return s.ListenAndServeWithTLS(s.newHTTPServer(addr))
 }
 
 func (s *Server) buildHandler() http.Handler {
@@ -300,9 +316,11 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/metrics/history", s.requireAuth(s.handleMetricsHistory))
 	mux.HandleFunc("GET /api/ports", s.requireAuth(s.handlePorts))
 	mux.HandleFunc("GET /api/services", s.requireAuth(s.handleServices))
+	mux.HandleFunc("GET /api/cron", s.requireAuth(s.handleListCronJobs))
 
 	mux.HandleFunc("GET /api/incidents", s.requireAuth(s.handleListIncidents))
 	mux.HandleFunc("GET /api/incidents/{id}", s.requireAuth(s.handleGetIncident))
+	mux.HandleFunc("POST /api/incidents/{id}/analyze", s.requireAuth(s.handleAnalyzeIncident))
 	mux.HandleFunc("POST /api/incidents/{id}/resolve", s.requireAuth(s.handleResolveIncident))
 	mux.HandleFunc("POST /api/incidents/{id}/trust", s.requireAuth(s.handleTrustIncident))
 	mux.HandleFunc("POST /api/incidents/{id}/mute", s.requireAuth(s.handleMuteIncident))

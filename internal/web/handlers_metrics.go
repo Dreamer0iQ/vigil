@@ -3,13 +3,111 @@ package web
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vigil/internal/core"
 )
+
+type metricsTokenBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+// metricsRateLimiter enforces a bounded per-IP token-bucket rate limit on
+// unauthenticated public /metrics scrapes.
+type metricsRateLimiter struct {
+	mu         sync.Mutex
+	ratePerSec float64
+	burst      float64
+	maxEntries int
+	entries    map[string]*metricsTokenBucket
+}
+
+func newMetricsRateLimiter(ratePerMin float64, burst int, maxEntries int) *metricsRateLimiter {
+	if ratePerMin <= 0 {
+		ratePerMin = defaultMetricsPublicRatePerMin
+	}
+	if burst <= 0 {
+		burst = defaultMetricsPublicBurst
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultMetricsPublicMaxEntries
+	}
+	return &metricsRateLimiter{
+		ratePerSec: ratePerMin / 60.0,
+		burst:      float64(burst),
+		maxEntries: maxEntries,
+		entries:    make(map[string]*metricsTokenBucket),
+	}
+}
+
+func (l *metricsRateLimiter) allow(rawIP string, now time.Time) (bool, time.Duration) {
+	if l == nil || l.ratePerSec <= 0 || l.burst <= 0 {
+		return true, 0
+	}
+	key := rateLimitKey(rawIP)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.entries == nil {
+		l.entries = make(map[string]*metricsTokenBucket)
+	}
+	b, exists := l.entries[key]
+	if !exists {
+		if len(l.entries) >= l.maxEntries {
+			// Reclaim idle buckets that have fully refilled back to burst capacity.
+			for k, cand := range l.entries {
+				if cand == nil {
+					delete(l.entries, k)
+					continue
+				}
+				if elapsed := now.Sub(cand.lastSeen); elapsed > 0 && cand.tokens+elapsed.Seconds()*l.ratePerSec >= l.burst {
+					delete(l.entries, k)
+				}
+			}
+			// If still at capacity, evict the oldest-seen entry to keep memory strictly bounded.
+			if len(l.entries) >= l.maxEntries {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, cand := range l.entries {
+					if oldestKey == "" || cand.lastSeen.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = cand.lastSeen
+					}
+				}
+				if oldestKey != "" {
+					delete(l.entries, oldestKey)
+				}
+			}
+		}
+		b = &metricsTokenBucket{
+			tokens:   l.burst,
+			lastSeen: now,
+		}
+		l.entries[key] = b
+	} else if elapsed := now.Sub(b.lastSeen); elapsed > 0 {
+		b.tokens = math.Min(l.burst, b.tokens+elapsed.Seconds()*l.ratePerSec)
+		b.lastSeen = now
+	}
+
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		return true, 0
+	}
+	needed := 1.0 - b.tokens
+	waitSec := needed / l.ratePerSec
+	retryAfter := time.Duration(math.Ceil(waitSec * float64(time.Second)))
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	return false, retryAfter
+}
 
 func promEscapeLabel(val string) string {
 	val = strings.ReplaceAll(val, `\`, `\\`)
@@ -34,8 +132,20 @@ type nodeResourceSample struct {
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
-	if !cfg.Web.MetricsPublic && !s.checkAuthWithRateLimit(w, r) {
-		return
+	if !cfg.Web.MetricsPublic {
+		if !s.checkAuthWithRateLimit(w, r) {
+			return
+		}
+	} else if s.authMethod(r) == authNone {
+		if allowed, retryAfter := s.metricsPublicLimiter.allow(s.clientIP(r), time.Now()); !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "metrics rate limit exceeded; retry later")
+			return
+		}
 	}
 
 	body, ok := s.renderMetricsCached(r.Context())
