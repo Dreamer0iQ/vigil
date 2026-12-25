@@ -100,19 +100,26 @@ type quickPrompt struct {
 	Prompt string
 }
 
+const (
+	incidentFilterActionable = "actionable"
+	incidentFilterOpenAll    = "open"
+	incidentFilterResolved   = "resolved"
+	incidentFilterAll        = ""
+)
+
 var askQuickPrompts = []quickPrompt{
 	{
-		Key:    "1",
+		Key:    "d",
 		Label:  "Disk check",
 		Prompt: "Analyze disk usage on this host and list safe cache/log cleanup opportunities without touching user or database data.",
 	},
 	{
-		Key:    "2",
+		Key:    "t",
 		Label:  "24h Threats",
 		Prompt: "Summarize security alerts, suspicious logins, anomalous processes, and threats observed over the last 24 hours.",
 	},
 	{
-		Key:    "3",
+		Key:    "k",
 		Label:  "Priority KEV patches",
 		Prompt: "List the highest-priority CISA KEV and internet-exposed CVEs to patch first, with exact remediation steps.",
 	},
@@ -194,6 +201,13 @@ type auditLoadedMsg struct {
 	err   error
 }
 
+type cronJobsLoadedMsg struct {
+	gen    int
+	nodeID string
+	items  []core.CronJob
+	err    error
+}
+
 type actionDoneMsg struct {
 	gen              int
 	toast            string
@@ -202,6 +216,14 @@ type actionDoneMsg struct {
 	refreshIncidents bool
 	refreshVulns     bool
 	refreshAudit     bool
+	refreshCron      bool
+}
+
+type analyzeDoneMsg struct {
+	gen int
+	id  string
+	inc *core.Incident
+	err error
 }
 
 type huntDoneMsg struct {
@@ -313,12 +335,14 @@ type Model struct {
 	sseDirtyIncidents bool
 	sseDirtyVulns     bool
 	sseDirtyAudit     bool
+	sseDirtyCron      bool
 	sseDirtyIncID     string
 	sseDirtyNodeID    string
 	inFlightOverview  bool
 	inFlightIncidents bool
 	inFlightVulns     bool
 	inFlightAudit     bool
+	inFlightCron      bool
 	inFlightNodeCtx   string
 	inFlightIncDetail string
 
@@ -331,11 +355,12 @@ type Model struct {
 
 	// Incidents
 	incidents            []core.Incident
-	incidentFilterStatus string // "open" or "" (all)
+	incidentFilterStatus string // "actionable", "open", "resolved", or "" (all)
 	incidentFilterNode   string // "" (all) or nodeID
 	selectedIncidentIdx  int
 	incidentDetails      map[string]*IncidentDetail
 	activeIncidentID     string
+	analyzingIncidentID  string
 	showTrace            bool
 	incidentVP           viewport.Model
 	auditActions         []core.ActionRecord
@@ -353,12 +378,23 @@ type Model struct {
 	cleanRunning      bool
 	cleanSelectedCand int
 
-	// Ask AI
+	// Ask
 	askNodeID   string
 	askMessages []askTurn
 	askInput    textInput
 	askVP       viewport.Model
 	askWaiting  bool
+
+	// Cron & Systemd Timers
+	cronJobs                 []core.CronJob
+	cronByNode               map[string][]core.CronJob
+	cronFilterSuspiciousOnly bool
+	cronFilterNode           string
+	selectedCronIdx          int
+	cronVP                   viewport.Model
+	loadingCron              bool
+	cronUnsupported          bool
+	cronLoaded               bool
 
 	// Shared widgets & notifications
 	spin      spinner.Model
@@ -382,7 +418,7 @@ func NewModel(opts Options) Model {
 
 	askIn := newTextInput()
 	askIn.Prompt = "❯ "
-	askIn.Placeholder = "Ask vigil in English or Russian... (Enter sends, Esc unfocuses)"
+	askIn.Placeholder = "Ask LLM via vigil (English / Russian)... (Enter sends, Tab switches tabs, Esc unfocuses)"
 	askIn.PromptStyle = stEmeraldBold
 	askIn.TextStyle = stText
 	askIn.PlaceholderStyle = stDim
@@ -426,12 +462,14 @@ func NewModel(opts Options) Model {
 		sseDebounce:          sseDebounceInterval,
 		portsByNode:          make(map[string][]core.PortExposure),
 		servicesByNode:       make(map[string][]core.ServiceStatus),
-		incidentFilterStatus: core.IncidentStatusOpen,
+		incidentFilterStatus: incidentFilterActionable,
 		incidentDetails:      make(map[string]*IncidentDetail),
 		incidentVP:           viewport.New(60, 20),
 		cleanReports:         make(map[string]*CleanReport),
 		askInput:             askIn,
 		askVP:                viewport.New(80, 16),
+		cronByNode:           make(map[string][]core.CronJob),
+		cronVP:               viewport.New(60, 20),
 		spin:                 sp,
 		hubModal: hubModalState{
 			targetInput: targetIn,
@@ -448,7 +486,9 @@ func NewModel(opts Options) Model {
 	}
 
 	m.resizeViewports()
+	m.syncAskBranding()
 	m.syncAskViewport(false)
+	m.syncCronViewport(false)
 	return m
 }
 
@@ -505,7 +545,7 @@ func (m Model) workspaceHeight() int {
 }
 
 func (m Model) hubMeta() HubMeta {
-	if m.overview != nil && (m.overview.Hub.Name != "" || m.overview.Hub.SSHTarget != "" || m.overview.Hub.Version != "") {
+	if m.overview != nil && (m.overview.Hub.Name != "" || m.overview.Hub.SSHTarget != "" || m.overview.Hub.Version != "" || m.overview.Hub.LLMModel != "") {
 		return m.overview.Hub
 	}
 	if m.backend != nil {
@@ -515,6 +555,70 @@ func (m Model) hubMeta() HubMeta {
 		Name:      "no hub",
 		AuthLabel: "disconnected",
 		Version:   m.version,
+	}
+}
+
+func (m Model) llmModelName() string {
+	return strings.TrimSpace(SanitizeTerminalText(m.hubMeta().LLMModel, false))
+}
+
+func (m Model) llmProviderName() string {
+	return strings.TrimSpace(SanitizeTerminalText(m.hubMeta().LLMProvider, false))
+}
+
+func (m Model) shortLLMDisplayName() string {
+	model := m.llmModelName()
+	if model == "" {
+		return ""
+	}
+	low := strings.ToLower(model)
+	switch {
+	case strings.Contains(low, "deepseek"):
+		return "DeepSeek"
+	case strings.Contains(low, "claude"):
+		return "Claude"
+	case strings.Contains(low, "gpt"):
+		return "GPT"
+	case strings.Contains(low, "gemini"):
+		return "Gemini"
+	case strings.Contains(low, "qwen"):
+		return "Qwen"
+	case strings.Contains(low, "llama"):
+		return "Llama"
+	case strings.Contains(low, "mistral"):
+		return "Mistral"
+	case strings.Contains(low, "grok"):
+		return "Grok"
+	default:
+		// Strip provider prefix like "openai/foo" and keep concise label.
+		if idx := strings.LastIndex(model, "/"); idx >= 0 && idx+1 < len(model) {
+			model = model[idx+1:]
+		}
+		return truncateDisplay(model, 14)
+	}
+}
+
+func (m Model) askPanelTitle() string {
+	model := m.llmModelName()
+	prov := m.llmProviderName()
+	if model == "" {
+		return "ASK · LLM wrapper (unconfigured)"
+	}
+	if prov != "" {
+		return fmt.Sprintf("ASK · %s (%s) via vigil", model, prov)
+	}
+	return fmt.Sprintf("ASK · %s via vigil", model)
+}
+
+func (m *Model) syncAskBranding() {
+	model := m.llmModelName()
+	if model != "" {
+		m.askInput.Placeholder = fmt.Sprintf("Ask %s via vigil (English / Russian)... (Enter sends, Tab switches tabs, Esc unfocuses)", model)
+	} else {
+		m.askInput.Placeholder = "Ask LLM via vigil (English / Russian)... (Enter sends, Tab switches tabs, Esc unfocuses)"
+	}
+	if len(m.askMessages) == 0 && !m.askWaiting {
+		m.syncAskViewport(false)
 	}
 }
 
@@ -608,6 +712,14 @@ func (m *Model) dispatchAuditCoalesced() tea.Cmd {
 	return m.fetchAuditCmd()
 }
 
+func (m *Model) dispatchCronJobsCoalesced(nodeID string) tea.Cmd {
+	if m.backend == nil || m.inFlightCron {
+		return nil
+	}
+	m.inFlightCron = true
+	return m.fetchCronJobsCmd(nodeID)
+}
+
 func (m *Model) dispatchNodeContextCoalesced(nodeID string) tea.Cmd {
 	if m.backend == nil || nodeID == "" || m.inFlightNodeCtx == nodeID {
 		return nil
@@ -626,7 +738,7 @@ func (m *Model) dispatchIncidentDetailCoalesced(id string) tea.Cmd {
 
 func (m *Model) hasDirtySSERefresh() bool {
 	return m.sseDirtyOverview || m.sseDirtyIncidents || m.sseDirtyVulns ||
-		m.sseDirtyAudit || m.sseDirtyIncID != "" || m.sseDirtyNodeID != ""
+		m.sseDirtyAudit || m.sseDirtyCron || m.sseDirtyIncID != "" || m.sseDirtyNodeID != ""
 }
 
 func (m *Model) flushDirtySSERefreshes(now time.Time) []tea.Cmd {
@@ -660,6 +772,17 @@ func (m *Model) flushDirtySSERefreshes(now time.Time) []tea.Cmd {
 	if m.sseDirtyAudit && !m.inFlightAudit {
 		m.sseDirtyAudit = false
 		if c := m.dispatchAuditCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	}
+	if m.sseDirtyCron && !m.inFlightCron {
+		m.sseDirtyCron = false
+		nodeID := ""
+		if m.tab == TabCron {
+			nodeID = m.cronFilterNode
+		}
+		if c := m.dispatchCronJobsCoalesced(nodeID); c != nil {
 			cmds = append(cmds, c)
 			dispatchedAny = true
 		}
@@ -729,6 +852,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resizeViewports()
 		m.syncIncidentViewport(false)
 		m.syncAskViewport(false)
+		m.syncCronViewport(false)
 		return m, nil
 
 	case spinner.TickMsg:
@@ -751,6 +875,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			} else if m.tab == TabVulns {
 				if c := m.dispatchVulnsCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
+			} else if m.tab == TabCron && !m.cronUnsupported {
+				if c := m.dispatchCronJobsCoalesced(m.cronFilterNode); c != nil {
+					cmds = append(cmds, c)
+				}
+			} else if m.tab == TabOverview && !m.cronUnsupported {
+				if c := m.dispatchCronJobsCoalesced(""); c != nil {
 					cmds = append(cmds, c)
 				}
 			}
@@ -777,6 +909,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.lastErr = ""
 		m.overview = msg.snap
+		m.syncAskBranding()
 		if msg.snap != nil && !msg.snap.UpdatedAt.IsZero() {
 			m.lastSyncAt = msg.snap.UpdatedAt
 		} else {
@@ -896,6 +1029,53 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case cronJobsLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightCron = false
+		m.loadingCron = false
+		if msg.err != nil {
+			if isCronNotFoundErr(msg.err) {
+				// Non-fatal graceful degradation when connected to an older Hub without /api/cron.
+				m.cronUnsupported = true
+				m.cronLoaded = false
+				m.cronJobs = nil
+				m.cronByNode = make(map[string][]core.CronJob)
+				m.selectedCronIdx = 0
+				m.syncCronViewport(true)
+				return m, nil
+			}
+			if filtered := m.filteredCronJobs(); len(filtered) > 0 {
+				m.selectedCronIdx = clampInt(m.selectedCronIdx, 0, len(filtered)-1)
+			} else {
+				m.selectedCronIdx = 0
+			}
+			m.syncCronViewport(false)
+			return m, m.setToast("Cron load failed: "+msg.err.Error(), true)
+		}
+		m.cronUnsupported = false
+		m.cronLoaded = true
+		if msg.nodeID == "" {
+			byNode := make(map[string][]core.CronJob)
+			for _, j := range msg.items {
+				byNode[j.NodeID] = append(byNode[j.NodeID], j)
+			}
+			m.cronByNode = byNode
+		} else {
+			m.cronByNode[msg.nodeID] = append([]core.CronJob(nil), msg.items...)
+		}
+		if msg.nodeID == "" || msg.nodeID == m.cronFilterNode {
+			m.cronJobs = append([]core.CronJob(nil), msg.items...)
+		}
+		if filtered := m.filteredCronJobs(); len(filtered) > 0 {
+			m.selectedCronIdx = clampInt(m.selectedCronIdx, 0, len(filtered)-1)
+		} else {
+			m.selectedCronIdx = 0
+		}
+		m.syncCronViewport(false)
+		return m, nil
+
 	case actionDoneMsg:
 		if msg.gen != m.streamGen {
 			return m, nil
@@ -914,6 +1094,60 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.refreshAudit {
 			cmds = append(cmds, m.fetchAuditCmd())
+		}
+		if msg.refreshCron && !m.cronUnsupported {
+			cmds = append(cmds, m.fetchCronJobsCmd(""))
+		}
+		return m, tea.Batch(cmds...)
+
+	case analyzeDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.analyzingIncidentID = ""
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Analyze failed: "+msg.err.Error(), true)
+		}
+		if msg.inc != nil {
+			updated := *msg.inc
+			found := false
+			for i := range m.incidents {
+				if m.incidents[i].ID == updated.ID {
+					m.incidents[i] = updated
+					found = true
+					break
+				}
+			}
+			if !found && msg.id != "" {
+				for i := range m.incidents {
+					if m.incidents[i].ID == msg.id {
+						m.incidents[i] = updated
+						break
+					}
+				}
+			}
+			var existingSteps []core.AgentStep
+			if prev, ok := m.incidentDetails[updated.ID]; ok && prev != nil {
+				existingSteps = prev.Steps
+			}
+			m.incidentDetails[updated.ID] = &IncidentDetail{
+				Incident: updated,
+				Steps:    existingSteps,
+			}
+			m.syncIncidentViewport(false)
+			cmds = append(cmds,
+				m.setToast("Analysis complete: "+truncateDisplay(updated.Title, 30), false),
+				m.fetchIncidentDetailCmd(updated.ID),
+				m.fetchIncidentsCmd(),
+				m.fetchOverviewCmd(),
+			)
+		} else {
+			cmds = append(cmds,
+				m.setToast("Analysis complete", false),
+				m.fetchIncidentsCmd(),
+				m.fetchOverviewCmd(),
+			)
 		}
 		return m, tea.Batch(cmds...)
 
@@ -971,7 +1205,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				At:     m.now(),
 				IsErr:  true,
 			})
-			cmds = append(cmds, m.setToast("Ask AI error: "+msg.err.Error(), true))
+			cmds = append(cmds, m.setToast("Ask error: "+msg.err.Error(), true))
 		} else {
 			m.askMessages = append(m.askMessages, askTurn{
 				Role:   "vigil",
@@ -1028,6 +1262,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case strings.Contains(evType, "vuln"):
 			m.sseDirtyVulns = true
+		case strings.Contains(evType, "cron") || strings.Contains(evType, "timer") || strings.Contains(evType, "snapshot"):
+			if !m.cronUnsupported {
+				m.sseDirtyCron = true
+			}
 		case strings.Contains(evType, "audit") || strings.Contains(evType, "action"):
 			m.sseDirtyAudit = true
 			m.sseDirtyIncidents = true
@@ -1038,6 +1276,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.tab == TabVulns {
 				m.sseDirtyVulns = true
+			}
+			if m.tab == TabCron && !m.cronUnsupported {
+				m.sseDirtyCron = true
 			}
 		}
 		if msg.ev.NodeID != "" {
@@ -1153,12 +1394,14 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.sseDirtyIncidents = false
 	m.sseDirtyVulns = false
 	m.sseDirtyAudit = false
+	m.sseDirtyCron = false
 	m.sseDirtyIncID = ""
 	m.sseDirtyNodeID = ""
 	m.inFlightOverview = false
 	m.inFlightIncidents = false
 	m.inFlightVulns = false
 	m.inFlightAudit = false
+	m.inFlightCron = false
 	m.inFlightNodeCtx = ""
 	m.inFlightIncDetail = ""
 	m.overview = nil
@@ -1169,6 +1412,7 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.incidentDetails = make(map[string]*IncidentDetail)
 	m.selectedIncidentIdx = 0
 	m.activeIncidentID = ""
+	m.analyzingIncidentID = ""
 	m.auditActions = nil
 	m.vulns = nil
 	m.selectedVulnIdx = 0
@@ -1177,10 +1421,19 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.cleanRunning = false
 	m.askNodeID = ""
 	m.askWaiting = false
+	m.cronJobs = nil
+	m.cronByNode = make(map[string][]core.CronJob)
+	m.cronFilterNode = ""
+	m.selectedCronIdx = 0
+	m.loadingCron = false
+	m.cronUnsupported = false
+	m.cronLoaded = false
 	m.lastErr = ""
 	m.busyLabel = ""
+	m.syncAskBranding()
 	m.syncIncidentViewport(true)
 	m.syncAskViewport(false)
+	m.syncCronViewport(true)
 }
 
 func (m *Model) bootstrapBackendCmds() []tea.Cmd {
@@ -1188,15 +1441,18 @@ func (m *Model) bootstrapBackendCmds() []tea.Cmd {
 		return nil
 	}
 	m.loadingOverview = true
+	m.loadingCron = true
 	m.inFlightOverview = true
 	m.inFlightIncidents = true
 	m.inFlightVulns = true
 	m.inFlightAudit = true
+	m.inFlightCron = true
 	return []tea.Cmd{
 		m.fetchOverviewCmd(),
 		m.fetchIncidentsCmd(),
 		m.fetchVulnsCmd(),
 		m.fetchAuditCmd(),
+		m.fetchCronJobsCmd(""),
 		m.startStreamCmd(),
 	}
 }
@@ -1238,6 +1494,38 @@ func (m *Model) resizeViewports() {
 	}
 	m.incidentVP.Width = incW
 	m.incidentVP.Height = incH
+
+	// Cron inspector viewport dimensions.
+	cronPaneH := wsH
+	if wsH >= 10 {
+		cronPaneH = wsH - 1 // 1-line header filter bar
+	}
+	var cronW, cronH int
+	if m.isWide() {
+		leftW := (m.width * 45) / 100
+		rightW := m.width - leftW
+		cronW = rightW - 4
+		cronH = cronPaneH - 6
+	} else {
+		topH := (cronPaneH * 42) / 100
+		if topH < 4 {
+			topH = 4
+		}
+		botH := cronPaneH - topH
+		if botH < 4 {
+			botH = 4
+		}
+		cronW = m.width - 4
+		cronH = botH - 6
+	}
+	if cronW < 20 {
+		cronW = 20
+	}
+	if cronH < 2 {
+		cronH = 2
+	}
+	m.cronVP.Width = cronW
+	m.cronVP.Height = cronH
 
 	// Ask AI viewport & input dimensions.
 	askW := m.width - 4
@@ -1292,7 +1580,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// When Ask AI textinput is focused, route typing directly into it.
+	// When Ask textinput is focused, route typing directly into it.
 	if m.tab == TabAsk && m.askInput.Focused() {
 		return m.handleAskFocusedKey(msg)
 	}
@@ -1301,10 +1589,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// On Vulns tab, lowercase 'q' quarantines the selected CVE (opens Confirm Modal); 'Q' quits.
 	if m.tab == TabVulns && k == "q" {
 		return m.handleVulnsKey(msg)
-	}
-	// On Ask AI tab when unfocused, '1', '2', '3' trigger the 3 one-key quick prompts.
-	if m.tab == TabAsk && (k == "1" || k == "2" || k == "3") {
-		return m.handleAskUnfocusedKey(msg)
 	}
 
 	// Global navigation & utility shortcuts.
@@ -1354,18 +1638,25 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.switchTab(TabCleanup)
 	case "5", "f5":
 		return m.switchTab(TabAsk)
+	case "6", "f6":
+		return m.switchTab(TabCron)
 	case "tab", "]":
 		return m.switchTab((m.tab + 1) % tabCount)
 	case "shift+tab", "[":
 		return m.switchTab((m.tab + tabCount - 1) % tabCount)
 	case "R":
 		if m.backend != nil {
+			cronNode := ""
+			if m.tab == TabCron {
+				cronNode = m.cronFilterNode
+			}
 			return m, tea.Batch(
 				m.setToast("Refreshing fleet telemetry...", false),
 				m.fetchOverviewCmd(),
 				m.fetchIncidentsCmd(),
 				m.fetchVulnsCmd(),
 				m.fetchAuditCmd(),
+				m.fetchCronJobsCmd(cronNode),
 			)
 		}
 		return m, nil
@@ -1383,6 +1674,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleCleanupKey(msg)
 	case TabAsk:
 		return m.handleAskUnfocusedKey(msg)
+	case TabCron:
+		return m.handleCronKey(msg)
 	}
 	return m, nil
 }
@@ -1403,6 +1696,9 @@ func (m Model) switchTab(target Tab) (tea.Model, tea.Cmd) {
 			if sel, ok := m.selectedNode(); ok {
 				cmds = append(cmds, m.fetchNodeContextCmd(sel.ID))
 			}
+			if !m.cronLoaded && !m.cronUnsupported {
+				cmds = append(cmds, m.fetchCronJobsCmd(""))
+			}
 		}
 	case TabIncidents:
 		if m.backend != nil {
@@ -1421,6 +1717,11 @@ func (m Model) switchTab(target Tab) (tea.Model, tea.Cmd) {
 		}
 	case TabAsk:
 		m.syncAskViewport(false)
+	case TabCron:
+		if m.backend != nil {
+			cmds = append(cmds, m.fetchCronJobsCmd(m.cronFilterNode))
+		}
+		m.syncCronViewport(false)
 	}
 	return m, tea.Batch(cmds...)
 }
@@ -1488,7 +1789,15 @@ func (m Model) fetchIncidentsCmd() tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
 	gen := m.streamGen
-	status := m.incidentFilterStatus
+	status := ""
+	switch m.incidentFilterStatus {
+	case incidentFilterActionable, incidentFilterOpenAll:
+		status = core.IncidentStatusOpen
+	case incidentFilterResolved, incidentFilterAll:
+		status = ""
+	default:
+		status = m.incidentFilterStatus
+	}
 	nodeID := m.incidentFilterNode
 	if b == nil {
 		return nil
@@ -1544,6 +1853,21 @@ func (m Model) fetchAuditCmd() tea.Cmd {
 		defer cancel()
 		items, err := b.FetchAudit(rctx)
 		return auditLoadedMsg{gen: gen, items: items, err: err}
+	}
+}
+
+func (m Model) fetchCronJobsCmd(nodeID string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		items, err := b.ListCronJobs(rctx, nodeID)
+		return cronJobsLoadedMsg{gen: gen, nodeID: nodeID, items: items, err: err}
 	}
 }
 
@@ -1625,6 +1949,8 @@ func (m Model) View() string {
 		body = m.renderCleanup(w, m.workspaceHeight())
 	case TabAsk:
 		body = m.renderAsk(w, m.workspaceHeight())
+	case TabCron:
+		body = m.renderCron(w, m.workspaceHeight())
 	}
 	footer := m.renderFooter(w)
 
@@ -1707,33 +2033,19 @@ func (m Model) renderHeader(w int) string {
 	}
 	rightParts = append(rightParts, stMuted.Render("Nodes ")+nodeColor.Render(fmt.Sprintf("%d/%d", onlineCount, totalNodes)))
 
-	// Open alerts count
-	openInc := 0
-	openCrit := 0
-	if m.overview != nil {
-		openInc = m.overview.OpenIncidents
-		openCrit = m.overview.OpenCritical
-	} else {
-		for _, inc := range m.incidents {
-			if inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving {
-				openInc++
-				if inc.Severity == core.SeverityCritical {
-					openCrit++
-				}
-			}
-		}
-	}
+	// Actionable alerts count (excludes benign_noise when known)
+	actionableInc, openCrit := m.actionableAlertCounts()
 	if openCrit > 0 {
-		rightParts = append(rightParts, stRedBold.Render(fmt.Sprintf("Alerts %d (%d CRIT)", openInc, openCrit)))
-	} else if openInc > 0 {
-		rightParts = append(rightParts, stAmberBold.Render(fmt.Sprintf("Alerts %d", openInc)))
+		rightParts = append(rightParts, stRedBold.Render(fmt.Sprintf("Alerts %d (%d CRIT)", actionableInc, openCrit)))
+	} else if actionableInc > 0 {
+		rightParts = append(rightParts, stAmberBold.Render(fmt.Sprintf("Alerts %d actionable", actionableInc)))
 	} else {
 		rightParts = append(rightParts, stDim.Render("Alerts 0"))
 	}
 
-	// AI Spend / Budget
+	// LLM Spend / Budget
 	if w >= 88 && (meta.DailyBudgetUSD > 0 || meta.DailySpendUSD > 0) {
-		spendStr := fmt.Sprintf("AI $%.2f/$%.2f", meta.DailySpendUSD, meta.DailyBudgetUSD)
+		spendStr := fmt.Sprintf("LLM $%.2f/$%.2f", meta.DailySpendUSD, meta.DailyBudgetUSD)
 		spendStyle := stCyan
 		if meta.DailyBudgetUSD > 0 && meta.DailySpendUSD/meta.DailyBudgetUSD >= 0.85 {
 			spendStyle = stAmberBold
@@ -1750,45 +2062,117 @@ func (m Model) renderHeader(w int) string {
 	}
 	line1 := joinLeftRight(left, right, w)
 
-	// Line 2: Tab strip + right-aligned [H] Hubs [?] Help
-	var tabs []string
+	// Line 2: Tab strip + right-aligned [H] Hubs [?] Help (responsive across 40..144+ cols)
 	tabDefs := []struct {
 		t     Tab
 		num   string
 		label string
+		short string
 		badge int
 	}{
-		{TabOverview, "1", "Overview", 0},
-		{TabIncidents, "2", "Incidents", openInc},
-		{TabVulns, "3", "Vulns", m.openVulnsCount()},
-		{TabCleanup, "4", "Cleanup", 0},
-		{TabAsk, "5", "Ask AI", 0},
+		{TabOverview, "1", "Overview", "Ov", 0},
+		{TabIncidents, "2", "Incidents", "Inc", actionableInc},
+		{TabVulns, "3", "Vulns", "Vln", m.openVulnsCount()},
+		{TabCleanup, "4", "Cleanup", "Cln", 0},
+		{TabAsk, "5", "Ask", "Ask", 0},
+		{TabCron, "6", "Cron", "Crn", m.suspiciousCronCount()},
 	}
-	for _, td := range tabDefs {
-		label := td.label
-		if td.badge > 0 && w >= 104 {
-			label = fmt.Sprintf("%s %d", td.label, td.badge)
+	buildTabStrip := func(padded, showBadges, shortLabels bool) string {
+		tabs := make([]string, 0, len(tabDefs))
+		actStyle := stTabActive
+		inactStyle := stTabInactive
+		if !padded {
+			actStyle = stTabActive.Padding(0, 0)
+			inactStyle = stTabInactive.Padding(0, 0)
 		}
-		if m.tab == td.t {
-			tabs = append(tabs, stTabActive.Render(
-				stTabActiveKey.Render("["+td.num+"]")+" "+label,
-			))
-		} else {
-			tabs = append(tabs, stTabInactive.Render(
-				stTabInactiveKey.Render("["+td.num+"]")+" "+label,
-			))
+		for _, td := range tabDefs {
+			label := td.label
+			if shortLabels {
+				label = td.short
+			} else if showBadges && td.badge > 0 {
+				label = fmt.Sprintf("%s %d", td.label, td.badge)
+			}
+			keyStr := "[" + td.num + "]"
+			sp := " "
+			if shortLabels {
+				sp = ""
+			}
+			if m.tab == td.t {
+				tabs = append(tabs, actStyle.Render(stTabActiveKey.Render(keyStr)+sp+label))
+			} else {
+				tabs = append(tabs, inactStyle.Render(stTabInactiveKey.Render(keyStr)+sp+label))
+			}
 		}
+		return strings.Join(tabs, " ")
 	}
-	tabStrip := strings.Join(tabs, " ")
-	rightActions := stKeyCap.Render(" H ") + " " + stMuted.Render("Hubs") + "  " +
+
+	fullRight := stKeyCap.Render(" H ") + " " + stMuted.Render("Hubs") + "  " +
 		stKeyCap.Render(" ? ") + " " + stMuted.Render("Help")
+	compactRight := stDim.Render("[H] [?]")
+
+	tabStrip := buildTabStrip(true, w >= 104, false)
+	rightActions := fullRight
 	if lipgloss.Width(tabStrip)+lipgloss.Width(rightActions)+2 > w {
-		rightActions = stDim.Render("[H] [?]")
+		rightActions = compactRight
+	}
+	if lipgloss.Width(tabStrip)+lipgloss.Width(rightActions)+1 > w {
+		// Drop horizontal tab padding while preserving full labels ([1] Overview .. [6] Cron) at 80 cols.
+		tabStrip = buildTabStrip(false, false, false)
+	}
+	if lipgloss.Width(tabStrip)+lipgloss.Width(rightActions)+1 > w {
+		// Ultra-narrow terminal (e.g. 40 cols): compact short tab labels.
+		tabStrip = buildTabStrip(false, false, true)
+		if lipgloss.Width(tabStrip)+lipgloss.Width(rightActions)+1 > w {
+			rightActions = ""
+		}
 	}
 	line2 := joinLeftRight(tabStrip, rightActions, w)
 	divider := lipgloss.NewStyle().Foreground(colBorder).Render(strings.Repeat("─", w))
 
 	return lipgloss.JoinVertical(lipgloss.Left, line1, line2, divider)
+}
+
+func (m Model) actionableAlertCounts() (actionable, crit int) {
+	// If we have an unfiltered fleet incident list loaded, compute exact actionable & CRIT counts
+	// excluding benign_noise (while honoring larger server-side overview counts when truncated).
+	if m.incidentFilterNode == "" && m.incidentFilterStatus != incidentFilterResolved && len(m.incidents) > 0 {
+		openSeen := 0
+		benignSeen := 0
+		actSeen := 0
+		critSeen := 0
+		for _, inc := range m.incidents {
+			if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
+				continue
+			}
+			openSeen++
+			if inc.Verdict == core.VerdictBenignNoise {
+				benignSeen++
+				continue
+			}
+			actSeen++
+			if effectiveIncidentPriority(inc) == "CRIT" {
+				critSeen++
+			}
+		}
+		if m.overview != nil && m.overview.HasActionableCounts && m.overview.OpenIncidents > openSeen {
+			return m.overview.ActionableIncidents, m.overview.ActionableCritical
+		}
+		if m.overview != nil && m.overview.OpenIncidents > openSeen {
+			act := m.overview.OpenIncidents - benignSeen
+			if act < actSeen {
+				act = actSeen
+			}
+			return act, max(m.overview.OpenCritical, critSeen)
+		}
+		return actSeen, critSeen
+	}
+	if m.overview != nil {
+		if m.overview.HasActionableCounts {
+			return m.overview.ActionableIncidents, m.overview.ActionableCritical
+		}
+		return m.overview.OpenIncidents, m.overview.OpenCritical
+	}
+	return 0, 0
 }
 
 func (m Model) openVulnsCount() int {
@@ -1808,19 +2192,17 @@ func (m Model) renderFooter(w int) string {
 	var hints string
 	switch m.tab {
 	case TabOverview:
-		hints = "↑/↓ Node · s Scan · c Clean · h Hunt · / Ask AI · P Pause AI · r Refresh · q Quit"
+		hints = "↑/↓ Node · s Scan · c Clean · h Hunt · / Ask · P Pause LLM · r Refresh · q Quit"
 	case TabIncidents:
-		hints = "↑/↓ Select · Enter/a Resolve · m Mute · T Trust · t Trace · u Undo · f Filter · n Node · q Quit"
+		hints = "↑/↓ Select · Enter/a Resolve · g Analyze · m Mute · T Trust · t Trace · u Undo · f Filter · n Node · q Quit"
 	case TabVulns:
 		hints = "↑/↓ Select · k KEV/Exp · n Node · S Rescan · q Quarantine · x Accept · Q Quit"
 	case TabCleanup:
 		hints = "n Node · r Analyze · Enter Execute Safe Plan · ↑/↓ Candidates · q Quit"
 	case TabAsk:
-		if m.askInput.Focused() {
-			hints = "Enter Send · Esc Unfocus (Quick Prompts & Tabs) · Ctrl+N Target Node · Ctrl+C Quit"
-		} else {
-			hints = "i/Enter Type · 1-3 Quick Prompt · Ctrl+N Node · ↑/↓ Scroll · Tab Switch Tab · q Quit"
-		}
+		hints = "1-6/Tab Switch Tab · i/Enter Type · Esc Unfocus · d/t/k Quick · ↑/↓ Scroll · q Quit"
+	case TabCron:
+		hints = "↑/↓ Select · f All/Suspicious · n Node · PgUp/Dn Scroll · r Refresh · q Quit"
 	}
 
 	var right string
@@ -1830,7 +2212,11 @@ func (m Model) renderFooter(w int) string {
 	case m.cleanRunning:
 		right = m.spin.View() + " " + stCyan.Render("Analyzing disk hygiene...")
 	case m.askWaiting:
-		right = m.spin.View() + " " + stCyan.Render("AI investigating...")
+		llmLbl := m.shortLLMDisplayName()
+		if llmLbl == "" {
+			llmLbl = "LLM"
+		}
+		right = m.spin.View() + " " + stCyan.Render(llmLbl+" investigating...")
 	case m.toastText != "":
 		if m.toastErr {
 			right = stToastErr.Render("✗ " + truncateDisplay(m.toastText, 44))
@@ -1851,33 +2237,86 @@ func (m Model) renderFooter(w int) string {
 	return joinLeftRight(left, right, w)
 }
 
-// Helper for sorting nodes or finding latest undoable audit action.
-func (m Model) latestUndoableAction(preferIncidentID, preferNodeID string) (core.ActionRecord, bool) {
+// isRealRemediationAction reports whether an audit ActionType is a real reversible
+// remediation action (excluding administrative node operations like node_repin / node_unquarantine).
+func isRealRemediationAction(actionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(SanitizeTerminalText(actionType, false))) {
+	case "firewall_action", "firewall_block", "block_ip", "nft_ban", "ban_ip",
+		"crowdsec_ban", "systemd_action", "disable_service",
+		"docker_action", "freeze_process", "vuln_quarantine":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m Model) activeUndoCandidates() []core.ActionRecord {
+	now := m.now()
 	candidates := make([]core.ActionRecord, 0, len(m.auditActions))
 	for _, a := range m.auditActions {
-		if a.Status == core.ActionStatusApplied || a.Status == core.ActionStatusConfirmed {
-			candidates = append(candidates, a)
+		if a.Status != core.ActionStatusApplied && a.Status != core.ActionStatusConfirmed {
+			continue
 		}
-	}
-	if len(candidates) == 0 {
-		return core.ActionRecord{}, false
+		if a.UndoExpiresAt != nil && now.After(*a.UndoExpiresAt) {
+			continue
+		}
+		candidates = append(candidates, a)
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
 	})
-	if preferIncidentID != "" {
+	return candidates
+}
+
+// latestUndoableActionForDossier finds a reversible audit action relevant to the currently
+// inspected Incident Dossier: either explicitly linked to this incident (act.IncidentID == sel.ID)
+// OR a real node-level remediation action (firewall_action, crowdsec_ban, systemd_action,
+// docker_action, freeze_process). Administrative actions like node_repin / node_unquarantine
+// are NEVER shown inside unrelated incident cards.
+func (m Model) latestUndoableActionForDossier(incidentID, nodeID string) (core.ActionRecord, bool) {
+	candidates := m.activeUndoCandidates()
+	if len(candidates) == 0 {
+		return core.ActionRecord{}, false
+	}
+	if incidentID != "" {
 		for _, a := range candidates {
-			if a.IncidentID == preferIncidentID {
+			if a.IncidentID == incidentID {
 				return a, true
 			}
 		}
 	}
+	for _, a := range candidates {
+		if !isRealRemediationAction(a.ActionType) {
+			continue
+		}
+		if a.IncidentID != "" && a.IncidentID != incidentID {
+			continue
+		}
+		if nodeID != "" && a.NodeID != "" && a.NodeID != nodeID {
+			continue
+		}
+		return a, true
+	}
+	return core.ActionRecord{}, false
+}
+
+// latestUndoableAction finds the best reversible remediation action for the [u] Undo shortcut.
+func (m Model) latestUndoableAction(preferIncidentID, preferNodeID string) (core.ActionRecord, bool) {
+	if act, ok := m.latestUndoableActionForDossier(preferIncidentID, preferNodeID); ok {
+		return act, true
+	}
+	candidates := m.activeUndoCandidates()
 	if preferNodeID != "" {
 		for _, a := range candidates {
-			if a.NodeID == preferNodeID {
+			if isRealRemediationAction(a.ActionType) && a.NodeID == preferNodeID {
 				return a, true
 			}
 		}
 	}
-	return candidates[0], true
+	for _, a := range candidates {
+		if isRealRemediationAction(a.ActionType) {
+			return a, true
+		}
+	}
+	return core.ActionRecord{}, false
 }

@@ -178,6 +178,11 @@ var (
 			Background(colRedBg).
 			Bold(true)
 
+	stKeyCapCyan = lipgloss.NewStyle().
+			Foreground(colCyan).
+			Background(colCyanBg).
+			Bold(true)
+
 	stToastOK = lipgloss.NewStyle().
 			Foreground(colEmerald).
 			Bold(true)
@@ -239,34 +244,6 @@ func renderProgressBar(pct float64, barWidth int) string {
 		lipgloss.NewStyle().Foreground(colBarEmpty).Render(strings.Repeat("░", empty))
 	pctStr := lipgloss.NewStyle().Foreground(col).Bold(pct >= 90).Render(fmt.Sprintf("%3.0f%%", pct))
 	return bar + " " + pctStr
-}
-
-// severityPill renders a compact, high-contrast severity badge.
-func severityPill(sev core.Severity) string {
-	switch strings.ToLower(strings.TrimSpace(string(sev))) {
-	case "critical":
-		return stPillCrit.Render("CRIT")
-	case "high":
-		return stPillHigh.Render("HIGH")
-	case "warn", "warning":
-		return stPillWarn.Render("WARN")
-	default:
-		return stPillInfo.Render("INFO")
-	}
-}
-
-// severityShort renders a compact fixed-width severity tag without padding for dense lists.
-func severityShort(sev core.Severity) string {
-	switch strings.ToLower(strings.TrimSpace(string(sev))) {
-	case "critical":
-		return lipgloss.NewStyle().Foreground(colRed).Background(colRedBg).Bold(true).Render(" CRIT ")
-	case "high":
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#FCA5A5")).Background(colRedBg).Bold(true).Render(" HIGH ")
-	case "warn", "warning":
-		return lipgloss.NewStyle().Foreground(colAmber).Background(colAmberBg).Bold(true).Render(" WARN ")
-	default:
-		return lipgloss.NewStyle().Foreground(colCyan).Background(colCyanBg).Render(" INFO ")
-	}
 }
 
 // riskBadge renders an incident risk level tag.
@@ -337,6 +314,154 @@ func exposedBadge() string {
 	return lipgloss.NewStyle().Foreground(colAmber).Background(colAmberBg).Bold(true).Render(" EXP ")
 }
 
+// isMaydayOrTamperIncident reports whether an incident represents a collector-confirmed
+// MAYDAY, canary breach, tamper event, or confirmed compromise that must always remain CRIT.
+func isMaydayOrTamperIncident(inc core.Incident) bool {
+	verdict := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.Verdict), false)))
+	if verdict == string(core.VerdictCompromise) {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Fingerprint, false)))
+	if strings.HasPrefix(fp, "mayday:") || strings.HasPrefix(fp, "canary:") || strings.Contains(fp, "tamper") {
+		return true
+	}
+	title := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Title, false)))
+	if strings.Contains(title, "mayday") || strings.Contains(title, "tamper") {
+		return true
+	}
+	src := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Source, false)))
+	return strings.Contains(src, "tamper")
+}
+
+// effectiveIncidentPriority blends raw detector Severity with AI Verdict and RiskLevel
+// into a single unambiguous priority level: "CRIT", "HIGH", "MED", or "LOW".
+func effectiveIncidentPriority(inc core.Incident) string {
+	if isMaydayOrTamperIncident(inc) {
+		return "CRIT"
+	}
+	verdict := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.Verdict), false)))
+	if verdict == string(core.VerdictBenignNoise) {
+		return "LOW"
+	}
+
+	sev := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.Severity), false)))
+	sevScore := 1
+	switch sev {
+	case "critical":
+		sevScore = 4
+	case "high":
+		sevScore = 3
+	case "warn", "warning":
+		sevScore = 2
+	default:
+		sevScore = 1
+	}
+
+	risk := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.RiskLevel, false)))
+	riskScore := 0
+	switch risk {
+	case "critical":
+		riskScore = 4
+	case "high":
+		riskScore = 3
+	case "medium", "moderate":
+		riskScore = 2
+	case "low", "safe":
+		riskScore = 1
+	}
+
+	score := sevScore
+	if riskScore > 0 {
+		score = int(math.Round(float64(sevScore+riskScore) / 2.0))
+	}
+	switch {
+	case score >= 4:
+		return "CRIT"
+	case score == 3:
+		return "HIGH"
+	case score == 2:
+		return "MED"
+	default:
+		return "LOW"
+	}
+}
+
+// priorityPill renders a single unified priority badge for the Incident Dossier header.
+func priorityPill(inc core.Incident) string {
+	verdict := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.Verdict), false)))
+	switch effectiveIncidentPriority(inc) {
+	case "CRIT":
+		return stPillCrit.Render("CRIT")
+	case "HIGH":
+		return stPillHigh.Render("HIGH")
+	case "MED":
+		return stPillWarn.Render("MED")
+	default:
+		if verdict == string(core.VerdictBenignNoise) {
+			return stPillMuted.Render("LOW")
+		}
+		return stPillInfo.Render("LOW")
+	}
+}
+
+// priorityShort renders a compact fixed-width blended priority badge for dense list views.
+func priorityShort(inc core.Incident) string {
+	verdict := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.Verdict), false)))
+	switch effectiveIncidentPriority(inc) {
+	case "CRIT":
+		return lipgloss.NewStyle().Foreground(colRed).Background(colRedBg).Bold(true).Render(" CRIT ")
+	case "HIGH":
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("#FCA5A5")).Background(colRedBg).Bold(true).Render(" HIGH ")
+	case "MED":
+		return lipgloss.NewStyle().Foreground(colAmber).Background(colAmberBg).Bold(true).Render(" MED  ")
+	default:
+		if verdict == string(core.VerdictBenignNoise) {
+			return lipgloss.NewStyle().Foreground(colDim).Background(colNeutralBg).Render(" LOW  ")
+		}
+		return lipgloss.NewStyle().Foreground(colCyan).Background(colCyanBg).Render(" LOW  ")
+	}
+}
+
+// priorityToConfirmRisk maps an incident's risk/priority to a Confirm Modal risk string.
+func priorityToConfirmRisk(inc core.Incident) string {
+	if r := strings.ToUpper(strings.TrimSpace(SanitizeTerminalText(inc.RiskLevel, false))); r != "" {
+		return r
+	}
+	switch effectiveIncidentPriority(inc) {
+	case "CRIT":
+		return "CRITICAL"
+	case "HIGH":
+		return "HIGH"
+	case "MED":
+		return "MEDIUM"
+	default:
+		return "LOW"
+	}
+}
+
+// renderSectionDivider renders a crisp full-width hairline section header like:
+// "─── SUMMARY ───────────────────────────────────────────".
+func renderSectionDivider(label string, width int, labelStyle lipgloss.Style) string {
+	safeLabel := strings.TrimSpace(SanitizeTerminalText(label, false))
+	if width < 10 {
+		return labelStyle.Render(truncateDisplay(safeLabel, max(width, 4)))
+	}
+	prefix := "─── "
+	suffixSp := " "
+	availLabel := width - lipgloss.Width(prefix) - lipgloss.Width(suffixSp) - 2
+	if availLabel < 4 {
+		availLabel = 4
+	}
+	safeLabel = truncateDisplay(safeLabel, availLabel)
+	used := lipgloss.Width(prefix) + lipgloss.Width(safeLabel) + lipgloss.Width(suffixSp)
+	rem := width - used
+	if rem < 1 {
+		rem = 1
+	}
+	lineStyle := lipgloss.NewStyle().Foreground(colBorder)
+	return lineStyle.Render(prefix) + labelStyle.Render(safeLabel) + lineStyle.Render(suffixSp+strings.Repeat("─", rem))
+}
+
 // keyChip renders a clean shortcut pill like "[s] Scan".
 func keyChip(key, label string) string {
 	return stKeyCap.Render(" "+key+" ") + " " + stMuted.Render(label)
@@ -352,6 +477,8 @@ func keyChipAccent(key, label string, accent string) string {
 		capStyle = stKeyCapAmber
 	case "red":
 		capStyle = stKeyCapRed
+	case "cyan":
+		capStyle = stKeyCapCyan
 	default:
 		capStyle = stKeyCap
 	}

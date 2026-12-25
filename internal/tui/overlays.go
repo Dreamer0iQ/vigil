@@ -776,12 +776,12 @@ func (m Model) renderHelpOverlay(w, h int) string {
 
 	colA := strings.Join([]string{
 		stEmeraldBold.Render("GLOBAL"),
-		row("1 - 5", "Switch tabs (Overview..Ask)"),
+		row("1 - 6", "Switch tabs (Overview..Cron)"),
 		row("Tab / ]", "Next / previous tab"),
 		row("↑ / ↓", "Move selection (j / k)"),
-		row("/", "Ask AI about selected node"),
+		row("/", "Ask LLM about selected node"),
 		row("H", "Hub Switcher & Smart Connect"),
-		row("P", "Toggle AI Kill Switch"),
+		row("P", "Toggle LLM Kill Switch"),
 		row("R", "Refresh fleet telemetry"),
 		row("?", "Toggle Help overlay"),
 		row("q / Q", "Quit (Q on Vulns tab)"),
@@ -789,14 +789,19 @@ func (m Model) renderHelpOverlay(w, h int) string {
 		stEmeraldBold.Render("[1] OVERVIEW"),
 		row("s / c", "Node scan / Smart Clean"),
 		row("h / ⏎", "Threat Hunt / Node alerts"),
+		"",
+		stAmberBold.Render("[6] CRON & TIMERS"),
+		row("f / n", "All/Suspicious / Node"),
+		row("PgUp/r", "Scroll detail / Refresh"),
 	}, "\n")
 
 	colB := strings.Join([]string{
 		stCyanBold.Render("[2] INCIDENTS & AUDIT"),
 		row("⏎ / a", "Approve & Resolve (confirm)"),
+		row("g", "Analyze incident with LLM"),
 		row("m / T", "Mute / Add Trust rule"),
 		row("t / u", "Agent Trace / Undo audit"),
-		row("f / n", "Filter Open·All / Node"),
+		row("f / n", "Filter cycle / Node"),
 		row("PgUp/Dn", "Scroll dossier (J / K)"),
 		"",
 		stAmberBold.Render("[3] VULNS & [4] CLEANUP"),
@@ -805,9 +810,10 @@ func (m Model) renderHelpOverlay(w, h int) string {
 		row("q / x", "Quarantine / Accept risk"),
 		row("r / ⏎", "Analyze disk / Execute plan"),
 		"",
-		stViolet.Bold(true).Render("[5] ASK AI"),
+		stViolet.Bold(true).Render("[5] ASK"),
 		row("⏎ / Esc", "Send / Unfocus input"),
-		row("1-3/^N", "Quick prompts / Target node"),
+		row("Tab", "Unfocus & switch tab"),
+		row("d/t/k", "Quick prompts / ^N Node"),
 	}, "\n")
 
 	var body string

@@ -2,7 +2,12 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,11 +17,72 @@ import (
 	"vigil/internal/core"
 )
 
+func nextIncidentFilterStatus(cur string) string {
+	switch cur {
+	case incidentFilterActionable:
+		return incidentFilterOpenAll
+	case incidentFilterOpenAll:
+		return incidentFilterResolved
+	case incidentFilterResolved:
+		return incidentFilterAll
+	default:
+		return incidentFilterActionable
+	}
+}
+
+func incidentFilterLabel(status string) string {
+	switch status {
+	case incidentFilterActionable:
+		return "Actionable"
+	case incidentFilterOpenAll:
+		return "Open (all)"
+	case incidentFilterResolved:
+		return "Resolved"
+	case incidentFilterAll:
+		return "All"
+	default:
+		return SanitizeTerminalText(status, false)
+	}
+}
+
+// incidentIsResolvable reports whether an incident can be resolved/contained from the TUI:
+// any open incident with CanResolve == true OR a concrete RecommendedAction (not empty/"none"/"ignore"),
+// enabling one-key containment for Tier-0 incidents such as SSH brute-force ("contain").
+func incidentIsResolvable(inc core.Incident) bool {
+	st := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Status, false)))
+	if st != core.IncidentStatusOpen {
+		return false
+	}
+	if inc.CanResolve {
+		return true
+	}
+	act := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.RecommendedAction), false)))
+	return act != "" && act != string(core.ActionNone) && act != "ignore"
+}
+
 func (m Model) filteredIncidents() []core.Incident {
 	out := make([]core.Incident, 0, len(m.incidents))
 	for _, inc := range m.incidents {
-		if m.incidentFilterStatus != "" && inc.Status != m.incidentFilterStatus {
-			if !(m.incidentFilterStatus == core.IncidentStatusOpen && inc.Status == core.IncidentStatusResolving) {
+		switch m.incidentFilterStatus {
+		case incidentFilterActionable:
+			if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
+				continue
+			}
+			if inc.Verdict == core.VerdictBenignNoise {
+				continue
+			}
+		case incidentFilterOpenAll:
+			if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
+				continue
+			}
+		case incidentFilterResolved:
+			if inc.Status != core.IncidentStatusResolved && inc.Status != core.IncidentStatusContained {
+				continue
+			}
+		case incidentFilterAll:
+			// Include all statuses.
+		default:
+			if inc.Status != m.incidentFilterStatus {
 				continue
 			}
 		}
@@ -68,11 +134,7 @@ func (m Model) handleIncidentsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.incidentVP.HalfPageDown()
 		return m, nil
 	case "f":
-		if m.incidentFilterStatus == core.IncidentStatusOpen {
-			m.incidentFilterStatus = ""
-		} else {
-			m.incidentFilterStatus = core.IncidentStatusOpen
-		}
+		m.incidentFilterStatus = nextIncidentFilterStatus(m.incidentFilterStatus)
 		m.selectedIncidentIdx = 0
 		m.syncIncidentViewport(true)
 		return m, m.fetchIncidentsCmd()
@@ -90,6 +152,33 @@ func (m Model) handleIncidentsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "g":
+		if m.backend == nil {
+			return m, m.setToast("No hub connected ([H])", true)
+		}
+		sel, ok := m.selectedIncident()
+		if !ok {
+			return m, m.setToast("No incident selected", true)
+		}
+		if detail, exists := m.incidentDetails[sel.ID]; exists && detail != nil {
+			sel = detail.Incident
+		}
+		if sel.Status != core.IncidentStatusOpen && sel.Status != core.IncidentStatusResolving {
+			return m, m.setToast("Only open incidents can be analyzed", true)
+		}
+		if m.analyzingIncidentID != "" {
+			return m, m.setToast("LLM analysis already running...", false)
+		}
+		llmLabel := m.shortLLMDisplayName()
+		if llmLabel == "" {
+			llmLabel = "LLM"
+		}
+		m.analyzingIncidentID = sel.ID
+		m.busyLabel = fmt.Sprintf("Analyzing with %s...", llmLabel)
+		return m, tea.Batch(
+			m.setToast(fmt.Sprintf("Analyzing %s with %s...", truncateDisplay(sel.Title, 24), llmLabel), false),
+			m.analyzeIncidentCmd(sel.ID),
+		)
 	case "enter", "a":
 		if m.backend == nil {
 			return m, m.setToast("No hub connected ([H])", true)
@@ -101,18 +190,41 @@ func (m Model) handleIncidentsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if detail, exists := m.incidentDetails[sel.ID]; exists && detail != nil {
 			sel = detail.Incident
 		}
-		if !sel.CanResolve {
-			return m, m.setToast("Incident has no executable remediation plan", true)
+		if !incidentIsResolvable(sel) {
+			return m, m.setToast("Incident has no executable remediation plan (press [g] to analyze)", true)
 		}
+		safeAct := SanitizeTerminalText(string(sel.RecommendedAction), false)
+		targetHint := extractIncidentTargetHint(sel)
 		plan := strings.TrimSpace(sel.ProposedPlan)
 		if plan == "" {
-			plan = "Execute recommended action (" + SanitizeTerminalText(string(sel.RecommendedAction), false) + ") with automatic rollback snapshot."
+			switch sel.RecommendedAction {
+			case core.ActionContain:
+				if targetHint != "" {
+					plan = fmt.Sprintf("Contain %s (firewall_action block_ip / crowdsec_ban) with automatic rollback snapshot & anti-lockout guard.", targetHint)
+				} else {
+					plan = "Execute containment action (block attacker IP / isolate threat) with automatic rollback snapshot & anti-lockout guard."
+				}
+			default:
+				if targetHint != "" {
+					plan = fmt.Sprintf("Execute recommended action (%s) on %s with automatic rollback snapshot.", safeAct, targetHint)
+				} else {
+					plan = fmt.Sprintf("Execute recommended action (%s) with automatic rollback snapshot.", safeAct)
+				}
+			}
+		}
+		modalTitle := "Approve & Resolve Incident"
+		if sel.RecommendedAction == core.ActionContain {
+			modalTitle = "Approve & Contain / Ban"
+		}
+		targetText := fmt.Sprintf("%s (%s)", SanitizeTerminalText(sel.Title, false), m.nodeNameByID(sel.NodeID))
+		if targetHint != "" && !strings.Contains(targetText, targetHint) {
+			targetText += " · " + targetHint
 		}
 		m.confirm = confirmState{
 			kind:    confirmResolveIncident,
-			title:   "Approve & Resolve Incident",
-			target:  fmt.Sprintf("%s (%s)", SanitizeTerminalText(sel.Title, false), m.nodeNameByID(sel.NodeID)),
-			risk:    strings.ToUpper(strings.TrimSpace(SanitizeTerminalText(sel.RiskLevel, false))),
+			title:   modalTitle,
+			target:  targetText,
+			risk:    priorityToConfirmRisk(sel),
 			summary: sel.Summary,
 			plan:    plan,
 			id:      sel.ID,
@@ -161,15 +273,15 @@ func (m Model) handleIncidentsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		act, ok := m.latestUndoableAction(prefInc, prefNode)
 		if !ok {
-			return m, m.setToast("No reversible audit action available to undo", true)
+			return m, m.setToast("No reversible remediation action available to undo", true)
 		}
 		m.confirm = confirmState{
 			kind:    confirmUndoAudit,
 			title:   "Undo Remediation Action",
-			target:  fmt.Sprintf("%s → %s (%s)", act.ActionType, act.Target, m.nodeNameByID(act.NodeID)),
+			target:  fmt.Sprintf("%s → %s (%s)", SanitizeTerminalText(act.ActionType, false), SanitizeTerminalText(act.Target, false), m.nodeNameByID(act.NodeID)),
 			risk:    "MEDIUM",
-			summary: fmt.Sprintf("Revert action %s applied %s ago using its stored rollback snapshot.", act.ID, formatAge(act.CreatedAt, m.now())),
-			plan:    fmt.Sprintf("Restore pre-action state for %s on node %s.", act.Target, m.nodeNameByID(act.NodeID)),
+			summary: fmt.Sprintf("Revert action %s applied %s ago using its stored rollback snapshot.", SanitizeTerminalText(act.ID, false), formatAge(act.CreatedAt, m.now())),
+			plan:    fmt.Sprintf("Restore pre-action state for %s on node %s.", SanitizeTerminalText(act.Target, false), m.nodeNameByID(act.NodeID)),
 			id:      act.ID,
 			nodeID:  act.NodeID,
 		}
@@ -208,6 +320,18 @@ func (m Model) nextNodeFilter(current string) string {
 		}
 	}
 	return ""
+}
+
+func (m Model) analyzeIncidentCmd(id string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		inc, err := b.AnalyzeIncident(rctx, id)
+		return analyzeDoneMsg{gen: gen, id: id, inc: inc, err: err}
+	}
 }
 
 func (m Model) resolveIncidentCmd(id string) tea.Cmd {
@@ -296,7 +420,7 @@ func (m Model) undoAuditCmd(id string) tea.Cmd {
 func (m *Model) syncIncidentViewport(resetTop bool) {
 	sel, ok := m.selectedIncident()
 	if !ok {
-		m.incidentVP.SetContent(stDim.Render("No incident selected.\n\nPress [f] to toggle Open/All incidents or [n] to change node filter."))
+		m.incidentVP.SetContent(stDim.Render("No incident selected.\n\nPress [f] to cycle Actionable / Open / Resolved / All or [n] to change node filter."))
 		if resetTop {
 			m.incidentVP.GotoTop()
 		}
@@ -316,48 +440,76 @@ func (m *Model) syncIncidentViewport(resetTop bool) {
 
 	var sections []string
 
-	// Title + metadata badges
+	// Title + unified blended priority / verdict / status badges (no clashing [HIGH] [RISK: LOW])
 	sections = append(sections, stTextBold.Render(wrapText(sel.Title, w)))
 	badges := []string{
-		severityPill(sel.Severity),
+		priorityPill(sel),
 		verdictBadge(sel.Verdict),
-		riskBadge(sel.RiskLevel),
 		stPillMuted.Render(strings.ToUpper(truncateDisplay(sel.Status, 16))),
 	}
 	sections = append(sections, strings.Join(badges, " "))
-	metaText := fmt.Sprintf(
-		"Node: %s  ·  Source: %s  ·  ID: %s  ·  Age: %s",
-		m.nodeNameByID(sel.NodeID),
-		SanitizeTerminalText(sel.Source, false),
-		SanitizeTerminalText(sel.ID, false),
-		formatAge(sel.CreatedAt, m.now()),
+
+	// Subtle metadata line including raw Detector severity & Model risk for power users
+	detSev := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(sel.Severity), false)))
+	if detSev == "" {
+		detSev = "info"
+	}
+	modelRisk := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(sel.RiskLevel, false)))
+	metaParts := []string{
+		"Node: " + m.nodeNameByID(sel.NodeID),
+		"Source: " + SanitizeTerminalText(sel.Source, false),
+		"Detector: " + detSev,
+	}
+	if modelRisk != "" {
+		metaParts = append(metaParts, "Model risk: "+modelRisk)
+	}
+	metaParts = append(metaParts,
+		"Age: "+formatAge(sel.CreatedAt, m.now()),
+		"ID: "+SanitizeTerminalText(sel.ID, false),
 	)
-	metaLine := stDim.Render(wrapText(metaText, w))
+	metaLine := stDim.Render(wrapText(strings.Join(metaParts, " · "), w))
 	sections = append(sections, metaLine)
 
-	// Summary
+	// Summary (Markdown-rendered under full-width hairline section divider)
 	if strings.TrimSpace(sel.Summary) != "" {
-		sections = append(sections, "", stMuted.Bold(true).Render("SUMMARY"))
-		sections = append(sections, stSoft.Render(wrapText(strings.TrimSpace(sel.Summary), w)))
+		sections = append(sections, "", renderSectionDivider("SUMMARY", w, stMuted.Bold(true)))
+		sections = append(sections, renderMarkdown(strings.TrimSpace(sel.Summary), w))
 	}
 
-	// Boxed Proposed Plan
+	// Proposed Remediation Plan / Recommended Action (Markdown-rendered under crisp section divider)
+	resolvable := incidentIsResolvable(sel)
 	if strings.TrimSpace(sel.ProposedPlan) != "" {
-		planCol := colEmerald
+		planLabelStyle := stEmeraldBold
 		if strings.EqualFold(sel.RiskLevel, "high") || strings.EqualFold(sel.RiskLevel, "critical") {
-			planCol = colAmber
+			planLabelStyle = stAmberBold
 		}
-		planTitle := "PROPOSED REMEDIATION PLAN"
-		if sel.CanResolve {
-			planTitle += "  ·  READY [Enter/a]"
+		planHeader := "REMEDIATION PLAN"
+		if resolvable {
+			planHeader += " · READY [Enter/a]"
 		}
-		sections = append(sections, "", renderInnerBox(planTitle, strings.TrimSpace(sel.ProposedPlan), w, planCol))
+		sections = append(sections, "", renderSectionDivider(planHeader, w, planLabelStyle))
+		sections = append(sections, renderMarkdown(strings.TrimSpace(sel.ProposedPlan), w))
 	} else if sel.RecommendedAction != "" && sel.RecommendedAction != core.ActionNone {
-		sections = append(sections, "", renderInnerBox("RECOMMENDED ACTION", string(sel.RecommendedAction), w, colCyan))
+		recHeader := "RECOMMENDED ACTION"
+		if resolvable {
+			recHeader += " · READY [Enter/a]"
+		}
+		sections = append(sections, "", renderSectionDivider(recHeader, w, stCyanBold))
+		actStr := SanitizeTerminalText(string(sel.RecommendedAction), false)
+		targetHint := extractIncidentTargetHint(sel)
+		var recBody string
+		if sel.RecommendedAction == core.ActionContain && targetHint != "" {
+			recBody = fmt.Sprintf("**%s** target `%s` (press `[Enter]` or `[a]` to confirm, or `[g]` for live LLM analysis)", actStr, targetHint)
+		} else if resolvable {
+			recBody = fmt.Sprintf("**%s** (press `[Enter]` or `[a]` to execute with rollback snapshot, or `[g]` for live LLM plan)", actStr)
+		} else {
+			recBody = fmt.Sprintf("**%s**", actStr)
+		}
+		sections = append(sections, renderMarkdown(recBody, w))
 	}
 
-	// Reversible Audit Action indicator
-	if act, hasUndo := m.latestUndoableAction(sel.ID, sel.NodeID); hasUndo {
+	// Reversible Audit Action indicator (ONLY for this incident or real node remediation actions)
+	if act, hasUndo := m.latestUndoableActionForDossier(sel.ID, sel.NodeID); hasUndo {
 		undoHint := fmt.Sprintf(
 			"↺ Reversible audit action: %s on %s (%s ago) — press [u] to undo",
 			SanitizeTerminalText(act.ActionType, false),
@@ -367,11 +519,11 @@ func (m *Model) syncIncidentViewport(resetTop bool) {
 		sections = append(sections, "", stDim.Render(wrapText(undoHint, w)))
 	}
 
-	// Agent Trace toggle section
+	// Agent Trace toggle section or clean aligned Key-Value Evidence
 	if m.showTrace {
-		sections = append(sections, "", stCyanBold.Render(fmt.Sprintf("AGENT INVESTIGATION TRACE (%d steps)", len(steps))))
+		sections = append(sections, "", renderSectionDivider(fmt.Sprintf("AGENT INVESTIGATION TRACE (%d steps)", len(steps)), w, stCyanBold))
 		if len(steps) == 0 {
-			sections = append(sections, stDim.Render("No agent investigation steps recorded for this incident."))
+			sections = append(sections, stDim.Render("No agent investigation steps recorded for this incident. Press [g] to run live LLM analysis."))
 		} else {
 			for _, st := range steps {
 				safePhase := SanitizeTerminalText(string(st.Phase), false)
@@ -398,14 +550,158 @@ func (m *Model) syncIncidentViewport(resetTop bool) {
 			}
 		}
 	} else if strings.TrimSpace(sel.Evidence) != "" {
-		sections = append(sections, "", stMuted.Bold(true).Render("EVIDENCE"))
-		sections = append(sections, stDim.Render(wrapText(strings.TrimSpace(sel.Evidence), w)))
+		sections = append(sections, "", renderSectionDivider("EVIDENCE", w, stMuted.Bold(true)))
+		sections = append(sections, renderEvidence(sel.Evidence, w))
 	}
 
 	m.incidentVP.SetContent(strings.Join(sections, "\n"))
 	if resetTop {
 		m.incidentVP.GotoTop()
 	}
+}
+
+// renderEvidence formats JSON object evidence as a clean aligned key-value table
+// (falling back cleanly to sanitized wrapped text for non-JSON or non-object payloads).
+func renderEvidence(raw string, width int) string {
+	clean := strings.TrimSpace(SanitizeTerminalText(raw, true))
+	if clean == "" {
+		return ""
+	}
+	if width < 10 {
+		width = 10
+	}
+
+	if strings.HasPrefix(clean, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(clean), &obj); err == nil && len(obj) > 0 {
+			keys := make([]string, 0, len(obj))
+			for k := range obj {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+
+			keyColW := 4
+			maxKeyCap := min(24, width/3)
+			if maxKeyCap < 6 {
+				maxKeyCap = 6
+			}
+			for _, k := range keys {
+				kw := lipgloss.Width(SanitizeTerminalText(k, false))
+				if kw > keyColW {
+					keyColW = kw
+				}
+			}
+			if keyColW > maxKeyCap {
+				keyColW = maxKeyCap
+			}
+
+			valColW := width - keyColW - 2
+			lines := make([]string, 0, len(keys))
+			for _, k := range keys {
+				safeKey := SanitizeTerminalText(k, false)
+				valStr := formatEvidenceValue(obj[k])
+				if valColW < 8 {
+					lines = append(lines, stMuted.Render(safeKey+": ")+stSoft.Render(wrapText(valStr, max(width-lipgloss.Width(safeKey)-2, 6))))
+					continue
+				}
+				valWrapped := strings.Split(wrapText(valStr, valColW), "\n")
+				for idx, vl := range valWrapped {
+					if idx == 0 {
+						lines = append(lines, stDim.Render(padRight(safeKey, keyColW))+"  "+stSoft.Render(vl))
+					} else {
+						lines = append(lines, strings.Repeat(" ", keyColW+2)+stSoft.Render(vl))
+					}
+				}
+			}
+			return strings.Join(lines, "\n")
+		}
+	}
+
+	return stDim.Render(wrapText(clean, width))
+}
+
+func formatEvidenceValue(v any) string {
+	switch tv := v.(type) {
+	case nil:
+		return "—"
+	case string:
+		return SanitizeTerminalText(tv, false)
+	case bool:
+		if tv {
+			return "true"
+		}
+		return "false"
+	case float64:
+		if !math.IsNaN(tv) && !math.IsInf(tv, 0) && math.Trunc(tv) == tv && math.Abs(tv) < 1e15 {
+			return strconv.FormatInt(int64(tv), 10)
+		}
+		return strconv.FormatFloat(tv, 'f', -1, 64)
+	case []any:
+		if len(tv) == 0 {
+			return "[]"
+		}
+		parts := make([]string, 0, len(tv))
+		allScalar := true
+		for _, item := range tv {
+			switch item.(type) {
+			case string, float64, bool, nil:
+				parts = append(parts, formatEvidenceValue(item))
+			default:
+				allScalar = false
+			}
+		}
+		if allScalar {
+			return strings.Join(parts, ", ")
+		}
+		b, err := json.Marshal(tv)
+		if err != nil {
+			return SanitizeTerminalText(fmt.Sprint(tv), false)
+		}
+		return SanitizeTerminalText(string(b), false)
+	case map[string]any:
+		if len(tv) == 0 {
+			return "{}"
+		}
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, SanitizeTerminalText(k, false)+"="+formatEvidenceValue(tv[k]))
+		}
+		return strings.Join(parts, ", ")
+	default:
+		return SanitizeTerminalText(fmt.Sprint(tv), false)
+	}
+}
+
+// extractIncidentTargetHint extracts a clean IP/service target hint from incident Evidence JSON
+// or Fingerprint (e.g. ssh_brute:<node>:<ip>) for Confirm Modal clarity.
+func extractIncidentTargetHint(inc core.Incident) string {
+	raw := strings.TrimSpace(SanitizeTerminalText(inc.Evidence, true))
+	if strings.HasPrefix(raw, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) == nil && len(obj) > 0 {
+			for _, k := range []string{"ip", "src_ip", "attacker_ip", "remote_ip", "target", "unit", "service"} {
+				if v, ok := obj[k]; ok {
+					s := strings.TrimSpace(formatEvidenceValue(v))
+					if s != "" && s != "—" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	fp := strings.TrimSpace(SanitizeTerminalText(inc.Fingerprint, false))
+	if idx := strings.LastIndex(fp, ":"); idx >= 0 && idx+1 < len(fp) {
+		tail := strings.TrimSpace(fp[idx+1:])
+		if _, err := netip.ParseAddr(tail); err == nil {
+			return tail
+		}
+	}
+	return ""
 }
 
 func (m Model) renderIncidents(w, h int) string {
@@ -439,10 +735,7 @@ func (m Model) renderIncidentListPanel(outerW, outerH int) string {
 		bodyH = 2
 	}
 
-	statusLabel := "Open"
-	if m.incidentFilterStatus == "" {
-		statusLabel = "All"
-	}
+	statusLabel := incidentFilterLabel(m.incidentFilterStatus)
 	nodeLabel := m.nodeNameByID(m.incidentFilterNode)
 	rightMeta := stCyan.Render("[f] "+statusLabel) + " " + stDim.Render("·") + " " + stMuted.Render("[n] "+truncateDisplay(nodeLabel, 12))
 
@@ -450,7 +743,7 @@ func (m Model) renderIncidentListPanel(outerW, outerH int) string {
 	if len(items) == 0 {
 		empty := stEmerald.Render("✓ No incidents match filter (") +
 			stMuted.Render(statusLabel+" / "+nodeLabel) + stEmerald.Render(").\n\n") +
-			stDim.Render("Press [f] to view all statuses or [n] to switch node filter.")
+			stDim.Render("Press [f] to cycle Actionable / Open / Resolved / All, or [n] to switch node.")
 		return renderPanel("INCIDENTS", rightMeta, empty, outerW, outerH, true)
 	}
 
@@ -482,13 +775,13 @@ func (m Model) renderIncidentListPanel(outerW, outerH int) string {
 		}
 
 		age := formatAge(inc.CreatedAt, m.now())
-		sev := severityShort(inc.Severity)
-		titleMaxW := contentW - lipgloss.Width(sev) - lipgloss.Width(age) - 5
+		prio := priorityShort(inc)
+		titleMaxW := contentW - lipgloss.Width(prio) - lipgloss.Width(age) - 5
 		if titleMaxW < 8 {
 			titleMaxW = 8
 		}
 		l1 := joinLeftRight(
-			prefix+sev+" "+titleStyle.Render(truncateDisplay(inc.Title, titleMaxW)),
+			prefix+prio+" "+titleStyle.Render(truncateDisplay(inc.Title, titleMaxW)),
 			stDim.Render(age),
 			contentW,
 		)
@@ -499,7 +792,7 @@ func (m Model) renderIncidentListPanel(outerW, outerH int) string {
 		}
 		sub := fmt.Sprintf("%s · %s · %s", m.nodeNameByID(inc.NodeID), verdictText, inc.Status)
 		rightTag := ""
-		if inc.CanResolve && inc.Status == core.IncidentStatusOpen {
+		if incidentIsResolvable(inc) {
 			rightTag = stEmerald.Render("⚡ fix")
 		}
 		l2 := joinLeftRight(
@@ -528,9 +821,14 @@ func (m Model) renderIncidentDossierPanel(outerW, outerH int) string {
 		bodyH = 3
 	}
 
+	var sel core.Incident
+	hasSel := false
 	stepCount := 0
-	if sel, ok := m.selectedIncident(); ok {
-		if d, exists := m.incidentDetails[sel.ID]; exists && d != nil {
+	if s, ok := m.selectedIncident(); ok {
+		hasSel = true
+		sel = s
+		if d, exists := m.incidentDetails[s.ID]; exists && d != nil {
+			sel = d.Incident
 			stepCount = len(d.Steps)
 		}
 	}
@@ -541,6 +839,9 @@ func (m Model) renderIncidentDossierPanel(outerW, outerH int) string {
 	}
 	scrollPct := fmt.Sprintf("%3.0f%%", m.incidentVP.ScrollPercent()*100)
 	rightMeta := traceTag + " " + stDim.Render(scrollPct)
+	if m.analyzingIncidentID != "" {
+		rightMeta = m.spin.View() + " " + stCyanBold.Render("Analyzing...") + " " + stDim.Render(scrollPct)
+	}
 
 	// Build viewport content + bottom action strip.
 	vpLines := strings.Split(m.incidentVP.View(), "\n")
@@ -555,17 +856,76 @@ func (m Model) renderIncidentDossierPanel(outerW, outerH int) string {
 		vpLines = append(vpLines, "")
 	}
 
-	actionBar := keyChipAccent("Enter/a", "Resolve", "emerald") + "  " +
-		keyChip("m", "Mute") + "  " +
-		keyChip("T", "Trust") + "  " +
-		keyChip("t", "Trace") + "  " +
-		keyChipAccent("u", "Undo", "amber")
-	if lipgloss.Width(actionBar) > contentW {
-		actionBar = keyChipAccent("a", "Resolve", "emerald") + " " +
-			keyChip("m", "Mute") + " " +
-			keyChip("T", "Trust") + " " +
+	resolveLabel := "Resolve"
+	if hasSel && sel.RecommendedAction == core.ActionContain {
+		resolveLabel = "Resolve / Ban"
+	}
+	analyzeLabel := "Analyze"
+	if llmName := m.shortLLMDisplayName(); llmName != "" {
+		analyzeLabel = "Analyze (" + llmName + ")"
+	}
+	isOpen := hasSel && (sel.Status == core.IncidentStatusOpen || sel.Status == core.IncidentStatusResolving)
+
+	var actionBar string
+	if isOpen {
+		candidates := []string{
+			keyChipAccent("Enter/a", resolveLabel, "emerald") + " " +
+				keyChipAccent("g", analyzeLabel, "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChip("T", "Trust") + " " +
+				keyChip("t", "Trace") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			keyChipAccent("Enter/a", resolveLabel, "emerald") + " " +
+				keyChipAccent("g", analyzeLabel, "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChip("T", "Trust") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			keyChipAccent("a", resolveLabel, "emerald") + " " +
+				keyChipAccent("g", analyzeLabel, "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChip("T", "Trust") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			keyChipAccent("Enter/a", resolveLabel, "emerald") + " " +
+				keyChipAccent("g", "Analyze", "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChip("T", "Trust") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			keyChipAccent("a", "Resolve", "emerald") + " " +
+				keyChipAccent("g", "Analyze", "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChip("T", "Trust") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			keyChipAccent("a", "Fix", "emerald") + " " +
+				keyChipAccent("g", "LLM", "cyan") + " " +
+				keyChip("m", "Mute") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			stKeyCapEmerald.Render(" a ") + " " + stKeyCapCyan.Render(" g ") + " " + stKeyCap.Render(" m ") + " " + stKeyCapAmber.Render(" u "),
+		}
+		actionBar = candidates[len(candidates)-1]
+		for _, cand := range candidates {
+			if lipgloss.Width(cand) <= contentW {
+				actionBar = cand
+				break
+			}
+		}
+	} else {
+		candidates := []string{
+			keyChip("t", "Trace") + "  " +
+				keyChip("m", "Mute") + "  " +
+				keyChip("T", "Trust") + "  " +
+				keyChipAccent("u", "Undo", "amber"),
 			keyChip("t", "Trace") + " " +
-			keyChipAccent("u", "Undo", "amber")
+				keyChip("m", "Mute") + " " +
+				keyChipAccent("u", "Undo", "amber"),
+			stKeyCap.Render(" t ") + " " + stKeyCap.Render(" m ") + " " + stKeyCapAmber.Render(" u "),
+		}
+		actionBar = candidates[len(candidates)-1]
+		for _, cand := range candidates {
+			if lipgloss.Width(cand) <= contentW {
+				actionBar = cand
+				break
+			}
+		}
 	}
 
 	body := strings.Join(vpLines, "\n") + "\n" +
