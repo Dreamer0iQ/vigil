@@ -1378,3 +1378,113 @@ func TestPersistenceInDeployModeManagerResultVulnSyncHubClockAndParallelProbes(t
 		t.Fatalf("expected SendTelemetryWithVulnComplete called with complete=false for unscanned VulnsCollector, calls=%d complete=%v", gotCalls, gotComplete)
 	}
 }
+
+func TestNodeOfflineSignalDedupAndDropHandling(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	evBus := bus.New()
+
+	dataDir := t.TempDir()
+	walPath := filepath.Join(dataDir, "pending_events.jsonl")
+	client, err := hub.NewNodeClient(hub.ClientConfig{
+		HubURL:            "ws://127.0.0.1:1/ws",
+		NodeID:            "msk-node-1",
+		NodeName:          "msk-node-1",
+		WALPath:           walPath,
+		AllowInsecureWS:   true,
+		BufferSize:        2,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	svcs := collector.NewServicesCollector("msk-node-1", time.Hour)
+	mgr := collector.NewManager(st, evBus, 6*time.Hour)
+	mgr.SetSignalHandlerWithResult(makeNodeSignalHandler(svcs, client))
+
+	diskSig := core.Signal{
+		Source:      "survival",
+		NodeID:      "msk-node-1",
+		Fingerprint: "survival:disk:/",
+		Title:       "Root disk above 90%",
+		Severity:    core.SeverityHigh,
+	}
+
+	// 1. Offline EnqueueEvent returns (&ev, ErrNotConnected) after fsyncing to WAL:
+	//    Manager MUST record lastSeen and deduplicate 10 repeated signals into 1 WAL event!
+	for i := 0; i < 10; i++ {
+		mgr.Accept(ctx, diskSig)
+	}
+	if got := client.BufferedCount(); got != 1 {
+		t.Fatalf("offline dedup broken: BufferedCount = %d after 10 identical signals, want 1", got)
+	}
+	rawWAL, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatalf("read WAL %s: %v", walPath, err)
+	}
+	walLines := strings.Split(strings.TrimSpace(string(rawWAL)), "\n")
+	if len(walLines) != 1 {
+		t.Fatalf("expected 1 line in pending_events.jsonl after 10 identical offline signals, got %d", len(walLines))
+	}
+
+	// 2. A second distinct signal also deduplicates 5x -> 1 event (filling BufferSize=2).
+	isoSig := core.Signal{
+		Source:      "isolation",
+		NodeID:      "msk-node-1",
+		Fingerprint: "isolation:hub_unreachable",
+		Title:       "Hub unreachable",
+		Severity:    core.SeverityWarn,
+	}
+	for i := 0; i < 5; i++ {
+		mgr.Accept(ctx, isoSig)
+	}
+	if got := client.BufferedCount(); got != 2 {
+		t.Fatalf("BufferedCount = %d after 2 distinct signals, want 2", got)
+	}
+
+	// 3. When offline ring is FULL (EnqueueEvent returns (nil, ErrOfflineBufferFull)),
+	//    makeNodeSignalHandler MUST return false so Manager does NOT suppress the dropped signal!
+	oomSig := core.Signal{
+		Source:      "survival",
+		NodeID:      "msk-node-1",
+		Fingerprint: "survival:oom:worker",
+		Title:       "OOM kill detected",
+		Severity:    core.SeverityCritical,
+	}
+	mgr.Accept(ctx, oomSig)
+	if got := client.OfflineDroppedCount(); got != 1 {
+		t.Fatalf("OfflineDroppedCount = %d after first full-buffer signal, want 1", got)
+	}
+	// Repeating the dropped signal MUST reach EnqueueEvent again (not cached in lastSeen).
+	mgr.Accept(ctx, oomSig)
+	if got := client.OfflineDroppedCount(); got != 2 {
+		t.Fatalf("OfflineDroppedCount = %d after repeating dropped signal, want 2 (must not poison lastSeen)", got)
+	}
+	// Meanwhile, repeating already-buffered diskSig MUST still be suppressed by Manager before EnqueueEvent!
+	mgr.Accept(ctx, diskSig)
+	if got := client.OfflineDroppedCount(); got != 2 {
+		t.Fatalf("OfflineDroppedCount = %d after repeating deduplicated diskSig, want 2", got)
+	}
+
+	// 4. Deploy Quiet Mode still returns false without poisoning lastSeen or buffering suppressed signals.
+	svcs.SetDeployWindow(time.Minute, "test deploy")
+	deploySig := core.Signal{
+		Source:      "services",
+		NodeID:      "msk-node-1",
+		Fingerprint: "service_down:msk-node-1:systemd:api.service",
+		Title:       "api.service restarting",
+		Severity:    core.SeverityHigh,
+	}
+	mgr.Accept(ctx, deploySig)
+	if got := client.OfflineDroppedCount(); got != 2 {
+		t.Fatalf("deploy-suppressed signal should not reach EnqueueEvent: OfflineDroppedCount = %d, want 2", got)
+	}
+	svcs.ClearDeployWindow()
+	mgr.Accept(ctx, deploySig)
+	if got := client.OfflineDroppedCount(); got != 3 {
+		t.Fatalf("signal after deploy window cleared should reach EnqueueEvent (not cached in lastSeen): OfflineDroppedCount = %d, want 3", got)
+	}
+}

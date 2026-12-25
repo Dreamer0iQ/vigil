@@ -1331,6 +1331,7 @@ func runRemoteNodes(hubFlag string, args []string) error {
 			fmt.Fprintln(os.Stdout, "Usage: vigil nodes [ls] [--json]")
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "List fleet nodes enrolled on the connected Vigil Hub.")
+			fmt.Fprintln(os.Stdout, "On a Linux Hub host, local subcommands also include: re-pin, unquarantine, set-cloud.")
 			return nil
 		case "ls", "list":
 		case "--json":

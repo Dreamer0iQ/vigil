@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1495,6 +1497,7 @@ func runNodes(cfgPath string, args []string) error {
 		fmt.Fprintln(os.Stdout, "Subcommands:")
 		fmt.Fprintln(os.Stdout, "  ls [--json]                                                               List enrolled fleet nodes")
 		fmt.Fprintln(os.Stdout, "  re-pin (<node-id> | --all) [--sha256 <hex>]                               Authorize planned node binary upgrade(s)")
+		fmt.Fprintln(os.Stdout, "  unquarantine <node-id>                                                    Clear tamper quarantine and resolve tamper incidents")
 		fmt.Fprintln(os.Stdout, "  set-cloud <node-id> --provider <hetzner|proxmox|webhook> --instance <id>  Bind Layer-4 cloud kill-switch target (or --clear)")
 		return nil
 	}
@@ -1505,10 +1508,12 @@ func runNodes(cfgPath string, args []string) error {
 		return runNodesList(cfgPath, args)
 	case "re-pin", "repin":
 		return runNodesRePin(cfgPath, args[1:])
+	case "unquarantine", "un-quarantine":
+		return runNodesUnquarantine(cfgPath, args[1:])
 	case "set-cloud", "setcloud":
 		return runNodesSetCloud(cfgPath, args[1:])
 	default:
-		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes <ls|re-pin|set-cloud> <args>)", args[0])
+		return fmt.Errorf("unknown nodes subcommand %q (usage: vigil nodes <ls|re-pin|unquarantine|set-cloud> <args>)", args[0])
 	}
 }
 
@@ -2123,17 +2128,201 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 	return nil
 }
 
+type unquarantineStore interface {
+	GetNode(ctx context.Context, id string) (*core.NodeInfo, error)
+	UpsertNode(ctx context.Context, node *core.NodeInfo) error
+	ListIncidents(ctx context.Context, filter core.IncidentFilter) ([]core.Incident, error)
+	UpdateIncidentStatus(ctx context.Context, id, status string) error
+	Close() error
+}
+
+var (
+	unquarantinePrimaryTimeout  = 5 * time.Second
+	unquarantineFallbackTimeout = 25 * time.Second
+	unquarantineStoreOpenFn     = func(ctx context.Context, target string) (unquarantineStore, error) {
+		return store.OpenTarget(ctx, target, 2)
+	}
+	cliTamperIncidentPrefixes = []string{
+		"log_tampering:",
+		"binary_sha256:",
+		"binary_sha256_changed:",
+		"node_identity_tampered:",
+	}
+)
+
+func unquarantineNodeOffline(ctx context.Context, dbStore unquarantineStore, nodeID string) (*core.NodeInfo, int, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, 0, fmt.Errorf("node_id is required")
+	}
+
+	node, err := dbStore.GetNode(ctx, nodeID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load node %s: %w", nodeID, err)
+	}
+
+	resolved := 0
+	if resolver, ok := dbStore.(core.FingerprintResolverStore); ok {
+		for _, prefix := range cliTamperIncidentPrefixes {
+			n, rErr := resolver.ResolveIncidentsByFingerprint(ctx, nodeID, prefix)
+			if rErr != nil {
+				return nil, resolved, fmt.Errorf("refusing to unquarantine node %s: resolve %s incidents failed: %w", nodeID, prefix, rErr)
+			}
+			resolved += int(n)
+		}
+	} else {
+		seen := make(map[string]struct{})
+		for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+			incs, lErr := dbStore.ListIncidents(ctx, core.IncidentFilter{
+				NodeID: nodeID,
+				Status: status,
+			})
+			if lErr != nil {
+				return nil, resolved, fmt.Errorf("refusing to unquarantine node %s: list %s incidents failed: %w", nodeID, status, lErr)
+			}
+			for _, inc := range incs {
+				if _, dup := seen[inc.ID]; dup {
+					continue
+				}
+				for _, prefix := range cliTamperIncidentPrefixes {
+					if strings.HasPrefix(inc.Fingerprint, prefix) {
+						if uErr := dbStore.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); uErr != nil {
+							return nil, resolved, fmt.Errorf("refusing to unquarantine node %s: resolve incident %s: %w", nodeID, inc.ID, uErr)
+						}
+						seen[inc.ID] = struct{}{}
+						resolved++
+						break
+					}
+				}
+			}
+		}
+	}
+
+	node.Status = core.NodeStatusOffline
+	node.UpdatedAt = time.Now().UTC()
+	if err := dbStore.UpsertNode(ctx, node); err != nil {
+		return nil, resolved, fmt.Errorf("update node %s: %w", nodeID, err)
+	}
+	return node, resolved, nil
+}
+
+func postSingleNodeUnquarantine(baseURL string, client *http.Client, token, nodeID string, timeout time.Duration) (string, int, string, error) {
+	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/unquarantine"
+
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), timeout)
+	defer httpCancel()
+
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return "", 0, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	// #nosec G704 -- CLI targets locally configured vigil hub daemon API
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = resp.Status
+	}
+	var result struct {
+		OK     bool   `json:"ok"`
+		NodeID string `json:"node_id"`
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(body, &result)
+	status := strings.TrimSpace(result.Status)
+	if status == "" {
+		status = core.NodeStatusOffline
+	}
+	return status, resp.StatusCode, msg, nil
+}
+
+func runNodesUnquarantine(cfgPath string, args []string) error {
+	const usage = "usage: vigil nodes unquarantine <node-id>"
+	var nodeID string
+	for _, a := range args {
+		trimmed := strings.TrimSpace(a)
+		switch {
+		case isHelpFlag(trimmed):
+			fmt.Fprintln(os.Stdout, "Usage: vigil nodes unquarantine <node-id>")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Clear tamper quarantine (status=tampered -> offline) for <node-id> and resolve active tamper incidents.")
+			return nil
+		case strings.HasPrefix(trimmed, "-"):
+			return fmt.Errorf("unknown flag %q (%s)", a, usage)
+		case nodeID == "":
+			nodeID = trimmed
+		default:
+			return fmt.Errorf("unexpected argument %q (%s)", a, usage)
+		}
+	}
+	if nodeID == "" {
+		return fmt.Errorf("%s", usage)
+	}
+
+	st := newStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.Role == core.RoleNode {
+		return fmt.Errorf("nodes unquarantine must be run on the hub (current role=%s)", cfg.Role)
+	}
+
+	st.header(os.Stdout, fmt.Sprintf("nodes unquarantine  %s", cleanTerm(nodeID)))
+	baseURL, dialAddr, client := localWebAPIClient(cfg, unquarantinePrimaryTimeout)
+	webTok := resolveLocalWebToken(cfg)
+
+	status, httpStatus, bodyText, reqErr := postSingleNodeUnquarantine(baseURL, client, webTok, nodeID, unquarantinePrimaryTimeout)
+	if reqErr == nil {
+		if httpStatus < 200 || httpStatus >= 300 {
+			return fmt.Errorf("POST %s/api/nodes/%s/unquarantine returned %d: %s", baseURL, url.PathEscape(nodeID), httpStatus, bodyText)
+		}
+		st.ok(os.Stdout, "node %s unquarantined (status=%s)", cleanTerm(nodeID), cleanTerm(status))
+		return nil
+	}
+
+	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
+	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
+	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
+	fbCtx, fbCancel := context.WithTimeout(context.Background(), unquarantineFallbackTimeout)
+	defer fbCancel()
+
+	dbStore, pErr := unquarantineStoreOpenFn(fbCtx, cfg.EffectiveDBTarget())
+	if pErr != nil {
+		return fmt.Errorf("hub daemon unreachable (%v) and %s unavailable (%s): %w", reqErr, driverName, cfg.DisplayDBTarget(), pErr)
+	}
+	defer func() { _ = dbStore.Close() }()
+
+	updated, resolved, err := unquarantineNodeOffline(fbCtx, dbStore, nodeID)
+	if err != nil {
+		return err
+	}
+	st.ok(os.Stdout, "node %s unquarantined in %s (status=%s, resolved %d tamper incident(s))",
+		cleanTerm(nodeID), driverName, cleanTerm(updated.Status), resolved)
+	return nil
+}
+
 // --- vigil chain verify <node-id> ---
 
 const hubNodePubkeyBaselinePrefix = "hub:node_pubkey:"
 
 func runChain(cfgPath string, args []string) error {
 	if len(args) == 0 || isHelpFlag(args[0]) || strings.EqualFold(args[0], "help") {
-		fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--allow-truncated]")
+		fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--since-seq <N>] [--allow-truncated]")
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Verify Ed25519 signatures and hash-chain continuity of event_chain rows for a node.")
 		if len(args) == 0 {
-			return fmt.Errorf("usage: vigil chain verify <node-id>")
+			return fmt.Errorf("usage: vigil chain verify <node-id> [--since-seq <N>]")
 		}
 		return nil
 	}
@@ -2142,34 +2331,75 @@ func runChain(cfgPath string, args []string) error {
 	case "verify":
 		return runChainVerify(cfgPath, args[1:])
 	default:
-		return fmt.Errorf("unknown chain subcommand %q (usage: vigil chain verify <node-id>)", args[0])
+		return fmt.Errorf("unknown chain subcommand %q (usage: vigil chain verify <node-id> [--since-seq <N>])", args[0])
 	}
 }
 
+func findFirstValidTailSeq(pub ed25519.PublicKey, events []core.SignedEvent) int64 {
+	if len(events) < 2 {
+		return 0
+	}
+	if hub.VerifyEventSignature(pub, events[len(events)-1]) != nil {
+		return 0
+	}
+	idx := sort.Search(len(events), func(i int) bool {
+		return hub.VerifyEventSignature(pub, events[i]) == nil
+	})
+	if idx < len(events) && events[idx].Seq > 1 {
+		return events[idx].Seq
+	}
+	return 0
+}
+
 func runChainVerify(cfgPath string, args []string) error {
-	var nodeID string
+	const usage = "usage: vigil chain verify <node-id> [--since-seq <N>] [--allow-truncated]"
+	var (
+		nodeID   string
+		sinceSeq int64
+	)
 	requireGenesis := true
-	for _, a := range args {
-		switch strings.TrimSpace(a) {
-		case "-h", "--help", "-help":
-			fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--allow-truncated]")
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		switch {
+		case isHelpFlag(a):
+			fmt.Fprintln(os.Stdout, "Usage: vigil chain verify <node-id> [--since-seq <N>] [--allow-truncated]")
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Verify every Ed25519 signature and hash link in event_chain for <node-id> against its pinned public key.")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Flags:")
+			fmt.Fprintln(os.Stdout, "  --since-seq <N>      Verify events starting from seq >= N (skips genesis check when N > 1)")
+			fmt.Fprintln(os.Stdout, "  --allow-truncated    Allow verification when seq 1 is absent")
 			return nil
-		case "--allow-truncated":
+		case a == "--allow-truncated":
 			requireGenesis = false
+		case a == "--since-seq" && i+1 < len(args):
+			n, err := strconv.ParseInt(strings.TrimSpace(args[i+1]), 10, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid --since-seq %q (expected non-negative integer)", args[i+1])
+			}
+			sinceSeq = n
+			i++
+		case strings.HasPrefix(a, "--since-seq="):
+			raw := strings.TrimSpace(strings.TrimPrefix(a, "--since-seq="))
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid --since-seq %q (expected non-negative integer)", raw)
+			}
+			sinceSeq = n
+		case a == "--since-seq":
+			return fmt.Errorf("--since-seq requires an integer value")
 		default:
 			if strings.HasPrefix(a, "-") {
-				return fmt.Errorf("unknown flag %q (usage: vigil chain verify <node-id> [--allow-truncated])", a)
+				return fmt.Errorf("unknown flag %q (%s)", args[i], usage)
 			}
 			if nodeID != "" {
-				return fmt.Errorf("unexpected argument %q (usage: vigil chain verify <node-id>)", a)
+				return fmt.Errorf("unexpected argument %q (%s)", args[i], usage)
 			}
-			nodeID = strings.TrimSpace(a)
+			nodeID = a
 		}
 	}
 	if nodeID == "" {
-		return fmt.Errorf("usage: vigil chain verify <node-id>")
+		return fmt.Errorf("%s", usage)
 	}
 
 	st := newStyler(os.Stdout)
@@ -2207,6 +2437,9 @@ func runChainVerify(cfgPath string, args []string) error {
 		allEvents []core.SignedEvent
 		afterSeq  int64
 	)
+	if sinceSeq > 1 {
+		afterSeq = sinceSeq - 1
+	}
 	for {
 		batch, lErr := dbStore.ListSignedEvents(ctx, nodeID, afterSeq, pageSize)
 		if lErr != nil {
@@ -2215,7 +2448,12 @@ func runChainVerify(cfgPath string, args []string) error {
 		if len(batch) == 0 {
 			break
 		}
-		allEvents = append(allEvents, batch...)
+		for _, ev := range batch {
+			if sinceSeq > 1 && ev.Seq < sinceSeq {
+				continue
+			}
+			allEvents = append(allEvents, ev)
+		}
 		lastSeq := batch[len(batch)-1].Seq
 		if lastSeq <= afterSeq || len(batch) < pageSize {
 			break
@@ -2225,11 +2463,24 @@ func runChainVerify(cfgPath string, args []string) error {
 
 	st.header(os.Stdout, fmt.Sprintf("chain verify  %s", cleanTerm(nodeID)))
 	if len(allEvents) == 0 {
-		st.info(os.Stdout, "no event_chain records found for node %s (pubkey=%s)", cleanTerm(nodeID), hub.PubKeyFingerprint(pub))
+		if sinceSeq > 1 {
+			st.info(os.Stdout, "no event_chain records found for node %s at seq >= %d (pubkey=%s)", cleanTerm(nodeID), sinceSeq, hub.PubKeyFingerprint(pub))
+		} else {
+			st.info(os.Stdout, "no event_chain records found for node %s (pubkey=%s)", cleanTerm(nodeID), hub.PubKeyFingerprint(pub))
+		}
 		return nil
 	}
 
+	if sinceSeq > 1 {
+		requireGenesis = false
+	}
 	if err := hub.VerifySignedChain(pub, allEvents, requireGenesis); err != nil {
+		if sinceSeq <= 1 && strings.Contains(err.Error(), "hash mismatch") {
+			if nextSeq := findFirstValidTailSeq(pub, allEvents); nextSeq > 1 {
+				return fmt.Errorf("chain verification failed for %s: %w (hint: pre-v0.4.0 PostgreSQL rows may have legacy nanosecond timestamps; re-run with --since-seq %d to verify post-v0.4.0 events)", nodeID, err, nextSeq)
+			}
+			return fmt.Errorf("chain verification failed for %s: %w (hint: pre-v0.4.0 PostgreSQL rows may have legacy nanosecond timestamps; re-run with --since-seq <N> to verify post-v0.4.0 events)", nodeID, err)
+		}
 		return fmt.Errorf("chain verification failed for %s: %w", nodeID, err)
 	}
 

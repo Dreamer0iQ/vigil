@@ -676,6 +676,157 @@ func (s *Server) handleNodeRePin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type nodeUnquarantiner interface {
+	UnquarantineNode(ctx context.Context, nodeID string) error
+}
+
+var tamperIncidentPrefixes = []string{
+	"log_tampering:",
+	"binary_sha256:",
+	"binary_sha256_changed:",
+	"node_identity_tampered:",
+}
+
+func resolveNodeTamperIncidents(ctx context.Context, st core.Store, nodeID string) (int64, error) {
+	if st == nil {
+		return 0, nil
+	}
+	var total int64
+	if resolver, ok := st.(core.FingerprintResolverStore); ok {
+		for _, prefix := range tamperIncidentPrefixes {
+			n, err := resolver.ResolveIncidentsByFingerprint(ctx, nodeID, prefix)
+			if err != nil {
+				return total, err
+			}
+			total += n
+		}
+		return total, nil
+	}
+	seen := make(map[string]struct{})
+	for _, status := range []string{core.IncidentStatusOpen, core.IncidentStatusResolving} {
+		incs, err := st.ListIncidents(ctx, core.IncidentFilter{
+			NodeID: nodeID,
+			Status: status,
+		})
+		if err != nil {
+			return total, err
+		}
+		for _, inc := range incs {
+			if _, dup := seen[inc.ID]; dup {
+				continue
+			}
+			for _, prefix := range tamperIncidentPrefixes {
+				if strings.HasPrefix(inc.Fingerprint, prefix) {
+					if err := st.UpdateIncidentStatus(ctx, inc.ID, core.IncidentStatusResolved); err != nil {
+						return total, err
+					}
+					seen[inc.ID] = struct{}{}
+					total++
+					break
+				}
+			}
+		}
+	}
+	return total, nil
+}
+
+func (s *Server) handleNodeUnquarantine(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	if nodeID == "" {
+		writeError(w, http.StatusBadRequest, "node id is required")
+		return
+	}
+	if err := decodeOptionalJSON(w, r, &struct{}{}); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+
+	var (
+		node   *core.NodeInfo
+		status = core.NodeStatusOffline
+	)
+
+	if unq, ok := s.deps.HubDispatcher.(nodeUnquarantiner); ok && unq != nil {
+		if err := unq.UnquarantineNode(r.Context(), nodeID); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		if s.deps.Store != nil {
+			if updated, err := s.deps.Store.GetNode(r.Context(), nodeID); err == nil && updated != nil {
+				cp := *updated
+				if cp.Status != "" && cp.Status != core.NodeStatusTampered {
+					status = cp.Status
+				} else {
+					cp.Status = status
+				}
+				node = &cp
+			}
+		}
+	} else {
+		if s.deps.Store == nil {
+			writeError(w, http.StatusNotImplemented, "store not configured")
+			return
+		}
+		stored, err := s.deps.Store.GetNode(r.Context(), nodeID)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "node not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		if _, err := resolveNodeTamperIncidents(r.Context(), s.deps.Store, nodeID); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		stored.Status = core.NodeStatusOffline
+		stored.UpdatedAt = time.Now().UTC()
+		if err := s.deps.Store.UpsertNode(r.Context(), stored); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		node = stored
+		status = stored.Status
+	}
+
+	if node == nil {
+		node = &core.NodeInfo{
+			ID:        nodeID,
+			Name:      nodeID,
+			Status:    status,
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+
+	if s.deps.Store != nil {
+		target := strings.TrimSpace(node.Name)
+		if target == "" {
+			target = nodeID
+		}
+		_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+			ID:         newID("act"),
+			NodeID:     nodeID,
+			ActionType: "node_unquarantine",
+			Target:     target,
+			ParamsJSON: "{}",
+			Status:     core.ActionStatusApplied,
+			CreatedAt:  time.Now().UTC(),
+		})
+	}
+
+	s.publish("node_updated", nodeID, "", *node)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"node_id": nodeID,
+		"status":  status,
+	})
+}
+
 func (s *Server) handleListTrust(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeJSON(w, http.StatusOK, []core.TrustRule{})

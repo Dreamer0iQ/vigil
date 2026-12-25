@@ -257,6 +257,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/nodes/{id}/cloud", s.requireAuth(s.handleNodeCloudAction))
 	mux.HandleFunc("PUT /api/nodes/{id}/cloud", s.requireAuth(s.handleSetNodeCloudBinding))
 	mux.HandleFunc("POST /api/nodes/{id}/repin", s.requireAuth(s.handleNodeRePin))
+	mux.HandleFunc("POST /api/nodes/{id}/unquarantine", s.requireAuth(s.handleNodeUnquarantine))
 
 	mux.HandleFunc("GET /api/graph", s.requireAuth(s.handleGraphOverview))
 	mux.HandleFunc("GET /api/graph/{id}", s.requireAuth(s.handleGraphNode))
