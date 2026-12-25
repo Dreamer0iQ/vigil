@@ -31,8 +31,33 @@ func TestDailyBudgetEnforcedWhenEstUSDIsZeroOnNonLocalProvider(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Preset "custom" with $0/$0/$0 pricing (estUSD == 0) MUST NOT bypass DailyBudgetUSD!
+	// Preset "openrouter" with $0/$0/$0 explicit rates still resolves non-zero pricing
+	// AND honors OpenRouter's usage.cost ($1.25), capping call 2 with ErrBudgetExceeded.
 	r := NewRouter(config.ProviderConfig{
+		Preset:         "openrouter",
+		BaseURL:        srv.URL,
+		APIKey:         "sk-or",
+		Model:          "openrouter/paid",
+		DailyBudgetUSD: 1.00,
+		InputCostPerM:  0,
+		OutputCostPerM: 0,
+	}, st, WithMaxRetries(0))
+
+	req := core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "first"}}}
+	// Call 1 succeeds when daily spend is $0 and records $1.25 from OpenRouter usage.cost.
+	if _, err := r.Complete(context.Background(), req, "triage", false); err != nil {
+		t.Fatalf("first call unexpected error: %v", err)
+	}
+	// Call 2 MUST fail with ErrBudgetExceeded!
+	if _, err := r.Complete(context.Background(), req, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("second call after cap hit: err=%v, want ErrBudgetExceeded", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("HTTP hits = %d, want 1", hits.Load())
+	}
+
+	// Preset "custom" with $0/$0/$0 rates MUST NEVER default to $0 pricing (falls back to defaultPricingForModel).
+	rCustom := NewRouter(config.ProviderConfig{
 		Preset:         "custom",
 		BaseURL:        srv.URL,
 		APIKey:         "sk-custom",
@@ -41,18 +66,11 @@ func TestDailyBudgetEnforcedWhenEstUSDIsZeroOnNonLocalProvider(t *testing.T) {
 		InputCostPerM:  0,
 		OutputCostPerM: 0,
 	}, st, WithMaxRetries(0))
-
-	req := core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "first"}}}
-	// Call 1 succeeds when daily spend is $0 and records $1.25 from usage.cost.
-	if _, err := r.Complete(context.Background(), req, "triage", false); err != nil {
-		t.Fatalf("first call unexpected error: %v", err)
-	}
-	// Call 2 MUST fail with ErrBudgetExceeded even though estUSD == 0!
-	if _, err := r.Complete(context.Background(), req, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("second call with estUSD==0 after cap hit: err=%v, want ErrBudgetExceeded", err)
-	}
-	if hits.Load() != 1 {
-		t.Fatalf("HTTP hits = %d, want 1", hits.Load())
+	rCustom.mu.RLock()
+	cp := rCustom.tier1.Pricing()
+	rCustom.mu.RUnlock()
+	if cp.InputCostPerM <= 0 || cp.OutputCostPerM <= 0 {
+		t.Fatalf("custom preset with unset costs defaulted to $0 pricing: %+v", cp)
 	}
 }
 

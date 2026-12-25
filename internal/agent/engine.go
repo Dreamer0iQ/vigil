@@ -25,21 +25,22 @@ import (
 )
 
 const (
-	defaultMaxTurns           = 6
-	defaultToolConcurrency    = 8
-	defaultMaxToolOutputBytes = 16384
-	maxSanitizeInputBytes     = 24576
-	defaultMaxTokens          = 4096
-	sanitizeMaxTokens         = 2048
-	chatMaxTokens             = 4096
-	maxChatExchanges          = 6
-	chatHistoryTTL            = 30 * time.Minute
-	maxChatNodes              = 256
-	maxChatAnswerBytes        = 4096
-	maxToolCallsPerTurn       = 8
-	maxReplayedReasoningBytes = 2048
-	maxAskChatPromptBytes     = 4096
-	maxLoopContextBytes       = 128 * 1024
+	defaultMaxTurns             = 6
+	defaultToolConcurrency      = 8
+	defaultMaxToolOutputBytes   = 16384
+	maxSanitizeInputBytes       = 24576
+	defaultMaxTokens            = 4096
+	sanitizeMaxTokens           = 2048
+	chatMaxTokens               = 4096
+	maxChatExchanges            = 6
+	chatHistoryTTL              = 30 * time.Minute
+	maxChatNodes                = 256
+	maxChatAnswerBytes          = 4096
+	maxToolCallsPerTurn         = 8
+	maxReplayedReasoningBytes   = 2048
+	maxReplayedToolCallArgBytes = 4096
+	maxAskChatPromptBytes       = 4096
+	maxLoopContextBytes         = 128 * 1024
 )
 
 // untrustedContentTools return raw attacker-controlled content (logs, HTTP bodies,
@@ -71,7 +72,8 @@ var phaseResolveExcludedReadTools = map[string]struct{}{
 // partialUntrustedTools return structured telemetry that can still carry
 // attacker-influenced strings (e.g. /proc/<pid>/cmdline, CWD/warnings, container Name/Image/WorkingDir,
 // cron/unit paths, mount labels, OSV summaries, HTTP proxy status lines, firewall rule comments).
-// Their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase.
+// Their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase
+// and also taint AskChat replies so they are never replayed as trusted assistant history.
 var partialUntrustedTools = map[string]struct{}{
 	"get_survival":       {},
 	"list_ports":         {},
@@ -105,7 +107,7 @@ func chatScopeFromContext(ctx context.Context) string {
 }
 
 func chatHistoryKey(nodeID, scope string) string {
-	return nodeID + "|" + scope
+	return nodeID + "\x00" + scope
 }
 
 type chatTurn struct {
@@ -302,6 +304,18 @@ func (e *Engine) CancelAll() {
 	}
 }
 
+func (e *Engine) redactText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if e.redactor != nil {
+		out, _ := e.redactor.Redact(s)
+		return out
+	}
+	out, _ := policy.Redact(s)
+	return out
+}
+
 // ClearChatHistory removes stored /ask conversation history for nodeID (across all operator scopes) or all nodes if empty.
 func (e *Engine) ClearChatHistory(nodeID string) {
 	e.chatMu.Lock()
@@ -310,7 +324,7 @@ func (e *Engine) ClearChatHistory(nodeID string) {
 		clear(e.chatHistory)
 		return
 	}
-	prefix := nodeID + "|"
+	prefix := nodeID + "\x00"
 	for k := range e.chatHistory {
 		if k == nodeID || strings.HasPrefix(k, prefix) {
 			delete(e.chatHistory, k)
@@ -529,8 +543,8 @@ func (e *Engine) runLoop(
 			IncidentID:   p.incidentID,
 			StepNum:      nextStep(stepNum),
 			Phase:        p.phase,
-			ToolOutput:   truncateString(resp.Content, e.maxToolOutputBytes),
-			Reasoning:    truncateString(resp.ReasoningContent, maxReplayedReasoningBytes),
+			ToolOutput:   truncateString(e.redactText(resp.Content), e.maxToolOutputBytes),
+			Reasoning:    truncateString(e.redactText(resp.ReasoningContent), maxReplayedReasoningBytes),
 			TokensIn:     resp.TokensIn,
 			TokensOut:    resp.TokensOut,
 			CachedTokens: resp.CachedTokens,
@@ -575,12 +589,12 @@ func (e *Engine) runLoop(
 			turnCalls = turnCalls[:maxToolCallsPerTurn]
 		}
 
-		// Preserve bounded ReasoningContent on multi-turn tool-call exchanges.
+		// Preserve bounded ReasoningContent and bounded ToolCalls[].Arguments on multi-turn exchanges.
 		messages = append(messages, core.ChatMessage{
 			Role:             "assistant",
 			Content:          resp.Content,
 			ReasoningContent: replayedReasoning,
-			ToolCalls:        turnCalls,
+			ToolCalls:        boundToolCallsArgs(turnCalls, maxReplayedToolCallArgBytes),
 		})
 
 		toolCtx := ctx
@@ -605,8 +619,8 @@ func (e *Engine) runLoop(
 				StepNum:    nextStep(stepNum),
 				Phase:      p.phase,
 				ToolName:   call.Name,
-				ToolArgs:   truncateString(call.Arguments, 4096),
-				ToolOutput: out,
+				ToolArgs:   truncateString(e.redactText(call.Arguments), 4096),
+				ToolOutput: truncateString(e.redactText(out), e.maxToolOutputBytes),
 				DurationMS: res.DurationMS,
 			})
 			msgContent := out
@@ -647,10 +661,82 @@ func totalMessagesByteSize(systemBytes int, msgs []core.ChatMessage) int {
 	return total
 }
 
-// compactMessagesToBudget trims older tool outputs and reasoning content when cumulative
-// context size exceeds maxBytes while preserving the most recent turn intact.
+func compactToolCallArguments(raw string, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	// Preserve valid JSON when truncating replayed tool_calls[].arguments so strict
+	// OpenAI-compatible APIs do not reject subsequent turns with HTTP 400.
+	const wrapperOverhead = 48
+	previewCap := maxBytes - wrapperOverhead
+	if previewCap < 16 {
+		return `{"_truncated":true}`
+	}
+	b, err := json.Marshal(struct {
+		Truncated string `json:"_truncated"`
+	}{
+		Truncated: truncateString(raw, previewCap),
+	})
+	if err != nil || len(b) > maxBytes {
+		return `{"_truncated":true}`
+	}
+	return string(b)
+}
+
+func boundToolCallsArgs(calls []core.ToolCall, maxBytes int) []core.ToolCall {
+	if len(calls) == 0 || maxBytes <= 0 {
+		return calls
+	}
+	needsCopy := false
+	for _, tc := range calls {
+		if len(tc.Arguments) > maxBytes {
+			needsCopy = true
+			break
+		}
+	}
+	if !needsCopy {
+		return calls
+	}
+	cloned := make([]core.ToolCall, len(calls))
+	for i, tc := range calls {
+		tc.Arguments = compactToolCallArguments(tc.Arguments, maxBytes)
+		cloned[i] = tc
+	}
+	return cloned
+}
+
+// compactToolContent truncates tool outputs while preserving the enclosing
+// <untrusted_tool_output ...> ... </untrusted_tool_output> isolation boundary.
+func compactToolContent(content string, maxBytes int, prefix string) string {
+	const closeTag = "\n</untrusted_tool_output>"
+	if strings.HasPrefix(content, "<untrusted_tool_output") && strings.HasSuffix(content, closeTag) {
+		if headerEnd := strings.IndexByte(content, '\n'); headerEnd > 0 && headerEnd < len(content)-len(closeTag) {
+			openTag := content[:headerEnd+1]
+			inner := content[headerEnd+1 : len(content)-len(closeTag)]
+			innerBudget := maxBytes - len(openTag) - len(closeTag) - len(prefix)
+			if innerBudget < 64 {
+				innerBudget = 64
+			}
+			return openTag + prefix + truncateString(inner, innerBudget) + closeTag
+		}
+	}
+	return prefix + truncateString(content, maxBytes)
+}
+
+// compactMessagesToBudget trims older tool outputs, reasoning content, and oversized
+// ToolCalls[].Arguments when cumulative context size exceeds maxBytes while preserving
+// the most recent turn intact and keeping </untrusted_tool_output> delimiters closed.
 func compactMessagesToBudget(systemBytes int, msgs []core.ChatMessage, maxBytes int) []core.ChatMessage {
-	if maxBytes <= 0 || totalMessagesByteSize(systemBytes, msgs) <= maxBytes {
+	if maxBytes <= 0 {
+		return msgs
+	}
+	// Always cap absurdly oversized ToolCalls[].Arguments even before hitting total maxBytes.
+	for i := range msgs {
+		if len(msgs[i].ToolCalls) > 0 {
+			msgs[i].ToolCalls = boundToolCallsArgs(msgs[i].ToolCalls, maxReplayedToolCallArgBytes)
+		}
+	}
+	if totalMessagesByteSize(systemBytes, msgs) <= maxBytes {
 		return msgs
 	}
 	// Find start of the most recent assistant/tool exchange so we preserve it if possible.
@@ -661,22 +747,34 @@ func compactMessagesToBudget(systemBytes int, msgs []core.ChatMessage, maxBytes 
 			break
 		}
 	}
-	// Pass 1: compact older tool outputs (before recentStart) to 512 bytes and drop older reasoning.
+	// Pass 1: compact older tool outputs (before recentStart) to 512 bytes, bound older tool args, and drop older reasoning.
 	for i := 0; i < recentStart && totalMessagesByteSize(systemBytes, msgs) > maxBytes; i++ {
 		if msgs[i].Role == "tool" && len(msgs[i].Content) > 512 {
-			msgs[i].Content = "[compacted earlier tool output] " + truncateString(msgs[i].Content, 512)
+			msgs[i].Content = compactToolContent(msgs[i].Content, 512, "[compacted earlier tool output] ")
+		}
+		if len(msgs[i].ToolCalls) > 0 {
+			msgs[i].ToolCalls = boundToolCallsArgs(msgs[i].ToolCalls, 512)
 		}
 		if msgs[i].ReasoningContent != "" {
 			msgs[i].ReasoningContent = ""
 		}
 	}
-	// Pass 2: if still over budget, compact even recent tool outputs down to 2 KiB each.
+	// Pass 2: if still over budget, compact even recent tool outputs down to 2 KiB and tool args to 512 B.
 	for i := 0; i < len(msgs) && totalMessagesByteSize(systemBytes, msgs) > maxBytes; i++ {
 		if msgs[i].Role == "tool" && len(msgs[i].Content) > 2048 {
-			msgs[i].Content = truncateString(msgs[i].Content, 2048)
+			msgs[i].Content = compactToolContent(msgs[i].Content, 2048, "")
+		}
+		if len(msgs[i].ToolCalls) > 0 {
+			msgs[i].ToolCalls = boundToolCallsArgs(msgs[i].ToolCalls, 512)
 		}
 		if msgs[i].ReasoningContent != "" {
 			msgs[i].ReasoningContent = ""
+		}
+	}
+	// Pass 3: if STILL over budget (e.g. many large tool call arg payloads), trim tool args to minimal stub.
+	for i := 0; i < len(msgs) && totalMessagesByteSize(systemBytes, msgs) > maxBytes; i++ {
+		if len(msgs[i].ToolCalls) > 0 {
+			msgs[i].ToolCalls = boundToolCallsArgs(msgs[i].ToolCalls, 32)
 		}
 	}
 	return msgs
@@ -732,7 +830,9 @@ func (e *Engine) executeToolsParallel(
 				}
 			}
 			if usedUntrustedTool != nil {
-				if _, isUntrusted := untrustedContentTools[c.Name]; isUntrusted {
+				_, isUntrusted := untrustedContentTools[c.Name]
+				_, isPartial := partialUntrustedTools[c.Name]
+				if isUntrusted || isPartial {
 					usedUntrustedTool.Store(true)
 				}
 			}
@@ -891,6 +991,25 @@ func (e *Engine) saveAndPublishIncident(ctx context.Context, inc *core.Incident)
 	}
 }
 
+func isActiveIncidentStatus(st string) bool {
+	return st == core.IncidentStatusOpen || st == core.IncidentStatusResolving
+}
+
+func severityRank(s core.Severity) int {
+	switch s {
+	case core.SeverityCritical:
+		return 4
+	case core.SeverityHigh:
+		return 3
+	case core.SeverityWarn:
+		return 2
+	case core.SeverityInfo:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // saveTriageAndPublishIncident persists triage/assessment updates using narrow
 // IncidentAtomicStore.SaveTriageResult when the incident already exists so concurrent
 // Resolve, Mute, Escalation, or TGMessageID writes are never clobbered.
@@ -898,22 +1017,52 @@ func (e *Engine) saveTriageAndPublishIncident(ctx context.Context, inc *core.Inc
 	if inc.UpdatedAt.IsZero() {
 		inc.UpdatedAt = time.Now().UTC()
 	}
+	published := *inc
 	if e.store != nil {
+		existing, getErr := e.store.GetIncident(ctx, inc.ID)
+		rowExists := getErr == nil && existing != nil
+		if rowExists && !isActiveIncidentStatus(existing.Status) {
+			// Concurrent resolve/contain/mute/ignore already closed this incident;
+			// never overwrite or re-open it.
+			return
+		}
+		if rowExists {
+			if existing.Status != "" {
+				published.Status = existing.Status
+			}
+			if existing.TGMessageID != 0 {
+				published.TGMessageID = existing.TGMessageID
+			}
+			if severityRank(existing.Severity) > severityRank(published.Severity) {
+				published.Severity = existing.Severity
+			}
+		}
 		usedAtomic := false
-		if atomicStore, ok := e.store.(core.IncidentAtomicStore); ok {
-			if existing, getErr := e.store.GetIncident(ctx, inc.ID); getErr == nil && existing != nil {
-				usedAtomic = true
-				if err := atomicStore.SaveTriageResult(ctx, *inc); err != nil {
-					if errors.Is(err, context.Canceled) {
-						slog.Debug("agent: atomic save triage canceled", "incident_id", inc.ID, "err", err)
-					} else {
-						slog.Warn("agent: atomic save triage failed", "incident_id", inc.ID, "err", err)
-					}
+		if atomicStore, ok := e.store.(core.IncidentAtomicStore); ok && rowExists {
+			usedAtomic = true
+			if err := atomicStore.SaveTriageResult(ctx, *inc); err != nil {
+				if errors.Is(err, context.Canceled) {
+					slog.Debug("agent: atomic save triage canceled", "incident_id", inc.ID, "err", err)
+				} else {
+					slog.Warn("agent: atomic save triage failed", "incident_id", inc.ID, "err", err)
 				}
 			}
 		}
 		if !usedAtomic {
-			if err := e.store.SaveIncident(ctx, inc); err != nil {
+			toSave := published
+			if rowExists {
+				// Non-atomic store fallback: preserve immutable/concurrently-updated columns on existing row.
+				if !existing.CreatedAt.IsZero() {
+					toSave.CreatedAt = existing.CreatedAt
+				}
+				if existing.Title != "" && toSave.Title == "" {
+					toSave.Title = existing.Title
+				}
+				if existing.Fingerprint != "" {
+					toSave.Fingerprint = existing.Fingerprint
+				}
+			}
+			if err := e.store.SaveIncident(ctx, &toSave); err != nil {
 				if errors.Is(err, context.Canceled) {
 					slog.Debug("agent: save incident canceled", "incident_id", inc.ID, "err", err)
 				} else {
@@ -925,10 +1074,10 @@ func (e *Engine) saveTriageAndPublishIncident(ctx context.Context, inc *core.Inc
 	if e.bus != nil {
 		e.bus.Publish(core.BusEvent{
 			Type:       "incident_updated",
-			NodeID:     inc.NodeID,
-			IncidentID: inc.ID,
-			Payload:    *inc,
-			TS:         inc.UpdatedAt,
+			NodeID:     published.NodeID,
+			IncidentID: published.ID,
+			Payload:    published,
+			TS:         published.UpdatedAt,
 		})
 	}
 }

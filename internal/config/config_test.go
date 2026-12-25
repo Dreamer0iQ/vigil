@@ -881,7 +881,7 @@ func TestNonLoopbackBaseURLWithoutPresetDefaultsToCustom(t *testing.T) {
 	}{
 		{
 			name:       "lan_vllm_no_preset",
-			yaml:       "provider:\n  base_url: http://192.168.1.50:8000/v1\n  model: qwen2.5-32b\n",
+			yaml:       "provider:\n  base_url: https://192.168.1.50:8000/v1\n  model: qwen2.5-32b\n",
 			wantPreset: "custom",
 		},
 		{

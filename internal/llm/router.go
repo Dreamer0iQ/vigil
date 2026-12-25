@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -48,6 +50,7 @@ type Router struct {
 	lastMsg      string
 
 	cbMu         sync.Mutex
+	cbEpoch      uint64
 	cbFailures   int
 	cbOpenUntil  time.Time
 	cbOpenReason string
@@ -56,24 +59,26 @@ type Router struct {
 	cbCooldown   time.Duration
 	now          func() time.Time
 
-	budgetMu      sync.Mutex
-	budgetNotify  chan struct{}
-	budgetEpoch   uint64
-	reservedUSD   map[string]float64
-	inFlightCalls map[string]int
+	budgetMu           sync.Mutex
+	budgetNotify       chan struct{}
+	budgetEpoch        uint64
+	reservedUSD        map[string]float64
+	inFlightCalls      map[string]int
+	unrecordedSpendUSD map[string]float64
 }
 
 // NewRouter creates a Router initialized from cfg and backed by store for budget/usage accounting.
 func NewRouter(cfg config.ProviderConfig, store core.Store, opts ...ClientOption) *Router {
 	r := &Router{
-		store:         store,
-		opts:          append([]ClientOption(nil), opts...),
-		cbThreshold:   cbFailureThreshold,
-		cbCooldown:    cbOpenCooldown,
-		now:           func() time.Time { return time.Now().UTC() },
-		budgetNotify:  make(chan struct{}),
-		reservedUSD:   make(map[string]float64),
-		inFlightCalls: make(map[string]int),
+		store:              store,
+		opts:               append([]ClientOption(nil), opts...),
+		cbThreshold:        cbFailureThreshold,
+		cbCooldown:         cbOpenCooldown,
+		now:                func() time.Time { return time.Now().UTC() },
+		budgetNotify:       make(chan struct{}),
+		reservedUSD:        make(map[string]float64),
+		inFlightCalls:      make(map[string]int),
+		unrecordedSpendUSD: make(map[string]float64),
 	}
 	r.UpdateConfig(cfg)
 	return r
@@ -182,15 +187,26 @@ func tier1PricingFor(cfg config.ProviderConfig, t1Provider string) Pricing {
 		OutputCostPerM:      cfg.OutputCostPerM,
 		CachedInputCostPerM: cfg.CachedInputCostPerM,
 	}
+	allZero := explicit.InputCostPerM == 0 && explicit.OutputCostPerM == 0 && explicit.CachedInputCostPerM == 0
+	// ONLY permit $0 pricing for explicit local keyless presets running on loopback.
+	// Never return {0,0,0} for preset "custom" or non-loopback endpoints.
 	if isLocalKeylessProvider(t1Provider) {
+		if isLoopbackBaseURL(cfg.BaseURL) {
+			return explicit
+		}
+		if allZero {
+			return defaultPricingForModel(cfg.Model)
+		}
 		return explicit
 	}
 	def, hasPreset := config.Presets[t1Provider]
 	if !hasPreset || t1Provider == "custom" {
+		if allZero {
+			return defaultPricingForModel(cfg.Model)
+		}
 		return explicit
 	}
 	model := strings.TrimSpace(cfg.Model)
-	allZero := explicit.InputCostPerM == 0 && explicit.OutputCostPerM == 0 && explicit.CachedInputCostPerM == 0
 	matchesDef := explicit.InputCostPerM == def.InputCostPerM &&
 		explicit.OutputCostPerM == def.OutputCostPerM &&
 		(explicit.CachedInputCostPerM == def.CachedInputCostPerM || explicit.CachedInputCostPerM == 0)
@@ -212,6 +228,9 @@ func tier1PricingFor(cfg config.ProviderConfig, t1Provider string) Pricing {
 			CachedInputCostPerM: def.CachedInputCostPerM,
 		}
 	}
+	if allZero {
+		return defaultPricingForModel(model)
+	}
 	return explicit
 }
 
@@ -226,27 +245,17 @@ func tier2PricingFor(cfg config.ProviderConfig, t2Provider, t2Base, t2Model stri
 			CachedInputCostPerM: cfg.Tier2CachedInputCostPerM,
 		}
 	}
-	if isLocalKeylessProvider(cfg.Tier2Preset) || isLocalKeylessProvider(t2Provider) || isLoopbackBaseURL(t2Base) {
+	// ONLY permit $0 pricing for explicit keyless presets running on loopback;
+	// loopback proxies (e.g. LiteLLM under preset "custom") fall back to defaultPricingForModel.
+	if (isLocalKeylessProvider(cfg.Tier2Preset) || isLocalKeylessProvider(t2Provider)) && isLoopbackBaseURL(t2Base) {
 		return Pricing{}
 	}
 	return defaultPricingForModel(t2Model)
 }
 
 func fallbackPricingFor(cfg config.ProviderConfig, fbProvider, fbBase, fbModel string) Pricing {
-	if isLocalKeylessProvider(fbProvider) {
-		return Pricing{}
-	}
-	fbPreset := strings.ToLower(strings.TrimSpace(cfg.FallbackPreset))
-	if (fbPreset == "custom" || strings.EqualFold(strings.TrimSpace(fbProvider), "custom")) && isLoopbackBaseURL(fbBase) {
-		if strings.EqualFold(strings.TrimSpace(fbBase), strings.TrimSpace(cfg.BaseURL)) &&
-			strings.EqualFold(strings.TrimSpace(fbModel), strings.TrimSpace(cfg.Model)) &&
-			(cfg.InputCostPerM > 0 || cfg.OutputCostPerM > 0 || cfg.CachedInputCostPerM > 0) {
-			return Pricing{
-				InputCostPerM:       cfg.InputCostPerM,
-				OutputCostPerM:      cfg.OutputCostPerM,
-				CachedInputCostPerM: cfg.CachedInputCostPerM,
-			}
-		}
+	// ONLY permit $0 pricing for explicit keyless presets running on loopback.
+	if (isLocalKeylessProvider(cfg.FallbackPreset) || isLocalKeylessProvider(fbProvider)) && isLoopbackBaseURL(fbBase) {
 		return Pricing{}
 	}
 	if def, ok := config.Presets[fbProvider]; ok && (def.InputCostPerM > 0 || def.OutputCostPerM > 0) {
@@ -294,7 +303,7 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 			fbProvider = detectProvider(fbBase)
 		}
 		fbKey := cfg.FallbackAPIKey
-		if fbKey == "" && fbBase == strings.TrimSpace(cfg.BaseURL) {
+		if fbKey == "" && !isLocalKeylessProvider(fbProvider) && fbBase == strings.TrimSpace(cfg.BaseURL) {
 			fbKey = cfg.APIKey
 		}
 		fb = NewClient(ClientConfig{
@@ -386,14 +395,16 @@ func (r *Router) UpdateConfig(cfg config.ProviderConfig) {
 	r.fallback = fb
 	r.tier2 = t2
 	r.lastMsg = "configured"
-	r.mu.Unlock()
-
+	// Atomically advance cbEpoch and reset breaker state under r.mu -> r.cbMu so
+	// stale in-flight requests from the previous config cannot trip or corrupt the new breaker.
 	r.cbMu.Lock()
+	r.cbEpoch++
 	r.cbFailures = 0
 	r.cbOpenUntil = time.Time{}
 	r.cbOpenReason = ""
 	r.cbHalfOpen = false
 	r.cbMu.Unlock()
+	r.mu.Unlock()
 }
 
 // Config returns a copy of the active provider configuration.
@@ -417,10 +428,13 @@ func (r *Router) HasFallback() bool {
 	return r.fallback != nil
 }
 
-func (r *Router) beforePrimaryAttempt() (skipPrimary bool, halfOpenProbe bool, openReason string, retryIn time.Duration) {
+func (r *Router) beforePrimaryAttempt(epoch uint64) (skipPrimary bool, halfOpenProbe bool, openReason string, retryIn time.Duration) {
 	now := r.now()
 	r.cbMu.Lock()
 	defer r.cbMu.Unlock()
+	if r.cbEpoch != epoch {
+		return false, false, "", 0
+	}
 	if r.cbOpenUntil.IsZero() {
 		return false, false, "", 0
 	}
@@ -443,20 +457,33 @@ func (r *Router) beforePrimaryAttempt() (skipPrimary bool, halfOpenProbe bool, o
 	return false, true, "", 0
 }
 
-func (r *Router) recordPrimarySuccess(halfOpenProbe bool) {
+func (r *Router) releaseHalfOpenProbe(epoch uint64) {
 	r.cbMu.Lock()
-	r.cbFailures = 0
-	r.cbOpenUntil = time.Time{}
-	r.cbOpenReason = ""
-	if halfOpenProbe {
+	if r.cbEpoch == epoch {
 		r.cbHalfOpen = false
 	}
 	r.cbMu.Unlock()
 }
 
-func (r *Router) recordPrimaryFailure(ctx context.Context, err error, halfOpenProbe bool) {
+func (r *Router) recordPrimarySuccess(epoch uint64, halfOpenProbe bool) {
+	r.cbMu.Lock()
+	if r.cbEpoch == epoch {
+		r.cbFailures = 0
+		r.cbOpenUntil = time.Time{}
+		r.cbOpenReason = ""
+		if halfOpenProbe {
+			r.cbHalfOpen = false
+		}
+	}
+	r.cbMu.Unlock()
+}
+
+func (r *Router) recordPrimaryFailure(ctx context.Context, epoch uint64, err error, halfOpenProbe bool) {
 	r.cbMu.Lock()
 	defer r.cbMu.Unlock()
+	if r.cbEpoch != epoch {
+		return
+	}
 	if halfOpenProbe {
 		r.cbHalfOpen = false
 	}
@@ -511,7 +538,10 @@ func isFailoverEligible(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, ErrBudgetExceeded) || errors.Is(err, ErrCircuitOpen) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrBudgetExceeded) ||
+		errors.Is(err, ErrCircuitOpen) ||
+		errors.Is(err, netguard.ErrBlockedIP) {
 		return false
 	}
 	var statusErr *HTTPStatusError
@@ -535,6 +565,9 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 	t1 := r.tier1
 	fb := r.fallback
 	t2 := r.tier2
+	r.cbMu.Lock()
+	cbEpoch := r.cbEpoch
+	r.cbMu.Unlock()
 	r.mu.RUnlock()
 
 	client := t1
@@ -556,7 +589,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 	openReason := ""
 	var retryIn time.Duration
 	if !useTier2 {
-		skipPrimary, halfOpenProbe, openReason, retryIn = r.beforePrimaryAttempt()
+		skipPrimary, halfOpenProbe, openReason, retryIn = r.beforePrimaryAttempt(cbEpoch)
 	}
 	if skipPrimary && fb == nil {
 		var openErr error
@@ -591,9 +624,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 				fbReq.Model = fb.ModelName()
 				if isFreeLocalClient(fb) && estimateRequestCost(fbReq, fb.Pricing()) <= 0 {
 					if halfOpenProbe {
-						r.cbMu.Lock()
-						r.cbHalfOpen = false
-						r.cbMu.Unlock()
+						r.releaseHalfOpenProbe(cbEpoch)
 						halfOpenProbe = false
 					}
 					skipPrimary = true
@@ -604,9 +635,7 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			}
 			if err != nil {
 				if halfOpenProbe {
-					r.cbMu.Lock()
-					r.cbHalfOpen = false
-					r.cbMu.Unlock()
+					r.releaseHalfOpenProbe(cbEpoch)
 				}
 				return nil, err
 			}
@@ -658,9 +687,9 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 		}
 		if !useTier2 {
 			if err == nil {
-				r.recordPrimarySuccess(halfOpenProbe)
+				r.recordPrimarySuccess(cbEpoch, halfOpenProbe)
 			} else {
-				r.recordPrimaryFailure(ctx, err, halfOpenProbe)
+				r.recordPrimaryFailure(ctx, cbEpoch, err, halfOpenProbe)
 			}
 		}
 		if err != nil && !useTier2 && fb != nil && isFailoverEligible(ctx, err) {
@@ -745,11 +774,37 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			r.recordAndReleaseBudget(ctx, budgetDay, reservedAmt, usage, task, tier)
 			released = true
 		} else if err := r.store.RecordLLMUsage(ctx, usage); err != nil {
-			slog.Warn("llm router: record usage failed", "task", task, "tier", tier, "err", err)
+			slog.Warn("llm router: record usage failed; retaining local fallback spend accounting", "task", task, "tier", tier, "err", err)
+			r.recordUnrecordedSpend(usage.Date, usage.CostUSD)
 		}
 	}
 
 	return resp, nil
+}
+
+func (r *Router) addUnrecordedSpendLocked(day string, amt float64) {
+	if day == "" || amt <= 0 || math.IsNaN(amt) || math.IsInf(amt, 0) {
+		return
+	}
+	if r.unrecordedSpendUSD == nil {
+		r.unrecordedSpendUSD = make(map[string]float64)
+	}
+	for k := range r.unrecordedSpendUSD {
+		if k != day {
+			delete(r.unrecordedSpendUSD, k)
+		}
+	}
+	r.unrecordedSpendUSD[day] += amt
+}
+
+func (r *Router) recordUnrecordedSpend(day string, amt float64) {
+	if day == "" || amt <= 0 || math.IsNaN(amt) || math.IsInf(amt, 0) {
+		return
+	}
+	r.budgetMu.Lock()
+	r.addUnrecordedSpendLocked(day, amt)
+	r.budgetEpoch++
+	r.budgetMu.Unlock()
 }
 
 func (r *Router) reserveBudget(ctx context.Context, day string, budgetUSD, estUSD float64) error {
@@ -793,10 +848,15 @@ func (r *Router) reserveBudgetFor(ctx context.Context, day string, budgetUSD, es
 			r.budgetMu.Unlock()
 			continue
 		}
+		effectiveSpent := spent + r.unrecordedSpendUSD[day]
+		if effectiveSpent >= budgetUSD {
+			r.budgetMu.Unlock()
+			return ErrBudgetExceeded
+		}
 		inFlight := r.inFlightCalls[day]
 		reserved := r.reservedUSD[day]
-		// Enforce spent + reserved + estUSD <= budgetUSD even when inFlight == 0.
-		if spent+reserved+estUSD <= budgetUSD {
+		// Enforce effectiveSpent + reserved + estUSD <= budgetUSD even when inFlight == 0.
+		if effectiveSpent+reserved+estUSD <= budgetUSD {
 			if estUSD > 0 {
 				r.inFlightCalls[day] = inFlight + 1
 				r.reservedUSD[day] = reserved + estUSD
@@ -832,12 +892,28 @@ func (r *Router) releaseBudget(day string, estUSD float64) {
 func (r *Router) recordAndReleaseBudget(ctx context.Context, day string, estUSD float64, usage *core.LLMUsage, task, tier string) {
 	// Persist usage before releasing the in-flight slot and without holding budgetMu
 	// across DB I/O; the reserved slot remains accounted for until releaseBudgetLocked.
+	// If RecordLLMUsage fails (DB hiccup), preserve the conservative spend locally in
+	// unrecordedSpendUSD so subsequent calls cannot bypass DailyBudgetUSD.
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := r.store.RecordLLMUsage(recCtx, usage); err != nil {
-		slog.Warn("llm router: record usage failed", "task", task, "tier", tier, "err", err)
+	recErr := r.store.RecordLLMUsage(recCtx, usage)
+	if recErr != nil {
+		slog.Warn("llm router: record usage failed; retaining local fallback spend accounting", "task", task, "tier", tier, "err", recErr)
 	}
 	r.budgetMu.Lock()
+	if recErr != nil {
+		fallbackAmt := estUSD
+		spendDay := day
+		if usage != nil {
+			if usage.CostUSD > fallbackAmt {
+				fallbackAmt = usage.CostUSD
+			}
+			if usage.Date != "" {
+				spendDay = usage.Date
+			}
+		}
+		r.addUnrecordedSpendLocked(spendDay, fallbackAmt)
+	}
 	r.releaseBudgetLocked(day, estUSD)
 	r.budgetMu.Unlock()
 }
@@ -887,6 +963,9 @@ func (r *Router) TestConnection(ctx context.Context) error {
 	r.mu.RLock()
 	cfg := r.cfg
 	t1 := r.tier1
+	r.cbMu.Lock()
+	cbEpoch := r.cbEpoch
+	r.cbMu.Unlock()
 	r.mu.RUnlock()
 	if t1 == nil {
 		return errors.New("no LLM client configured")
@@ -934,7 +1013,7 @@ func (r *Router) TestConnection(ctx context.Context) error {
 	resp, err := t1.Chat(testCtx, pingReq)
 	if err == nil {
 		// Do NOT pass halfOpenProbe=true; TestConnection is not an atomic breaker probe.
-		r.recordPrimarySuccess(false)
+		r.recordPrimarySuccess(cbEpoch, false)
 	}
 	r.mu.Lock()
 	if err != nil {
@@ -968,7 +1047,8 @@ func (r *Router) TestConnection(ctx context.Context) error {
 			r.recordAndReleaseBudget(testCtx, budgetDay, reservedAmt, usage, "test_connection", "tier1")
 			released = true
 		} else if recErr := r.store.RecordLLMUsage(testCtx, usage); recErr != nil {
-			slog.Warn("llm router: record test_connection usage failed", "err", recErr)
+			slog.Warn("llm router: record test_connection usage failed; retaining local fallback spend accounting", "err", recErr)
+			r.recordUnrecordedSpend(usage.Date, usage.CostUSD)
 		}
 	}
 	return nil
@@ -997,8 +1077,8 @@ func (r *Router) Status(ctx context.Context) core.ProviderStatus {
 		Message:        msg,
 	}
 
+	today := time.Now().UTC().Format("2006-01-02")
 	if r.store != nil {
-		today := time.Now().UTC().Format("2006-01-02")
 		if spend, err := r.store.GetDailySpend(ctx, today); err == nil && spend != nil {
 			st.TodaySpendUSD = spend.TotalUSD
 			if spend.TokensIn > 0 {
@@ -1006,6 +1086,9 @@ func (r *Router) Status(ctx context.Context) core.ProviderStatus {
 			}
 		}
 	}
+	r.budgetMu.Lock()
+	st.TodaySpendUSD += r.unrecordedSpendUSD[today]
+	r.budgetMu.Unlock()
 	return st
 }
 

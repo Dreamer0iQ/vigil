@@ -401,3 +401,142 @@ func TestDialContextHostnameLookup(t *testing.T) {
 		t.Fatalf("WrapDialFunc(nil) err = %v, want ErrBlockedIP", err)
 	}
 }
+
+func TestIsBlockedIPReservedTestNetDiscardAndIPv4CompatV6(t *testing.T) {
+	alwaysBlocked := []struct {
+		name string
+		ip   string
+	}{
+		{"v4_compat_v6_loopback", "::127.0.0.1"},
+		{"v4_compat_v6_imds", "::169.254.169.254"},
+		{"v4_compat_v6_private", "::10.0.0.1"},
+		{"v4_compat_v6_low", "::0.0.0.2"},
+		{"v4_compat_v6_public", "::93.184.216.34"},
+		{"class_e_start", "240.0.0.1"},
+		{"class_e_high", "254.255.255.254"},
+		{"v4_mapped_class_e", "::ffff:240.0.0.1"},
+		{"test_net_1", "192.0.2.1"},
+		{"test_net_2", "198.51.100.42"},
+		{"test_net_3", "203.0.113.10"},
+		{"v4_mapped_test_net_1", "::ffff:192.0.2.1"},
+		{"v4_mapped_test_net_2", "::ffff:198.51.100.42"},
+		{"v4_mapped_test_net_3", "::ffff:203.0.113.10"},
+		{"discard_v6_start", "100::"},
+		{"discard_v6_host", "100::1234:5678"},
+	}
+	optCombos := []Options{
+		{AllowLoopback: false, AllowPrivate: false},
+		{AllowLoopback: true, AllowPrivate: false},
+		{AllowLoopback: false, AllowPrivate: true},
+		{AllowLoopback: true, AllowPrivate: true},
+	}
+	for _, tc := range alwaysBlocked {
+		addr := netip.MustParseAddr(tc.ip)
+		for _, opts := range optCombos {
+			if !IsBlockedIP(addr, opts) {
+				t.Errorf("%s (%s): expected unconditionally blocked under opts=%+v", tc.name, tc.ip, opts)
+			}
+		}
+	}
+
+	// Ensure ::1 (IPv6 loopback inside ::/96) still honors AllowLoopback while :: stays blocked.
+	if IsBlockedIP(netip.MustParseAddr("::1"), Options{AllowLoopback: true}) {
+		t.Fatal("::1 must remain allowed when AllowLoopback=true")
+	}
+	if !IsBlockedIP(netip.MustParseAddr("::1"), Options{AllowLoopback: false}) {
+		t.Fatal("::1 must remain blocked when AllowLoopback=false")
+	}
+	if !IsBlockedIP(netip.MustParseAddr("::"), Options{AllowLoopback: true, AllowPrivate: true}) {
+		t.Fatal(":: must remain unconditionally blocked")
+	}
+}
+
+func TestSanitizeURLErrorMultiErrorTrees(t *testing.T) {
+	errA := errors.New("sentinel-a")
+	errB := errors.New("sentinel-b")
+	ue1 := &url.Error{Op: "Post", URL: "https://u1:secretpass1@a.example.com/hook/tok1?api_key=k1", Err: errA}
+	ue2 := &url.Error{Op: "Get", URL: "https://u2:secretpass2@b.example.com/hook/tok2?api_key=k2", Err: errB}
+
+	// 1. Single-wrapped errors.Join must sanitize ALL embedded *url.Error branches
+	//    and preserve errors.Is for every branch.
+	wrappedJoin := fmt.Errorf("batch dispatch failed: %w", errors.Join(ue1, ue2))
+	cleanWrappedJoin := SanitizeURLError(wrappedJoin)
+	if !errors.Is(cleanWrappedJoin, errA) || !errors.Is(cleanWrappedJoin, errB) {
+		t.Fatalf("wrapped errors.Join lost inner sentinels: %v", cleanWrappedJoin)
+	}
+	if !strings.Contains(cleanWrappedJoin.Error(), "batch dispatch failed:") ||
+		!strings.Contains(cleanWrappedJoin.Error(), "https://a.example.com") ||
+		!strings.Contains(cleanWrappedJoin.Error(), "https://b.example.com") {
+		t.Fatalf("wrapped errors.Join lost context/hosts: %s", cleanWrappedJoin.Error())
+	}
+	for _, secret := range []string{"secretpass1", "tok1", "k1", "secretpass2", "tok2", "k2"} {
+		if strings.Contains(cleanWrappedJoin.Error(), secret) {
+			t.Errorf("wrapped errors.Join leaked %q: %s", secret, cleanWrappedJoin.Error())
+		}
+	}
+
+	// 2. Multi-%w fmt.Errorf (implements Unwrap() []error) preserves formatting & sentinels.
+	multiWrap := fmt.Errorf("primary failed (%w); fallback failed (%w)", ue1, ue2)
+	cleanMulti := SanitizeURLError(multiWrap)
+	if !errors.Is(cleanMulti, errA) || !errors.Is(cleanMulti, errB) {
+		t.Fatalf("multi-%%w lost inner sentinels: %v", cleanMulti)
+	}
+	if !strings.Contains(cleanMulti.Error(), "primary failed (") ||
+		!strings.Contains(cleanMulti.Error(), "; fallback failed (") {
+		t.Fatalf("multi-%%w lost outer formatting: %s", cleanMulti.Error())
+	}
+	for _, secret := range []string{"secretpass1", "tok1", "k1", "secretpass2", "tok2", "k2"} {
+		if strings.Contains(cleanMulti.Error(), secret) {
+			t.Errorf("multi-%%w leaked %q: %s", secret, cleanMulti.Error())
+		}
+	}
+}
+
+func TestDialDualStackSplitsPerIPTimeoutAndInterleavesFamilies(t *testing.T) {
+	// Simulate a dual-stack host returning two dead IPv6 addresses followed by one live IPv4 address.
+	deadV6A := netip.MustParseAddr("2606:4700:4700::1111")
+	deadV6B := netip.MustParseAddr("2606:4700:4700::1001")
+	liveV4 := netip.MustParseAddr("1.1.1.1")
+
+	var tried []string
+	c1, c2 := net.Pipe()
+	defer func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}()
+
+	dial := dialWithLookup(
+		Options{},
+		func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			return []netip.Addr{deadV6A, deadV6B, liveV4}, nil
+		},
+		func(ctx context.Context, network, addr string) (net.Conn, error) {
+			tried = append(tried, addr)
+			if strings.HasPrefix(addr, "1.1.1.1:") {
+				return c1, nil
+			}
+			// Simulate blackholed IPv6: block until attempt ctx expires.
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		time.Second,
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	conn, err := dial(ctx, "tcp", "dualstack.example:443")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected dual-stack dial to succeed on IPv4 before total deadline, got err=%v after %v (tried=%v)", err, elapsed, tried)
+	}
+	if conn != c1 {
+		t.Fatalf("unexpected conn returned")
+	}
+	if len(tried) != 2 || tried[0] != "[2606:4700:4700::1111]:443" || tried[1] != "1.1.1.1:443" {
+		t.Fatalf("expected interleaved attempt order [deadV6A, liveV4], got %v", tried)
+	}
+	if elapsed >= 280*time.Millisecond {
+		t.Fatalf("dead IPv6 consumed nearly entire deadline (%v)", elapsed)
+	}
+}

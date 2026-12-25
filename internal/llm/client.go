@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1015,7 +1017,7 @@ func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMRes
 		return nil, fmt.Errorf("decode LLM response: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return nil, fmt.Errorf("LLM API error: %s", c.redact(parsed.Error.Message))
+		return nil, fmt.Errorf("LLM API error: %s", sanitizeUpstreamErrorMessage(c.redact(parsed.Error.Message)))
 	}
 	if len(parsed.Choices) == 0 {
 		return nil, errors.New("LLM response contained no choices")
@@ -1058,8 +1060,11 @@ func (c *Client) parseResponse(requestedModel string, body []byte) (*core.LLMRes
 	}
 
 	costUSD := CalculateCost(tokensIn, tokensOut, cached, c.pricing)
-	if parsed.Usage.Cost != nil && *parsed.Usage.Cost > 0 {
-		costUSD = *parsed.Usage.Cost
+	if c.isOpenRouter() && parsed.Usage.Cost != nil {
+		reported := *parsed.Usage.Cost
+		if !math.IsNaN(reported) && !math.IsInf(reported, 0) && reported > 0 {
+			costUSD = reported
+		}
 	}
 
 	return &core.LLMResponse{
@@ -1092,12 +1097,21 @@ func (c *Client) setHeaders(req *http.Request) {
 	}
 }
 
+func baseURLHasHost(rawURL, domain string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(strings.ToLower(u.Hostname())), ".")
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
 func (c *Client) isOpenRouter() bool {
-	return c.provider == "openrouter" || strings.Contains(strings.ToLower(c.baseURL), "openrouter.ai")
+	return c.provider == "openrouter" || baseURLHasHost(c.baseURL, "openrouter.ai")
 }
 
 func (c *Client) isOpenCode() bool {
-	return c.provider == "opencode" || strings.Contains(strings.ToLower(c.baseURL), "opencode.ai")
+	return c.provider == "opencode" || baseURLHasHost(c.baseURL, "opencode.ai")
 }
 
 func (c *Client) supportsThinkingControl() bool {
@@ -1105,7 +1119,7 @@ func (c *Client) supportsThinkingControl() bool {
 	case "deepseek", "openrouter", "opencode":
 		return true
 	}
-	return c.isOpenRouter() || c.isOpenCode() || strings.Contains(strings.ToLower(c.baseURL), "deepseek.com")
+	return c.isOpenRouter() || c.isOpenCode() || baseURLHasHost(c.baseURL, "deepseek.com")
 }
 
 func (c *Client) endpointURL() string {
@@ -1184,13 +1198,12 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 func detectProvider(baseURL string) string {
-	lower := strings.ToLower(baseURL)
 	switch {
-	case strings.Contains(lower, "openrouter.ai"):
+	case baseURLHasHost(baseURL, "openrouter.ai"):
 		return "openrouter"
-	case strings.Contains(lower, "deepseek.com"):
+	case baseURLHasHost(baseURL, "deepseek.com"):
 		return "deepseek"
-	case strings.Contains(lower, "opencode.ai"):
+	case baseURLHasHost(baseURL, "opencode.ai"):
 		return "opencode"
 	default:
 		return "custom"
