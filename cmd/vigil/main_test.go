@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -773,6 +774,7 @@ func TestRunUndoFallsBackToDiskWhenPostgresUnreachable(t *testing.T) {
 		t.Fatalf("SIGSTOP child: %v", err)
 	}
 
+	childStartTime := readTestProcStartTime(t, cmd.Process.Pid)
 	actionID := "act-deadman-pg-down"
 	undoExp := time.Now().UTC().Add(1 * time.Hour)
 	rec := core.ActionRecord{
@@ -781,7 +783,7 @@ func TestRunUndoFallsBackToDiskWhenPostgresUnreachable(t *testing.T) {
 		ActionType:    "freeze_process",
 		Target:        fmt.Sprintf("pid:%d", cmd.Process.Pid),
 		ParamsJSON:    fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
-		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze"}`, cmd.Process.Pid),
+		SnapshotJSON:  fmt.Sprintf(`{"pid":%d,"op":"freeze","starttime":%d}`, cmd.Process.Pid, childStartTime),
 		Status:        core.ActionStatusApplied,
 		UndoExpiresAt: &undoExp,
 		CreatedAt:     time.Now().UTC(),
@@ -936,4 +938,26 @@ func TestRunHealthcheckHTTPAndHTTPSAndErrors(t *testing.T) {
 	if err := runHealthcheck(cfgHTTP, []string{"--timeout", "not-a-dur"}); err == nil {
 		t.Fatalf("expected invalid timeout to fail, got nil")
 	}
+}
+
+func readTestProcStartTime(t *testing.T, pid int) uint64 {
+	t.Helper()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatalf("read /proc/%d/stat: %v", pid, err)
+	}
+	line := strings.TrimSpace(string(raw))
+	idx := strings.LastIndexByte(line, ')')
+	if idx < 0 || idx+1 >= len(line) {
+		t.Fatalf("malformed /proc/%d/stat: %q", pid, line)
+	}
+	fields := strings.Fields(line[idx+1:])
+	if len(fields) <= 19 {
+		t.Fatalf("truncated /proc/%d/stat (%d fields)", pid, len(fields))
+	}
+	st, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || st == 0 {
+		t.Fatalf("invalid starttime %q in /proc/%d/stat: %v", fields[19], pid, err)
+	}
+	return st
 }

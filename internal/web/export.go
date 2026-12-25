@@ -136,7 +136,7 @@ func (s *Server) handleExportIncident(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	steps, _ := s.deps.Store.ListAgentSteps(r.Context(), id)
@@ -193,27 +193,28 @@ func (s *Server) handleExportIncident(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var md strings.Builder
-	fmt.Fprintf(&md, "# ▲ vigil Incident Report: %s\n\n", cleanInc.Title)
-	fmt.Fprintf(&md, "- **ID:** `%s`\n", cleanInc.ID)
-	fmt.Fprintf(&md, "- **Node:** `%s`\n", cleanInc.NodeID)
-	fmt.Fprintf(&md, "- **Source:** `%s`\n", cleanInc.Source)
-	fmt.Fprintf(&md, "- **Severity:** `%s`\n", cleanInc.Severity)
-	fmt.Fprintf(&md, "- **Status:** `%s`\n", cleanInc.Status)
-	fmt.Fprintf(&md, "- **Verdict:** `%s`\n", cleanInc.Verdict)
-	fmt.Fprintf(&md, "- **Recommended Action:** `%s`\n", cleanInc.RecommendedAction)
-	fmt.Fprintf(&md, "- **Exported At:** `%s`\n\n", exportedAt)
+	fmt.Fprintf(&md, "# ▲ vigil Incident Report: %s\n\n", sanitizeMarkdownHeading(cleanInc.Title))
+	fmt.Fprintf(&md, "- **ID:** %s\n", markdownInlineCode(cleanInc.ID))
+	fmt.Fprintf(&md, "- **Node:** %s\n", markdownInlineCode(cleanInc.NodeID))
+	fmt.Fprintf(&md, "- **Source:** %s\n", markdownInlineCode(cleanInc.Source))
+	fmt.Fprintf(&md, "- **Severity:** %s\n", markdownInlineCode(string(cleanInc.Severity)))
+	fmt.Fprintf(&md, "- **Status:** %s\n", markdownInlineCode(cleanInc.Status))
+	fmt.Fprintf(&md, "- **Verdict:** %s\n", markdownInlineCode(string(cleanInc.Verdict)))
+	fmt.Fprintf(&md, "- **Recommended Action:** %s\n", markdownInlineCode(string(cleanInc.RecommendedAction)))
+	fmt.Fprintf(&md, "- **Exported At:** %s\n\n", markdownInlineCode(exportedAt))
 	fmt.Fprintf(&md, "## Summary\n\n%s\n\n", cleanInc.Summary)
 	if cleanInc.ProposedPlan != "" {
 		fmt.Fprintf(&md, "## Proposed Plan\n\n%s\n\n", cleanInc.ProposedPlan)
 	}
 	if cleanInc.Evidence != "" {
-		fmt.Fprintf(&md, "## Evidence\n\n```\n%s\n```\n\n", cleanInc.Evidence)
+		md.WriteString("## Evidence\n\n")
+		writeMarkdownCodeBlock(&md, "", cleanInc.Evidence)
 	}
 	fmt.Fprintf(&md, "## Agent Steps (%d)\n\n", len(cleanSteps))
 	for _, st := range cleanSteps {
-		fmt.Fprintf(&md, "### Step %d — %s", st.StepNum, st.Phase)
+		fmt.Fprintf(&md, "### Step %d — %s", st.StepNum, sanitizeMarkdownHeading(st.Phase))
 		if st.ToolName != "" {
-			fmt.Fprintf(&md, " (`%s`)", st.ToolName)
+			fmt.Fprintf(&md, " (%s)", markdownInlineCode(st.ToolName))
 		}
 		fmt.Fprintf(&md, "\n\nTokens: in=%d out=%d cached=%d | Cost: `$%.5f` | Duration: `%dms`\n\n",
 			st.TokensIn, st.TokensOut, st.CachedTokens, st.CostUSD, st.DurationMS)
@@ -221,22 +222,80 @@ func (s *Server) handleExportIncident(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&md, "%s\n\n", st.Reasoning)
 		}
 		if st.ToolArgs != "" {
-			fmt.Fprintf(&md, "Args:\n```json\n%s\n```\n\n", st.ToolArgs)
+			md.WriteString("Args:\n")
+			writeMarkdownCodeBlock(&md, "json", st.ToolArgs)
 		}
 		if st.ToolOutput != "" {
-			fmt.Fprintf(&md, "Output:\n```\n%s\n```\n\n", st.ToolOutput)
+			md.WriteString("Output:\n")
+			writeMarkdownCodeBlock(&md, "", st.ToolOutput)
 		}
 	}
 	if len(cleanEv) > 0 {
 		fmt.Fprintf(&md, "## Forensic Artifacts (%d)\n\n", len(cleanEv))
 		for _, ev := range cleanEv {
-			fmt.Fprintf(&md, "- **%s** `%s`: %s\n", ev.Kind, ev.Path, ev.Summary)
+			fmt.Fprintf(&md, "- **%s** %s: %s\n", sanitizeMarkdownHeading(ev.Kind), markdownInlineCode(ev.Path), ev.Summary)
 		}
 	}
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="vigil-incident-%s.md"`, safeID))
 	_, _ = io.WriteString(w, md.String())
+}
+
+func maxBacktickRun(s string) int {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return maxRun
+}
+
+// markdownCodeFence returns a CommonMark backtick fence strictly longer than
+// any contiguous run of backticks inside content (minimum 3), preventing
+// attacker-controlled logs/evidence from breaking out of fenced code blocks.
+func markdownCodeFence(content string) string {
+	fenceLen := 3
+	if longest := maxBacktickRun(content); longest >= fenceLen {
+		fenceLen = longest + 1
+	}
+	return strings.Repeat("`", fenceLen)
+}
+
+func writeMarkdownCodeBlock(b *strings.Builder, lang, content string) {
+	fence := markdownCodeFence(content)
+	b.WriteString(fence)
+	b.WriteString(lang)
+	b.WriteByte('\n')
+	b.WriteString(content)
+	if !strings.HasSuffix(content, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(fence)
+	b.WriteString("\n\n")
+}
+
+func markdownInlineCode(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	delim := strings.Repeat("`", maxBacktickRun(s)+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") || (len(s) > 0 && s[0] == ' ' && s[len(s)-1] == ' ') {
+		return delim + " " + s + " " + delim
+	}
+	return delim + s + delim
+}
+
+func sanitizeMarkdownHeading(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return s
 }
 
 func sanitizeFilename(s string) string {

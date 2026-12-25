@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,16 +12,43 @@ import (
 	"vigil/internal/core"
 )
 
-func (s *Server) tryAcquireSSESlot(limit int32) bool {
-	for {
-		cur := s.sseClients.Load()
-		if cur >= limit {
-			return false
-		}
-		if s.sseClients.CompareAndSwap(cur, cur+1) {
-			return true
+func (s *Server) tryAcquireSSESlot(ipKey string) (bool, string) {
+	globalLimit := s.maxSSEClients
+	if globalLimit <= 0 {
+		globalLimit = defaultMaxSSEClients
+	}
+	perIPLimit := s.maxSSEClientsPerIP
+	if perIPLimit <= 0 {
+		perIPLimit = defaultMaxSSEClientsPerIP
+	}
+
+	s.sseIPMu.Lock()
+	defer s.sseIPMu.Unlock()
+	if s.sseClientsByIP == nil {
+		s.sseClientsByIP = make(map[string]int)
+	}
+	if s.sseClientsByIP[ipKey] >= perIPLimit {
+		return false, "too many concurrent SSE streams from this IP"
+	}
+	if int(s.sseClients.Load()) >= globalLimit {
+		return false, "too many concurrent SSE clients"
+	}
+	s.sseClientsByIP[ipKey]++
+	s.sseClients.Add(1)
+	return true, ""
+}
+
+func (s *Server) releaseSSESlot(ipKey string) {
+	s.sseIPMu.Lock()
+	if s.sseClientsByIP != nil {
+		if cur := s.sseClientsByIP[ipKey]; cur <= 1 {
+			delete(s.sseClientsByIP, ipKey)
+		} else {
+			s.sseClientsByIP[ipKey] = cur - 1
 		}
 	}
+	s.sseClients.Add(-1)
+	s.sseIPMu.Unlock()
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -30,16 +58,33 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := s.maxSSEClients
-	if limit <= 0 {
-		limit = defaultMaxSSEClients
+	sessionHash, _ := r.Context().Value(authSessionHashContextKey{}).(string)
+	if sessionHash == "" && s.authMethod(r) == authCookie {
+		if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" {
+			sessionHash = sha256Hex(c.Value)
+		}
 	}
-	if !s.tryAcquireSSESlot(int32(limit)) {
+
+	streamCtx := r.Context()
+	if sessionHash != "" {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithCancel(r.Context())
+		defer cancel()
+		cancelID, registered := s.sessions.registerSSEByHash(sessionHash, s.currentAuthToken(), cancel, time.Now())
+		if !registered {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		defer s.sessions.unregisterSSEByHash(sessionHash, cancelID)
+	}
+
+	ipKey := rateLimitKey(s.clientIP(r))
+	if acquired, reason := s.tryAcquireSSESlot(ipKey); !acquired {
 		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusTooManyRequests, "too many concurrent SSE clients")
+		writeError(w, http.StatusTooManyRequests, reason)
 		return
 	}
-	defer s.sseClients.Add(-1)
+	defer s.releaseSSESlot(ipKey)
 
 	var ch <-chan core.BusEvent
 	var unsub func()
@@ -66,25 +111,32 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	select {
+	case <-streamCtx.Done():
+		return
 	case <-s.stopCh:
 		return
 	default:
 	}
 
-	ctx := r.Context()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-streamCtx.Done():
 			return
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
+			if sessionHash != "" && !s.sessions.validateByHash(sessionHash, s.currentAuthToken(), time.Now()) {
+				return
+			}
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
 		case ev, open := <-ch:
 			if !open {
+				return
+			}
+			if sessionHash != "" && !s.sessions.validateByHash(sessionHash, s.currentAuthToken(), time.Now()) {
 				return
 			}
 			evType := ev.Type

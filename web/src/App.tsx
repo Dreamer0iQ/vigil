@@ -148,20 +148,74 @@ export function App() {
     setTimeout(() => setToastMsg((cur) => (cur?.text === text ? null : cur)), 3200);
   }, []);
 
+  const graphNodeAbortRef = useRef<AbortController | null>(null);
+  const incidentsAbortRef = useRef<AbortController | null>(null);
+  const incidentDetailAbortRef = useRef<AbortController | null>(null);
+  const skipNextOverviewEffectRef = useRef(false);
+
+  const clearSensitiveState = useCallback(() => {
+    graphNodeAbortRef.current?.abort();
+    graphNodeAbortRef.current = null;
+    incidentsAbortRef.current?.abort();
+    incidentsAbortRef.current = null;
+    incidentDetailAbortRef.current?.abort();
+    incidentDetailAbortRef.current = null;
+
+    setOverview(null);
+    setOverviewLoading(true);
+    setHistory([]);
+    setPorts([]);
+    setServices([]);
+    setGraphOverview(null);
+    setGraphDetail(null);
+    setIncidents([]);
+    setIncidentsLoaded(false);
+    setActiveIncidentDetail(null);
+    setDrawerOpen(false);
+    setTrace([]);
+    setVulns([]);
+    setVulnsLoaded(false);
+    setNodes([]);
+    setNodesLoaded(false);
+    setTrustRules([]);
+    setProvider(null);
+    setProvidersLoaded(false);
+    setAudit([]);
+    setAuditLoaded(false);
+    setAskOpen(false);
+    setAskPrompt("");
+    setAskMessages([]);
+    setAddNodeOpen(false);
+    setNewNodeName("");
+    setNewNodeCmd("");
+    setNewNodeWarning("");
+    setCopiedNodeCmd(false);
+    setAddTrustOpen(false);
+    setConfirmState(null);
+    skipNextOverviewEffectRef.current = false;
+  }, []);
+
   const handleApiError = useCallback(
     (err: any, fallback = "Request failed") => {
+      if (err?.name === "AbortError") {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
+        clearSensitiveState();
         setAuthed(false);
+        return;
+      }
+      if (err?.name === "TimeoutError") {
+        toast("Request timed out", "err");
         return;
       }
       toast(err?.message || fallback, "err");
     },
-    [toast]
+    [toast, clearSensitiveState]
   );
 
   const authedRef = useRef<boolean | null>(authed);
   authedRef.current = authed;
-  const skipNextOverviewEffectRef = useRef(false);
   const prevAuthedRef = useRef<boolean | null>(null);
 
   const loadOverview = useCallback(async () => {
@@ -200,8 +254,12 @@ export function App() {
         setAuthed(true);
       }
     } catch (err: any) {
+      if (err?.name === "AbortError") {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
         setBootError(null);
+        clearSensitiveState();
         setAuthed(false);
       } else if (isAuthed) {
         setOverviewLoading(false);
@@ -210,7 +268,7 @@ export function App() {
         setBootError(err?.message || "Unable to connect to vigil backend");
       }
     }
-  }, [handleApiError]);
+  }, [handleApiError, clearSensitiveState]);
 
   const loadGraphOverview = useCallback(async () => {
     try {
@@ -223,14 +281,21 @@ export function App() {
 
   const loadGraphNode = useCallback(
     async (target: string | null) => {
+      graphNodeAbortRef.current?.abort();
       if (!target) {
+        graphNodeAbortRef.current = null;
         setGraphDetail(null);
         return;
       }
+      const ctrl = new AbortController();
+      graphNodeAbortRef.current = ctrl;
       try {
-        const det = await api(`/api/graph/${encodeURIComponent(target)}`);
-        setGraphDetail(det);
+        const det = await api(`/api/graph/${encodeURIComponent(target)}`, { signal: ctrl.signal });
+        if (graphNodeAbortRef.current === ctrl) {
+          setGraphDetail(det);
+        }
       } catch (err) {
+        if (ctrl.signal.aborted) return;
         handleApiError(err, "Failed to load node graph");
       }
     },
@@ -247,13 +312,19 @@ export function App() {
 
   const loadIncidents = useCallback(
     async (f?: string) => {
+      incidentsAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      incidentsAbortRef.current = ctrl;
       try {
         const useFilter = f ?? incidentFilter;
         const qs = useFilter && useFilter !== "all" ? `?filter=${encodeURIComponent(useFilter)}` : "";
-        const list = await api(`/api/incidents${qs}`);
-        setIncidents(Array.isArray(list) ? list : []);
-        setIncidentsLoaded(true);
+        const list = await api(`/api/incidents${qs}`, { signal: ctrl.signal });
+        if (incidentsAbortRef.current === ctrl) {
+          setIncidents(Array.isArray(list) ? list : []);
+          setIncidentsLoaded(true);
+        }
       } catch (err) {
+        if (ctrl.signal.aborted) return;
         handleApiError(err, "Failed to load incidents");
       }
     },
@@ -305,8 +376,12 @@ export function App() {
 
   const openIncident = useCallback(
     async (id: string, syncHash = true) => {
+      incidentDetailAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      incidentDetailAbortRef.current = ctrl;
       try {
-        const det = await api(`/api/incidents/${encodeURIComponent(id)}`);
+        const det = await api(`/api/incidents/${encodeURIComponent(id)}`, { signal: ctrl.signal });
+        if (incidentDetailAbortRef.current !== ctrl) return;
         setActiveIncidentDetail(det);
         setActiveIncidentId(id);
         setDrawerOpen(true);
@@ -317,6 +392,7 @@ export function App() {
           }
         }
       } catch (err) {
+        if (ctrl.signal.aborted) return;
         handleApiError(err, "Failed to load incident");
       }
     },
@@ -334,18 +410,28 @@ export function App() {
   // Refs for stable SSE subscription (never reconnect on tab switch / node click / filter change)
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const settingsTabRef = useRef(settingsTab);
+  settingsTabRef.current = settingsTab;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const clearSensitiveStateRef = useRef(clearSensitiveState);
+  clearSensitiveStateRef.current = clearSensitiveState;
   const loadersRef = useRef({
+    loadAudit,
     loadGraph,
     loadIncidents,
     loadNodesAndTrust,
     loadOverview,
+    loadProviders,
     loadVulns,
   });
   loadersRef.current = {
+    loadAudit,
     loadGraph,
     loadIncidents,
     loadNodesAndTrust,
     loadOverview,
+    loadProviders,
     loadVulns,
   };
 
@@ -404,17 +490,115 @@ export function App() {
   // Live SSE subscription — depends ONLY on [authed]
   useEffect(() => {
     if (!authed) return;
-    setSseState("connecting");
-    const es = new EventSource("/api/stream", { withCredentials: true });
-    es.onopen = () => setSseState("live");
-    es.onerror = () => setSseState("down");
+    const SSE_REFRESH_DEBOUNCE_MS = 400;
+    let disposed = false;
+    let es: EventSource | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let probeInFlight = false;
+    let lastProbeAt = 0;
+    let consecutiveErrors = 0;
+    let openedOnce = false;
+    const pendingTargets = new Set<
+      "overview" | "graph" | "incidents" | "nodes" | "vulns" | "audit" | "providers"
+    >();
+
+    const flushRefreshes = () => {
+      debounceTimer = null;
+      if (disposed || pendingTargets.size === 0) return;
+      const targets = new Set(pendingTargets);
+      pendingTargets.clear();
+      const curTab = tabRef.current;
+      const curSettingsTab = settingsTabRef.current;
+      const loaders = loadersRef.current;
+      if (targets.has("overview")) void loaders.loadOverview();
+      if (targets.has("graph") && curTab === "graph") void loaders.loadGraph();
+      if (targets.has("incidents") && curTab === "incidents") void loaders.loadIncidents();
+      if (targets.has("nodes") && curTab === "nodes") void loaders.loadNodesAndTrust();
+      if (targets.has("vulns") && curTab === "vulns") void loaders.loadVulns();
+      if (targets.has("audit") && curTab === "settings" && curSettingsTab === "audit") {
+        void loaders.loadAudit();
+      }
+      if (targets.has("providers") && curTab === "settings" && curSettingsTab === "providers") {
+        void loaders.loadProviders();
+      }
+    };
+
+    const scheduleRefresh = (
+      ...targets: Array<"overview" | "graph" | "incidents" | "nodes" | "vulns" | "audit" | "providers">
+    ) => {
+      targets.forEach((t) => pendingTargets.add(t));
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(flushRefreshes, SSE_REFRESH_DEBOUNCE_MS);
+    };
+
+    const scheduleReconnect = (delayMs: number) => {
+      if (disposed) return;
+      if (es) {
+        es.close();
+        es = null;
+      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delayMs);
+    };
+
+    const probeStreamError = async () => {
+      if (disposed || probeInFlight) return;
+      const now = Date.now();
+      if (now - lastProbeAt < 3000) return;
+      lastProbeAt = now;
+      probeInFlight = true;
+      try {
+        const resp = await fetch("/api/overview", {
+          credentials: "same-origin",
+          signal:
+            typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+              ? AbortSignal.timeout(10000)
+              : undefined,
+        });
+        if (disposed) return;
+        if (resp.status === 401) {
+          if (es) {
+            es.close();
+            es = null;
+          }
+          clearSensitiveStateRef.current();
+          setAuthed(false);
+          return;
+        }
+        if (resp.status === 429) {
+          const retryAfterSec = Number(resp.headers.get("Retry-After")) || 15;
+          const backoffMs = Math.min(60000, Math.max(5000, retryAfterSec * 1000));
+          scheduleReconnect(backoffMs);
+          return;
+        }
+        // If /api/overview succeeded (200) while /api/stream repeatedly failed
+        // before opening (e.g. per-IP 429 SSE stream cap), back off cleanly.
+        if (!openedOnce && consecutiveErrors >= 2) {
+          const backoffMs = Math.min(30000, 5000 * Math.pow(2, Math.min(3, consecutiveErrors - 2)));
+          scheduleReconnect(backoffMs);
+        }
+      } catch {
+        // Network offline — let EventSource / backoff handle reconnection.
+      } finally {
+        probeInFlight = false;
+      }
+    };
+
     const onEv = (type: string) => (e: MessageEvent) => {
       if (type === "ready") {
+        openedOnce = true;
+        consecutiveErrors = 0;
         setSseState("live");
         return;
       }
       let parsed: any = e.data;
-      try { parsed = JSON.parse(e.data); } catch {}
+      try {
+        parsed = JSON.parse(e.data);
+      } catch {}
       if (!tracePausedRef.current) {
         const entry =
           parsed && typeof parsed === "object"
@@ -422,9 +606,11 @@ export function App() {
             : { type, payload: parsed, ts: new Date().toISOString() };
         setTrace((prev) => [entry, ...prev].slice(0, 250));
       }
-      const curTab = tabRef.current;
-      const loaders = loadersRef.current;
-      if (
+      if (type === "mayday") {
+        const title = parsed?.payload?.title || parsed?.title || "CRITICAL MAYDAY event received";
+        toastRef.current(String(title), "err");
+        scheduleRefresh("overview", "graph", "incidents", "nodes");
+      } else if (
         type === "incident" ||
         type === "incident_created" ||
         type === "incident_updated" ||
@@ -433,17 +619,57 @@ export function App() {
         type === "node_repinned" ||
         type === "node_updated"
       ) {
-        if (curTab === "graph") void loaders.loadGraph();
-        if (curTab === "incidents") void loaders.loadIncidents();
-        if (curTab === "nodes") void loaders.loadNodesAndTrust();
-        void loaders.loadOverview();
+        scheduleRefresh("overview", "graph", "incidents", "nodes");
       } else if (type === "vuln" || type === "vuln_scan") {
-        if (curTab === "vulns") void loaders.loadVulns();
-        void loaders.loadOverview();
+        scheduleRefresh("overview", "vulns", "graph");
+      } else if (type === "killswitch") {
+        const nextPaused =
+          typeof parsed?.paused === "boolean"
+            ? parsed.paused
+            : typeof parsed?.payload?.paused === "boolean"
+              ? parsed.payload.paused
+              : null;
+        if (nextPaused !== null) {
+          setPaused(nextPaused);
+        }
+        scheduleRefresh("overview", "graph");
+      } else if (type === "deploy_phase") {
+        scheduleRefresh("overview", "nodes");
+      } else if (type === "audit" || type === "cloud_action") {
+        scheduleRefresh("overview", "audit", "graph");
+      } else if (type === "config_updated") {
+        scheduleRefresh("overview", "providers", "graph");
       }
     };
-    SSE_EVENTS.forEach((ev) => es.addEventListener(ev, onEv(ev)));
-    return () => es.close();
+
+    const connect = () => {
+      if (disposed) return;
+      openedOnce = false;
+      setSseState("connecting");
+      const nextEs = new EventSource("/api/stream", { withCredentials: true });
+      es = nextEs;
+      nextEs.onopen = () => {
+        if (disposed || es !== nextEs) return;
+        openedOnce = true;
+        consecutiveErrors = 0;
+        setSseState("live");
+      };
+      nextEs.onerror = () => {
+        if (disposed || es !== nextEs) return;
+        consecutiveErrors += 1;
+        setSseState("down");
+        void probeStreamError();
+      };
+      SSE_EVENTS.forEach((ev) => nextEs.addEventListener(ev, onEv(ev)));
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (es) es.close();
+    };
   }, [authed]);
 
   // Subtle deduplicated/actionable tab counters (never screaming 1258)
@@ -486,9 +712,7 @@ export function App() {
 
   const handleLogout = async () => {
     try { await api("/api/logout", { method: "POST" }); } catch {}
-    setOverview(null);
-    setOverviewLoading(true);
-    skipNextOverviewEffectRef.current = false;
+    clearSensitiveState();
     setAuthed(false);
   };
 
@@ -519,7 +743,7 @@ export function App() {
         body: `Execute ${actionLabel} on node ${nodeId} via out-of-band cloud controller?`,
         danger: true,
         onConfirm: async () => {
-          await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action } });
+          await api(`/api/nodes/${encodeURIComponent(nodeId)}/cloud`, { method: "POST", body: { action }, timeoutMs: 120000 });
           toast(`${actionLabel} sent to ${nodeId}`, "ok");
         },
       });
@@ -551,6 +775,7 @@ export function App() {
             await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, {
               method: "POST",
               body: { action },
+              timeoutMs: 120000,
             });
             toast(`Executed ${actionLabel}`, "ok");
             await Promise.all([loadIncidents(), loadOverview()]);
@@ -897,7 +1122,7 @@ export function App() {
                 if (huntingOverview) return;
                 setHuntingOverview(true);
                 try {
-                  await api("/api/hunt", { method: "POST", body: {} });
+                  await api("/api/hunt", { method: "POST", body: {}, timeoutMs: 120000 });
                   toast("Threat hunt finished", "ok");
                   await Promise.all([loadOverview(), loadIncidents()]);
                 } catch (err) {
@@ -911,7 +1136,7 @@ export function App() {
                 if (cleaningDisk) return;
                 setCleaningDisk(true);
                 try {
-                  const res = await api("/api/clean", { method: "POST", body: {} });
+                  const res = await api("/api/clean", { method: "POST", body: {}, timeoutMs: 120000 });
                   toast("Smart cleanup report ready", "ok");
                   await Promise.all([loadOverview(), loadIncidents()]);
                   const incId = res?.id || res?.incident?.id;
@@ -1004,7 +1229,7 @@ export function App() {
               onScan={async () => {
                 setVulnScanning(true);
                 try {
-                  const res = await api("/api/vulns/scan", { method: "POST" });
+                  const res = await api("/api/vulns/scan", { method: "POST", timeoutMs: 120000 });
                   toast(`Scan complete (${res.count || 0} findings)`, "ok");
                   await Promise.all([loadVulns(), loadOverview()]);
                 } catch (err) {
@@ -1216,6 +1441,7 @@ export function App() {
               const res = await api("/api/ask", {
                 method: "POST",
                 body: { node_id: targetNode, prompt: q },
+                timeoutMs: 120000,
               });
               setAskMessages((prev) => [
                 ...prev,
@@ -1349,6 +1575,8 @@ export function App() {
         opened={addNodeOpen}
         onClose={() => {
           setAddNodeOpen(false);
+          setNewNodeName("");
+          setNewNodeCmd("");
           setNewNodeWarning("");
           setCopiedNodeCmd(false);
         }}
@@ -1358,6 +1586,9 @@ export function App() {
           onSubmit={async (e) => {
             e.preventDefault();
             if (!newNodeName.trim() || addNodeLoading) return;
+            setNewNodeCmd("");
+            setNewNodeWarning("");
+            setCopiedNodeCmd(false);
             setAddNodeLoading(true);
             try {
               const res = await api("/api/nodes/token", { method: "POST", body: { name: newNodeName.trim() } });

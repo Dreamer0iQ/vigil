@@ -226,6 +226,8 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 			_ = st.UpsertVulnsBatch(scanCtx, findings)
 			return findings, nil
 		},
+		DisableServiceFn: func(context.Context, string, string) error { return nil },
+		RestoreServiceFn: func(context.Context, string, string) error { return nil },
 		RedactorFn: func(s string) string {
 			return strings.ReplaceAll(s, "TOPSECRET", "[REDACTED_CUSTOM]")
 		},

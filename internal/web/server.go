@@ -29,11 +29,53 @@ const (
 	maskedSecretDisplay       = "••••••••"
 	defaultSSEKeepalive       = 15 * time.Second
 	defaultMaxSSEClients      = 64
+	defaultMaxSSEClientsPerIP = 8
 	maxRequestBodyBytes       = 1 << 20 // 1 MiB
 	defaultHealthPingCacheTTL = 2 * time.Second
+	defaultMetricsCacheTTL    = 5 * time.Second
 )
 
 var cryptoRandRead = rand.Read
+
+type metricsFlight struct {
+	done chan struct{}
+	body []byte
+}
+
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type keyedLocker struct {
+	mu      sync.Mutex
+	entries map[string]*keyedMutexEntry
+}
+
+func (k *keyedLocker) lock(key string) func() {
+	k.mu.Lock()
+	if k.entries == nil {
+		k.entries = make(map[string]*keyedMutexEntry)
+	}
+	e, ok := k.entries[key]
+	if !ok {
+		e = &keyedMutexEntry{}
+		k.entries[key] = e
+	}
+	e.refs++
+	k.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		k.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(k.entries, key)
+		}
+		k.mu.Unlock()
+	}
+}
 
 // Deps supplies all optional and required subsystems wired into the web server.
 type Deps struct {
@@ -75,14 +117,25 @@ type Server struct {
 	localPaused        atomic.Bool
 	keepaliveEvery     time.Duration
 	maxSSEClients      int
+	maxSSEClientsPerIP int
 	sseClients         atomic.Int32
+	sseIPMu            sync.Mutex
+	sseClientsByIP     map[string]int
 	loginLimiter       *loginRateLimiter
+	sessions           *sessionStore
 	resolvingIncidents sync.Map
+	vulnLocks          keyedLocker
 
 	healthPingMu  sync.Mutex
 	healthPingAt  time.Time
 	healthPingOK  bool
 	healthPingTTL time.Duration
+
+	metricsCacheMu     sync.Mutex
+	metricsCacheAt     time.Time
+	metricsCacheBody   []byte
+	metricsCacheTTL    time.Duration
+	metricsCacheFlight *metricsFlight
 
 	workMu    sync.RWMutex
 	workPhase core.DeployPhase
@@ -119,16 +172,20 @@ func New(deps Deps) *Server {
 	}
 
 	s := &Server{
-		deps:           deps,
-		cfgMu:          cfgMu,
-		authToken:      token,
-		staticSub:      sub,
-		keepaliveEvery: defaultSSEKeepalive,
-		maxSSEClients:  defaultMaxSSEClients,
-		loginLimiter:   newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
-		healthPingTTL:  defaultHealthPingCacheTTL,
-		workPhase:      core.DeployNormal,
-		stopCh:         make(chan struct{}),
+		deps:               deps,
+		cfgMu:              cfgMu,
+		authToken:          token,
+		staticSub:          sub,
+		keepaliveEvery:     defaultSSEKeepalive,
+		maxSSEClients:      defaultMaxSSEClients,
+		maxSSEClientsPerIP: defaultMaxSSEClientsPerIP,
+		sseClientsByIP:     make(map[string]int),
+		loginLimiter:       newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
+		sessions:           newSessionStore(maxWebSessions, webSessionTTL, token),
+		healthPingTTL:      defaultHealthPingCacheTTL,
+		metricsCacheTTL:    defaultMetricsCacheTTL,
+		workPhase:          core.DeployNormal,
+		stopCh:             make(chan struct{}),
 	}
 	s.handler = s.buildHandler()
 	return s
@@ -138,6 +195,9 @@ func New(deps Deps) *Server {
 // does not block until its deadline. Safe to call multiple times.
 func (s *Server) Close() {
 	s.stopOnce.Do(func() {
+		if s.sessions != nil {
+			s.sessions.cancelAll()
+		}
 		if s.stopCh != nil {
 			close(s.stopCh)
 		}
@@ -215,9 +275,11 @@ func (s *Server) ListenAndServe(addr string) error {
 		Addr:              addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-		ErrorLog:          newHTTPServerErrorLogger(slog.Default()),
+		// WriteTimeout is intentionally 0 so long-lived SSE streams are not terminated;
+		// per-request write deadlines are enforced by withWriteDeadline.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+		ErrorLog:       newHTTPServerErrorLogger(slog.Default()),
 	}
 	return s.ListenAndServeWithTLS(httpSrv)
 }
@@ -298,7 +360,7 @@ func (s *Server) buildHandler() http.Handler {
 	// Root SPA handler (registered without method to avoid ServeMux conflict with /api/).
 	mux.HandleFunc("/", s.handleIndex)
 
-	return s.withSecurityHeaders(mux)
+	return s.withWriteDeadline(s.withSecurityHeaders(mux))
 }
 
 func (s *Server) isPaused() bool {

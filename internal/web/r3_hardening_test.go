@@ -263,6 +263,8 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	sessionCookie := srv.issueSessionCookieForTest(t)
+
 	// Request 1: Bearer token from IP A.
 	sendAsk := func(useCookie bool, xff string) string {
 		t.Helper()
@@ -273,7 +275,7 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Forwarded-For", xff)
 		if useCookie {
-			req.AddCookie(&http.Cookie{Name: authCookieName, Value: secretTok})
+			req.AddCookie(sessionCookie)
 		} else {
 			req.Header.Set("Authorization", "Bearer "+secretTok)
 		}
@@ -304,12 +306,12 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 
 	rCookieA := httptest.NewRequest(http.MethodPost, "/api/ask", nil)
 	rCookieA.RemoteAddr = "127.0.0.1:1234"
-	rCookieA.AddCookie(&http.Cookie{Name: authCookieName, Value: secretTok})
+	rCookieA.AddCookie(sessionCookie)
 	rCookieA.Header.Set("X-Forwarded-For", "203.0.113.10")
 
 	rCookieB := httptest.NewRequest(http.MethodPost, "/api/ask", nil)
 	rCookieB.RemoteAddr = "127.0.0.1:1234"
-	rCookieB.AddCookie(&http.Cookie{Name: authCookieName, Value: secretTok})
+	rCookieB.AddCookie(sessionCookie)
 	rCookieB.Header.Set("X-Forwarded-For", "203.0.113.20")
 
 	scopeBearerA1 := srv.webChatScope(rBearerA1)
@@ -323,8 +325,8 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 	if !strings.HasPrefix(scopeBearerA1, "web:") || len(scopeBearerA1) != len("web:")+16 {
 		t.Fatalf("unexpected scope format: %q", scopeBearerA1)
 	}
-	if strings.Contains(scopeBearerA1, secretTok) || strings.Contains(scopeCookieA, secretTok) {
-		t.Fatalf("raw auth token leaked into chat scope")
+	if strings.Contains(scopeBearerA1, secretTok) || strings.Contains(scopeCookieA, secretTok) || strings.Contains(scopeCookieA, sessionCookie.Value) {
+		t.Fatalf("raw auth token or session id leaked into chat scope")
 	}
 	if scopeBearerA1 == scopeCookieA {
 		t.Fatalf("bearer and cookie sessions should have distinct scopes")
@@ -342,8 +344,8 @@ func TestAskDerivesOperatorSessionChatScope(t *testing.T) {
 	if !strings.Contains(ctxCookie, scopeCookieB) {
 		t.Fatalf("AskChat context missing cookie scope %q: %s", scopeCookieB, ctxCookie)
 	}
-	if strings.Contains(ctxBearer, secretTok) || strings.Contains(ctxCookie, secretTok) {
-		t.Fatalf("AskChat context leaked raw auth token")
+	if strings.Contains(ctxBearer, secretTok) || strings.Contains(ctxCookie, secretTok) || strings.Contains(ctxCookie, sessionCookie.Value) {
+		t.Fatalf("AskChat context leaked raw auth token or session id")
 	}
 }
 

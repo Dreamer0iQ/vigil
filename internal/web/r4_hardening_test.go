@@ -219,8 +219,11 @@ func TestMetricsDBUpAndNoNPlusOneOrFullRowIncidentFetch(t *testing.T) {
 		t.Fatalf("expected 1 LatestMetricsAllNodes call, got %d", got)
 	}
 
-	// Simulate unreachable Postgres: vigil_db_up 0 and vigil_up 0.
+	// Simulate unreachable Postgres: expire the 5s /metrics cache, then verify vigil_db_up 0 and vigil_up 0.
 	spy.pingErr = errors.New("postgres down")
+	srv.metricsCacheMu.Lock()
+	srv.metricsCacheAt = time.Time{}
+	srv.metricsCacheMu.Unlock()
 	resp = doReq(t, http.MethodGet, ts.URL+"/metrics", "metrics-r4-tok", nil)
 	raw, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()

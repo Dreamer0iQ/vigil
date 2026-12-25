@@ -38,8 +38,62 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
+	body, ok := s.renderMetricsCached(r.Context())
+	if !ok {
+		return
+	}
 
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) renderMetricsCached(reqCtx context.Context) ([]byte, bool) {
+	ttl := s.metricsCacheTTL
+
+	s.metricsCacheMu.Lock()
+	if ttl > 0 && !s.metricsCacheAt.IsZero() && time.Since(s.metricsCacheAt) < ttl {
+		body := s.metricsCacheBody
+		s.metricsCacheMu.Unlock()
+		return body, true
+	}
+	if fl := s.metricsCacheFlight; fl != nil {
+		s.metricsCacheMu.Unlock()
+		select {
+		case <-fl.done:
+			if fl.body == nil {
+				return nil, false
+			}
+			return fl.body, true
+		case <-reqCtx.Done():
+			return nil, false
+		}
+	}
+	fl := &metricsFlight{done: make(chan struct{})}
+	s.metricsCacheFlight = fl
+	s.metricsCacheMu.Unlock()
+
+	defer func() {
+		s.metricsCacheMu.Lock()
+		if fl.body != nil {
+			s.metricsCacheBody = fl.body
+			s.metricsCacheAt = time.Now()
+		}
+		s.metricsCacheFlight = nil
+		s.metricsCacheMu.Unlock()
+		close(fl.done)
+	}()
+
+	// Use a detached bounded context so an abrupt client disconnect cannot poison
+	// the shared 5s /metrics cache with spurious context.Canceled failures.
+	renderCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fl.body = s.renderMetrics(renderCtx)
+	return fl.body, true
+}
+
+func (s *Server) renderMetrics(ctx context.Context) []byte {
 	dbUp := 1
 	if s.deps.Store != nil {
 		pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -182,8 +236,5 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	writeGauge("vigil_llm_spend_usd_today", "Total LLM API spend in USD for the current UTC day.", fmt.Sprintf("%.6f", spendTodayUSD))
 
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(b.String()))
+	return []byte(b.String())
 }
