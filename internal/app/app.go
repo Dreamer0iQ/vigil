@@ -847,16 +847,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	})
 
-	sub.Manager.SetSignalHandlerWithResult(func(sCtx context.Context, sig core.Signal) bool {
-		if ShouldSuppressInDeployPhase(sub.Services.Phase(), sig) {
-			return false
-		}
-		if _, err := client.EnqueueEvent(sCtx, "signal:"+sig.Source, sig); err != nil {
-			slog.Debug("node event buffered/failed", "err", err)
-			return false
-		}
-		return true
-	})
+	sub.Manager.SetSignalHandlerWithResult(makeNodeSignalHandler(sub.Services, client))
 
 	slog.Info("dialing hub (outbound-only)", "hub_url", cfg.Hub.URL, "config", cfgPath)
 	if cfg.Security.AutoFreezeEnabled {
@@ -898,6 +889,24 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	slog.Info("shutting down node...")
 	wg.Wait()
 	return nil
+}
+
+// makeNodeSignalHandler wires node-mode Manager signal delivery to NodeClient.EnqueueEvent.
+// When the Hub is offline, EnqueueEvent signs, buffers in ring, and fsyncs to pending_events.jsonl
+// before returning (&ev, ErrNotConnected): returning ev != nil preserves Manager's 6h deduplication
+// while truly dropped events (e.g. ErrOfflineBufferFull where ev == nil) still return false.
+func makeNodeSignalHandler(svcs *collector.ServicesCollector, client *hub.NodeClient) func(context.Context, core.Signal) bool {
+	return func(sCtx context.Context, sig core.Signal) bool {
+		if svcs != nil && ShouldSuppressInDeployPhase(svcs.Phase(), sig) {
+			return false
+		}
+		ev, err := client.EnqueueEvent(sCtx, "signal:"+sig.Source, sig)
+		if err != nil {
+			slog.Debug("node event buffered/failed", "err", err, "buffered", ev != nil)
+			return ev != nil
+		}
+		return true
+	}
 }
 
 func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool) error {

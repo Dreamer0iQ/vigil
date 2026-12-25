@@ -491,16 +491,66 @@ func (s *Server) scheduleNodeVulnsSynced(nodeID string, latestChunk []core.VulnF
 
 func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env Envelope, isMayday bool) bool {
 	now := time.Now().UTC()
+	allowed := true
 	if isMayday {
 		if sess.maydayLimiter != nil && !sess.maydayLimiter.allow(now) {
-			s.sendError(ctx, sess, "rate_limited", "mayday rate limit exceeded")
-			return false
+			allowed = false
 		}
 	} else {
 		if sess.eventLimiter != nil && !sess.eventLimiter.allow(now) {
-			s.sendError(ctx, sess, "rate_limited", "event rate limit exceeded")
-			return false
+			allowed = false
 		}
+	}
+	if !allowed {
+		sess.rlMu.Lock()
+		rlExpected := sess.rateLimitedExpectedSeq
+		shouldSendErr := rlExpected == 0 || sess.lastRateLimitErrAt.IsZero() || now.Sub(sess.lastRateLimitErrAt) >= rateLimitErrorThrottle
+		sess.rlMu.Unlock()
+
+		if rlExpected == 0 {
+			lock := s.getNodeLock(sess.nodeID)
+			lock.Lock()
+			dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+			node := s.getOrLoadNode(dbCtx, sess.nodeID)
+			lastSeq := node.LastSeq
+			if s.cfg.Store != nil {
+				last, err := s.cfg.Store.GetLastSignedEvent(dbCtx, sess.nodeID)
+				if err != nil && !errors.Is(err, core.ErrNotFound) {
+					lock.Unlock()
+					dbCancel()
+					s.log.Error("get last signed event failed during rate limit", "node_id", sess.nodeID, "err", err)
+					s.sendError(ctx, sess, "store_error", err.Error())
+					sess.close(websocket.StatusTryAgainLater, "transient store error; reconnect to resync")
+					return true
+				}
+				if err == nil && last != nil {
+					lastSeq = last.Seq
+				}
+			}
+			dbCancel()
+			lock.Unlock()
+
+			sess.rlMu.Lock()
+			if sess.rateLimitedExpectedSeq == 0 {
+				sess.rateLimitedExpectedSeq = lastSeq + 1
+			}
+			sess.lastRateLimitErrAt = now
+			sess.rlMu.Unlock()
+			shouldSendErr = true
+		} else if shouldSendErr {
+			sess.rlMu.Lock()
+			sess.lastRateLimitErrAt = now
+			sess.rlMu.Unlock()
+		}
+
+		if shouldSendErr {
+			if isMayday {
+				s.sendError(ctx, sess, "rate_limited", "mayday rate limit exceeded")
+			} else {
+				s.sendError(ctx, sess, "rate_limited", "event rate limit exceeded")
+			}
+		}
+		return false
 	}
 
 	var ev core.SignedEvent
@@ -569,6 +619,41 @@ func (s *Server) handleSignedEvent(ctx context.Context, sess *nodeSession, env E
 		lock.Unlock()
 		dbCancel()
 		s.sendEventAck(ctx, sess, ev.Seq, ev.Hash)
+		return false
+	}
+
+	// Separate rate-limiting from hash-chain tampering: while rateLimitedExpectedSeq > 0,
+	// in-flight pipelined frames with ev.Seq > rateLimitedExpectedSeq were sent before the
+	// node received MsgError("rate_limited") and must be dropped as rate_limited rather than
+	// triggering a false LOG_TAMPERING quarantine. Once ev.Seq == rateLimitedExpectedSeq
+	// arrives, clear rateLimitedExpectedSeq and resume strict chain verification.
+	// Lower sequences (ev.Seq < rateLimitedExpectedSeq) and signature/hash mismatches still
+	// trigger real LOG_TAMPERING.
+	sess.rlMu.Lock()
+	rlExpected := sess.rateLimitedExpectedSeq
+	if rlExpected > 0 && ev.Seq == rlExpected {
+		sess.rateLimitedExpectedSeq = 0
+		rlExpected = 0
+	}
+	sess.rlMu.Unlock()
+
+	if rlExpected > 0 && ev.Seq > rlExpected {
+		shouldSendErr := false
+		sess.rlMu.Lock()
+		if sess.lastRateLimitErrAt.IsZero() || now.Sub(sess.lastRateLimitErrAt) >= rateLimitErrorThrottle {
+			sess.lastRateLimitErrAt = now
+			shouldSendErr = true
+		}
+		sess.rlMu.Unlock()
+		lock.Unlock()
+		dbCancel()
+		if shouldSendErr {
+			if isMayday {
+				s.sendError(ctx, sess, "rate_limited", "mayday rate limit exceeded")
+			} else {
+				s.sendError(ctx, sess, "rate_limited", "event rate limit exceeded")
+			}
+		}
 		return false
 	}
 

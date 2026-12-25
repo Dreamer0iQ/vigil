@@ -58,6 +58,10 @@ const (
 	maxConcurrentBusyAcks         = 8
 	maxPriorityMaydayQueue        = 256
 	defaultChainFlushInterval     = 250 * time.Millisecond
+	defaultReplayWindowSize       = 16
+	defaultReplayWindowTimeout    = 10 * time.Second
+	defaultRateLimitBaseBackoff   = 250 * time.Millisecond
+	defaultRateLimitMaxBackoff    = 1 * time.Second
 )
 
 type pendingMayday struct {
@@ -264,6 +268,13 @@ type NodeClient struct {
 	ackedHash              string
 	ackCh                  chan struct{}
 	ackWaitTimeout         time.Duration
+	rateLimitCh            chan struct{}
+	rateLimitGen           uint64
+	maydayNotifyCh         chan struct{}
+	replayWindowSize       int
+	replayWindowTimeout    time.Duration
+	rateLimitBaseBackoff   time.Duration
+	rateLimitMaxBackoff    time.Duration
 	lastHash               string
 	ring                   *eventRing
 	maydayQueue            []pendingMayday
@@ -455,6 +466,12 @@ func NewNodeClient(cfg ClientConfig) (*NodeClient, error) {
 		ackedHash:              initHash,
 		ackCh:                  make(chan struct{}),
 		ackWaitTimeout:         defaultAckWaitTimeout,
+		rateLimitCh:            make(chan struct{}),
+		maydayNotifyCh:         make(chan struct{}),
+		replayWindowSize:       defaultReplayWindowSize,
+		replayWindowTimeout:    defaultReplayWindowTimeout,
+		rateLimitBaseBackoff:   defaultRateLimitBaseBackoff,
+		rateLimitMaxBackoff:    defaultRateLimitMaxBackoff,
 		lastHash:               lastHash,
 		ring:                   ring,
 		maydayQueue:            maydayQueue,
@@ -536,6 +553,25 @@ func (c *NodeClient) notifyAckLocked() {
 		close(c.ackCh)
 	}
 	c.ackCh = make(chan struct{})
+}
+
+// notifyRateLimitLocked signals the replay loop that the hub returned MsgError("rate_limited").
+// Caller must hold c.mu.
+func (c *NodeClient) notifyRateLimitLocked() {
+	c.rateLimitGen++
+	if c.rateLimitCh != nil {
+		close(c.rateLimitCh)
+	}
+	c.rateLimitCh = make(chan struct{})
+}
+
+// notifyMaydayLocked wakes replayUnacked when a priority MAYDAY is enqueued mid-replay.
+// Caller must hold c.mu.
+func (c *NodeClient) notifyMaydayLocked() {
+	if c.maydayNotifyCh != nil {
+		close(c.maydayNotifyCh)
+	}
+	c.maydayNotifyCh = make(chan struct{})
 }
 
 // Run connects to the hub and automatically reconnects with exponential backoff + jitter
@@ -1051,6 +1087,7 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 			var env Envelope
 			if rErr := wsjson.Read(sessCtx, conn, &env); rErr != nil {
 				readErrCh <- rErr
+				sessCancel()
 				return
 			}
 			switch env.Type {
@@ -1080,7 +1117,8 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 				var ep ErrorPayload
 				_ = json.Unmarshal(env.Payload, &ep)
 				c.log.Warn("hub error", "code", ep.Code, "message", ep.Message)
-				if ep.Code == "store_error" {
+				switch ep.Code {
+				case "store_error":
 					c.mu.Lock()
 					if c.conn == conn {
 						c.conn = nil
@@ -1093,6 +1131,29 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 					_ = conn.CloseNow()
 					readErrCh <- fmt.Errorf("hub store_error: %s", ep.Message)
 					return
+				case "rate_limited":
+					msgLower := strings.ToLower(ep.Message)
+					isNonEventRL := strings.Contains(msgLower, "heartbeat") || strings.Contains(msgLower, "telemetry")
+					c.mu.Lock()
+					replaying := c.replaying
+					hasUnacked := c.ackedSeq < c.lastSeq
+					if replaying || !isNonEventRL {
+						c.notifyRateLimitLocked()
+					}
+					needReconnect := !replaying && !isNonEventRL && hasUnacked && c.conn == conn
+					if needReconnect {
+						c.conn = nil
+						c.sessionNonce = ""
+						c.connected = false
+						c.notifyAckLocked()
+					}
+					c.mu.Unlock()
+					if needReconnect {
+						sessCancel()
+						_ = conn.CloseNow()
+						readErrCh <- fmt.Errorf("hub rate_limited during live event stream; reconnecting for paced replay: %s", ep.Message)
+						return
+					}
 				}
 			}
 		}
@@ -1209,6 +1270,13 @@ func (c *NodeClient) runOnceSession(ctx context.Context) (healthy bool, runErr e
 		onEnrolled()
 	}
 	if replayErr != nil {
+		select {
+		case rErr := <-readErrCh:
+			if rErr != nil {
+				return false, rErr
+			}
+		default:
+		}
 		return false, replayErr
 	}
 
@@ -1269,14 +1337,64 @@ func (c *NodeClient) pingLoop(ctx context.Context, sessCancel context.CancelFunc
 }
 
 // replayUnacked drains the priority MAYDAY queue and any buffered unacknowledged events
-// frame-by-frame under brief lock acquisitions (never holding eventMu or mu across writeConn)
-// and atomically transitions the client to live connected mode once caught up.
+// using a sliding window of at most 16 unacked in-flight events under brief lock acquisitions
+// (never holding eventMu or mu across writeConn). On MsgError("rate_limited"), replay pauses
+// with jittered exponential backoff (250ms -> 500ms -> 1s) and resumes cleanly from ackedSeq+1.
+// Once all queued events are durably acknowledged, it atomically transitions to live connected mode.
 func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, sessionNonce string, startSeq int64, startHash string) error {
 	lastSentSeq := startSeq
 	lastSentHash := startHash
 	if lastSentSeq == 0 || lastSentHash == "" {
 		lastSentHash = GenesisHash
 	}
+
+	c.mu.Lock()
+	if c.rateLimitCh == nil {
+		c.rateLimitCh = make(chan struct{})
+	}
+	if c.maydayNotifyCh == nil {
+		c.maydayNotifyCh = make(chan struct{})
+	}
+	maxWindow := c.replayWindowSize
+	windowTimeout := c.replayWindowTimeout
+	baseBackoff := c.rateLimitBaseBackoff
+	maxBackoff := c.rateLimitMaxBackoff
+	seenRateLimitGen := c.rateLimitGen
+	c.mu.Unlock()
+
+	if maxWindow <= 0 {
+		maxWindow = defaultReplayWindowSize
+	}
+	if windowTimeout <= 0 {
+		windowTimeout = defaultReplayWindowTimeout
+	}
+	if baseBackoff <= 0 {
+		baseBackoff = defaultRateLimitBaseBackoff
+	}
+	if maxBackoff <= 0 {
+		maxBackoff = defaultRateLimitMaxBackoff
+	}
+	if maxBackoff < baseBackoff {
+		maxBackoff = baseBackoff
+	}
+
+	curWindow := maxWindow
+	rateLimitBackoff := baseBackoff
+	ackedAtLastRL := int64(-1)
+	ackedAtWindowGrow := startSeq
+	var waitTimer *time.Timer
+	stopWaitTimer := func() {
+		if waitTimer != nil {
+			if !waitTimer.Stop() {
+				select {
+				case <-waitTimer.C:
+				default:
+				}
+			}
+			waitTimer = nil
+		}
+	}
+	defer stopWaitTimer()
 
 	for {
 		if ctx.Err() != nil {
@@ -1289,6 +1407,67 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 		c.eventMu.Lock()
 		c.mu.Lock()
 
+		if c.rateLimitGen != seenRateLimitGen {
+			curAcked := c.ackedSeq
+			c.mu.Unlock()
+			c.eventMu.Unlock()
+
+			stopWaitTimer()
+			if curAcked > ackedAtLastRL {
+				rateLimitBackoff = baseBackoff
+			}
+			sleep := jitterDuration(rateLimitBackoff)
+			ackedAtLastRL = curAcked
+			if next := rateLimitBackoff * 2; next <= maxBackoff {
+				rateLimitBackoff = next
+			} else {
+				rateLimitBackoff = maxBackoff
+			}
+			if curWindow > 1 {
+				curWindow /= 2
+				if curWindow < 1 {
+					curWindow = 1
+				}
+			}
+			c.log.Warn("hub rate-limited replay; backing off before resuming from acked_seq+1",
+				"acked_seq", curAcked, "backoff", sleep, "window", curWindow)
+
+			rlTimer := time.NewTimer(sleep)
+			select {
+			case <-ctx.Done():
+				rlTimer.Stop()
+				c.mu.Lock()
+				c.replaying = false
+				c.mu.Unlock()
+				return ctx.Err()
+			case <-rlTimer.C:
+			}
+
+			c.mu.Lock()
+			// Absorb any trailing rate_limited error frames from already-aborted pipelined events.
+			seenRateLimitGen = c.rateLimitGen
+			lastSentSeq = c.ackedSeq
+			lastSentHash = c.ackedHash
+			if lastSentSeq == 0 || lastSentHash == "" {
+				lastSentHash = GenesisHash
+			}
+			ackedAtWindowGrow = c.ackedSeq
+			c.mu.Unlock()
+			continue
+		}
+
+		if c.ackedSeq > lastSentSeq {
+			lastSentSeq = c.ackedSeq
+			lastSentHash = c.ackedHash
+			if lastSentSeq == 0 || lastSentHash == "" {
+				lastSentHash = GenesisHash
+			}
+		}
+		if curWindow < maxWindow && c.ackedSeq-ackedAtWindowGrow >= int64(curWindow) {
+			curWindow++
+			ackedAtWindowGrow = c.ackedSeq
+		}
+
 		promotedNow := false
 		if len(c.maydayQueue) > 0 {
 			promoted, needAck := c.promoteMaydaysLocked(lastSentSeq, lastSentHash)
@@ -1297,6 +1476,7 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 			}
 			if needAck {
 				ackCh := c.ackCh
+				rlCh := c.rateLimitCh
 				waitDur := c.ackWaitTimeout
 				if waitDur <= 0 {
 					waitDur = defaultAckWaitTimeout
@@ -1307,6 +1487,9 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 				timer := time.NewTimer(waitDur)
 				select {
 				case <-ackCh:
+					timer.Stop()
+					continue
+				case <-rlCh:
 					timer.Stop()
 					continue
 				case <-ctx.Done():
@@ -1325,7 +1508,8 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 		}
 
 		ev, hasNext := c.ring.nextAfter(lastSentSeq)
-		if !hasNext && len(c.maydayQueue) == 0 {
+		inFlight := lastSentSeq - c.ackedSeq
+		if !hasNext && len(c.maydayQueue) == 0 && inFlight <= 0 {
 			c.replaying = false
 			c.conn = conn
 			c.sessionNonce = sessionNonce
@@ -1338,6 +1522,53 @@ func (c *NodeClient) replayUnacked(ctx context.Context, conn *websocket.Conn, se
 			}
 			return nil
 		}
+
+		// Wait for ack progress whenever the sliding window is full OR when all queued
+		// events have been sent and we are draining the final in-flight window.
+		if (hasNext && inFlight >= int64(curWindow)) || (!hasNext && len(c.maydayQueue) == 0 && inFlight > 0) {
+			prevAcked := c.ackedSeq
+			ackCh := c.ackCh
+			rlCh := c.rateLimitCh
+			maydayCh := c.maydayNotifyCh
+			c.mu.Unlock()
+			c.eventMu.Unlock()
+
+			if promotedNow {
+				c.scheduleWALCompact()
+			}
+
+			if waitTimer == nil {
+				waitTimer = time.NewTimer(windowTimeout)
+			}
+			select {
+			case <-ackCh:
+				c.mu.Lock()
+				progressed := c.ackedSeq > prevAcked
+				c.mu.Unlock()
+				if progressed {
+					stopWaitTimer()
+				}
+				continue
+			case <-rlCh:
+				stopWaitTimer()
+				continue
+			case <-maydayCh:
+				continue
+			case <-ctx.Done():
+				stopWaitTimer()
+				c.mu.Lock()
+				c.replaying = false
+				c.mu.Unlock()
+				return ctx.Err()
+			case <-waitTimer.C:
+				waitTimer = nil
+				c.mu.Lock()
+				c.replaying = false
+				c.mu.Unlock()
+				return fmt.Errorf("replay window timed out waiting for hub ack (acked_seq=%d, last_sent_seq=%d)", prevAcked, lastSentSeq)
+			}
+		}
+
 		_, isMaydaySeq := c.maydaySeqs[ev.Seq]
 		c.mu.Unlock()
 		c.eventMu.Unlock()
@@ -1381,6 +1612,7 @@ func (c *NodeClient) enqueueMaydayLocked(eventType, payloadJSON string, ts time.
 		payloadJSON: payloadJSON,
 		ts:          ts.UTC().Truncate(time.Microsecond),
 	})
+	c.notifyMaydayLocked()
 }
 
 func (c *NodeClient) pruneMaydaySeqsLocked(ackedSeq int64) {

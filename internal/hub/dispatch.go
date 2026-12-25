@@ -252,3 +252,150 @@ func (s *Server) handleCommandAck(ctx context.Context, sess *nodeSession, env En
 	}
 	return false
 }
+
+// UnquarantineNode explicitly clears a node's quarantined NodeStatusTampered status
+// and resolves active tamper incidents so the node can reconnect cleanly without
+// immediately re-quarantining.
+func (s *Server) UnquarantineNode(ctx context.Context, nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return errors.New("node_id is required")
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(ctx, defaultIngestDBTimeout)
+	defer dbCancel()
+
+	lock := s.getNodeLock(nodeID)
+	lock.Lock()
+
+	var node core.NodeInfo
+	if s.cfg.Store != nil {
+		stored, err := s.cfg.Store.GetNode(dbCtx, nodeID)
+		if err != nil {
+			lock.Unlock()
+			return err
+		}
+		if stored == nil {
+			lock.Unlock()
+			return fmt.Errorf("%w: node %s", core.ErrNotFound, nodeID)
+		}
+		node = *stored
+	} else {
+		s.mu.RLock()
+		cached, ok := s.nodes[nodeID]
+		s.mu.RUnlock()
+		if !ok {
+			lock.Unlock()
+			return fmt.Errorf("%w: node %s", core.ErrNotFound, nodeID)
+		}
+		node = cached
+	}
+
+	tamperPrefixes := []string{
+		"log_tampering:",
+		"binary_sha256:",
+		"binary_sha256_changed:",
+		"node_identity_tampered:",
+	}
+	var resolvedCount int64
+	if s.cfg.Store != nil {
+		if resolver, ok := s.cfg.Store.(incidentLifecycleStore); ok {
+			for _, prefix := range tamperPrefixes {
+				n, rErr := resolver.ResolveIncidentsByFingerprint(dbCtx, nodeID, prefix)
+				if rErr != nil {
+					lock.Unlock()
+					return fmt.Errorf("resolve tamper incidents (%s) for node %s: %w", prefix, nodeID, rErr)
+				}
+				resolvedCount += n
+			}
+		} else {
+			incs, listErr := s.listActiveNodeIncidents(dbCtx, nodeID)
+			if listErr != nil {
+				lock.Unlock()
+				return fmt.Errorf("list active incidents for node %s: %w", nodeID, listErr)
+			}
+			for _, inc := range incs {
+				for _, prefix := range tamperPrefixes {
+					if strings.HasPrefix(inc.Fingerprint, prefix) {
+						if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, inc.ID, core.IncidentStatusResolved); uErr != nil {
+							lock.Unlock()
+							return fmt.Errorf("resolve tamper incident %s for node %s: %w", inc.ID, nodeID, uErr)
+						}
+						resolvedCount++
+						break
+					}
+				}
+			}
+		}
+
+		// Also resolve any muted/ignored tamper incidents matching exact tamper fingerprints
+		// so RePinNode / reconnect checks never see lingering non-resolved tamper records.
+		for _, prefix := range tamperPrefixes {
+			existing, gErr := s.cfg.Store.GetIncidentByFingerprint(dbCtx, nodeID, prefix+nodeID)
+			if gErr != nil {
+				if errors.Is(gErr, core.ErrNotFound) {
+					continue
+				}
+				lock.Unlock()
+				return fmt.Errorf("lookup tamper incident %s%s: %w", prefix, nodeID, gErr)
+			}
+			if existing != nil && existing.Status != core.IncidentStatusResolved {
+				if uErr := s.cfg.Store.UpdateIncidentStatus(dbCtx, existing.ID, core.IncidentStatusResolved); uErr != nil {
+					lock.Unlock()
+					return fmt.Errorf("resolve tamper incident %s for node %s: %w", existing.ID, nodeID, uErr)
+				}
+				resolvedCount++
+			}
+		}
+	}
+
+	s.mu.RLock()
+	_, hasSession := s.conns[nodeID]
+	s.mu.RUnlock()
+
+	prevStatus := node.Status
+	if node.Status == core.NodeStatusTampered {
+		if hasSession {
+			node.Status = core.NodeStatusOnline
+		} else {
+			node.Status = core.NodeStatusOffline
+		}
+	}
+	now := time.Now().UTC()
+	node.UpdatedAt = now
+
+	if s.cfg.Store != nil {
+		if err := s.cfg.Store.UpsertNode(dbCtx, &node); err != nil {
+			lock.Unlock()
+			return fmt.Errorf("persist unquarantined node %s: %w", nodeID, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.nodes[nodeID] = node
+	delete(s.alertedBinaryMismatch, nodeID)
+	delete(s.identityAlertAt, nodeID)
+	s.mu.Unlock()
+	lock.Unlock()
+
+	s.log.Warn("operator unquarantined node",
+		"node_id", nodeID,
+		"prev_status", prevStatus,
+		"new_status", node.Status,
+		"resolved_incidents", resolvedCount,
+	)
+
+	s.publishBus(core.BusEvent{
+		Type:   "node_updated",
+		NodeID: nodeID,
+		Payload: map[string]any{
+			"node_id":            nodeID,
+			"name":               node.Name,
+			"status":             node.Status,
+			"prev_status":        prevStatus,
+			"resolved_incidents": resolvedCount,
+		},
+		TS: now,
+	})
+	return nil
+}

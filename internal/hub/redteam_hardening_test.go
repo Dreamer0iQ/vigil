@@ -1202,3 +1202,572 @@ func TestNodeClientCommandBusyAckDuplicateIDPayloadCapAndFutureEventReject(t *te
 		t.Fatalf("future event polluted event_chain: last=%+v, want seq=%d", last, bigEv.Seq)
 	}
 }
+
+func TestWALReplayUnderTightRateLimiterZeroFalseTampering(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Replay 260 offline WAL events into a Hub with a tight eventLimiter (burst=8, 120/s):
+	//    ALL 260 events MUST arrive in strict hash-chain order with ZERO LOG_TAMPERING and ZERO quarantine.
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	var tamperCount atomic.Int32
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		HeartbeatTimeout: 60 * time.Second,
+		WatchdogInterval: time.Hour,
+		OnTamper: func(_ context.Context, _ core.NodeInfo, _ string) {
+			tamperCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	srv.mu.Lock()
+	srv.eventRateBurst = 8
+	srv.eventRatePerSec = 120
+	srv.mu.Unlock()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	sha := strings.Repeat("c", 64)
+	tok, err := srv.CreateJoinToken("wal-burst-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	keyPath := filepath.Join(dataDir, "keys", "node.key")
+	walPath := filepath.Join(dataDir, "pending_events.jsonl")
+
+	const totalWALEvents = 260
+	offlineClient, err := NewNodeClient(ClientConfig{
+		HubURL:            wsURL,
+		NodeID:            "wal-burst-node",
+		NodeName:          "wal-burst-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		KeyPath:           keyPath,
+		WALPath:           walPath,
+		AllowInsecureWS:   true,
+		BinarySHA256:      sha,
+		BufferSize:        512,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(offline): %v", err)
+	}
+	for i := 1; i <= totalWALEvents; i++ {
+		ev, eErr := offlineClient.EnqueueEvent(ctx, "signal:survival", map[string]any{"idx": i})
+		if !errors.Is(eErr, ErrNotConnected) || ev == nil {
+			t.Fatalf("offline EnqueueEvent %d = (%+v, %v), want (&ev, ErrNotConnected)", i, ev, eErr)
+		}
+	}
+	if err := offlineClient.Close(); err != nil {
+		t.Fatalf("offlineClient.Close: %v", err)
+	}
+
+	// Simulate node restart recovering all 260 events from pending_events.jsonl and connecting to Hub.
+	replayClient, err := NewNodeClient(ClientConfig{
+		HubURL:            wsURL,
+		NodeID:            "wal-burst-node",
+		NodeName:          "wal-burst-node",
+		JoinToken:         tok,
+		PrivateKey:        priv,
+		KeyPath:           keyPath,
+		WALPath:           walPath,
+		AllowInsecureWS:   true,
+		BinarySHA256:      sha,
+		BufferSize:        512,
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    25 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeClient(replay): %v", err)
+	}
+	if got := replayClient.BufferedCount(); got != totalWALEvents {
+		t.Fatalf("recovered WAL BufferedCount = %d, want %d", got, totalWALEvents)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = replayClient.Run(runCtx)
+	}()
+	defer func() {
+		runCancel()
+		<-runDone
+		_ = replayClient.Close()
+	}()
+
+	waitForCondition(t, 15*time.Second, func() bool {
+		return replayClient.Connected() && replayClient.AckedSeq() == totalWALEvents
+	}, "all 260 WAL events replayed and durably acknowledged under tight burst=8 limiter")
+
+	// Live event immediately after paced replay MUST also succeed cleanly.
+	liveEv, err := replayClient.EnqueueEvent(ctx, "signal:post_replay", map[string]any{"live": true})
+	if err != nil || liveEv == nil || liveEv.Seq != totalWALEvents+1 {
+		t.Fatalf("post-replay EnqueueEvent = (%+v, %v), want seq=%d", liveEv, err, totalWALEvents+1)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return replayClient.AckedSeq() == totalWALEvents+1
+	}, "post-replay live event acknowledged")
+
+	evs, err := st.ListSignedEvents(ctx, "wal-burst-node", 0, totalWALEvents+10)
+	if err != nil {
+		t.Fatalf("ListSignedEvents: %v", err)
+	}
+	if len(evs) != totalWALEvents+1 {
+		t.Fatalf("stored event count = %d, want %d", len(evs), totalWALEvents+1)
+	}
+	if err := VerifySignedChain(pub, evs, true); err != nil {
+		t.Fatalf("VerifySignedChain failed on 261 replayed+live events: %v", err)
+	}
+	if tamperCount.Load() != 0 {
+		t.Fatalf("false LOG_TAMPERING callbacks fired during rate-limited WAL replay: %d", tamperCount.Load())
+	}
+	nodeRec, err := st.GetNode(ctx, "wal-burst-node")
+	if err != nil || nodeRec.Status != core.NodeStatusOnline {
+		t.Fatalf("node status after replay = %+v (err=%v), want online (no false quarantine)", nodeRec, err)
+	}
+	if _, err := st.GetIncidentByFingerprint(ctx, "wal-burst-node", "log_tampering:wal-burst-node"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("expected zero log_tampering incidents, got err=%v", err)
+	}
+
+	// 2. Direct Hub-side raw-frame verification of rateLimitedExpectedSeq separation:
+	//    - Pipelined ev.Seq > rateLimitedExpectedSeq after token refill -> rate_limited (NOT LOG_TAMPERING).
+	//    - Expected ev.Seq == rateLimitedExpectedSeq -> clears rateLimitedExpectedSeq and appends cleanly.
+	//    - Forged signature OR lower seq rewrite while rateLimitedExpectedSeq > 0 -> STILL triggers real LOG_TAMPERING!
+	srv.mu.Lock()
+	srv.eventRateBurst = 2
+	srv.eventRatePerSec = 20 // 1 token every 50ms
+	srv.mu.Unlock()
+
+	makeChain := func(nodeID string, pkey []byte, count int) []core.SignedEvent {
+		out := make([]core.SignedEvent, 0, count)
+		prevHash := GenesisHash
+		for seq := 1; seq <= count; seq++ {
+			ev := core.SignedEvent{
+				Seq:         int64(seq),
+				NodeID:      nodeID,
+				EventType:   "signal:test",
+				PrevHash:    prevHash,
+				PayloadJSON: fmt.Sprintf(`{"n":%d}`, seq),
+				TS:          time.Now().UTC().Truncate(time.Microsecond),
+			}
+			if err := SignEvent(pkey, &ev); err != nil {
+				t.Fatalf("SignEvent %d: %v", seq, err)
+			}
+			prevHash = ev.Hash
+			out = append(out, ev)
+		}
+		return out
+	}
+
+	tokRaw, _ := srv.CreateJoinToken("pipe-node")
+	_, privRaw, _ := GenerateKeyPair()
+	chainRaw := makeChain("pipe-node", privRaw, 6)
+	rawConn, _ := dialAndHello(t, ctx, wsURL, "pipe-node", tokRaw, privRaw, sha)
+	defer rawConn.CloseNow()
+
+	sendAndRead := func(c *websocket.Conn, ev core.SignedEvent) Envelope {
+		t.Helper()
+		env, mErr := marshalEnvelope(MsgEvent, fmt.Sprintf("%s-%d", ev.NodeID, ev.Seq), ev.NodeID, ev, ev.Signature)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		if wErr := wsjson.Write(ctx, c, env); wErr != nil {
+			t.Fatalf("wsjson.Write seq=%d: %v", ev.Seq, wErr)
+		}
+		var resp Envelope
+		rCtx, rCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer rCancel()
+		if rErr := wsjson.Read(rCtx, c, &resp); rErr != nil {
+			t.Fatalf("wsjson.Read seq=%d: %v", ev.Seq, rErr)
+		}
+		return resp
+	}
+
+	// Drain burst=2 with seq 1 & seq 2.
+	for _, ev := range chainRaw[:2] {
+		if resp := sendAndRead(rawConn, ev); resp.Type != MsgEventAck {
+			t.Fatalf("seq %d resp = %+v, want MsgEventAck", ev.Seq, resp)
+		}
+	}
+	// Seq 3 hits empty bucket -> sets rateLimitedExpectedSeq=3, returns rate_limited.
+	resp3RL := sendAndRead(rawConn, chainRaw[2])
+	if resp3RL.Type != MsgError || !strings.Contains(string(resp3RL.Payload), `"rate_limited"`) {
+		t.Fatalf("seq 3 under empty bucket = %+v, want MsgError(rate_limited)", resp3RL)
+	}
+	// Wait 65ms so 1 token refills (>25ms throttle), then send pipelined seq 5 (5 > 3):
+	// MUST return rate_limited and MUST NOT trigger LOG_TAMPERING!
+	time.Sleep(65 * time.Millisecond)
+	resp5Pipe := sendAndRead(rawConn, chainRaw[4])
+	if resp5Pipe.Type != MsgError || !strings.Contains(string(resp5Pipe.Payload), `"rate_limited"`) {
+		t.Fatalf("pipelined seq 5 while rateLimitedExpectedSeq=3 got %+v, want MsgError(rate_limited)", resp5Pipe)
+	}
+	if nPipe, _ := st.GetNode(ctx, "pipe-node"); nPipe == nil || nPipe.Status == core.NodeStatusTampered {
+		t.Fatalf("pipelined seq 5 falsely quarantined pipe-node: %+v", nPipe)
+	}
+	// Wait 65ms, then send expected seq 3 -> clears rateLimitedExpectedSeq and acks cleanly!
+	time.Sleep(65 * time.Millisecond)
+	if resp3OK := sendAndRead(rawConn, chainRaw[2]); resp3OK.Type != MsgEventAck {
+		t.Fatalf("resumed seq 3 resp = %+v, want MsgEventAck", resp3OK)
+	}
+	// Trigger rateLimitedExpectedSeq=4 immediately (bucket empty again).
+	resp4RL := sendAndRead(rawConn, chainRaw[3])
+	if resp4RL.Type != MsgError || !strings.Contains(string(resp4RL.Payload), `"rate_limited"`) {
+		t.Fatalf("seq 4 under empty bucket = %+v, want MsgError(rate_limited)", resp4RL)
+	}
+	// Wait 65ms for token refill, then send forged signature on seq 5 -> MUST STILL trigger real LOG_TAMPERING!
+	time.Sleep(65 * time.Millisecond)
+	forged := chainRaw[4]
+	forged.PayloadJSON = `{"tampered":true}`
+	respForged := sendAndRead(rawConn, forged)
+	if respForged.Type != MsgError || !strings.Contains(string(respForged.Payload), `"log_tampering"`) {
+		t.Fatalf("forged signature while rateLimitedExpectedSeq=4 got %+v, want MsgError(log_tampering)", respForged)
+	}
+	if nPipe, _ := st.GetNode(ctx, "pipe-node"); nPipe == nil || nPipe.Status != core.NodeStatusTampered {
+		t.Fatalf("expected pipe-node quarantined on forged signature, got %+v", nPipe)
+	}
+
+	// Lower-seq rewrite (< rateLimitedExpectedSeq) while rate-limited MUST ALSO trigger real LOG_TAMPERING!
+	tokLow, _ := srv.CreateJoinToken("lowseq-node")
+	_, privLow, _ := GenerateKeyPair()
+	chainLow := makeChain("lowseq-node", privLow, 4)
+	lowConn, _ := dialAndHello(t, ctx, wsURL, "lowseq-node", tokLow, privLow, sha)
+	defer lowConn.CloseNow()
+	for _, ev := range chainLow[:2] {
+		if resp := sendAndRead(lowConn, ev); resp.Type != MsgEventAck {
+			t.Fatalf("lowseq %d resp = %+v, want MsgEventAck", ev.Seq, resp)
+		}
+	}
+	if resp := sendAndRead(lowConn, chainLow[2]); resp.Type != MsgError || !strings.Contains(string(resp.Payload), `"rate_limited"`) {
+		t.Fatalf("lowseq seq 3 expected rate_limited, got %+v", resp)
+	}
+	time.Sleep(65 * time.Millisecond)
+	// Rewrite seq 1 with a different payload/hash (valid signature, seq 1 < rateLimitedExpectedSeq 3).
+	rewriteEv := core.SignedEvent{
+		Seq:         1,
+		NodeID:      "lowseq-node",
+		EventType:   "signal:rewritten",
+		PrevHash:    GenesisHash,
+		PayloadJSON: `{"rewritten":true}`,
+		TS:          time.Now().UTC().Truncate(time.Microsecond),
+	}
+	if err := SignEvent(privLow, &rewriteEv); err != nil {
+		t.Fatal(err)
+	}
+	respRewrite := sendAndRead(lowConn, rewriteEv)
+	if respRewrite.Type != MsgError || !strings.Contains(string(respRewrite.Payload), `"log_tampering"`) {
+		t.Fatalf("lower-seq rewrite while rateLimitedExpectedSeq=3 got %+v, want MsgError(log_tampering)", respRewrite)
+	}
+	if nLow, _ := st.GetNode(ctx, "lowseq-node"); nLow == nil || nLow.Status != core.NodeStatusTampered {
+		t.Fatalf("expected lowseq-node quarantined on lower-seq rewrite, got %+v", nLow)
+	}
+
+	// 3. Sliding-window per-window timeout on dead socket triggers clean reconnect and succeeds on session 2!
+	hubPub, hubPriv, _ := GenerateKeyPair()
+	var attempts atomic.Int32
+	var session2Acked atomic.Int32
+	flakyHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, aErr := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if aErr != nil {
+			return
+		}
+		defer conn.CloseNow()
+		attempt := attempts.Add(1)
+		nonce := fmt.Sprintf("nonce-%d", attempt)
+		chEnv, _ := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
+			Nonce:       nonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}, "")
+		_ = wsjson.Write(r.Context(), conn, chEnv)
+		var helloEnv Envelope
+		if wsjson.Read(r.Context(), conn, &helloEnv) != nil {
+			return
+		}
+		var hp HelloPayload
+		_ = json.Unmarshal(helloEnv.Payload, &hp)
+		ackPayload := HelloAckPayload{
+			Accepted:    true,
+			NodeID:      hp.NodeID,
+			ClientNonce: hp.ClientNonce,
+			HubPubKey:   EncodePublicKey(hubPub),
+			HubPubKeyFP: PubKeyFingerprint(hubPub),
+		}
+		ackEnv, _ := marshalEnvelope(MsgHelloAck, "", hp.NodeID, ackPayload, SignBytes(hubPriv, canonicalHelloAckBytes(ackPayload)))
+		_ = wsjson.Write(r.Context(), conn, ackEnv)
+
+		if attempt == 1 {
+			// Blackhole all replay frames without sending MsgEventAck -> must hit replayWindowTimeout!
+			for {
+				var env Envelope
+				if wsjson.Read(r.Context(), conn, &env) != nil {
+					return
+				}
+			}
+		}
+		// Session 2: ACK every replayed event cleanly.
+		for {
+			var env Envelope
+			if wsjson.Read(r.Context(), conn, &env) != nil {
+				return
+			}
+			if env.Type == MsgEvent {
+				var ev core.SignedEvent
+				_ = json.Unmarshal(env.Payload, &ev)
+				ack := EventAckPayload{
+					NodeID:       hp.NodeID,
+					AckSeq:       uint64(ev.Seq),
+					AckHash:      ev.Hash,
+					SessionNonce: nonce,
+					TS:           time.Now().UTC(),
+				}
+				eAck, _ := marshalEnvelope(MsgEventAck, "", hp.NodeID, ack, SignBytes(hubPriv, canonicalEventAckBytes(ack)))
+				_ = wsjson.Write(r.Context(), conn, eAck)
+				session2Acked.Add(1)
+			}
+		}
+	}))
+	defer flakyHub.Close()
+
+	_, winPriv, _ := GenerateKeyPair()
+	winClient, err := NewNodeClient(ClientConfig{
+		HubURL:            "ws" + strings.TrimPrefix(flakyHub.URL, "http") + "/ws",
+		NodeID:            "window-timeout-node",
+		NodeName:          "window-timeout-node",
+		PrivateKey:        winPriv,
+		PinnedHubFP:       PubKeyFingerprint(hubPub),
+		AllowInsecureWS:   true,
+		BufferSize:        64,
+		HeartbeatInterval: time.Hour,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winClient.mu.Lock()
+	winClient.replayWindowTimeout = 120 * time.Millisecond
+	winClient.mu.Unlock()
+	for i := 1; i <= 20; i++ {
+		_, _ = winClient.EnqueueEvent(ctx, "signal:win", map[string]any{"i": i})
+	}
+	wCtx, wCancel := context.WithCancel(ctx)
+	wDone := make(chan struct{})
+	go func() {
+		defer close(wDone)
+		_ = winClient.Run(wCtx)
+	}()
+	defer func() {
+		wCancel()
+		<-wDone
+	}()
+	waitForCondition(t, 5*time.Second, func() bool {
+		return attempts.Load() >= 2 && winClient.Connected() && winClient.AckedSeq() == 20 && session2Acked.Load() == 20
+	}, "dead-socket replay window timed out and reconnected cleanly to deliver all 20 events")
+}
+
+func TestUnquarantineNodeClearsTamperAndAllowsReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st := store.NewMemoryStore()
+	defer st.Close()
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		Bus:              bus.New(),
+		HeartbeatTimeout: 60 * time.Second,
+		WatchdogInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	sha := strings.Repeat("b", 64)
+	tok, err := srv.CreateJoinToken("quar-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn1, _ := dialAndHello(t, ctx, wsURL, "quar-node", tok, priv, sha)
+	ev1 := core.SignedEvent{
+		Seq:         1,
+		NodeID:      "quar-node",
+		EventType:   "signal:ok",
+		PrevHash:    GenesisHash,
+		PayloadJSON: `{"ok":true}`,
+		TS:          time.Now().UTC().Truncate(time.Microsecond),
+	}
+	if err := SignEvent(priv, &ev1); err != nil {
+		t.Fatal(err)
+	}
+	env1, _ := marshalEnvelope(MsgEvent, "quar-1", "quar-node", ev1, ev1.Signature)
+	if err := wsjson.Write(ctx, conn1, env1); err != nil {
+		t.Fatal(err)
+	}
+	var ack1 Envelope
+	if err := wsjson.Read(ctx, conn1, &ack1); err != nil || ack1.Type != MsgEventAck {
+		t.Fatalf("expected MsgEventAck for seq 1, got (%+v, %v)", ack1, err)
+	}
+
+	// Trigger real LOG_TAMPERING via seq gap (seq 5 when expecting seq 2).
+	gapEv := core.SignedEvent{
+		Seq:         5,
+		NodeID:      "quar-node",
+		EventType:   "signal:gap",
+		PrevHash:    ev1.Hash,
+		PayloadJSON: `{"gap":true}`,
+		TS:          time.Now().UTC().Truncate(time.Microsecond),
+	}
+	if err := SignEvent(priv, &gapEv); err != nil {
+		t.Fatal(err)
+	}
+	gapEnv, _ := marshalEnvelope(MsgEvent, "quar-5", "quar-node", gapEv, gapEv.Signature)
+	if err := wsjson.Write(ctx, conn1, gapEnv); err != nil {
+		t.Fatal(err)
+	}
+	var errEnv Envelope
+	if err := wsjson.Read(ctx, conn1, &errEnv); err != nil || errEnv.Type != MsgError || !strings.Contains(string(errEnv.Payload), `"log_tampering"`) {
+		t.Fatalf("expected log_tampering MsgError, got (%+v, %v)", errEnv, err)
+	}
+	_ = conn1.CloseNow()
+
+	// Seed additional tamper incident classes (including a muted one) to verify UnquarantineNode resolves all of them.
+	now := time.Now().UTC()
+	extraTamperIncs := []*core.Incident{
+		{
+			ID:          "inc-bin-1",
+			NodeID:      "quar-node",
+			Source:      "hub",
+			Title:       "BINARY_SHA256_CHANGED",
+			Severity:    core.SeverityCritical,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "binary_sha256:quar-node",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "inc-bin-changed-1",
+			NodeID:      "quar-node",
+			Source:      "hub",
+			Title:       "BINARY_SHA256_CHANGED",
+			Severity:    core.SeverityCritical,
+			Status:      core.IncidentStatusOpen,
+			Fingerprint: "binary_sha256_changed:quar-node",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "inc-id-muted-1",
+			NodeID:      "quar-node",
+			Source:      "hub",
+			Title:       "NODE_IDENTITY_TAMPERED",
+			Severity:    core.SeverityCritical,
+			Status:      core.IncidentStatusMuted,
+			Fingerprint: "node_identity_tampered:quar-node",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+	}
+	for _, inc := range extraTamperIncs {
+		if err := st.SaveIncident(ctx, inc); err != nil {
+			t.Fatalf("SaveIncident(%s): %v", inc.ID, err)
+		}
+	}
+
+	// Verify node is quarantined: reconnect rejected and DispatchCommand refused.
+	if err := doSingleHello(ctx, wsURL, "quar-node", "", priv, sha); err == nil || !strings.Contains(err.Error(), "node_tampered") {
+		t.Fatalf("expected quarantined node reconnect rejected with node_tampered, got: %v", err)
+	}
+	if _, err := srv.DispatchCommand(ctx, "quar-node", core.CommandRequest{Action: "ping"}); !errors.Is(err, ErrNodeTampered) {
+		t.Fatalf("expected ErrNodeTampered on quarantined node, got: %v", err)
+	}
+
+	// Validate HubDispatcher runtime assertion & input checks.
+	var disp core.HubDispatcher = srv
+	unq, ok := disp.(interface {
+		UnquarantineNode(ctx context.Context, nodeID string) error
+	})
+	if !ok {
+		t.Fatal("HubDispatcher (*hub.Server) does not implement UnquarantineNode(context.Context, string) error")
+	}
+	if err := unq.UnquarantineNode(ctx, "   "); err == nil {
+		t.Fatal("expected error for empty node_id")
+	}
+	if err := unq.UnquarantineNode(ctx, "does-not-exist"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("UnquarantineNode(unknown) err = %v, want core.ErrNotFound", err)
+	}
+
+	// Unquarantine the node!
+	if err := unq.UnquarantineNode(ctx, "quar-node"); err != nil {
+		t.Fatalf("UnquarantineNode(quar-node): %v", err)
+	}
+
+	nodeAfter, err := st.GetNode(ctx, "quar-node")
+	if err != nil || nodeAfter.Status != core.NodeStatusOffline {
+		t.Fatalf("node status after UnquarantineNode = %+v (err=%v), want offline", nodeAfter, err)
+	}
+	for _, fp := range []string{
+		"log_tampering:quar-node",
+		"binary_sha256:quar-node",
+		"binary_sha256_changed:quar-node",
+		"node_identity_tampered:quar-node",
+	} {
+		inc, gErr := st.GetIncidentByFingerprint(ctx, "quar-node", fp)
+		if gErr != nil || inc.Status != core.IncidentStatusResolved {
+			t.Fatalf("tamper incident %s status = %+v (err=%v), want resolved", fp, inc, gErr)
+		}
+	}
+
+	// Reconnect MUST now succeed cleanly without re-quarantining, and seq 2 appends cleanly!
+	conn2, _ := dialAndHello(t, ctx, wsURL, "quar-node", "", priv, sha)
+	defer conn2.CloseNow()
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		n, gErr := st.GetNode(ctx, "quar-node")
+		return gErr == nil && n.Status == core.NodeStatusOnline
+	}, "unquarantined node transitioned to online on reconnect")
+
+	ev2 := core.SignedEvent{
+		Seq:         2,
+		NodeID:      "quar-node",
+		EventType:   "signal:recovered",
+		PrevHash:    ev1.Hash,
+		PayloadJSON: `{"recovered":true}`,
+		TS:          time.Now().UTC().Truncate(time.Microsecond),
+	}
+	if err := SignEvent(priv, &ev2); err != nil {
+		t.Fatal(err)
+	}
+	env2, _ := marshalEnvelope(MsgEvent, "quar-2", "quar-node", ev2, ev2.Signature)
+	if err := wsjson.Write(ctx, conn2, env2); err != nil {
+		t.Fatal(err)
+	}
+	var ack2 Envelope
+	if err := wsjson.Read(ctx, conn2, &ack2); err != nil || ack2.Type != MsgEventAck {
+		t.Fatalf("expected MsgEventAck for seq 2 after unquarantine, got (%+v, %v)", ack2, err)
+	}
+}

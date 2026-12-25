@@ -28,7 +28,7 @@ services:
       start_period: 5s
 
   vigil:
-    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.0}
+    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.1}
     container_name: vigil
     profiles: ["app"]
     restart: unless-stopped

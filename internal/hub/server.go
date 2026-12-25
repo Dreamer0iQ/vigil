@@ -42,6 +42,9 @@ const (
 	maxIPRateTrackers           = 4096
 	maxSpoofTrackers            = 4096
 	maxAsyncAlertQueue          = 256
+	defaultEventRateBurst       = 300.0
+	defaultEventRatePerSec      = 100.0
+	rateLimitErrorThrottle      = 25 * time.Millisecond
 )
 
 var reValidNodeID = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
@@ -154,6 +157,10 @@ type nodeSession struct {
 	maydayLimiter *tokenBucket
 	telemLimiter  *tokenBucket
 
+	rlMu                   sync.Mutex
+	rateLimitedExpectedSeq int64
+	lastRateLimitErrAt     time.Time
+
 	readyCh   chan struct{}
 	readyErr  error
 	readyOnce sync.Once
@@ -167,7 +174,7 @@ func newNodeSession(id, nonce string, conn *websocket.Conn, readCancel context.C
 		conn:          conn,
 		readCancel:    readCancel,
 		hbLimiter:     newTokenBucket(16, 4, now),
-		eventLimiter:  newTokenBucket(300, 100, now),
+		eventLimiter:  newTokenBucket(defaultEventRateBurst, defaultEventRatePerSec, now),
 		maydayLimiter: newTokenBucket(20, 2, now),
 		telemLimiter:  newTokenBucket(80, 16, now),
 		readyCh:       make(chan struct{}),
@@ -302,6 +309,8 @@ type Server struct {
 	ipHandshakes           map[string]int
 	ipRateLimiters         map[string]*ipRateEntry
 	watchdogCoalesceWindow time.Duration
+	eventRateBurst         float64
+	eventRatePerSec        float64
 
 	nodeLocks    [256]sync.Mutex
 	handshakeSem chan struct{}
@@ -318,6 +327,9 @@ type Server struct {
 }
 
 var _ core.HubDispatcher = (*Server)(nil)
+var _ interface {
+	UnquarantineNode(ctx context.Context, nodeID string) error
+} = (*Server)(nil)
 
 // NewServer creates a new Hub Server. If cfg.HubPrivKey is empty, an ephemeral Ed25519 keypair is generated.
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -828,6 +840,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := newNodeSession(sessID, nonce, conn, wsCancel)
+	s.mu.RLock()
+	evBurst := s.eventRateBurst
+	evRate := s.eventRatePerSec
+	s.mu.RUnlock()
+	if evBurst > 0 || evRate > 0 {
+		if evBurst <= 0 {
+			evBurst = defaultEventRateBurst
+		}
+		if evRate <= 0 {
+			evRate = defaultEventRatePerSec
+		}
+		sess.eventLimiter = newTokenBucket(evBurst, evRate, time.Now().UTC())
+	}
 	chEnv, err := marshalEnvelope(MsgChallenge, "", "", ChallengePayload{
 		Nonce:       nonce,
 		HubPubKey:   EncodePublicKey(s.pubKey),
