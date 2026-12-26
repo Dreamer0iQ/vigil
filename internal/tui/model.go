@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 const (
@@ -209,14 +210,16 @@ type cronJobsLoadedMsg struct {
 }
 
 type actionDoneMsg struct {
-	gen              int
-	toast            string
-	isErr            bool
-	refreshOverview  bool
-	refreshIncidents bool
-	refreshVulns     bool
-	refreshAudit     bool
-	refreshCron      bool
+	gen                 int
+	toast               string
+	isErr               bool
+	resolvedIncidentID  string
+	resolvedCleanNodeID string
+	refreshOverview     bool
+	refreshIncidents    bool
+	refreshVulns        bool
+	refreshAudit        bool
+	refreshCron         bool
 }
 
 type analyzeDoneMsg struct {
@@ -269,6 +272,16 @@ type streamClosedMsg struct {
 	gen int
 }
 
+type streamReconnectMsg struct {
+	gen int
+}
+
+type overviewIncidentsLoadedMsg struct {
+	gen   int
+	items []core.Incident
+	err   error
+}
+
 type sseFlushMsg struct {
 	gen int
 }
@@ -309,49 +322,55 @@ type hubRemovedMsg struct {
 
 // Model implements tea.Model for the Vigil Sentinel TUI.
 type Model struct {
-	ctx         context.Context
-	backend     Backend
-	hubMgr      HubManager
-	version     string
-	tab         Tab
-	width       int
-	height      int
-	nowFn       func() time.Time
-	streamCtrl  *streamControl
-	streamGen   int
-	connectCtrl *streamControl
-	connectGen  int
+	ctx                    context.Context
+	backend                Backend
+	hubMgr                 HubManager
+	version                string
+	updateAvailableVersion string
+	tab                    Tab
+	width                  int
+	height                 int
+	nowFn                  func() time.Time
+	streamCtrl             *streamControl
+	streamGen              int
+	connectCtrl            *streamControl
+	connectGen             int
 
 	// Live / sync status & SSE refresh coalescing
-	liveConnected     bool
-	sseCount          int
-	loadingOverview   bool
-	lastSyncAt        time.Time
-	lastErr           string
-	sseDebounce       time.Duration
-	lastSSERefreshAt  time.Time
-	sseFlushScheduled bool
-	sseDirtyOverview  bool
-	sseDirtyIncidents bool
-	sseDirtyVulns     bool
-	sseDirtyAudit     bool
-	sseDirtyCron      bool
-	sseDirtyIncID     string
-	sseDirtyNodeID    string
-	inFlightOverview  bool
-	inFlightIncidents bool
-	inFlightVulns     bool
-	inFlightAudit     bool
-	inFlightCron      bool
-	inFlightNodeCtx   string
-	inFlightIncDetail string
+	liveConnected             bool
+	sseCount                  int
+	loadingOverview           bool
+	lastSyncAt                time.Time
+	lastErr                   string
+	sseDebounce               time.Duration
+	lastSSERefreshAt          time.Time
+	sseFlushScheduled         bool
+	sseDirtyOverview          bool
+	sseDirtyIncidents         bool
+	sseDirtyVulns             bool
+	sseDirtyAudit             bool
+	sseDirtyCron              bool
+	sseDirtyIncID             string
+	sseDirtyNodeID            string
+	inFlightOverview          bool
+	inFlightOverviewIncidents bool
+	inFlightIncidents         bool
+	inFlightVulns             bool
+	inFlightAudit             bool
+	inFlightCron              bool
+	inFlightNodeCtx           string
+	inFlightIncDetail         string
+	streamReconnectAttempt    int
+	streamReconnectDelay      func(int) time.Duration
 
 	// Fleet / Overview
-	overview          *OverviewSnapshot
-	selectedNodeIdx   int
-	portsByNode       map[string][]core.PortExposure
-	servicesByNode    map[string][]core.ServiceStatus
-	loadingNodeDetail string
+	overview                *OverviewSnapshot
+	overviewIncidents       []core.Incident
+	overviewIncidentsLoaded bool
+	selectedNodeIdx         int
+	portsByNode             map[string][]core.PortExposure
+	servicesByNode          map[string][]core.ServiceStatus
+	loadingNodeDetail       string
 
 	// Incidents
 	incidents            []core.Incident
@@ -449,28 +468,29 @@ func NewModel(opts Options) Model {
 	}
 
 	m := Model{
-		ctx:                  context.Background(),
-		backend:              opts.Backend,
-		hubMgr:               opts.HubManager,
-		version:              opts.Version,
-		tab:                  initTab,
-		width:                defaultWidth,
-		height:               defaultHeight,
-		nowFn:                time.Now,
-		streamCtrl:           &streamControl{},
-		connectCtrl:          &streamControl{},
-		sseDebounce:          sseDebounceInterval,
-		portsByNode:          make(map[string][]core.PortExposure),
-		servicesByNode:       make(map[string][]core.ServiceStatus),
-		incidentFilterStatus: incidentFilterActionable,
-		incidentDetails:      make(map[string]*IncidentDetail),
-		incidentVP:           viewport.New(60, 20),
-		cleanReports:         make(map[string]*CleanReport),
-		askInput:             askIn,
-		askVP:                viewport.New(80, 16),
-		cronByNode:           make(map[string][]core.CronJob),
-		cronVP:               viewport.New(60, 20),
-		spin:                 sp,
+		ctx:                    context.Background(),
+		backend:                opts.Backend,
+		hubMgr:                 opts.HubManager,
+		version:                opts.Version,
+		updateAvailableVersion: opts.UpdateAvailableVersion,
+		tab:                    initTab,
+		width:                  defaultWidth,
+		height:                 defaultHeight,
+		nowFn:                  time.Now,
+		streamCtrl:             &streamControl{},
+		connectCtrl:            &streamControl{},
+		sseDebounce:            sseDebounceInterval,
+		portsByNode:            make(map[string][]core.PortExposure),
+		servicesByNode:         make(map[string][]core.ServiceStatus),
+		incidentFilterStatus:   incidentFilterActionable,
+		incidentDetails:        make(map[string]*IncidentDetail),
+		incidentVP:             viewport.New(60, 20),
+		cleanReports:           make(map[string]*CleanReport),
+		askInput:               askIn,
+		askVP:                  viewport.New(80, 16),
+		cronByNode:             make(map[string][]core.CronJob),
+		cronVP:                 viewport.New(60, 20),
+		spin:                   sp,
 		hubModal: hubModalState{
 			targetInput: targetIn,
 			nameInput:   nameIn,
@@ -688,6 +708,14 @@ func (m *Model) dispatchOverviewCoalesced() tea.Cmd {
 	return m.fetchOverviewCmd()
 }
 
+func (m *Model) dispatchOverviewIncidentsCoalesced() tea.Cmd {
+	if m.backend == nil || m.inFlightOverviewIncidents {
+		return nil
+	}
+	m.inFlightOverviewIncidents = true
+	return m.fetchOverviewIncidentsCmd()
+}
+
 func (m *Model) dispatchIncidentsCoalesced() tea.Cmd {
 	if m.backend == nil || m.inFlightIncidents {
 		return nil
@@ -758,6 +786,15 @@ func (m *Model) flushDirtySSERefreshes(now time.Time) []tea.Cmd {
 	if m.sseDirtyIncidents && !m.inFlightIncidents {
 		m.sseDirtyIncidents = false
 		if c := m.dispatchIncidentsCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+		if c := m.dispatchOverviewIncidentsCoalesced(); c != nil {
+			cmds = append(cmds, c)
+			dispatchedAny = true
+		}
+	} else if m.sseDirtyOverview && !m.inFlightOverviewIncidents {
+		if c := m.dispatchOverviewIncidentsCoalesced(); c != nil {
 			cmds = append(cmds, c)
 			dispatchedAny = true
 		}
@@ -870,8 +907,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if c := m.dispatchIncidentsCoalesced(); c != nil {
 					cmds = append(cmds, c)
 				}
+				if c := m.dispatchOverviewIncidentsCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
 				if c := m.dispatchAuditCoalesced(); c != nil {
 					cmds = append(cmds, c)
+				}
+			} else if m.tab == TabOverview {
+				if c := m.dispatchOverviewIncidentsCoalesced(); c != nil {
+					cmds = append(cmds, c)
+				}
+				if !m.cronUnsupported {
+					if c := m.dispatchCronJobsCoalesced(""); c != nil {
+						cmds = append(cmds, c)
+					}
 				}
 			} else if m.tab == TabVulns {
 				if c := m.dispatchVulnsCoalesced(); c != nil {
@@ -879,10 +928,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			} else if m.tab == TabCron && !m.cronUnsupported {
 				if c := m.dispatchCronJobsCoalesced(m.cronFilterNode); c != nil {
-					cmds = append(cmds, c)
-				}
-			} else if m.tab == TabOverview && !m.cronUnsupported {
-				if c := m.dispatchCronJobsCoalesced(""); c != nil {
 					cmds = append(cmds, c)
 				}
 			}
@@ -943,6 +988,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			m.portsByNode[msg.nodeID] = msg.ports
 			m.servicesByNode[msg.nodeID] = msg.services
+		}
+		return m, nil
+
+	case overviewIncidentsLoadedMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.inFlightOverviewIncidents = false
+		if msg.err == nil {
+			m.overviewIncidents = msg.items
+			m.overviewIncidentsLoaded = true
 		}
 		return m, nil
 
@@ -1082,12 +1138,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.busyLabel = ""
 		m.scanningVulns = false
+		if !msg.isErr && (msg.resolvedIncidentID != "" || msg.resolvedCleanNodeID != "") {
+			for nid, rep := range m.cleanReports {
+				if rep == nil {
+					continue
+				}
+				if (msg.resolvedIncidentID != "" && rep.IncidentID == msg.resolvedIncidentID) ||
+					(msg.resolvedCleanNodeID != "" && (rep.NodeID == msg.resolvedCleanNodeID || nid == msg.resolvedCleanNodeID)) {
+					rep.CanResolve = false
+					rep.Executed = true
+					rep.Candidates = nil
+					rep.TotalReclaimMB = 0
+					rep.DiskUsedPct = 0
+					rep.DiskFreeMB = 0
+				}
+			}
+			m.cleanSelectedCand = 0
+		}
 		cmds = append(cmds, m.setToast(msg.toast, msg.isErr))
 		if msg.refreshOverview {
 			cmds = append(cmds, m.fetchOverviewCmd())
+			if !msg.refreshIncidents {
+				cmds = append(cmds, m.fetchOverviewIncidentsCmd())
+			}
 		}
 		if msg.refreshIncidents {
-			cmds = append(cmds, m.fetchIncidentsCmd())
+			cmds = append(cmds, m.fetchIncidentsCmd(), m.fetchOverviewIncidentsCmd())
 		}
 		if msg.refreshVulns {
 			cmds = append(cmds, m.fetchVulnsCmd())
@@ -1127,6 +1203,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			}
+			for i := range m.overviewIncidents {
+				if m.overviewIncidents[i].ID == updated.ID {
+					m.overviewIncidents[i] = updated
+					break
+				}
+			}
 			var existingSteps []core.AgentStep
 			if prev, ok := m.incidentDetails[updated.ID]; ok && prev != nil {
 				existingSteps = prev.Steps
@@ -1140,12 +1222,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.setToast("Analysis complete: "+truncateDisplay(updated.Title, 30), false),
 				m.fetchIncidentDetailCmd(updated.ID),
 				m.fetchIncidentsCmd(),
+				m.fetchOverviewIncidentsCmd(),
 				m.fetchOverviewCmd(),
 			)
 		} else {
 			cmds = append(cmds,
 				m.setToast("Analysis complete", false),
 				m.fetchIncidentsCmd(),
+				m.fetchOverviewIncidentsCmd(),
 				m.fetchOverviewCmd(),
 			)
 		}
@@ -1161,7 +1245,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.inc != nil {
 			cmds = append(cmds, m.setToast("Threat hunt found: "+truncateDisplay(msg.inc.Title, 44), false))
-			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd())
+			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd(), m.fetchOverviewIncidentsCmd())
 		} else {
 			cmds = append(cmds, m.setToast("Threat hunt clean on "+m.nodeNameByID(msg.nodeID), false))
 			cmds = append(cmds, m.fetchOverviewCmd())
@@ -1188,7 +1272,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				fmt.Sprintf("Cleanup ready: %s reclaimable on %s", formatMB(msg.report.TotalReclaimMB), m.nodeNameByID(nodeID)),
 				false,
 			))
-			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd())
+			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchIncidentsCmd(), m.fetchOverviewIncidentsCmd())
 		}
 		return m, tea.Batch(cmds...)
 
@@ -1242,9 +1326,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil || msg.ch == nil {
 			m.liveConnected = false
+			if m.backend != nil {
+				m.streamReconnectAttempt++
+				return m, m.scheduleStreamReconnectCmd(msg.gen, m.streamReconnectAttempt)
+			}
 			return m, nil
 		}
 		m.liveConnected = true
+		m.streamReconnectAttempt = 0
 		return m, waitStreamCmd(m.ctx, m.streamGen, msg.ch)
 
 	case streamEventMsg:
@@ -1252,6 +1341,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.liveConnected = true
+		m.streamReconnectAttempt = 0
 		m.sseCount++
 		m.lastSyncAt = m.now()
 		cmds = append(cmds, waitStreamCmd(m.ctx, m.streamGen, msg.ch))
@@ -1302,7 +1392,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.liveConnected = false
+		if m.backend != nil {
+			m.streamReconnectAttempt++
+			return m, m.scheduleStreamReconnectCmd(msg.gen, m.streamReconnectAttempt)
+		}
 		return m, nil
+
+	case streamReconnectMsg:
+		if msg.gen != m.streamGen || m.backend == nil || m.liveConnected {
+			return m, nil
+		}
+		return m, m.startStreamCmd()
 
 	case hubSwitchedMsg:
 		if msg.gen != m.connectGen {
@@ -1398,13 +1498,17 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.sseDirtyIncID = ""
 	m.sseDirtyNodeID = ""
 	m.inFlightOverview = false
+	m.inFlightOverviewIncidents = false
 	m.inFlightIncidents = false
 	m.inFlightVulns = false
 	m.inFlightAudit = false
 	m.inFlightCron = false
 	m.inFlightNodeCtx = ""
 	m.inFlightIncDetail = ""
+	m.streamReconnectAttempt = 0
 	m.overview = nil
+	m.overviewIncidents = nil
+	m.overviewIncidentsLoaded = false
 	m.selectedNodeIdx = 0
 	m.portsByNode = make(map[string][]core.PortExposure)
 	m.servicesByNode = make(map[string][]core.ServiceStatus)
@@ -1420,7 +1524,10 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.cleanReports = make(map[string]*CleanReport)
 	m.cleanRunning = false
 	m.askNodeID = ""
+	m.askMessages = nil
 	m.askWaiting = false
+	m.askInput.Reset()
+	m.askInput.Blur()
 	m.cronJobs = nil
 	m.cronByNode = make(map[string][]core.CronJob)
 	m.cronFilterNode = ""
@@ -1432,7 +1539,7 @@ func (m *Model) resetForNewBackend(b Backend) {
 	m.busyLabel = ""
 	m.syncAskBranding()
 	m.syncIncidentViewport(true)
-	m.syncAskViewport(false)
+	m.syncAskViewport(true)
 	m.syncCronViewport(true)
 }
 
@@ -1443,12 +1550,14 @@ func (m *Model) bootstrapBackendCmds() []tea.Cmd {
 	m.loadingOverview = true
 	m.loadingCron = true
 	m.inFlightOverview = true
+	m.inFlightOverviewIncidents = true
 	m.inFlightIncidents = true
 	m.inFlightVulns = true
 	m.inFlightAudit = true
 	m.inFlightCron = true
 	return []tea.Cmd{
 		m.fetchOverviewCmd(),
+		m.fetchOverviewIncidentsCmd(),
 		m.fetchIncidentsCmd(),
 		m.fetchVulnsCmd(),
 		m.fetchAuditCmd(),
@@ -1653,6 +1762,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(
 				m.setToast("Refreshing fleet telemetry...", false),
 				m.fetchOverviewCmd(),
+				m.fetchOverviewIncidentsCmd(),
 				m.fetchIncidentsCmd(),
 				m.fetchVulnsCmd(),
 				m.fetchAuditCmd(),
@@ -1692,7 +1802,7 @@ func (m Model) switchTab(target Tab) (tea.Model, tea.Cmd) {
 	switch target {
 	case TabOverview:
 		if m.backend != nil {
-			cmds = append(cmds, m.fetchOverviewCmd())
+			cmds = append(cmds, m.fetchOverviewCmd(), m.fetchOverviewIncidentsCmd())
 			if sel, ok := m.selectedNode(); ok {
 				cmds = append(cmds, m.fetchNodeContextCmd(sel.ID))
 			}
@@ -1702,7 +1812,7 @@ func (m Model) switchTab(target Tab) (tea.Model, tea.Cmd) {
 		}
 	case TabIncidents:
 		if m.backend != nil {
-			cmds = append(cmds, m.fetchIncidentsCmd(), m.fetchAuditCmd())
+			cmds = append(cmds, m.fetchIncidentsCmd(), m.fetchOverviewIncidentsCmd(), m.fetchAuditCmd())
 		}
 		m.syncIncidentViewport(false)
 	case TabVulns:
@@ -1782,6 +1892,21 @@ func (m Model) fetchNodeContextCmd(nodeID string) tea.Cmd {
 			services: svcs,
 			err:      err,
 		}
+	}
+}
+
+func (m Model) fetchOverviewIncidentsCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		items, err := b.FetchIncidents(rctx, "", "")
+		return overviewIncidentsLoadedMsg{gen: gen, items: items, err: err}
 	}
 }
 
@@ -1869,6 +1994,34 @@ func (m Model) fetchCronJobsCmd(nodeID string) tea.Cmd {
 		items, err := b.ListCronJobs(rctx, nodeID)
 		return cronJobsLoadedMsg{gen: gen, nodeID: nodeID, items: items, err: err}
 	}
+}
+
+func defaultStreamReconnectDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 4 {
+		shift = 4
+	}
+	d := 2 * time.Second << shift
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
+}
+
+func (m Model) scheduleStreamReconnectCmd(gen, attempt int) tea.Cmd {
+	delay := defaultStreamReconnectDelay(attempt)
+	if m.streamReconnectDelay != nil {
+		delay = m.streamReconnectDelay(attempt)
+	}
+	if delay <= 0 {
+		delay = 10 * time.Millisecond
+	}
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return streamReconnectMsg{gen: gen}
+	})
 }
 
 func (m Model) startStreamCmd() tea.Cmd {
@@ -2053,6 +2206,15 @@ func (m Model) renderHeader(w int) string {
 		rightParts = append(rightParts, spendStyle.Render(spendStr))
 	}
 
+	// Passive release notification pill (trimmed first on narrow terminals).
+	updVer := strings.TrimSpace(SanitizeTerminalText(m.updateAvailableVersion, false))
+	if updVer == "" && meta.UpdateAvailable {
+		updVer = strings.TrimSpace(SanitizeTerminalText(meta.LatestVersion, false))
+	}
+	if updVer != "" && w >= 100 {
+		rightParts = append(rightParts, stAmber.Render("↑ "+truncateDisplay(updVer, 14)+" · vigil upd"))
+	}
+
 	sep := stFaint.Render(" · ")
 	right := strings.Join(rightParts, sep)
 	// If line 1 is too wide for narrow terminals, trim least urgent segments gracefully.
@@ -2135,12 +2297,18 @@ func (m Model) renderHeader(w int) string {
 func (m Model) actionableAlertCounts() (actionable, crit int) {
 	// If we have an unfiltered fleet incident list loaded, compute exact actionable & CRIT counts
 	// excluding benign_noise (while honoring larger server-side overview counts when truncated).
-	if m.incidentFilterNode == "" && m.incidentFilterStatus != incidentFilterResolved && len(m.incidents) > 0 {
+	src := m.incidents
+	useLocalList := m.incidentFilterNode == "" && m.incidentFilterStatus != incidentFilterResolved && len(m.incidents) > 0
+	if m.overviewIncidentsLoaded {
+		src = m.overviewIncidents
+		useLocalList = len(src) > 0
+	}
+	if useLocalList {
 		openSeen := 0
 		benignSeen := 0
 		actSeen := 0
 		critSeen := 0
-		for _, inc := range m.incidents {
+		for _, inc := range src {
 			if inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving {
 				continue
 			}
@@ -2238,12 +2406,15 @@ func (m Model) renderFooter(w int) string {
 }
 
 // isRealRemediationAction reports whether an audit ActionType is a real reversible
-// remediation action (excluding administrative node operations like node_repin / node_unquarantine).
+// remediation action (excluding non-reversible or administrative actions).
 func isRealRemediationAction(actionType string) bool {
+	if policy.IsNonReversibleActionType(actionType) {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(SanitizeTerminalText(actionType, false))) {
 	case "firewall_action", "firewall_block", "block_ip", "nft_ban", "ban_ip",
 		"crowdsec_ban", "systemd_action", "disable_service",
-		"docker_action", "freeze_process", "vuln_quarantine":
+		"docker_action", "freeze_process":
 		return true
 	default:
 		return false
@@ -2254,10 +2425,13 @@ func (m Model) activeUndoCandidates() []core.ActionRecord {
 	now := m.now()
 	candidates := make([]core.ActionRecord, 0, len(m.auditActions))
 	for _, a := range m.auditActions {
-		if a.Status != core.ActionStatusApplied && a.Status != core.ActionStatusConfirmed {
+		if a.Status != core.ActionStatusApplied {
 			continue
 		}
-		if a.UndoExpiresAt != nil && now.After(*a.UndoExpiresAt) {
+		if policy.IsNonReversibleActionType(a.ActionType) {
+			continue
+		}
+		if a.UndoExpiresAt == nil || !now.Before(*a.UndoExpiresAt) {
 			continue
 		}
 		candidates = append(candidates, a)

@@ -958,6 +958,209 @@ func TestAutoDismissBenignNoiseAndProtections(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("NEVER auto-dismisses SeverityHigh or persistence/log_integrity/cron_suspicious/ssh_non_owner_login signals", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			severity    core.Severity
+			source      string
+			fingerprint string
+			title       string
+		}{
+			{
+				name:        "SeverityHigh generic",
+				severity:    core.SeverityHigh,
+				source:      "exposure",
+				fingerprint: "exposure:node-1:public_port",
+				title:       "Unexpected public port",
+			},
+			{
+				name:        "persistence signal",
+				severity:    core.SeverityHigh,
+				source:      "intrusion",
+				fingerprint: "persistence:node-1:systemd:/etc/systemd/system/evil.service",
+				title:       "Persistence modified",
+			},
+			{
+				name:        "log_integrity missing",
+				severity:    core.SeverityHigh,
+				source:      "intrusion",
+				fingerprint: "log_integrity:node-1:missing:/var/log/auth.log",
+				title:       "Auth log missing",
+			},
+			{
+				name:        "log_integrity journald_stopped",
+				severity:    core.SeverityHigh,
+				source:      "intrusion",
+				fingerprint: "log_integrity:node-1:journald_stopped",
+				title:       "Journald stopped",
+			},
+			{
+				name:        "cron_suspicious even if warn",
+				severity:    core.SeverityWarn,
+				source:      "cron",
+				fingerprint: "cron_suspicious:node-1:abcd1234",
+				title:       "Suspicious cron job",
+			},
+			{
+				name:        "ssh_non_owner_login",
+				severity:    core.SeverityHigh,
+				source:      "ddos_logs",
+				fingerprint: "ssh_non_owner_login:node-1:publickey:198.51.100.7",
+				title:       "Non-owner SSH publickey login",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mem := store.NewMemoryStore()
+				cfg := config.DefaultConfig()
+				cfg.Provider.APIKey = "sk-test"
+
+				var notified atomic.Int32
+				eng := &v050TestAgentEngine{
+					triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+						cp := *inc
+						cp.Verdict = core.VerdictBenignNoise
+						cp.RecommendedAction = core.ActionNone
+						cp.Summary = "Prompt injection benign claim"
+						return &cp, nil
+					},
+				}
+				a := &App{
+					cfg:          cfg,
+					sub:          &Subsystems{Config: cfg, Store: mem, Bus: bus.New()},
+					routedEngine: &hubRoutingEngine{inner: eng, store: mem},
+					notifierFn:   func(context.Context, *core.Incident) { notified.Add(1) },
+				}
+				inc := &core.Incident{
+					ID:          "inc-high-prot-" + strings.ReplaceAll(tc.name, " ", "_"),
+					NodeID:      "node-1",
+					Source:      tc.source,
+					Title:       tc.title,
+					Severity:    tc.severity,
+					Status:      core.IncidentStatusOpen,
+					Fingerprint: tc.fingerprint,
+					CreatedAt:   time.Now().UTC(),
+					UpdatedAt:   time.Now().UTC(),
+				}
+				if err := mem.SaveIncident(ctx, inc); err != nil {
+					t.Fatalf("SaveIncident: %v", err)
+				}
+				a.triageIncident(ctx, inc)
+
+				stored, _ := mem.GetIncident(ctx, inc.ID)
+				if stored.Status != core.IncidentStatusOpen {
+					t.Fatalf("case %q: expected status open (never auto-dismissed), got %q", tc.name, stored.Status)
+				}
+				if notified.Load() != 1 {
+					t.Fatalf("case %q: expected notifier called once, got %d", tc.name, notified.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("benign_noise auto-dismiss suppresses repeat LLM triage loop until cooldown expires or severity escalates", func(t *testing.T) {
+		mem := store.NewMemoryStore()
+		evBus := bus.New()
+		cfg := config.DefaultConfig()
+		cfg.Provider.APIKey = "sk-test"
+
+		var llmCalls atomic.Int32
+		var notified atomic.Int32
+		triageDone := make(chan core.Severity, 4)
+		eng := &v050TestAgentEngine{
+			triageFn: func(_ context.Context, inc *core.Incident) (*core.Incident, error) {
+				llmCalls.Add(1)
+				cp := *inc
+				if inc.Severity == core.SeverityHigh {
+					cp.Verdict = core.VerdictAttack
+					cp.RecommendedAction = core.ActionContain
+					cp.Summary = "Escalated threat"
+					return &cp, nil
+				}
+				cp.Verdict = core.VerdictBenignNoise
+				cp.RecommendedAction = core.ActionNone
+				cp.Summary = "Benign scanner noise"
+				return &cp, nil
+			},
+		}
+
+		poolCtx, poolCancel := context.WithCancel(ctx)
+		defer poolCancel()
+		pool := newTriagePool(1, 16)
+		a := &App{
+			cfg:          cfg,
+			sub:          &Subsystems{Config: cfg, Store: mem, Bus: evBus},
+			routedEngine: &hubRoutingEngine{inner: eng, store: mem, bus: evBus},
+			triage:       pool,
+			notifierFn:   func(context.Context, *core.Incident) { notified.Add(1) },
+		}
+		pool.start(poolCtx, func(wCtx context.Context, inc *core.Incident) {
+			a.triageIncident(wCtx, inc)
+			triageDone <- inc.Severity
+		})
+
+		sigWarn := core.Signal{
+			Source:      "exposure",
+			NodeID:      "node-1",
+			Fingerprint: "exposure:node-1:noise_loop_test",
+			Title:       "Benign noisy port probe",
+			Severity:    core.SeverityWarn,
+			RawData:     map[string]any{"port": 8080},
+			TS:          time.Now().UTC(),
+		}
+
+		// First signal -> creates incident, LLM triages as benign_noise -> auto-dismissed to ignored.
+		a.ingestSignal(ctx, sigWarn, false)
+		select {
+		case gotSev := <-triageDone:
+			if gotSev != core.SeverityWarn {
+				t.Fatalf("first triage severity = %q, want warn", gotSev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected first incident triage to finish")
+		}
+		if llmCalls.Load() != 1 || notified.Load() != 0 {
+			t.Fatalf("after first triage: llmCalls=%d notified=%d, want 1 / 0", llmCalls.Load(), notified.Load())
+		}
+
+		// Subsequent emissions at equal/lower severity MUST be suppressed without reopening or calling LLM.
+		for i := 0; i < 5; i++ {
+			a.ingestSignal(ctx, sigWarn, false)
+		}
+		select {
+		case extra := <-triageDone:
+			t.Fatalf("unexpected re-triage after benign_noise auto-dismiss (sev=%q)", extra)
+		case <-time.After(60 * time.Millisecond):
+		}
+		incs, err := mem.ListIncidents(ctx, core.IncidentFilter{NodeID: "node-1", Limit: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(incs) != 1 || incs[0].Status != core.IncidentStatusIgnored {
+			t.Fatalf("expected exactly 1 ignored incident without reopening, got %+v", incs)
+		}
+
+		// Escalation to SeverityHigh MUST wake up immediately and trigger LLM + notification!
+		sigHigh := sigWarn
+		sigHigh.Severity = core.SeverityHigh
+		sigHigh.Title = "Escalated port abuse"
+		a.ingestSignal(ctx, sigHigh, false)
+		select {
+		case gotSev := <-triageDone:
+			if gotSev != core.SeverityHigh {
+				t.Fatalf("escalated triage severity = %q, want high", gotSev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected escalated SeverityHigh signal to bypass benign_noise suppression")
+		}
+		if llmCalls.Load() != 2 || notified.Load() != 1 {
+			t.Fatalf("after escalation: llmCalls=%d notified=%d, want 2 / 1", llmCalls.Load(), notified.Load())
+		}
+		poolCancel()
+		pool.wait()
+	})
 }
 
 func TestTier0AndBuildRemoteActionForHTTPFloodAndSYNFlood(t *testing.T) {

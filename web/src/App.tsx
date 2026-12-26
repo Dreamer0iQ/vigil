@@ -24,6 +24,7 @@ import {
   Bug,
   ChatCircleText,
   Check,
+  Clock,
   Copy,
   GearSix,
   Graph,
@@ -53,6 +54,7 @@ import { OverviewView } from "./views/OverviewView";
 import { IncidentsView } from "./views/IncidentsView";
 import { TraceView } from "./views/TraceView";
 import { isActionableVuln, VulnFinding, VulnsView } from "./views/VulnsView";
+import { CronJob, CronView } from "./views/CronView";
 import { NodesView } from "./views/NodesView";
 import { ProviderDraft, ProvidersView } from "./views/ProvidersView";
 import { AuditView } from "./views/AuditView";
@@ -78,11 +80,16 @@ export function App() {
   const [services, setServices] = useState<any[]>([]);
 
   const [graphOverview, setGraphOverview] = useState<any>(null);
+  const [graphOverviewLoading, setGraphOverviewLoading] = useState(false);
+  const [graphOverviewError, setGraphOverviewError] = useState<string | null>(null);
   const [selectedGraphNode, setSelectedGraphNode] = useState<string | null>(initialRoute.nodeId);
   const [graphDetail, setGraphDetail] = useState<any>(null);
+  const [graphNodeLoading, setGraphNodeLoading] = useState(false);
+  const [graphNodeError, setGraphNodeError] = useState<string | null>(null);
 
   const [incidents, setIncidents] = useState<any[]>([]);
   const [incidentsLoaded, setIncidentsLoaded] = useState(false);
+  const [incidentsError, setIncidentsError] = useState<string | null>(null);
   const [incidentFilter, setIncidentFilter] = useState("all");
   const [activeIncidentId, setActiveIncidentId] = useState<string | null>(initialRoute.incidentId);
   const [activeIncidentDetail, setActiveIncidentDetail] = useState<any>(null);
@@ -96,10 +103,17 @@ export function App() {
 
   const [vulns, setVulns] = useState<VulnFinding[]>([]);
   const [vulnsLoaded, setVulnsLoaded] = useState(false);
+  const [vulnsError, setVulnsError] = useState<string | null>(null);
   const [vulnScanning, setVulnScanning] = useState(false);
+
+  const [cronJobs, setCronJobs] = useState<CronJob[]>([]);
+  const [cronLoaded, setCronLoaded] = useState(false);
+  const [cronError, setCronError] = useState<string | null>(null);
+  const [cronSuspicious, setCronSuspicious] = useState<number | null>(null);
 
   const [nodes, setNodes] = useState<any[]>([]);
   const [nodesLoaded, setNodesLoaded] = useState(false);
+  const [nodesError, setNodesError] = useState<string | null>(null);
   const [trustRules, setTrustRules] = useState<any[]>([]);
   const [provider, setProvider] = useState<any>(null);
   const [providersLoaded, setProvidersLoaded] = useState(false);
@@ -110,10 +124,17 @@ export function App() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const [resolvingActionById, setResolvingActionById] = useState<Record<string, string>>({});
+  const [analyzingIds, setAnalyzingIds] = useState<Set<string>>(() => new Set());
   const askEndRef = useRef<HTMLDivElement | null>(null);
   const [audit, setAudit] = useState<any[]>([]);
   const [auditLoaded, setAuditLoaded] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
+
+  const [cloudModalNode, setCloudModalNode] = useState<any | null>(null);
+  const [cloudProvider, setCloudProvider] = useState("");
+  const [cloudInstanceId, setCloudInstanceId] = useState("");
+  const [cloudSaving, setCloudSaving] = useState(false);
 
   // Modals
   const [askOpen, setAskOpen] = useState(false);
@@ -177,21 +198,37 @@ export function App() {
     setPorts([]);
     setServices([]);
     setGraphOverview(null);
+    setGraphOverviewLoading(false);
+    setGraphOverviewError(null);
     setGraphDetail(null);
+    setGraphNodeLoading(false);
+    setGraphNodeError(null);
     setIncidents([]);
     setIncidentsLoaded(false);
+    setIncidentsError(null);
     setActiveIncidentDetail(null);
     setDrawerOpen(false);
+    setAnalyzingIds(new Set());
     setTrace([]);
     setVulns([]);
     setVulnsLoaded(false);
+    setVulnsError(null);
+    setCronJobs([]);
+    setCronLoaded(false);
+    setCronError(null);
+    setCronSuspicious(null);
     setNodes([]);
     setNodesLoaded(false);
+    setNodesError(null);
     setTrustRules([]);
     setProvider(null);
     setProvidersLoaded(false);
     setAudit([]);
     setAuditLoaded(false);
+    setAuditError(null);
+    setCloudModalNode(null);
+    setCloudProvider("");
+    setCloudInstanceId("");
     setAskOpen(false);
     setAskPrompt("");
     setAskMessages([]);
@@ -243,6 +280,14 @@ export function App() {
           api("/api/services"),
         ]);
       } else {
+        // Check cookie session without touching /api/* auth rate-limiter first.
+        const sess = await api<{ authenticated?: boolean }>("/api/session");
+        if (!sess?.authenticated) {
+          setBootError(null);
+          clearSensitiveState();
+          setAuthed(false);
+          return;
+        }
         // Probe session with a single request so unauthenticated page loads
         // never fire 4 parallel 401s against the shared login rate limiter.
         ov = await api("/api/overview");
@@ -281,11 +326,17 @@ export function App() {
   }, [handleApiError, clearSensitiveState]);
 
   const loadGraphOverview = useCallback(async () => {
+    setGraphOverviewLoading(true);
+    setGraphOverviewError(null);
     try {
       const ov = await api("/api/graph");
       setGraphOverview(ov);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === "AbortError") return;
+      setGraphOverviewError(err?.message || "Failed to load graph");
       handleApiError(err, "Failed to load graph");
+    } finally {
+      setGraphOverviewLoading(false);
     }
   }, [handleApiError]);
 
@@ -295,18 +346,29 @@ export function App() {
       if (!target) {
         graphNodeAbortRef.current = null;
         setGraphDetail(null);
+        setGraphNodeLoading(false);
+        setGraphNodeError(null);
         return;
       }
       const ctrl = new AbortController();
       graphNodeAbortRef.current = ctrl;
+      setGraphNodeLoading(true);
+      setGraphNodeError(null);
       try {
         const det = await api(`/api/graph/${encodeURIComponent(target)}`, { signal: ctrl.signal });
         if (graphNodeAbortRef.current === ctrl) {
           setGraphDetail(det);
         }
-      } catch (err) {
+      } catch (err: any) {
         if (ctrl.signal.aborted) return;
+        if (graphNodeAbortRef.current === ctrl) {
+          setGraphNodeError(err?.message || "Failed to load node graph");
+        }
         handleApiError(err, "Failed to load node graph");
+      } finally {
+        if (graphNodeAbortRef.current === ctrl) {
+          setGraphNodeLoading(false);
+        }
       }
     },
     [handleApiError]
@@ -325,38 +387,73 @@ export function App() {
       incidentsAbortRef.current?.abort();
       const ctrl = new AbortController();
       incidentsAbortRef.current = ctrl;
+      setIncidentsError(null);
       try {
         const useFilter = f ?? incidentFilter;
         const qs = useFilter && useFilter !== "all" ? `?filter=${encodeURIComponent(useFilter)}` : "";
         const list = await api(`/api/incidents${qs}`, { signal: ctrl.signal });
         if (incidentsAbortRef.current === ctrl) {
           setIncidents(Array.isArray(list) ? list : []);
+        }
+      } catch (err: any) {
+        if (ctrl.signal.aborted) return;
+        if (incidentsAbortRef.current === ctrl) {
+          setIncidentsError(err?.message || "Failed to load incidents");
+        }
+        handleApiError(err, "Failed to load incidents");
+      } finally {
+        if (incidentsAbortRef.current === ctrl) {
           setIncidentsLoaded(true);
         }
-      } catch (err) {
-        if (ctrl.signal.aborted) return;
-        handleApiError(err, "Failed to load incidents");
       }
     },
     [incidentFilter, handleApiError]
   );
 
   const loadVulns = useCallback(async () => {
+    setVulnsError(null);
     try {
       const list = await api("/api/vulns");
       setVulns(Array.isArray(list) ? list : []);
-      setVulnsLoaded(true);
-    } catch (err) {
+    } catch (err: any) {
+      setVulnsError(err?.message || "Failed to load vulnerabilities");
       handleApiError(err, "Failed to load vulnerabilities");
+    } finally {
+      setVulnsLoaded(true);
+    }
+  }, [handleApiError]);
+
+  const loadCron = useCallback(async () => {
+    setCronError(null);
+    try {
+      const res = await api("/api/cron");
+      const list: CronJob[] = Array.isArray(res?.cron_jobs)
+        ? res.cron_jobs
+        : Array.isArray(res)
+        ? res
+        : [];
+      setCronJobs(list);
+      setCronSuspicious(
+        typeof res?.suspicious === "number"
+          ? res.suspicious
+          : list.reduce((acc, j) => acc + (j?.suspicious ? 1 : 0), 0)
+      );
+    } catch (err: any) {
+      setCronError(err?.message || "Failed to load scheduled jobs");
+      handleApiError(err, "Failed to load scheduled jobs");
+    } finally {
+      setCronLoaded(true);
     }
   }, [handleApiError]);
 
   const loadNodesAndTrust = useCallback(async () => {
+    setNodesError(null);
     try {
       const [ns, ts] = await Promise.all([api("/api/nodes"), api("/api/trust")]);
       setNodes(Array.isArray(ns) ? ns : []);
       setTrustRules(Array.isArray(ts) ? ts : []);
-    } catch (err) {
+    } catch (err: any) {
+      setNodesError(err?.message || "Failed to load nodes and trust rules");
       handleApiError(err, "Failed to load nodes and trust rules");
     } finally {
       setNodesLoaded(true);
@@ -374,10 +471,12 @@ export function App() {
   }, [handleApiError]);
 
   const loadAudit = useCallback(async () => {
+    setAuditError(null);
     try {
       const list = await api("/api/audit?limit=100");
       setAudit(Array.isArray(list) ? list : []);
-    } catch (err) {
+    } catch (err: any) {
+      setAuditError(err?.message || "Failed to load audit log");
       handleApiError(err, "Failed to load audit log");
     } finally {
       setAuditLoaded(true);
@@ -422,12 +521,19 @@ export function App() {
   tabRef.current = tab;
   const settingsTabRef = useRef(settingsTab);
   settingsTabRef.current = settingsTab;
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
+  const activeIncidentIdRef = useRef(activeIncidentId);
+  activeIncidentIdRef.current = activeIncidentId;
+  const openIncidentRef = useRef(openIncident);
+  openIncidentRef.current = openIncident;
   const toastRef = useRef(toast);
   toastRef.current = toast;
   const clearSensitiveStateRef = useRef(clearSensitiveState);
   clearSensitiveStateRef.current = clearSensitiveState;
   const loadersRef = useRef({
     loadAudit,
+    loadCron,
     loadGraph,
     loadIncidents,
     loadNodesAndTrust,
@@ -437,6 +543,7 @@ export function App() {
   });
   loadersRef.current = {
     loadAudit,
+    loadCron,
     loadGraph,
     loadIncidents,
     loadNodesAndTrust,
@@ -466,6 +573,7 @@ export function App() {
     if (tab === "graph") loadGraphOverview();
     if (tab === "incidents") loadIncidents();
     if (tab === "vulns") loadVulns();
+    if (tab === "cron") loadCron();
     if (tab === "nodes") loadNodesAndTrust();
     if (tab === "settings") {
       if (settingsTab === "providers") loadProviders();
@@ -479,6 +587,7 @@ export function App() {
     loadGraphOverview,
     loadIncidents,
     loadVulns,
+    loadCron,
     loadNodesAndTrust,
     loadProviders,
     loadAudit,
@@ -510,7 +619,7 @@ export function App() {
     let consecutiveErrors = 0;
     let openedOnce = false;
     const pendingTargets = new Set<
-      "overview" | "graph" | "incidents" | "nodes" | "vulns" | "audit" | "providers"
+      "overview" | "graph" | "incidents" | "nodes" | "vulns" | "cron" | "audit" | "providers"
     >();
 
     const flushRefreshes = () => {
@@ -524,8 +633,16 @@ export function App() {
       if (targets.has("overview")) void loaders.loadOverview();
       if (targets.has("graph") && curTab === "graph") void loaders.loadGraph();
       if (targets.has("incidents") && curTab === "incidents") void loaders.loadIncidents();
+      if (
+        (targets.has("incidents") || targets.has("audit")) &&
+        drawerOpenRef.current &&
+        activeIncidentIdRef.current
+      ) {
+        void openIncidentRef.current(activeIncidentIdRef.current, false);
+      }
       if (targets.has("nodes") && curTab === "nodes") void loaders.loadNodesAndTrust();
       if (targets.has("vulns") && curTab === "vulns") void loaders.loadVulns();
+      if (targets.has("cron") && curTab === "cron") void loaders.loadCron();
       if (targets.has("audit") && curTab === "settings" && curSettingsTab === "audit") {
         void loaders.loadAudit();
       }
@@ -535,7 +652,9 @@ export function App() {
     };
 
     const scheduleRefresh = (
-      ...targets: Array<"overview" | "graph" | "incidents" | "nodes" | "vulns" | "audit" | "providers">
+      ...targets: Array<
+        "overview" | "graph" | "incidents" | "nodes" | "vulns" | "cron" | "audit" | "providers"
+      >
     ) => {
       targets.forEach((t) => pendingTargets.add(t));
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -633,7 +752,7 @@ export function App() {
       if (type === "mayday") {
         const title = parsed?.payload?.title || parsed?.title || "CRITICAL MAYDAY event received";
         toastRef.current(String(title), "err");
-        scheduleRefresh("overview", "graph", "incidents", "nodes");
+        scheduleRefresh("overview", "graph", "incidents", "nodes", "cron");
       } else if (
         type === "incident" ||
         type === "incident_created" ||
@@ -643,9 +762,11 @@ export function App() {
         type === "node_repinned" ||
         type === "node_updated"
       ) {
-        scheduleRefresh("overview", "graph", "incidents", "nodes");
+        scheduleRefresh("overview", "graph", "incidents", "nodes", "cron");
       } else if (type === "vuln" || type === "vuln_scan") {
         scheduleRefresh("overview", "vulns", "graph");
+      } else if (type === "scan" || type === "hunt") {
+        scheduleRefresh("overview", "cron");
       } else if (type === "killswitch") {
         const nextPaused =
           typeof parsed?.paused === "boolean"
@@ -764,6 +885,60 @@ export function App() {
     }
   }, [overview?.node_name, nodesLoaded, loadNodesAndTrust]);
 
+  const handleAnalyzeIncident = useCallback(
+    async (inc: any) => {
+      const id = inc?.id ? String(inc.id) : "";
+      if (!id || analyzingIds.has(id)) return;
+      setAnalyzingIds((prev) => {
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+      try {
+        await api(`/api/incidents/${encodeURIComponent(id)}/analyze`, {
+          method: "POST",
+          body: {},
+          timeoutMs: 120000,
+        });
+        toast("Incident analyzed by LLM", "ok");
+        await Promise.all([loadIncidents(), loadOverview()]);
+        if (drawerOpenRef.current && activeIncidentIdRef.current === id) {
+          await openIncident(id, false);
+        }
+        if (tab === "graph") await loadGraph();
+      } catch (err) {
+        handleApiError(err, "Incident analysis failed");
+      } finally {
+        setAnalyzingIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [analyzingIds, toast, loadIncidents, loadOverview, openIncident, tab, loadGraph, handleApiError]
+  );
+
+  const notifyResolveOutcome = useCallback(
+    (actionLabel: string, res: any) => {
+      if (String(res?.status || "").trim().toLowerCase() === "open") {
+        const summary = String(res?.summary || "");
+        const bracketMatch = summary.match(/\[([^\]]+)\]\s*$/);
+        const reason = bracketMatch?.[1]?.trim();
+        toast(
+          reason
+            ? `Still open: ${reason}`
+            : "Action completed but incident remained open — inspect details",
+          "err"
+        );
+      } else {
+        toast(`Executed ${actionLabel}`, "ok");
+      }
+    },
+    [toast]
+  );
+
   const handleIncidentAction = async (action: string, inc: any) => {
     const actionLabel = humanizeActionLabel(action);
     const nodeId = inc.node_id || overview?.node_name || "local";
@@ -802,12 +977,12 @@ export function App() {
             setResolvingActionById((prev) => ({ ...prev, [id]: action }));
           }
           try {
-            await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, {
+            const res = await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, {
               method: "POST",
               body: { action },
               timeoutMs: 120000,
             });
-            toast(`Executed ${actionLabel}`, "ok");
+            notifyResolveOutcome(actionLabel, res);
             await Promise.all([loadIncidents(), loadOverview()]);
             if (drawerOpen) await openIncident(inc.id);
             if (tab === "graph") await loadGraph();
@@ -842,8 +1017,11 @@ export function App() {
         await api(`/api/incidents/${encodeURIComponent(inc.id)}/mute`, { method: "POST", body: { hours: 24 } });
         toast("Incident muted for 24h", "ok");
       } else {
-        await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, { method: "POST", body: { action } });
-        toast(`Executed ${actionLabel}`, "ok");
+        const res = await api(`/api/incidents/${encodeURIComponent(inc.id)}/resolve`, {
+          method: "POST",
+          body: { action },
+        });
+        notifyResolveOutcome(actionLabel, res);
       }
       await Promise.all([loadIncidents(), loadOverview()]);
       if (drawerOpen) await openIncident(inc.id);
@@ -964,15 +1142,29 @@ export function App() {
                   {bootError}
                 </Text>
               </Stack>
-              <Button
-                fullWidth
-                variant="filled"
-                className="vigil-btn-primary"
-                loading={bootRetrying}
-                onClick={handleBootRetry}
-              >
-                Retry
-              </Button>
+              <Group gap="xs">
+                <Button
+                  fullWidth
+                  variant="filled"
+                  className="vigil-btn-primary"
+                  loading={bootRetrying}
+                  onClick={handleBootRetry}
+                >
+                  Retry
+                </Button>
+                <Button
+                  fullWidth
+                  variant="default"
+                  disabled={bootRetrying}
+                  onClick={() => {
+                    setBootError(null);
+                    clearSensitiveState();
+                    setAuthed(false);
+                  }}
+                >
+                  Sign in
+                </Button>
+              </Group>
             </Stack>
           </Paper>
         </div>
@@ -1115,6 +1307,19 @@ export function App() {
               >
                 Vulnerabilities
               </Tabs.Tab>
+              <Tabs.Tab
+                value="cron"
+                leftSection={<Clock size={14} />}
+                rightSection={
+                  (cronSuspicious || 0) > 0 ? (
+                    <span className="vigil-tab-count" data-tone="warn">
+                      {formatTabCount(cronSuspicious || 0)}
+                    </span>
+                  ) : null
+                }
+              >
+                Cron
+              </Tabs.Tab>
               <Tabs.Tab value="nodes" leftSection={<HardDrives size={14} />}>
                 Nodes
               </Tabs.Tab>
@@ -1210,6 +1415,10 @@ export function App() {
                 <GraphView
                   overview={graphOverview}
                   nodeDetail={graphDetail}
+                  overviewLoading={graphOverviewLoading}
+                  overviewError={graphOverviewError}
+                  nodeLoading={graphNodeLoading}
+                  nodeError={graphNodeError}
                   selectedNodeId={selectedGraphNode}
                   onSelectNode={handleSelectGraphNode}
                   onRefresh={() => loadGraph()}
@@ -1235,6 +1444,8 @@ export function App() {
             <IncidentsView
               incidents={incidents}
               loading={!incidentsLoaded}
+              error={incidentsError}
+              onRetry={() => loadIncidents()}
               filter={incidentFilter}
               onFilterChange={(f) => {
                 setIncidentFilter(f);
@@ -1246,8 +1457,10 @@ export function App() {
               onOpenIncident={(id) => openIncident(id, true)}
               onCloseDrawer={closeIncidentDrawer}
               onAction={handleIncidentAction}
+              onAnalyze={handleAnalyzeIncident}
               resolvingIds={resolvingIds}
               resolvingActionById={resolvingActionById}
+              analyzingIds={analyzingIds}
             />
           </Tabs.Panel>
 
@@ -1255,6 +1468,8 @@ export function App() {
             <VulnsView
               vulns={vulns}
               loading={!vulnsLoaded}
+              error={vulnsError}
+              onRetry={() => loadVulns()}
               scanning={vulnScanning}
               onScan={async () => {
                 setVulnScanning(true);
@@ -1313,12 +1528,24 @@ export function App() {
             />
           </Tabs.Panel>
 
+          <Tabs.Panel value="cron">
+            <CronView
+              jobs={cronJobs}
+              loading={!cronLoaded}
+              error={cronError}
+              nodes={nodes}
+              onRefresh={() => loadCron()}
+            />
+          </Tabs.Panel>
+
           <Tabs.Panel value="nodes">
             <NodesView
               nodes={nodes}
               trustRules={trustRules}
               role={overview?.role || "solo"}
               loading={!nodesLoaded}
+              error={nodesError}
+              onRetry={() => loadNodesAndTrust()}
               onAddNode={() => {
                 setNewNodeName("");
                 setNewNodeCmd("");
@@ -1338,6 +1565,31 @@ export function App() {
                     await Promise.all([loadNodesAndTrust(), loadOverview()]);
                   },
                 });
+              }}
+              onUnquarantineNode={(nodeId) => {
+                setConfirmState({
+                  title: "Unquarantine Node",
+                  body: `Clear tamper alerts and remove quarantine state for node ${nodeId}? Only proceed after verifying node binary integrity.`,
+                  confirmLabel: "Unquarantine",
+                  danger: false,
+                  onConfirm: async () => {
+                    const res = await api(`/api/nodes/${encodeURIComponent(nodeId)}/unquarantine`, {
+                      method: "POST",
+                      body: {},
+                    });
+                    if (typeof res?.audit_warning === "string" && res.audit_warning.trim()) {
+                      toast(`Unquarantined ${nodeId} (audit warning: ${res.audit_warning.trim()})`, "err");
+                    } else {
+                      toast(`Unquarantined ${nodeId}`, "ok");
+                    }
+                    await Promise.all([loadNodesAndTrust(), loadOverview(), loadIncidents()]);
+                  },
+                });
+              }}
+              onEditCloudBinding={(node) => {
+                setCloudModalNode(node);
+                setCloudProvider(String(node?.cloud_provider || "").toLowerCase());
+                setCloudInstanceId(String(node?.cloud_instance_id || ""));
               }}
               onCloudAction={(nodeId, action) => {
                 const actionLabel = humanizeActionLabel(action);
@@ -1398,8 +1650,10 @@ export function App() {
                       const res = await api("/api/providers", { method: "PUT", body: payload });
                       setProvider(res);
                       toast("Provider settings saved", "ok");
+                      return true;
                     } catch (err) {
                       handleApiError(err, "Failed to save provider settings");
+                      return false;
                     }
                   }}
                   onTest={async (draft: ProviderDraft) => {
@@ -1425,6 +1679,8 @@ export function App() {
                 <AuditView
                   actions={audit}
                   loading={!auditLoaded}
+                  error={auditError}
+                  onRetry={() => loadAudit()}
                   onConfirm={async (id) => {
                     try {
                       await api(`/api/audit/${encodeURIComponent(id)}/confirm`, { method: "POST" });
@@ -1738,6 +1994,92 @@ export function App() {
                 loading={addTrustLoading}
               >
                 Save Rule
+              </Button>
+            </Group>
+          </Stack>
+        </form>
+      </Modal>
+
+      {/* Cloud Binding Modal */}
+      <Modal
+        opened={!!cloudModalNode}
+        onClose={() => {
+          if (!cloudSaving) setCloudModalNode(null);
+        }}
+        title={`Cloud Binding · ${cloudModalNode?.name || cloudModalNode?.id || ""}`}
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!cloudModalNode || cloudSaving) return;
+            setCloudSaving(true);
+            try {
+              const prov = cloudProvider.trim().toLowerCase();
+              const res = await api(
+                `/api/nodes/${encodeURIComponent(cloudModalNode.id)}/cloud`,
+                {
+                  method: "PUT",
+                  body: {
+                    provider: prov,
+                    instance_id: prov ? cloudInstanceId.trim() : "",
+                  },
+                }
+              );
+              if (typeof res?.audit_warning === "string" && res.audit_warning.trim()) {
+                toast(`Cloud binding saved (audit warning: ${res.audit_warning.trim()})`, "err");
+              } else {
+                toast(prov ? `Cloud binding updated (${prov})` : "Cloud binding cleared", "ok");
+              }
+              setCloudModalNode(null);
+              await Promise.all([loadNodesAndTrust(), loadOverview()]);
+            } catch (err) {
+              handleApiError(err, "Failed to update cloud binding");
+            } finally {
+              setCloudSaving(false);
+            }
+          }}
+        >
+          <Stack gap="sm">
+            <Select
+              label="Cloud Provider"
+              aria-label="Cloud provider"
+              data={[
+                { label: "None (clear binding)", value: "" },
+                { label: "Hetzner Cloud", value: "hetzner" },
+                { label: "Proxmox VE", value: "proxmox" },
+                { label: "Webhook", value: "webhook" },
+              ]}
+              value={cloudProvider}
+              onChange={(v) => {
+                const next = v || "";
+                setCloudProvider(next);
+                if (!next) setCloudInstanceId("");
+              }}
+              allowDeselect={false}
+            />
+            <TextInput
+              label="Instance ID"
+              placeholder={
+                cloudProvider === "hetzner"
+                  ? "12345678"
+                  : cloudProvider === "proxmox"
+                  ? "node-1/qemu/101"
+                  : cloudProvider === "webhook"
+                  ? "srv-01"
+                  : "Select a provider first"
+              }
+              value={cloudInstanceId}
+              disabled={!cloudProvider}
+              required={Boolean(cloudProvider)}
+              onChange={(e) => setCloudInstanceId(e.currentTarget.value)}
+              classNames={{ input: "mono" }}
+            />
+            <Group justify="flex-end" gap="xs">
+              <Button variant="default" disabled={cloudSaving} onClick={() => setCloudModalNode(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="filled" className="vigil-btn-primary" loading={cloudSaving}>
+                {cloudProvider ? "Save Binding" : "Clear Binding"}
               </Button>
             </Group>
           </Stack>

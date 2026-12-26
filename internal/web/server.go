@@ -37,6 +37,9 @@ const (
 	defaultMetricsPublicRatePerMin = 12
 	defaultMetricsPublicBurst      = 5
 	defaultMetricsPublicMaxEntries = 4096
+	defaultMaxConcurrentAnalyzes   = 2
+	defaultAnalyzeRatePerMin       = 10
+	defaultAnalyzeBurst            = 4
 )
 
 var cryptoRandRead = rand.Read
@@ -101,7 +104,9 @@ type Deps struct {
 	ServicesFn         func(ctx context.Context) []core.ServiceStatus
 	CronFn             func(ctx context.Context) []core.CronJob
 	ScanFn             func(ctx context.Context) error
+	ScanNodeFn         func(ctx context.Context, nodeID string) error
 	VulnScanFn         func(ctx context.Context) ([]core.VulnFinding, error)
+	VulnScanNodeFn     func(ctx context.Context, nodeID string) ([]core.VulnFinding, error)
 	UndoFn             func(ctx context.Context, actionID string) error
 	ConfirmFn          func(ctx context.Context, actionID string) error
 	DisableServiceFn   func(ctx context.Context, nodeID, service string) error
@@ -109,6 +114,7 @@ type Deps struct {
 	WorkWindowFn       func(duration time.Duration) (core.DeployPhase, time.Time)
 	DeployPhaseFn      func() (core.DeployPhase, time.Time)
 	AnalyzeIncidentFn  func(ctx context.Context, incidentID string) (*core.Incident, error)
+	UpdateStatusFn     func() (current, latest string, available bool)
 	RedactorFn         func(s string) string
 }
 
@@ -134,6 +140,8 @@ type Server struct {
 	sessions             *sessionStore
 	resolvingIncidents   sync.Map
 	analyzingIncidents   sync.Map
+	analyzeSem           chan struct{}
+	analyzeLimiter       *metricsRateLimiter
 	vulnLocks            keyedLocker
 
 	healthPingMu  sync.Mutex
@@ -193,6 +201,8 @@ func New(deps Deps) *Server {
 		sseClientsByIP:       make(map[string]int),
 		loginLimiter:         newLoginRateLimiter(loginRateLimitMax, loginRateLimitWindow, loginRateLimitMaxEntries),
 		metricsPublicLimiter: newMetricsRateLimiter(defaultMetricsPublicRatePerMin, defaultMetricsPublicBurst, defaultMetricsPublicMaxEntries),
+		analyzeSem:           make(chan struct{}, defaultMaxConcurrentAnalyzes),
+		analyzeLimiter:       newMetricsRateLimiter(defaultAnalyzeRatePerMin, defaultAnalyzeBurst, 1),
 		sessions:             newSessionStore(maxWebSessions, webSessionTTL, token),
 		healthPingTTL:        defaultHealthPingCacheTTL,
 		metricsCacheTTL:      defaultMetricsCacheTTL,
@@ -305,6 +315,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	// Unauthenticated routes.
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/session", s.handleSession)
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 

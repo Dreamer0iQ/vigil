@@ -654,9 +654,10 @@ func TestCollectOpenFilesEACCESMapsDevInoAndPerUIDCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := fi.Sys().(*syscall.Stat_t)
-	// Encode st.Dev back to major:minor hex as Linux /proc/<pid>/maps emits it.
-	major := ((st.Dev >> 8) & 0xfff) | ((st.Dev >> 32) &^ 0xfff)
-	minor := (st.Dev & 0xff) | ((st.Dev >> 12) &^ 0xff)
+	dev := statDevUint64(st)
+	// Encode dev back to major:minor hex as Linux /proc/<pid>/maps emits it.
+	major := ((dev >> 8) & 0xfff) | ((dev >> 32) &^ 0xfff)
+	minor := (dev & 0xff) | ((dev >> 12) &^ 0xff)
 	mapsLine := fmt.Sprintf("7f0000000000-7f0000001000 r--p 00000000 %02x:%02x %d /container/bindmount/mapped.dat\n", major, minor, st.Ino)
 	if err := os.WriteFile(filepath.Join(procDir, "2001", "maps"), []byte(mapsLine), 0o600); err != nil {
 		t.Fatal(err)
@@ -666,8 +667,8 @@ func TestCollectOpenFilesEACCESMapsDevInoAndPerUIDCap(t *testing.T) {
 	if snap.truncated {
 		t.Fatal("unexpected truncation on clean synthetic procDir")
 	}
-	if !snap.hasDevIno(st.Dev, st.Ino) {
-		t.Fatalf("expected (dev=%d, ino=%d) from /proc/2001/maps tracked in openFileSnapshot", st.Dev, st.Ino)
+	if !snap.hasDevIno(dev, st.Ino) {
+		t.Fatalf("expected (dev=%d, ino=%d) from /proc/2001/maps tracked in openFileSnapshot", dev, st.Ino)
 	}
 
 	// 3. Per-UID cap overflow marks ONLY that UID in overflowedUIDs WITHOUT setting truncated=true globally!

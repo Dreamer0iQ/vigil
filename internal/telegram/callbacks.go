@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -868,17 +869,51 @@ func (b *Bot) cbCloudOff(ctx context.Context, cb *CallbackQuery, nonce string) {
 	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf("❄️ <b>%s (%s):</b> %s", EscapeHTML(ui.CbCloudOffLabel), FormatCode(nodeID), EscapeHTML(res)))
 }
 
-func (b *Bot) cbNotMe(ctx context.Context, cb *CallbackQuery, ip string) {
+func (b *Bot) cbNotMe(ctx context.Context, cb *CallbackQuery, target string) {
 	ui := b.ui()
-	if b.callbacks.OnBanIP == nil {
+	targetNode, ipRaw, hasSep := strings.Cut(target, "|")
+	if !hasSep {
+		targetNode = strings.TrimSpace(b.nodeID)
+		ipRaw = target
+	} else {
+		targetNode = strings.TrimSpace(targetNode)
+	}
+	ipRaw = strings.TrimSpace(ipRaw)
+	addr, err := netip.ParseAddr(strings.Trim(ipRaw, "[]"))
+	if err != nil || !addr.IsValid() {
+		b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
+		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML("invalid IP target"))
+		return
+	}
+	ip := addr.Unmap().WithZone("").String()
+
+	const reason = "owner clicked 'not me' in telegram"
+	switch {
+	case b.callbacks.OnBanIPOnNode != nil:
+		if err := b.callbacks.OnBanIPOnNode(ctx, targetNode, ip, reason); err != nil {
+			b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
+			return
+		}
+	case b.callbacks.OnBanIP != nil:
+		if targetNode != "" && strings.TrimSpace(b.nodeID) != "" && targetNode != strings.TrimSpace(b.nodeID) {
+			b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML("remote node IP banning requires node-scoped callback"))
+			return
+		}
+		if err := b.callbacks.OnBanIP(ctx, ip, reason); err != nil {
+			b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
+			b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
+			return
+		}
+	default:
 		b.answerCallback(ctx, cb.ID, ui.CbNotMeNotWired, true)
 		return
 	}
-	if err := b.callbacks.OnBanIP(ctx, ip, "owner clicked 'not me' in telegram"); err != nil {
-		b.answerCallback(ctx, cb.ID, ui.CbNotMeErrorToast, true)
-		b.replyHTML(ctx, cb.Message.Chat.ID, EscapeHTML(ui.CbNotMeErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
-		return
-	}
 	b.answerCallback(ctx, cb.ID, ui.CbNotMeDoneToast, false)
-	b.replyHTML(ctx, cb.Message.Chat.ID, fmt.Sprintf(ui.CbNotMeBannedMsgFmt, FormatCode(ip)))
+	msg := fmt.Sprintf(ui.CbNotMeBannedMsgFmt, FormatCode(ip))
+	if targetNode != "" {
+		msg += fmt.Sprintf(" (%s: %s)", EscapeHTML(ui.LabelNode), FormatCode(targetNode))
+	}
+	b.replyHTML(ctx, cb.Message.Chat.ID, msg)
 }

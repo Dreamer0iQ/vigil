@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 const hostServiceID = "svc:__host__"
@@ -117,17 +118,18 @@ type graphServiceItem struct {
 }
 
 type graphMitigationItem struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"` // action | incident | vuln
-	ActionType string    `json:"action_type"`
-	Target     string    `json:"target"`
-	Status     string    `json:"status"`
-	Summary    string    `json:"summary"`
-	Timestamp  time.Time `json:"timestamp"`
-	IncidentID string    `json:"incident_id,omitempty"`
-	CanUndo    bool      `json:"can_undo,omitempty"`
-	KEV        bool      `json:"kev,omitempty"`
-	ServiceID  string    `json:"service_id,omitempty"`
+	ID            string     `json:"id"`
+	Kind          string     `json:"kind"` // action | incident | vuln
+	ActionType    string     `json:"action_type"`
+	Target        string     `json:"target"`
+	Status        string     `json:"status"`
+	Summary       string     `json:"summary"`
+	Timestamp     time.Time  `json:"timestamp"`
+	IncidentID    string     `json:"incident_id,omitempty"`
+	CanUndo       bool       `json:"can_undo,omitempty"`
+	UndoExpiresAt *time.Time `json:"undo_expires_at,omitempty"`
+	KEV           bool       `json:"kev,omitempty"`
+	ServiceID     string     `json:"service_id,omitempty"`
 }
 
 type graphRiskItem struct {
@@ -651,19 +653,19 @@ func (s *Server) handleGraphNode(w http.ResponseWriter, r *http.Request) {
 				svcID = hostServiceID
 			}
 		}
-		canUndo := a.UndoExpiresAt != nil && a.UndoExpiresAt.After(now) &&
-			(a.Status == core.ActionStatusApplied || a.Status == core.ActionStatusConfirmed)
+		canUndo := policy.CanUndoAction(a, now)
 		mitigations = append(mitigations, graphMitigationItem{
-			ID:         "act:" + a.ID,
-			Kind:       "action",
-			ActionType: a.ActionType,
-			Target:     a.Target,
-			Status:     a.Status,
-			Summary:    a.ActionType + " → " + a.Target,
-			Timestamp:  a.CreatedAt,
-			IncidentID: a.IncidentID,
-			CanUndo:    canUndo,
-			ServiceID:  svcID,
+			ID:            "act:" + a.ID,
+			Kind:          "action",
+			ActionType:    a.ActionType,
+			Target:        a.Target,
+			Status:        a.Status,
+			Summary:       a.ActionType + " → " + a.Target,
+			Timestamp:     a.CreatedAt,
+			IncidentID:    a.IncidentID,
+			CanUndo:       canUndo,
+			UndoExpiresAt: a.UndoExpiresAt,
+			ServiceID:     svcID,
 		})
 	}
 

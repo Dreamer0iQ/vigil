@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -558,17 +560,10 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return a.execActionTool(uCtx, a.localNodeName(), "firewall_action", map[string]any{"op": "unblock_ip", "ip": ip})
 		},
 		OnBanIP: func(bCtx context.Context, ip, reason string) error {
-			// Explicitly revoke owner whitelist BEFORE banning so the operator's
-			// "Not me! Ban IP" panic button is never blocked by ErrAntiLockout.
-			if a.sub != nil && a.sub.Guard != nil {
-				a.sub.Guard.RevokeOwnerIP(ip)
-			}
-			nodeName := a.localNodeName()
-			_, err := a.execActionTool(bCtx, nodeName, "crowdsec_ban", map[string]any{"ip": ip, "reason": reason})
-			if err != nil {
-				_, err = a.execActionTool(bCtx, nodeName, "firewall_action", map[string]any{"op": "block_ip", "ip": ip})
-			}
-			return err
+			return a.handleNotMeBanIP(bCtx, a.localNodeName(), ip, reason)
+		},
+		OnBanIPOnNode: func(bCtx context.Context, nodeID, ip, reason string) error {
+			return a.handleNotMeBanIP(bCtx, nodeID, ip, reason)
 		},
 		OnTrust: func(tCtx context.Context, inc *core.Incident, days int) error {
 			if inc == nil {
@@ -826,6 +821,39 @@ func (a *App) buildWebDeps() web.Deps {
 			a.sub.Manager.CollectOnce(sCtx)
 			return nil
 		},
+		ScanNodeFn: func(sCtx context.Context, nodeID string) error {
+			nodeID = strings.TrimSpace(nodeID)
+			if nodeID == "" || nodeID == "local" || nodeID == a.localNodeName() {
+				a.sub.Manager.CollectOnce(sCtx)
+				localID := firstNonEmpty(a.localNodeName(), "local")
+				if a.sub.Store != nil {
+					snap := collectNodeSnapshot(sCtx, localID, a.sub)
+					snap.CollectedAt = time.Now().UTC()
+					_ = a.sub.Store.SaveNodeSnapshot(sCtx, snap)
+				}
+				return nil
+			}
+			if a.hubSrv == nil {
+				return fmt.Errorf("hub dispatcher unavailable for remote scan on %q", nodeID)
+			}
+			resp, err := a.hubSrv.DispatchCommand(sCtx, nodeID, core.CommandRequest{
+				ID:     newIncidentID(),
+				NodeID: nodeID,
+				Action: "scan",
+				Params: map[string]any{},
+			})
+			if err != nil {
+				return fmt.Errorf("remote scan on %s: %w", nodeID, err)
+			}
+			if resp == nil || !resp.OK {
+				errMsg := "remote scan failed"
+				if resp != nil {
+					errMsg = firstNonEmpty(resp.Error, firstNonEmpty(resp.Output, errMsg))
+				}
+				return fmt.Errorf("remote scan on %s: %s", nodeID, errMsg)
+			}
+			return nil
+		},
 		VulnScanFn: func(vCtx context.Context) ([]core.VulnFinding, error) {
 			if _, err := a.sub.Vulns.Collect(vCtx); err != nil {
 				return nil, err
@@ -841,6 +869,60 @@ func (a *App) buildWebDeps() web.Deps {
 				return findings, syncErr
 			}
 			return findings, nil
+		},
+		VulnScanNodeFn: func(vCtx context.Context, nodeID string) ([]core.VulnFinding, error) {
+			nodeID = strings.TrimSpace(nodeID)
+			if nodeID == "" || nodeID == "local" || nodeID == a.localNodeName() {
+				if _, err := a.sub.Vulns.Collect(vCtx); err != nil {
+					return nil, err
+				}
+				findings := a.sub.Vulns.LatestVulns()
+				complete := a.sub.Vulns.LastScanComplete()
+				syncErr := syncLocalNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings, complete)
+				if syncErr != nil {
+					slog.Warn("sync local vulns failed", "node", a.localNodeName(), "count", len(findings), "complete", complete, "err", syncErr)
+				}
+				a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
+				if syncErr != nil {
+					return findings, syncErr
+				}
+				return findings, nil
+			}
+			if a.hubSrv == nil {
+				return nil, fmt.Errorf("hub dispatcher unavailable for remote vuln scan on %q", nodeID)
+			}
+			resp, err := a.hubSrv.DispatchCommand(vCtx, nodeID, core.CommandRequest{
+				ID:         newIncidentID(),
+				NodeID:     nodeID,
+				Action:     "vuln_scan",
+				Params:     map[string]any{},
+				TimeoutSec: 120,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("remote vuln scan on %s: %w", nodeID, err)
+			}
+			if resp == nil || !resp.OK {
+				errMsg := "remote vuln scan failed"
+				if resp != nil {
+					errMsg = firstNonEmpty(resp.Error, firstNonEmpty(resp.Output, errMsg))
+				}
+				return nil, fmt.Errorf("remote vuln scan on %s: %s", nodeID, errMsg)
+			}
+			var out struct {
+				Complete bool               `json:"complete"`
+				Findings []core.VulnFinding `json:"findings"`
+			}
+			if err := json.Unmarshal([]byte(resp.Output), &out); err != nil {
+				return nil, fmt.Errorf("parse remote vuln scan output from %s: %w", nodeID, err)
+			}
+			for i := range out.Findings {
+				out.Findings[i].NodeID = nodeID
+			}
+			if err := syncLocalNodeVulns(vCtx, a.sub.Store, nodeID, out.Findings, out.Complete); err != nil {
+				slog.Warn("sync remote vulns failed", "node", nodeID, "count", len(out.Findings), "complete", out.Complete, "err", err)
+			}
+			a.maybeAssessVulns(vCtx, nodeID, out.Findings)
+			return out.Findings, nil
 		},
 		UndoFn: func(uCtx context.Context, actionID string) error {
 			_, err := a.undoActionByID(uCtx, actionID)
@@ -858,6 +940,7 @@ func (a *App) buildWebDeps() web.Deps {
 		WorkWindowFn:      a.setWorkWindow,
 		DeployPhaseFn:     a.getDeployPhase,
 		AnalyzeIncidentFn: a.AnalyzeIncident,
+		UpdateStatusFn:    a.UpdateStatus,
 		RedactorFn: func(s string) string {
 			if a.sub == nil || a.sub.Redactor == nil {
 				return s
@@ -960,6 +1043,39 @@ func runExternalProbesOnce(ctx context.Context, hubSrv *hub.Server, st core.Stor
 		}(nodeID, target)
 	}
 	wg.Wait()
+}
+
+func (a *App) handleNotMeBanIP(ctx context.Context, nodeID, ip, reason string) error {
+	addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(ip), "[]"))
+	if err != nil || !addr.IsValid() {
+		return fmt.Errorf("%w: invalid IP %q", policy.ErrAntiLockout, ip)
+	}
+	addr = addr.Unmap().WithZone("")
+	canonIP := addr.String()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return fmt.Errorf("%w: refusing to ban protected IP %q", policy.ErrAntiLockout, canonIP)
+	}
+	if a.isKnownPeerOrInfraIP(ctx, canonIP) {
+		return fmt.Errorf("%w: refusing to ban protected infrastructure or peer IP %q", policy.ErrAntiLockout, canonIP)
+	}
+
+	targetNode := firstNonEmpty(strings.TrimSpace(nodeID), a.localNodeName())
+	// Remote node events NEVER revoke Hub's own owner whitelist or ban on the Hub itself.
+	if !a.isRemoteNode(targetNode) {
+		if a.sub != nil && a.sub.Guard != nil {
+			a.sub.Guard.RevokeOwnerIP(canonIP)
+		}
+		targetNode = a.localNodeName()
+	}
+
+	_, execErr := a.execActionTool(ctx, targetNode, "crowdsec_ban", map[string]any{"ip": canonIP, "reason": reason})
+	if execErr != nil {
+		if isPolicyBlockError(execErr) {
+			return execErr
+		}
+		_, execErr = a.execActionTool(ctx, targetNode, "firewall_action", map[string]any{"op": "block_ip", "ip": canonIP})
+	}
+	return execErr
 }
 
 func externalProbeLoop(ctx context.Context, hubSrv *hub.Server, st core.Store, eventBus core.EventBus) {

@@ -153,6 +153,8 @@ type Guard struct {
 	ownerKeyLoginIPs  map[string]time.Time
 	revokedOwnerIPs   map[string]time.Time
 	ownerCIDRs        []netip.Prefix
+	protectedInfraIPs map[string]struct{}
+	protectedInfraPFX []netip.Prefix
 	ownerFPs          map[string]struct{}
 	activeSSHIPsFn    func() []string
 	whoOutputFn       func() (string, error)
@@ -182,23 +184,24 @@ func NewGuard(cfg *config.Config) *Guard {
 	}
 
 	g := &Guard{
-		cfg:              cfg,
-		ownerIPs:         make(map[string]whitelistEntry),
-		ownerSeenEver:    make(map[string]time.Time),
-		ownerKeyLoginIPs: make(map[string]time.Time),
-		revokedOwnerIPs:  make(map[string]time.Time),
-		ownerFPs:         make(map[string]struct{}),
-		procRoot:         "/proc",
-		nowFn:            time.Now,
-		selfPID:          os.Getpid(),
-		selfUID:          os.Getuid(),
-		selfExe:          resolveSelfExe(),
-		sshPort:          primarySSH,
-		sshPorts:         sshPorts,
-		protectedPorts:   make(map[int]string),
-		whoOutputFn:      defaultWhoOutput,
-		dockerInspectFn:  defaultDockerInspect,
-		systemdShowFn:    defaultSystemdShow,
+		cfg:               cfg,
+		ownerIPs:          make(map[string]whitelistEntry),
+		ownerSeenEver:     make(map[string]time.Time),
+		ownerKeyLoginIPs:  make(map[string]time.Time),
+		revokedOwnerIPs:   make(map[string]time.Time),
+		protectedInfraIPs: make(map[string]struct{}),
+		ownerFPs:          make(map[string]struct{}),
+		procRoot:          "/proc",
+		nowFn:             time.Now,
+		selfPID:           os.Getpid(),
+		selfUID:           os.Getuid(),
+		selfExe:           resolveSelfExe(),
+		sshPort:           primarySSH,
+		sshPorts:          sshPorts,
+		protectedPorts:    make(map[int]string),
+		whoOutputFn:       defaultWhoOutput,
+		dockerInspectFn:   defaultDockerInspect,
+		systemdShowFn:     defaultSystemdShow,
 	}
 
 	// Hard-coded anti-lockout ports: SSH, WireGuard, Tailscale, local PostgreSQL.

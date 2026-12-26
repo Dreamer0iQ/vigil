@@ -272,6 +272,19 @@ sudo vigil nodes re-pin <node-id> --sha256 <hex>
 sudo vigil nodes re-pin --all --sha256 <hex>
 ```
 
+For in-place binary upgrades using the built-in self-updater:
+
+```sh
+# Check if a newer GitHub Release exists
+vigil upd --check
+
+# Update laptop client (macOS/Linux/Windows) or daemon host (`solo`/`hub`/`node`)
+sudo vigil upd                  # Linux host (add --require-signature for strict Cosign/gh check)
+sudo vigil upd --auto-restart   # Non-interactive node upgrade after running `vigil nodes re-pin` on the Hub
+```
+
+> Passive update checks query GitHub Releases once every 12 hours (`dev` builds skip automatically). Set `VIGIL_NO_UPDATE_CHECK=1` to disable passive release notifications in CLI, TUI, Web `/api/overview`, and Telegram.
+
 Enable and verify:
 
 ```sh
@@ -295,7 +308,7 @@ cp .env.example .env
 docker compose --profile app up -d
 ```
 
-`docker-compose.yml` requires `POSTGRES_PASSWORD` (failing fast if unset), pins the Hub image tag (`ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.4.2}`, no `:latest`), connects `vigil` and digest-pinned `postgres:16-alpine` on the shared `vigil_net` bridge network (defaulting `POSTGRES_SSLMODE` to `disable` only on that isolated local bridge — set `POSTGRES_SSLMODE=require` for external Postgres), persists Ed25519 keys/TLS state in the named volume `vigil_state:/var/lib/vigil`, and publishes `8443:8443` (Hub WebSocket) and `127.0.0.1:9090:9090` (Web UI).
+`docker-compose.yml` requires `POSTGRES_PASSWORD` (failing fast if unset), pins the Hub image tag (`ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.5.1}${VIGIL_IMAGE_DIGEST:-}`, set `VIGIL_IMAGE_DIGEST=@sha256:...` for immutable digest pinning; no `:latest`), connects `vigil` and digest-pinned `postgres:16-alpine` on the shared `vigil_net` bridge network (defaulting `POSTGRES_SSLMODE` to `disable` only on that isolated local bridge — set `POSTGRES_SSLMODE=require` for external Postgres), persists Ed25519 keys/TLS state in the named volume `vigil_state:/var/lib/vigil`, and publishes `8443:8443` (Hub WebSocket) and `127.0.0.1:9090:9090` (Web UI).
 
 ### Local Build & Standalone `docker run`
 

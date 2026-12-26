@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -113,10 +112,10 @@ func registerFirewallActionTool(r *Registry, deps Deps) {
 					return "", protoErr
 				}
 				target = strconv.Itoa(p.Port)
-			} else if addr, err := netip.ParseAddr(strings.TrimSpace(p.IP)); err != nil {
-				return "", fmt.Errorf("invalid IP %q", p.IP)
+			} else if canonical, _, _, ok := policy.NormalizeBlockTarget(p.IP); !ok {
+				return "", fmt.Errorf("invalid IP or IPv6 /64 CIDR %q", p.IP)
 			} else {
-				p.IP = addr.Unmap().String()
+				p.IP = canonical
 				target = p.IP
 			}
 
@@ -320,14 +319,37 @@ func reapplyOnlyBlockedRules(ctx context.Context, preferredBackend, ip string, h
 }
 
 func isIPv6Target(ip string) bool {
-	if strings.TrimSpace(ip) == "" {
-		return false
+	_, _, isV6, ok := policy.NormalizeBlockTarget(ip)
+	return ok && isV6
+}
+
+func nftIPSetTarget(ip string, isV6 bool) nftSetTarget {
+	if isV6 && strings.Contains(ip, "/") {
+		return nftSetTarget{
+			setName:     "blocked_v6_cidr",
+			setType:     "ipv6_addr",
+			setFlags:    "flags interval;",
+			inputExpr:   "ip6 saddr @blocked_v6_cidr drop",
+			forwardExpr: "ip6 saddr @blocked_v6_cidr drop",
+			elem:        ip,
+		}
 	}
-	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
-	if err != nil {
-		return false
+	if isV6 {
+		return nftSetTarget{
+			setName:     "blocked_v6",
+			setType:     "ipv6_addr",
+			inputExpr:   "ip6 saddr @blocked_v6 drop",
+			forwardExpr: "ip6 saddr @blocked_v6 drop",
+			elem:        ip,
+		}
 	}
-	return addr.Unmap().Is6()
+	return nftSetTarget{
+		setName:     "blocked_v4",
+		setType:     "ipv4_addr",
+		inputExpr:   "ip saddr @blocked_v4 drop",
+		forwardExpr: "ip saddr @blocked_v4 drop",
+		elem:        ip,
+	}
 }
 
 // isUFWActive reports whether ufw is installed AND actively enforcing rules.
@@ -441,10 +463,7 @@ func inspectFirewallPreexistence(ctx context.Context, backend, op, ip string, po
 
 	case "nft":
 		if checkOp == "block_ip" {
-			setName := "blocked_v4"
-			if isIPv6Target(ip) {
-				setName = "blocked_v6"
-			}
+			setName := nftIPSetTarget(ip, isIPv6Target(ip)).setName
 			checked++
 			if _, err := runCmdFn(ctx, "nft", "get", "element", "inet", "vigil", setName, fmt.Sprintf("{ %s }", ip)); err == nil {
 				rules[nftRuleKey("block_ip", "")] = true
@@ -513,10 +532,10 @@ func sameFirewallIP(a, b string) bool {
 	if sa == sb {
 		return true
 	}
-	aa, errA := netip.ParseAddr(sa)
-	ab, errB := netip.ParseAddr(sb)
-	if errA == nil && errB == nil {
-		return aa.Unmap().WithZone("") == ab.Unmap().WithZone("")
+	ca, _, _, okA := policy.NormalizeBlockTarget(sa)
+	cb, _, _, okB := policy.NormalizeBlockTarget(sb)
+	if okA && okB {
+		return ca == cb
 	}
 	return false
 }
@@ -941,6 +960,7 @@ type nftSetTarget struct {
 	proto       string
 	setName     string
 	setType     string
+	setFlags    string
 	inputExpr   string
 	forwardExpr string
 	elem        string
@@ -959,25 +979,9 @@ func applyNFTablesTracked(ctx context.Context, op, ip string, port int, isV6 boo
 		if skipRules[rk] {
 			return "", nil, nil
 		}
-		if isV6 {
-			targets = append(targets, nftSetTarget{
-				ruleKey:     rk,
-				setName:     "blocked_v6",
-				setType:     "ipv6_addr",
-				inputExpr:   "ip6 saddr @blocked_v6 drop",
-				forwardExpr: "ip6 saddr @blocked_v6 drop",
-				elem:        ip,
-			})
-		} else {
-			targets = append(targets, nftSetTarget{
-				ruleKey:     rk,
-				setName:     "blocked_v4",
-				setType:     "ipv4_addr",
-				inputExpr:   "ip saddr @blocked_v4 drop",
-				forwardExpr: "ip saddr @blocked_v4 drop",
-				elem:        ip,
-			})
-		}
+		tgt := nftIPSetTarget(ip, isV6)
+		tgt.ruleKey = rk
+		targets = append(targets, tgt)
 	case "close_port", "open_port":
 		nftOp = "add"
 		if op == "open_port" {
@@ -1033,7 +1037,11 @@ func applyNFTablesTracked(ctx context.Context, op, ip string, port int, isV6 boo
 	var outputs []string
 	var applied []firewallStep
 	for _, tgt := range targets {
-		if out, err := runCmdFn(ctx, "nft", "add", "set", "inet", "vigil", tgt.setName, fmt.Sprintf("{ type %s; }", tgt.setType)); err != nil {
+		setSpec := fmt.Sprintf("{ type %s; }", tgt.setType)
+		if tgt.setFlags != "" {
+			setSpec = fmt.Sprintf("{ type %s; %s }", tgt.setType, tgt.setFlags)
+		}
+		if out, err := runCmdFn(ctx, "nft", "add", "set", "inet", "vigil", tgt.setName, setSpec); err != nil {
 			return combineOutputs(strings.Join(outputs, "\n"), string(out)), applied, fmt.Errorf("nft add set %s: %w", tgt.setName, err)
 		}
 		if nftOp == "add" {

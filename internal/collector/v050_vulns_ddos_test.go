@@ -635,16 +635,16 @@ func TestV050L4TCPSYNFloodSurvivalAndUrgentManager(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Poll 2: SYN_RECV=10, ListenDrops delta=+150 (>=100) -> SeverityHigh survival:hub-de-1:syn_flood!
+		// Poll 2: SYN_RECV=10, ListenDrops delta=+150 (>=100) without SyncookiesSent spike -> SeverityWarn survival:hub-de-1:listen_drops!
 		sigs, err = sc.Collect(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(sigs) != 1 || sigs[0].Fingerprint != "survival:hub-de-1:syn_flood" || sigs[0].Severity != core.SeverityHigh || sigs[0].ForceImmediate {
-			t.Fatalf("expected SeverityHigh (non-ForceImmediate) on ListenDrops=+150, got %+v", sigs)
+		if len(sigs) != 1 || sigs[0].Fingerprint != "survival:hub-de-1:listen_drops" || sigs[0].Severity != core.SeverityWarn || sigs[0].ForceImmediate {
+			t.Fatalf("expected SeverityWarn listen_drops (non-ForceImmediate) on ListenDrops=+150 with low SYN_RECV, got %+v", sigs)
 		}
-		if sigs[0].Title != "TCP SYN flood on hub-de-1 (SYN_RECV=10, ListenDrops=+150)" {
-			t.Fatalf("unexpected title: %q", sigs[0].Title)
+		if sigs[0].Title != "TCP listen queue drops on hub-de-1 (ListenDrops=+150, ListenOverflows=+60, SYN_RECV=10)" {
+			t.Fatalf("unexpected listen_drops title: %q", sigs[0].Title)
 		}
 		if sigs[0].RawData["listen_drops_delta"] != uint64(150) || sigs[0].RawData["listen_overflows_delta"] != uint64(60) {
 			t.Fatalf("unexpected netstat deltas in RawData: %+v", sigs[0].RawData)

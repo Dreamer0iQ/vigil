@@ -24,9 +24,10 @@ import (
 const (
 	defaultCronInterval    = 5 * time.Minute
 	cronMaxFileBytes       = 256 * 1024 // 256 KiB cap per crontab file
-	cronMaxScriptInspect   = 4 * 1024   // 4 KiB cap for periodic script inspection
-	cronMaxEntries         = 500        // total collected cron/timer entries cap
-	cronMaxCommandChars    = 512        // redacted command display cap
+	cronMaxScriptInspect   = cronMaxFileBytes
+	cronMaxEntries         = 500 // total collected cron/timer entries cap
+	cronTimerMinReserve    = 100 // guaranteed capacity reserved for systemd timers
+	cronMaxCommandChars    = 512 // redacted command display cap
 	cronSystemctlTimeout   = 5 * time.Second
 	cronMaxSystemctlOutput = 2 * 1024 * 1024 // 2 MiB cap on systemctl stdout
 )
@@ -211,8 +212,8 @@ func (c *CronCollector) scan(ctx context.Context) []core.CronJob {
 
 	jobs := make([]core.CronJob, 0, 32)
 	seenJobs := make(map[string]struct{})
-	addJob := func(job core.CronJob) bool {
-		if len(jobs) >= cronMaxEntries {
+	addJobCapped := func(job core.CronJob, limit int) bool {
+		if len(jobs) >= limit {
 			return false
 		}
 		fileKey := job.FilePath
@@ -225,123 +226,153 @@ func (c *CronCollector) scan(ctx context.Context) []core.CronJob {
 		}
 		seenJobs[key] = struct{}{}
 		jobs = append(jobs, job)
-		return len(jobs) < cronMaxEntries
+		return len(jobs) < limit
 	}
 
-	// 1. System crontabs (e.g. /etc/crontab) — 6th field is user.
-	for _, path := range crontabFiles {
-		if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
-			return jobs
-		}
-		for _, job := range parseCrontabFile(path, nodeID, "", true, redactor) {
-			if !addJob(job) {
-				return jobs
-			}
-		}
+	cronCap := cronMaxEntries
+	if listTimersFn != nil && cronMaxEntries > cronTimerMinReserve {
+		cronCap = cronMaxEntries - cronTimerMinReserve
 	}
 
-	// 2. System cron.d directories (e.g. /etc/cron.d/*) — 6th field is user.
-	for _, dir := range cronDirs {
-		if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
-			return jobs
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
+cronLoop:
+	for {
+		// 1. System crontabs (e.g. /etc/crontab) — 6th field is user.
+		for _, path := range crontabFiles {
+			if ctx.Err() != nil {
 				return jobs
 			}
-			if shouldSkipCronDirEntry(entry, false) {
-				continue
+			if len(jobs) >= cronCap {
+				break cronLoop
 			}
-			fullPath := filepath.Join(dir, entry.Name())
-			for _, job := range parseCrontabFile(fullPath, nodeID, "", true, redactor) {
-				if !addJob(job) {
-					return jobs
+			for _, job := range parseCrontabFile(path, nodeID, "", true, redactor) {
+				if !addJobCapped(job, cronCap) {
+					break cronLoop
 				}
 			}
 		}
-	}
 
-	// 3. Periodic script directories (/etc/cron.{hourly,daily,weekly,monthly}/*).
-	sortedPeriodDirs := make([]string, 0, len(periodDirs))
-	for dir := range periodDirs {
-		sortedPeriodDirs = append(sortedPeriodDirs, dir)
-	}
-	sort.Strings(sortedPeriodDirs)
-	for _, dir := range sortedPeriodDirs {
-		if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
-			return jobs
-		}
-		schedule := periodDirs[dir]
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
+		// 2. System cron.d directories (e.g. /etc/cron.d/*) — 6th field is user.
+		for _, dir := range cronDirs {
+			if ctx.Err() != nil {
 				return jobs
 			}
-			if shouldSkipCronDirEntry(entry, false) {
+			if len(jobs) >= cronCap {
+				break cronLoop
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
 				continue
 			}
-			fullPath := filepath.Join(dir, entry.Name())
-			scriptBody, ok := readBoundedRegularFile(fullPath, cronMaxScriptInspect)
-			if !ok {
-				continue
-			}
-			suspicious, reason := analyzeCronRisk("", stripShellComments(scriptBody))
-			redactedCmd := sanitizeCronCommand(fullPath, redactor)
-			job := core.CronJob{
-				NodeID:     nodeID,
-				Kind:       "cron",
-				Source:     fullPath,
-				Schedule:   schedule,
-				User:       "root",
-				Command:    redactedCmd,
-				FilePath:   fullPath,
-				Suspicious: suspicious,
-				RiskReason: reason,
-			}
-			if !addJob(job) {
-				return jobs
-			}
-		}
-	}
-
-	// 4. User spool crontabs (/var/spool/cron/crontabs/*, /var/spool/cron/*).
-	for _, dir := range spoolDirs {
-		if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
-			return jobs
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if ctx.Err() != nil || len(jobs) >= cronMaxEntries {
-				return jobs
-			}
-			if shouldSkipCronDirEntry(entry, true) {
-				continue
-			}
-			fullPath := filepath.Join(dir, entry.Name())
-			user := entry.Name()
-			for _, job := range parseCrontabFile(fullPath, nodeID, user, false, redactor) {
-				if !addJob(job) {
+			for _, entry := range entries {
+				if ctx.Err() != nil {
 					return jobs
+				}
+				if len(jobs) >= cronCap {
+					break cronLoop
+				}
+				if shouldSkipCronDirEntry(entry, false) {
+					continue
+				}
+				fullPath := filepath.Join(dir, entry.Name())
+				for _, job := range parseCrontabFile(fullPath, nodeID, "", true, redactor) {
+					if !addJobCapped(job, cronCap) {
+						break cronLoop
+					}
 				}
 			}
 		}
+
+		// 3. Periodic script directories (/etc/cron.{hourly,daily,weekly,monthly}/*).
+		sortedPeriodDirs := make([]string, 0, len(periodDirs))
+		for dir := range periodDirs {
+			sortedPeriodDirs = append(sortedPeriodDirs, dir)
+		}
+		sort.Strings(sortedPeriodDirs)
+		for _, dir := range sortedPeriodDirs {
+			if ctx.Err() != nil {
+				return jobs
+			}
+			if len(jobs) >= cronCap {
+				break cronLoop
+			}
+			schedule := periodDirs[dir]
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return jobs
+				}
+				if len(jobs) >= cronCap {
+					break cronLoop
+				}
+				if shouldSkipCronDirEntry(entry, false) {
+					continue
+				}
+				fullPath := filepath.Join(dir, entry.Name())
+				scriptBody, ok := readBoundedRegularFile(fullPath, cronMaxScriptInspect)
+				if !ok {
+					continue
+				}
+				suspicious, reason := analyzeCronRisk("", stripShellComments(scriptBody))
+				redactedCmd := sanitizeCronCommand(fullPath, redactor)
+				job := core.CronJob{
+					NodeID:     nodeID,
+					Kind:       "cron",
+					Source:     fullPath,
+					Schedule:   schedule,
+					User:       "root",
+					Command:    redactedCmd,
+					FilePath:   fullPath,
+					Suspicious: suspicious,
+					RiskReason: reason,
+				}
+				if !addJobCapped(job, cronCap) {
+					break cronLoop
+				}
+			}
+		}
+
+		// 4. User spool crontabs (/var/spool/cron/crontabs/*, /var/spool/cron/*).
+		for _, dir := range spoolDirs {
+			if ctx.Err() != nil {
+				return jobs
+			}
+			if len(jobs) >= cronCap {
+				break cronLoop
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return jobs
+				}
+				if len(jobs) >= cronCap {
+					break cronLoop
+				}
+				if shouldSkipCronDirEntry(entry, true) {
+					continue
+				}
+				fullPath := filepath.Join(dir, entry.Name())
+				user := entry.Name()
+				for _, job := range parseCrontabFile(fullPath, nodeID, user, false, redactor) {
+					if !addJobCapped(job, cronCap) {
+						break cronLoop
+					}
+				}
+			}
+		}
+		break
 	}
 
 	// 5. Systemd timers (bounded 5s, gracefully skipped when unavailable).
 	if ctx.Err() == nil && len(jobs) < cronMaxEntries && listTimersFn != nil {
 		timerJobs := collectSystemdTimers(ctx, nodeID, listTimersFn, showUnitFn, redactor, cronMaxEntries-len(jobs))
 		for _, job := range timerJobs {
-			if !addJob(job) {
+			if !addJobCapped(job, cronMaxEntries) {
 				return jobs
 			}
 		}
@@ -425,7 +456,24 @@ func parseCrontabContent(content, path, nodeID, defaultUser string, hasUserField
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if isCronEnvLine(line) {
+		if isEnv, envSusp, envReason := analyzeCronEnvLine(line); isEnv {
+			if envSusp {
+				user := defaultUser
+				if user == "" {
+					user = "root"
+				}
+				jobs = append(jobs, core.CronJob{
+					NodeID:     nodeID,
+					Kind:       "cron",
+					Source:     path,
+					Schedule:   "@env",
+					User:       user,
+					Command:    sanitizeCronCommand(line, redactor),
+					FilePath:   path,
+					Suspicious: true,
+					RiskReason: envReason,
+				})
+			}
 			continue
 		}
 
@@ -452,26 +500,143 @@ func parseCrontabContent(content, path, nodeID, defaultUser string, hasUserField
 }
 
 func isCronEnvLine(line string) bool {
+	isEnv, _, _ := analyzeCronEnvLine(line)
+	return isEnv
+}
+
+func analyzeCronEnvLine(line string) (isEnv, suspicious bool, reason string) {
 	eq := strings.IndexByte(line, '=')
 	if eq <= 0 {
-		return false
+		return false, false, ""
 	}
 	key := strings.TrimSpace(line[:eq])
 	if key == "" {
-		return false
+		return false, false, ""
 	}
 	for i := 0; i < len(key); i++ {
 		ch := key[i]
 		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
 		isDigit := ch >= '0' && ch <= '9'
 		if i == 0 && !isLetter {
-			return false
+			return false, false, ""
 		}
 		if i > 0 && !isLetter && !isDigit {
-			return false
+			return false, false, ""
 		}
 	}
-	return true
+
+	val := strings.TrimSpace(line[eq+1:])
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = strings.TrimSpace(val[1 : len(val)-1])
+	}
+
+	var reasons []string
+	addReason := func(r string) {
+		for _, ex := range reasons {
+			if ex == r {
+				return
+			}
+		}
+		reasons = append(reasons, r)
+	}
+
+	upperKey := strings.ToUpper(key)
+	switch upperKey {
+	case "LD_PRELOAD":
+		if val != "" {
+			addReason("LD_PRELOAD env injection")
+		}
+	case "LD_LIBRARY_PATH":
+		if val != "" && hasSuspiciousLDLibraryPath(val) {
+			addReason("suspicious LD_LIBRARY_PATH env")
+		}
+	case "BASH_ENV", "ENV", "PROMPT_COMMAND", "ZDOTDIR":
+		if val != "" {
+			addReason(fmt.Sprintf("shell hook env injection (%s)", upperKey))
+		}
+	case "PYTHONPATH", "NODE_OPTIONS", "PERL5OPT", "PERL5LIB", "RUBYOPT":
+		if val != "" {
+			addReason(fmt.Sprintf("interpreter preload env (%s)", upperKey))
+		}
+	case "SHELL":
+		if val != "" && !isStandardCronShell(val) {
+			addReason("non-standard cron SHELL")
+		}
+	case "PATH":
+		if hasUnsafeCronPATH(val) {
+			addReason("unsafe cron PATH")
+		}
+	}
+
+	if rSusp, rReason := analyzeCronRisk(line, ""); rSusp {
+		for _, part := range strings.Split(rReason, "; ") {
+			if part != "" {
+				addReason(part)
+			}
+		}
+	}
+
+	if len(reasons) == 0 {
+		return true, false, ""
+	}
+	return true, true, strings.Join(reasons, "; ")
+}
+
+func isStandardCronShell(val string) bool {
+	switch strings.TrimSpace(val) {
+	case "/bin/sh", "/usr/bin/sh",
+		"/bin/bash", "/usr/bin/bash",
+		"/bin/dash", "/usr/bin/dash",
+		"/bin/zsh", "/usr/bin/zsh":
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnsafeCronDirPrefix(seg string) bool {
+	for _, pfx := range []string{"/tmp", "/var/tmp", "/dev/shm", "/home", "/root"} {
+		if seg == pfx || strings.HasPrefix(seg, pfx+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafeCronPATH(val string) bool {
+	if val == "" {
+		return true
+	}
+	for _, seg := range strings.Split(val, ":") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || !strings.HasPrefix(seg, "/") {
+			return true
+		}
+		if isUnsafeCronDirPrefix(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuspiciousLDLibraryPath(val string) bool {
+	for _, seg := range strings.Split(val, ":") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || !strings.HasPrefix(seg, "/") || isUnsafeCronDirPrefix(seg) {
+			return true
+		}
+		allowed := false
+		for _, std := range []string{"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64"} {
+			if seg == std || strings.HasPrefix(seg, std+"/") {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCronLine(line, defaultUser string, hasUserField bool) (schedule, user, cmd string, ok bool) {
@@ -759,7 +924,7 @@ func parseSystemdShowOutput(out string) map[string]systemdUnitInfo {
 			curID = strings.TrimSpace(val)
 		case "User":
 			curUser = strings.TrimSpace(val)
-		case "ExecStart":
+		case "ExecStart", "ExecStartPre", "ExecStartPost", "ExecCondition", "ExecReload":
 			if parsed := parseSystemdExecStart(val); parsed != "" {
 				curExecs = append(curExecs, parsed)
 			}
@@ -876,7 +1041,7 @@ func defaultSystemdShowUnits(ctx context.Context, units []string) (string, error
 		return "", nil
 	}
 	args := make([]string, 0, len(units)+4)
-	args = append(args, "show", "--property=Id,User,ExecStart", "--no-pager", "--")
+	args = append(args, "show", "--property=Id,User,ExecStart,ExecStartPre,ExecStartPost,ExecCondition,ExecReload", "--no-pager", "--")
 	for _, u := range units {
 		if isSafeSystemdUnitName(u) {
 			args = append(args, u)

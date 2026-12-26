@@ -13,13 +13,16 @@ import {
 } from "@mantine/core";
 import {
   DotsThree,
+  GearSix,
   Graph,
   Info,
   Key,
   Lock,
   Plus,
   Power,
+  ShieldCheck,
   Trash,
+  WarningCircle,
 } from "@phosphor-icons/react";
 import { fmtAgo, fmtRemaining } from "../api";
 
@@ -28,9 +31,13 @@ interface NodesViewProps {
   trustRules: any[];
   role?: string;
   loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onAddNode: () => void;
   onCloudAction: (nodeId: string, action: "firewall_lock" | "snap_off") => void;
   onRepinNode?: (nodeId: string) => void;
+  onUnquarantineNode?: (nodeId: string) => void;
+  onEditCloudBinding?: (node: any) => void;
   onOpenInGraph: (nodeId: string) => void;
   onAddTrust: () => void;
   onDeleteTrust: (id: string) => void;
@@ -53,9 +60,13 @@ export function NodesView({
   trustRules,
   role = "solo",
   loading = false,
+  error = null,
+  onRetry,
   onAddNode,
   onCloudAction,
   onRepinNode,
+  onUnquarantineNode,
+  onEditCloudBinding,
   onOpenInGraph,
   onAddTrust,
   onDeleteTrust,
@@ -63,6 +74,18 @@ export function NodesView({
   const isHub = String(role || "solo").toLowerCase() === "hub";
   return (
     <Stack gap="md">
+      {error && !loading && (
+        <Alert variant="light" color="red" icon={<WarningCircle size={16} />} role="alert">
+          <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+            <Text size="xs">{error}</Text>
+            {onRetry && (
+              <Button size="xs" variant="default" onClick={onRetry}>
+                Retry
+              </Button>
+            )}
+          </Group>
+        </Alert>
+      )}
       {!isHub && (
         <Alert variant="light" color="gray" icon={<Info size={16} />} py="xs">
           <Text size="xs">
@@ -184,24 +207,40 @@ export function NodesView({
                           >
                             Graph
                           </Button>
-                          <Menu position="bottom-end" width={190}>
+                          <Menu position="bottom-end" width={205}>
                             <Menu.Target>
                               <ActionIcon variant="subtle" color="gray" size="sm" aria-label={`Actions for ${n.name}`}>
                                 <DotsThree size={16} weight="bold" />
                               </ActionIcon>
                             </Menu.Target>
                             <Menu.Dropdown>
-                              {onRepinNode && (
-                                <>
-                                  <Menu.Item
-                                    leftSection={<Key size={14} />}
-                                    onClick={() => onRepinNode(n.id)}
-                                  >
-                                    Re-pin binary hash
-                                  </Menu.Item>
-                                  <Menu.Divider />
-                                </>
+                              {isHub && onRepinNode && (
+                                <Menu.Item
+                                  leftSection={<Key size={14} />}
+                                  onClick={() => onRepinNode(n.id)}
+                                >
+                                  Re-pin binary hash
+                                </Menu.Item>
                               )}
+                              {onUnquarantineNode && String(n.status || "").toLowerCase() === "tampered" && (
+                                <Menu.Item
+                                  leftSection={<ShieldCheck size={14} />}
+                                  onClick={() => onUnquarantineNode(n.id)}
+                                >
+                                  Unquarantine node
+                                </Menu.Item>
+                              )}
+                              {onEditCloudBinding && (
+                                <Menu.Item
+                                  leftSection={<GearSix size={14} />}
+                                  onClick={() => onEditCloudBinding(n)}
+                                >
+                                  Edit cloud binding
+                                </Menu.Item>
+                              )}
+                              {((isHub && onRepinNode) ||
+                                (onUnquarantineNode && String(n.status || "").toLowerCase() === "tampered") ||
+                                onEditCloudBinding) && <Menu.Divider />}
                               <Menu.Item
                                 color="red"
                                 leftSection={<Lock size={14} />}

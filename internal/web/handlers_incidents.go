@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -243,20 +245,88 @@ func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "incident id is required")
 		return
 	}
+	if _, resolving := s.resolvingIncidents.Load(id); resolving {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is currently being resolved", id))
+		return
+	}
 	if _, loaded := s.analyzingIncidents.LoadOrStore(id, struct{}{}); loaded {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being analyzed", id))
 		return
 	}
 	defer s.analyzingIncidents.Delete(id)
 
-	analyzeCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
-	defer cancel()
+	var preloadedInc *core.Incident
+	if s.deps.Store != nil {
+		inc, err := s.deps.Store.GetIncident(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+			writeError(w, http.StatusConflict, fmt.Sprintf("incident %s cannot be analyzed (status: %s)", id, inc.Status))
+			return
+		}
+		preloadedInc = inc
+	}
 
 	if s.deps.AnalyzeIncidentFn != nil {
 		if s.deps.AgentEngine == nil && s.localPaused.Load() {
 			writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
 			return
 		}
+	} else {
+		if s.deps.Store == nil {
+			writeError(w, http.StatusNotImplemented, "store not configured")
+			return
+		}
+		if s.isPaused() {
+			writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
+			return
+		}
+		if s.deps.AgentEngine == nil {
+			writeError(w, http.StatusServiceUnavailable, "LLM agent engine not configured")
+			return
+		}
+		if !s.isLLMConfiguredForAnalysis(r.Context()) {
+			writeError(w, http.StatusServiceUnavailable, "LLM provider not configured; set an API key or local provider first")
+			return
+		}
+	}
+
+	if s.analyzeSem != nil {
+		select {
+		case s.analyzeSem <- struct{}{}:
+			defer func() { <-s.analyzeSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusTooManyRequests, "too many concurrent incident analyses in progress; retry shortly")
+			return
+		}
+	}
+	if s.analyzeLimiter != nil {
+		if allowed, retryAfter := s.analyzeLimiter.allow("global", time.Now()); !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "incident analysis rate limit exceeded; retry shortly")
+			return
+		}
+	}
+	if _, resolving := s.resolvingIncidents.Load(id); resolving {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is currently being resolved", id))
+		return
+	}
+
+	analyzeCtx, cancel := context.WithTimeout(r.Context(), defaultAgentRequestTimeout)
+	defer cancel()
+
+	if s.deps.AnalyzeIncidentFn != nil {
 		updated, err := s.deps.AnalyzeIncidentFn(analyzeCtx, id)
 		if err != nil {
 			switch {
@@ -282,34 +352,22 @@ func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.deps.Store == nil {
-		writeError(w, http.StatusNotImplemented, "store not configured")
-		return
-	}
-	inc, err := s.deps.Store.GetIncident(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "incident not found")
+	inc := preloadedInc
+	if inc == nil {
+		var err error
+		inc, err = s.deps.Store.GetIncident(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-		return
-	}
-	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
-		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s cannot be analyzed (status: %s)", id, inc.Status))
-		return
-	}
-	if s.isPaused() {
-		writeError(w, http.StatusServiceUnavailable, "agent is paused; resume kill-switch to analyze incidents")
-		return
-	}
-	if s.deps.AgentEngine == nil {
-		writeError(w, http.StatusServiceUnavailable, "LLM agent engine not configured")
-		return
-	}
-	if !s.isLLMConfiguredForAnalysis(r.Context()) {
-		writeError(w, http.StatusServiceUnavailable, "LLM provider not configured; set an API key or local provider first")
-		return
+		if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
+			writeError(w, http.StatusConflict, fmt.Sprintf("incident %s cannot be analyzed (status: %s)", id, inc.Status))
+			return
+		}
 	}
 
 	updated, err := s.deps.AgentEngine.TriageIncident(analyzeCtx, inc)
@@ -324,9 +382,23 @@ func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
 	if updated == nil {
 		updated = inc
 	}
+	if _, resolving := s.resolvingIncidents.Load(id); resolving {
+		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is currently being resolved", id))
+		return
+	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer saveCancel()
-	if atomicStore, ok := s.deps.Store.(core.IncidentAtomicStore); ok {
+	if casStore, ok := s.deps.Store.(core.IncidentTriageCASStore); ok {
+		saved, sErr := casStore.SaveTriageResultIfOpen(saveCtx, *updated)
+		if sErr != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(sErr.Error()))
+			return
+		}
+		if !saved {
+			writeError(w, http.StatusConflict, fmt.Sprintf("incident %s was modified or closed during analysis", id))
+			return
+		}
+	} else if atomicStore, ok := s.deps.Store.(core.IncidentAtomicStore); ok {
 		if err := atomicStore.SaveTriageResult(saveCtx, *updated); err != nil {
 			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 			return

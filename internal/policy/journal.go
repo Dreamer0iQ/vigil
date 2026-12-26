@@ -295,13 +295,69 @@ func (j *Journal) lockActionFile(actionID string) (func(), error) {
 	return unlock, nil
 }
 
-func isNonReversibleActionType(actionType string) bool {
+// IsNonReversibleActionType reports whether actionType is permanently
+// non-reversible (never eligible for 24h Undo).
+func IsNonReversibleActionType(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "patch_package", "clean_cache", "kill_process":
+	case "patch_package",
+		"clean_cache",
+		"kill_process",
+		"vuln_quarantine",
+		"vuln_restore",
+		"node_repin",
+		"node_unquarantine",
+		"node_set_cloud",
+		"cloud_firewall_lock",
+		"cloud_snapshot",
+		"cloud_power_off",
+		"cloud_suspend",
+		"cloud_snap_off":
 		return true
 	default:
 		return false
 	}
+}
+
+func isNonReversibleActionType(actionType string) bool {
+	return IsNonReversibleActionType(actionType)
+}
+
+// CanUndoAction reports whether rec is eligible for manual 24h Undo at now:
+// status must be "applied" (or "failed" with undo_attempted=true), undo window
+// must not have expired, and action type/snapshot must be reversible.
+func CanUndoAction(rec core.ActionRecord, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	status := strings.ToLower(strings.TrimSpace(rec.Status))
+	switch status {
+	case core.ActionStatusApplied:
+	case core.ActionStatusFailed:
+		if !isSnapshotUndoAttempted(rec.SnapshotJSON) {
+			return false
+		}
+	default:
+		return false
+	}
+	if rec.UndoExpiresAt == nil || !now.Before(*rec.UndoExpiresAt) {
+		return false
+	}
+	if IsNonReversibleActionType(rec.ActionType) || isSnapshotMarkedNonReversible(rec.SnapshotJSON) {
+		return false
+	}
+	return true
+}
+
+// CanConfirmAction reports whether rec has an active, un-expired Dead-Man's Switch
+// window eligible for "Keep change" confirmation at now.
+func CanConfirmAction(rec core.ActionRecord, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if strings.ToLower(strings.TrimSpace(rec.Status)) != core.ActionStatusApplied {
+		return false
+	}
+	return rec.DeadmanExpiresAt != nil && now.Before(*rec.DeadmanExpiresAt)
 }
 
 func isSnapshotMarkedNonReversible(snapshotJSON string) bool {

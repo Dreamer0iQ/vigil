@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   ActionIcon,
+  Alert,
   Anchor,
   Badge,
   Button,
@@ -27,8 +28,9 @@ import {
   DotsThree,
   MagnifyingGlass,
   Prohibit,
+  WarningCircle,
 } from "@phosphor-icons/react";
-import { handleKeyboardActivate, sevColor } from "../api";
+import { canQuarantineVuln, handleKeyboardActivate, sevColor } from "../api";
 
 export interface VulnFinding {
   id: string;
@@ -70,6 +72,8 @@ interface PackageGroup {
 interface VulnsViewProps {
   vulns: VulnFinding[];
   loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onScan: () => void;
   scanning: boolean;
   onAction: (id: string, act: "quarantine" | "restore" | "accept") => void | Promise<void>;
@@ -186,6 +190,8 @@ function buildPackageGroups(items: VulnFinding[]): PackageGroup[] {
 export function VulnsView({
   vulns,
   loading = false,
+  error = null,
+  onRetry,
   onScan,
   scanning,
   onAction,
@@ -322,24 +328,28 @@ export function VulnsView({
   };
 
   const requestSingleQuarantine = (v: VulnFinding) => {
+    const svc = String(v.service || "").trim();
+    if (!svc) return;
     setQuarantineConfirm({
       title: `Quarantine ${v.cve} (${v.pkg})`,
-      service: v.service && v.service !== "system" ? v.service : undefined,
+      service: svc,
       count: 1,
       onConfirm: () => runSingleAction(v.id, "quarantine"),
     });
   };
 
   const requestPackageQuarantine = (grp: PackageGroup) => {
-    if (grp.openItems.length === 0) return;
+    const targets = grp.openItems.filter(canQuarantineVuln);
+    const svc = String(grp.service || targets[0]?.service || "").trim();
+    if (targets.length === 0 || !svc) return;
     setQuarantineConfirm({
       title:
-        grp.openItems.length > 1
-          ? `Quarantine ${grp.pkg} (${grp.openItems.length} CVEs)`
+        targets.length > 1
+          ? `Quarantine ${grp.pkg} (${targets.length} CVEs)`
           : `Quarantine ${grp.pkg}`,
-      service: grp.service && grp.service !== "system" ? grp.service : undefined,
-      count: grp.openItems.length,
-      onConfirm: () => runPackageAction(grp, "quarantine"),
+      service: svc,
+      count: targets.length,
+      onConfirm: () => runPackageAction({ ...grp, openItems: targets }, "quarantine"),
     });
   };
 
@@ -410,8 +420,25 @@ export function VulnsView({
         </Group>
       </Group>
 
+      {/* Error banner */}
+      {error && !loading && (
+        <Alert
+          variant="light"
+          color="red"
+          icon={<WarningCircle size={16} />}
+          role="alert"
+        >
+          <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+            <Text size="xs">{error}</Text>
+            <Button size="xs" variant="default" onClick={onRetry || onScan}>
+              Retry
+            </Button>
+          </Group>
+        </Alert>
+      )}
+
       {/* Calm fallback notice when 0 actionable CVEs */}
-      {!loading && fallbackNotice && (
+      {!loading && !error && fallbackNotice && (
         <Paper px="md" py="xs" style={{ background: "var(--vigil-surface-2)" }}>
           <Group gap="xs" wrap="nowrap">
             <CheckCircle size={15} color="var(--vigil-ok)" style={{ flexShrink: 0 }} />
@@ -460,7 +487,9 @@ export function VulnsView({
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 7 : 6}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">
-                      {search.trim()
+                      {error
+                        ? "Unable to load vulnerabilities."
+                        : search.trim()
                         ? "No matching packages."
                         : activeFilter === "actionable"
                         ? "No critical or internet-exposed vulnerabilities."
@@ -479,6 +508,8 @@ export function VulnsView({
                     grp.service && grp.service !== "system" ? grp.service : "",
                   ].filter(Boolean);
                   const singleStatus = grp.statuses.size === 1 ? Array.from(grp.statuses)[0] : "mixed";
+                  const grpQuarantinable = grp.openItems.filter(canQuarantineVuln);
+                  const grpCanQuarantine = grpQuarantinable.length > 0;
 
                   return (
                     <Fragment key={grp.key}>
@@ -618,10 +649,18 @@ export function VulnsView({
                                   <Menu.Item
                                     color="red"
                                     leftSection={<Prohibit size={14} />}
+                                    disabled={!grpCanQuarantine}
+                                    title={
+                                      !grpCanQuarantine
+                                        ? "No systemd service linked — patch or Accept 7d"
+                                        : undefined
+                                    }
                                     onClick={() => requestPackageQuarantine(grp)}
                                   >
-                                    {grp.openItems.length > 1
-                                      ? `Quarantine all (${grp.openItems.length})`
+                                    {!grpCanQuarantine
+                                      ? "Quarantine (no service)"
+                                      : grpQuarantinable.length > 1
+                                      ? `Quarantine all (${grpQuarantinable.length})`
                                       : "Quarantine"}
                                   </Menu.Item>
                                 </>
@@ -729,9 +768,17 @@ export function VulnsView({
                                             <Menu.Item
                                               color="red"
                                               leftSection={<Prohibit size={13} />}
+                                              disabled={!canQuarantineVuln(v)}
+                                              title={
+                                                !canQuarantineVuln(v)
+                                                  ? "No systemd service linked — patch or Accept 7d"
+                                                  : undefined
+                                              }
                                               onClick={() => requestSingleQuarantine(v)}
                                             >
-                                              Quarantine
+                                              {canQuarantineVuln(v)
+                                                ? "Quarantine"
+                                                : "Quarantine (no service)"}
                                             </Menu.Item>
                                           </>
                                         )}
@@ -800,7 +847,7 @@ export function VulnsView({
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 6 : 5}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">
-                      No matching vulnerabilities.
+                      {error ? "Unable to load vulnerabilities." : "No matching vulnerabilities."}
                     </Text>
                   </Table.Td>
                 </Table.Tr>
@@ -923,9 +970,15 @@ export function VulnsView({
                               <Menu.Item
                                 color="red"
                                 leftSection={<Prohibit size={14} />}
+                                disabled={!canQuarantineVuln(v)}
+                                title={
+                                  !canQuarantineVuln(v)
+                                    ? "No systemd service linked — patch or Accept 7d"
+                                    : undefined
+                                }
                                 onClick={() => requestSingleQuarantine(v)}
                               >
-                                Quarantine
+                                {canQuarantineVuln(v) ? "Quarantine" : "Quarantine (no service)"}
                               </Menu.Item>
                             </>
                           )}
@@ -1009,7 +1062,7 @@ export function VulnsView({
         title={quarantineConfirm?.title || "Confirm Quarantine"}
       >
         <Stack gap="md">
-          {quarantineConfirm?.service ? (
+          {quarantineConfirm?.service && quarantineConfirm.service !== "system" ? (
             <Text size="sm" c="dimmed">
               Quarantining will stop and disable the associated systemd service (
               <Text span className="mono">
@@ -1019,9 +1072,9 @@ export function VulnsView({
             </Text>
           ) : (
             <Text size="sm" c="dimmed">
-              No systemd service is linked to this package. Vigil will mark{" "}
-              {quarantineConfirm?.count || 0} CVE finding(s) as quarantined without stopping any
-              service.
+              This finding is scoped to <Text span className="mono">system</Text>. Vigil will mark{" "}
+              {quarantineConfirm?.count || 0} CVE finding(s) as quarantined without stopping a
+              dedicated unit.
             </Text>
           )}
           <Group justify="flex-end" gap="xs">

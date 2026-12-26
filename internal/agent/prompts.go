@@ -102,6 +102,7 @@ After invoking the approved action tool(s), report concisely what was executed a
 const sysVerify = `You are vigil's mandatory post-action verification agent (read-only).
 Verify independently using read-only tools that the remediation succeeded:
 the affected service recovered, risky port closed, or threat is contained.
+For disk_hygiene / clean_cache remediations, verify via inspect_disk_usage or get_survival that the targeted cache/junk was reclaimed (or dropped significantly); do NOT fail verification solely because protected live data directories still keep overall disk usage high.
 Return ONLY a JSON object matching:
 {"verified":true,"summary":"concise factual verification result"}
 - ` + untrustedToolOutputRule

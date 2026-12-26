@@ -100,13 +100,13 @@ func (m Model) handleVulnsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, m.setToast("No vulnerability selected", true)
 		}
+		svcLabel := SanitizeTerminalText(v.Service, false)
+		if strings.TrimSpace(svcLabel) == "" {
+			return m, m.setToast("Cannot quarantine: no linked service (use [x] Accept instead)", true)
+		}
 		risk := "HIGH"
 		if v.KEV || v.CVSS >= 9.0 {
 			risk = "CRITICAL"
-		}
-		svcLabel := SanitizeTerminalText(v.Service, false)
-		if svcLabel == "" {
-			svcLabel = SanitizeTerminalText(v.Pkg, false)
 		}
 		safeCVE := SanitizeTerminalText(v.CVE, false)
 		safePkg := SanitizeTerminalText(v.Pkg, false)

@@ -58,6 +58,7 @@ type Callbacks struct {
 	OnUnban                func(ctx context.Context, ip string) (string, error)
 	OnTrust                func(ctx context.Context, inc *core.Incident, days int) error
 	OnBanIP                func(ctx context.Context, ip string, reason string) error
+	OnBanIPOnNode          func(ctx context.Context, nodeID, ip, reason string) error
 	OnGetSurvival          func(ctx context.Context) (*core.SurvivalMetrics, error)
 	OnGetPorts             func(ctx context.Context) ([]core.PortExposure, error)
 	OnGetServices          func(ctx context.Context) ([]core.ServiceStatus, error)
@@ -697,7 +698,7 @@ func (b *Bot) NotifyOwnerSSHLogin(ctx context.Context, nodeID, user, ip, fingerp
 	if fingerprint != "" {
 		fmt.Fprintf(&sb, "\n%s: %s", EscapeHTML(ui.OwnerSSHKey), FormatCode(fingerprint))
 	}
-	markup := buildOwnerSSHKeyboardWith(ip, b.lang, b.callbackData)
+	markup := buildOwnerSSHKeyboardWith(nodeID, ip, b.lang, b.callbackData)
 	var firstErr error
 	for _, chatID := range b.cfg.AllowedChatIDs {
 		if _, err := b.client.SendMessage(ctx, SendMessageRequest{

@@ -35,6 +35,9 @@ func (m Model) handleAskFocusedKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if prompt == "" {
 			return m, nil
 		}
+		if m.askWaiting {
+			return m, m.setToast("Waiting for previous LLM reply...", false)
+		}
 		m.askInput.Reset()
 		return m.submitAskPrompt(prompt)
 	}

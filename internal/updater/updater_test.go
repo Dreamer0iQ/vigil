@@ -1,0 +1,449 @@
+package updater
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCompareVersionsAndIsUpdateAvailable(t *testing.T) {
+	cmpCases := []struct {
+		a, b string
+		want int
+		ok   bool
+	}{
+		{"v0.5.1", "v0.5.0", 1, true},
+		{"v0.5.0", "v0.5.1", -1, true},
+		{"v0.5.1", "v0.5.1", 0, true},
+		{"v0.5.1", "v0.5.1-rc1", 1, true},
+		{"v0.5.1-rc2", "v0.5.1-rc1", 1, true},
+		{"v1.0.0", "v0.9.99", 1, true},
+		{"dev", "v0.5.1", 0, false},
+		{"0.5.1", "v0.5.0", 0, false},
+	}
+	for _, tc := range cmpCases {
+		got, ok := CompareVersions(tc.a, tc.b)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("CompareVersions(%q, %q) = (%d, %v), want (%d, %v)", tc.a, tc.b, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	if IsUpdateAvailable("dev", "v0.5.1") {
+		t.Fatal("dev build must never advertise updates")
+	}
+	if IsUpdateAvailable("", "v0.5.1") {
+		t.Fatal("empty version must never advertise updates")
+	}
+	if IsUpdateAvailable("v0.5.1", "v0.5.1") {
+		t.Fatal("equal version should not advertise update")
+	}
+	if !IsUpdateAvailable("v0.5.0", "v0.5.1") {
+		t.Fatal("v0.5.0 -> v0.5.1 should advertise update")
+	}
+}
+
+func TestCheckLatestRedirectAndSecurityValidation(t *testing.T) {
+	t.Run("head_redirect_parsed_strictly", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/Dreamer0iQ/vigil/releases/latest" {
+				w.Header().Set("Location", srv.URL+"/Dreamer0iQ/vigil/releases/tag/v0.5.1")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		tag, err := cli.CheckLatest(context.Background())
+		if err != nil || tag != "v0.5.1" {
+			t.Fatalf("CheckLatest = (%q, %v), want (v0.5.1, nil)", tag, err)
+		}
+	})
+
+	t.Run("falls_back_to_get_on_405_and_rejects_bad_tags", func(t *testing.T) {
+		var srv *httptest.Server
+		locPath := "/Dreamer0iQ/vigil/releases/tag/v0.6.0-rc1"
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Location", srv.URL+locPath)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		tag, err := cli.CheckLatest(context.Background())
+		if err != nil || tag != "v0.6.0-rc1" {
+			t.Fatalf("CheckLatest GET fallback = (%q, %v), want (v0.6.0-rc1, nil)", tag, err)
+		}
+
+		locPath = "/Dreamer0iQ/vigil/releases/tag/not-semver;rm-rf"
+		if badTag, err := cli.CheckLatest(context.Background()); err == nil {
+			t.Fatalf("expected invalid tag rejected, got %q", badTag)
+		}
+	})
+
+	t.Run("host_allowlist_and_https_enforced", func(t *testing.T) {
+		cli := NewClient()
+		for _, allowed := range []string{
+			"https://github.com/Dreamer0iQ/vigil/releases/latest",
+			"https://objects.githubusercontent.com/abc",
+			"https://release-assets.githubusercontent.com/def",
+		} {
+			if err := cli.validateURL(allowed); err != nil {
+				t.Errorf("validateURL(%q) unexpected error: %v", allowed, err)
+			}
+		}
+		for _, denied := range []string{
+			"http://github.com/Dreamer0iQ/vigil/releases/latest",
+			"https://evil.example/vigil.tar.gz",
+			"https://169.254.169.254/latest/meta-data/",
+		} {
+			if err := cli.validateURL(denied); err == nil {
+				t.Errorf("validateURL(%q) should have been rejected", denied)
+			}
+		}
+	})
+}
+
+func makeTestTarGz(t *testing.T, entries []struct {
+	name     string
+	typeflag byte
+	body     []byte
+	linkname string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Mode:     0o755,
+			Size:     int64(len(e.body)),
+			Linkname: e.linkname,
+		}
+		if e.typeflag == tar.TypeDir {
+			hdr.Mode = 0o755
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
+	binPayload := []byte("#!/bin/sh\necho 'vigil v0.5.1'\n")
+	targz := makeTestTarGz(t, []struct {
+		name     string
+		typeflag byte
+		body     []byte
+		linkname string
+	}{
+		{name: "vigil", typeflag: tar.TypeReg, body: binPayload},
+	})
+	sumBytes := sha256.Sum256(targz)
+	archiveSHA := hex.EncodeToString(sumBytes[:])
+	winZip := makeTestZip(t, map[string][]byte{"vigil.exe": binPayload})
+	winSum := sha256.Sum256(winZip)
+	winSHA := hex.EncodeToString(winSum[:])
+
+	checksumsTxt := fmt.Sprintf("%s  vigil-linux-amd64.tar.gz\n%s  vigil-windows-amd64.zip\n", archiveSHA, winSHA)
+	bundleBody := []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle"}`)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.1/vigil-linux-amd64.tar.gz":
+			_, _ = w.Write(targz)
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.1/vigil-windows-amd64.zip":
+			_, _ = w.Write(winZip)
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.1/checksums.txt":
+			_, _ = w.Write([]byte(checksumsTxt))
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.1/checksums.txt.bundle":
+			_, _ = w.Write(bundleBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("cosign_verified_and_cosign_failure_aborts", func(t *testing.T) {
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		cli.LookPathFn = func(file string) (string, error) {
+			if file == "cosign" {
+				return "/usr/bin/cosign", nil
+			}
+			return "", os.ErrNotExist
+		}
+		var sawRegex string
+		cli.RunCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--certificate-identity-regexp" {
+					sawRegex = args[i+1]
+				}
+			}
+			return []byte("Verified OK"), nil
+		}
+
+		res, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "linux", GOARCH: "amd64", RequireSignature: true,
+		})
+		if err != nil {
+			t.Fatalf("DownloadAndExtract cosign pass: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(res.TempDir) }()
+		if res.SigStatus != SignatureCosign || res.ArchiveSHA256 != archiveSHA {
+			t.Fatalf("unexpected DownloadResult: %+v", res)
+		}
+		if !strings.Contains(sawRegex, `github\.com`) || !strings.Contains(sawRegex, `release\.yml`) {
+			t.Fatalf("expected escaped cosign cert regex, got %q", sawRegex)
+		}
+
+		// Failed cosign must fail closed even when SHA-256 matches!
+		cli.RunCmdFn = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("invalid signature"), errors.New("exit 1")
+		}
+		if _, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "linux", GOARCH: "amd64",
+		}); err == nil {
+			t.Fatal("expected failed cosign verification to abort")
+		}
+	})
+
+	t.Run("gh_attestation_and_warn_by_default_vs_require_signature", func(t *testing.T) {
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		cli.LookPathFn = func(file string) (string, error) {
+			if file == "gh" {
+				return "/usr/bin/gh", nil
+			}
+			return "", os.ErrNotExist
+		}
+		cli.RunCmdFn = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("verified"), nil
+		}
+		res, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "windows", GOARCH: "amd64", RequireSignature: true,
+		})
+		if err != nil {
+			t.Fatalf("DownloadAndExtract gh pass on windows zip: %v", err)
+		}
+		_ = os.RemoveAll(res.TempDir)
+		if res.SigStatus != SignatureGHAttestation || !strings.HasSuffix(res.BinaryPath, "vigil.exe") {
+			t.Fatalf("unexpected windows gh result: %+v", res)
+		}
+
+		// Neither cosign nor gh: warn-by-default succeeds with SignatureSkippedWarning; --require-signature fails!
+		cli.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+		resWarn, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "linux", GOARCH: "amd64",
+		})
+		if err != nil {
+			t.Fatalf("warn-by-default without cosign/gh should succeed, got %v", err)
+		}
+		_ = os.RemoveAll(resWarn.TempDir)
+		if resWarn.SigStatus != SignatureSkippedWarning {
+			t.Fatalf("SigStatus = %q, want skipped_warning", resWarn.SigStatus)
+		}
+
+		if _, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "linux", GOARCH: "amd64", RequireSignature: true,
+		}); err == nil {
+			t.Fatal("expected --require-signature without cosign/gh to fail closed")
+		}
+	})
+
+	t.Run("checksum_mismatch_rejected", func(t *testing.T) {
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		cli.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+		if _, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+			Tag: "v0.5.1", GOOS: "linux", GOARCH: "amd64",
+			ExpectedSHA256: strings.Repeat("0", 64),
+		}); err == nil {
+			t.Fatal("expected SHA-256 mismatch error")
+		}
+	})
+
+	t.Run("rejects_tar_traversal_and_symlinks_and_zip_traversal", func(t *testing.T) {
+		badDir := t.TempDir()
+		symTar := filepath.Join(badDir, "sym.tar.gz")
+		_ = os.WriteFile(symTar, makeTestTarGz(t, []struct {
+			name     string
+			typeflag byte
+			body     []byte
+			linkname string
+		}{
+			{name: "vigil", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+		}), 0o600)
+		if _, _, err := extractBinaryFromTarGz(symTar, badDir, "linux", "amd64"); err == nil {
+			t.Fatal("expected symlink tar entry rejected")
+		}
+
+		travTar := filepath.Join(badDir, "trav.tar.gz")
+		_ = os.WriteFile(travTar, makeTestTarGz(t, []struct {
+			name     string
+			typeflag byte
+			body     []byte
+			linkname string
+		}{
+			{name: "../../evil", typeflag: tar.TypeReg, body: binPayload},
+		}), 0o600)
+		if _, _, err := extractBinaryFromTarGz(travTar, badDir, "linux", "amd64"); err == nil {
+			t.Fatal("expected path traversal tar entry rejected")
+		}
+
+		travZip := filepath.Join(badDir, "trav.zip")
+		_ = os.WriteFile(travZip, makeTestZip(t, map[string][]byte{"../vigil.exe": binPayload}), 0o600)
+		if _, _, err := extractBinaryFromZip(travZip, badDir, "windows", "amd64"); err == nil {
+			t.Fatal("expected zip slip traversal rejected")
+		}
+	})
+}
+
+func TestReplaceExecutableAndRollbackAndCache(t *testing.T) {
+	t.Run("replace_and_self_check_rollback", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "vigil")
+		newBin := filepath.Join(dir, "downloaded-vigil")
+		_ = os.WriteFile(target, []byte("OLD_BINARY"), 0o755)
+		_ = os.WriteFile(newBin, []byte("NEW_BINARY"), 0o755)
+
+		// Roll back when post-swap check fails.
+		var calls int
+		_, err := ReplaceExecutable(target, newBin, func(p string) error {
+			calls++
+			if calls == 2 {
+				return errors.New("post-swap failure")
+			}
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected error on failed post-swap check")
+		}
+		gotAfterRB, _ := os.ReadFile(target)
+		if string(gotAfterRB) != "OLD_BINARY" {
+			t.Fatalf("expected OLD_BINARY restored after rollback, got %q", string(gotAfterRB))
+		}
+
+		// Clean replacement succeeds and leaves backup.
+		backup, err := ReplaceExecutable(target, newBin, func(string) error { return nil })
+		if err != nil {
+			t.Fatalf("ReplaceExecutable: %v", err)
+		}
+		gotNew, _ := os.ReadFile(target)
+		if string(gotNew) != "NEW_BINARY" {
+			t.Fatalf("target = %q, want NEW_BINARY", string(gotNew))
+		}
+		if _, statErr := os.Stat(backup); statErr != nil {
+			t.Fatalf("expected backup file at %q: %v", backup, statErr)
+		}
+		CleanStaleBackups(target)
+		if _, statErr := os.Stat(backup); !os.IsNotExist(statErr) {
+			t.Fatalf("expected CleanStaleBackups to remove %q", backup)
+		}
+	})
+
+	t.Run("cache_ttl_and_no_update_check_env", func(t *testing.T) {
+		var srv *httptest.Server
+		hits := 0
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Location", srv.URL+"/Dreamer0iQ/vigil/releases/tag/v0.5.1")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		cli := NewClient()
+		cli.BaseURL = srv.URL
+		cli.AllowTestURL = true
+		cachePath := filepath.Join(t.TempDir(), "update_check.json")
+
+		// First check hits server and populates 0600 cache.
+		cr1, err := cli.CachedCheck(context.Background(), "v0.5.0", cachePath, 12*time.Hour)
+		if err != nil || !cr1.UpdateAvailable || cr1.LatestVersion != "v0.5.1" || hits != 1 {
+			t.Fatalf("first CachedCheck = (%+v, %v, hits=%d)", cr1, err, hits)
+		}
+		// Second check uses local cache without hitting HTTP server.
+		cr2, err := cli.CachedCheck(context.Background(), "v0.5.0", cachePath, 12*time.Hour)
+		if err != nil || !cr2.UpdateAvailable || hits != 1 {
+			t.Fatalf("cached hit failed: (%+v, %v, hits=%d)", cr2, err, hits)
+		}
+		if rcr, ok := ReadCachedCheck("v0.5.0", cachePath, 12*time.Hour); !ok || rcr.LatestVersion != "v0.5.1" {
+			t.Fatalf("ReadCachedCheck = (%+v, %v)", rcr, ok)
+		}
+
+		// After upgrading to v0.5.1, UpdateAvailable becomes false.
+		if rcr2, ok := ReadCachedCheck("v0.5.1", cachePath, 12*time.Hour); !ok || rcr2.UpdateAvailable {
+			t.Fatalf("expected UpdateAvailable=false on v0.5.1, got (%+v, %v)", rcr2, ok)
+		}
+
+		t.Setenv("VIGIL_NO_UPDATE_CHECK", "1")
+		if _, ok := ReadCachedCheck("v0.5.0", cachePath, 12*time.Hour); ok {
+			t.Fatal("expected VIGIL_NO_UPDATE_CHECK=1 to suppress ReadCachedCheck")
+		}
+		crDis, err := cli.CachedCheck(context.Background(), "v0.5.0", cachePath, 12*time.Hour)
+		if err != nil || crDis.UpdateAvailable || hits != 1 {
+			t.Fatalf("expected VIGIL_NO_UPDATE_CHECK=1 to skip check, got (%+v, %v, hits=%d)", crDis, err, hits)
+		}
+	})
+}

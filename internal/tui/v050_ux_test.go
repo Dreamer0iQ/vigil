@@ -517,15 +517,17 @@ func TestIncidentsActionableFilterAnalyzeTier0ContainEvidenceAndUndoScoping(t *t
 	}
 
 	// 5. Real remediation action (firewall_action) DOES show Undo banner inside dossier!
+	undoExp := now.Add(24 * time.Hour)
 	fb.mu.Lock()
 	fb.audit = append(fb.audit, core.ActionRecord{
-		ID:         "act-fw-1",
-		IncidentID: "",
-		NodeID:     "hub-de-1",
-		ActionType: "firewall_action",
-		Target:     "139.162.187.79",
-		Status:     core.ActionStatusApplied,
-		CreatedAt:  now,
+		ID:            "act-fw-1",
+		IncidentID:    "",
+		NodeID:        "hub-de-1",
+		ActionType:    "firewall_action",
+		Target:        "139.162.187.79",
+		Status:        core.ActionStatusApplied,
+		UndoExpiresAt: &undoExp,
+		CreatedAt:     now,
 	})
 	fb.mu.Unlock()
 	m = drainCmd(m, m.fetchAuditCmd(), 10)

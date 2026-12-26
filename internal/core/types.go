@@ -748,6 +748,14 @@ type IncidentAtomicStore interface {
 	ListActiveTamperIncidents(ctx context.Context, nodeID string, fingerprints []string) ([]Incident, error)
 }
 
+// IncidentTriageCASStore is an optional Store extension that distinguishes
+// triage writes (allowed only on 'open' incidents) from resolving-phase
+// summary annotations (allowed only on 'resolving' incidents).
+type IncidentTriageCASStore interface {
+	SaveTriageResultIfOpen(ctx context.Context, inc Incident) (bool, error)
+	SaveResolvingSummary(ctx context.Context, id, summary string, updatedAt time.Time) (bool, error)
+}
+
 // VulnSyncStore is an optional Store extension that atomically upserts and
 // reconciles a node's vulnerability inventory in a single transaction.
 type VulnSyncStore interface {

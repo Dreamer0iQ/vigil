@@ -58,6 +58,7 @@ func hasLocalConfig(cfgPath string) bool {
 func dispatchLocalStart(cfgPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	app.SetBuildVersion(Version)
 	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err

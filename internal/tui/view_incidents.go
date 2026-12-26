@@ -339,22 +339,62 @@ func (m Model) resolveIncidentCmd(id string) tea.Cmd {
 	ctx := m.ctx
 	gen := m.streamGen
 	return func() tea.Msg {
-		rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		out, err := b.ResolveIncident(rctx, id)
 		if err != nil {
-			return actionDoneMsg{gen: gen, toast: "Resolve failed: " + err.Error(), isErr: true}
+			return actionDoneMsg{
+				gen:              gen,
+				toast:            "Resolve failed: " + err.Error(),
+				isErr:            true,
+				refreshOverview:  true,
+				refreshIncidents: true,
+			}
 		}
 		msg := "Incident resolved"
 		if strings.TrimSpace(out) != "" {
 			msg = truncateDisplay(out, 44)
 		}
 		return actionDoneMsg{
-			gen:              gen,
-			toast:            msg,
-			refreshOverview:  true,
-			refreshIncidents: true,
-			refreshAudit:     true,
+			gen:                gen,
+			toast:              msg,
+			resolvedIncidentID: id,
+			refreshOverview:    true,
+			refreshIncidents:   true,
+			refreshAudit:       true,
+		}
+	}
+}
+
+func (m Model) resolveCleanupCmd(id, nodeID string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		rctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		out, err := b.ResolveIncident(rctx, id)
+		if err != nil {
+			return actionDoneMsg{
+				gen:              gen,
+				toast:            "Cleanup failed: " + err.Error(),
+				isErr:            true,
+				refreshOverview:  true,
+				refreshIncidents: true,
+			}
+		}
+		msg := "Safe cleanup executed"
+		if strings.TrimSpace(out) != "" {
+			msg = truncateDisplay(out, 44)
+		}
+		return actionDoneMsg{
+			gen:                 gen,
+			toast:               msg,
+			resolvedIncidentID:  id,
+			resolvedCleanNodeID: nodeID,
+			refreshOverview:     true,
+			refreshIncidents:    true,
+			refreshAudit:        true,
 		}
 	}
 }

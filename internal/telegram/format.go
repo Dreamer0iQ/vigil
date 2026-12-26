@@ -226,15 +226,19 @@ func BuildOwnerSSHKeyboard(ip string) *InlineKeyboardMarkup {
 
 // BuildOwnerSSHKeyboardForLang creates the localized panic button for an owner SSH login alert.
 func BuildOwnerSSHKeyboardForLang(ip, lang string) *InlineKeyboardMarkup {
-	return buildOwnerSSHKeyboardWith(ip, lang, callbackData)
+	return buildOwnerSSHKeyboardWith("", ip, lang, callbackData)
 }
 
-func buildOwnerSSHKeyboardWith(ip, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
+func buildOwnerSSHKeyboardWith(nodeID, ip, lang string, cbFn func(verb, arg string) string) *InlineKeyboardMarkup {
 	ui := uiForLang(lang)
+	arg := strings.TrimSpace(ip)
+	if n := strings.TrimSpace(nodeID); n != "" {
+		arg = n + "|" + arg
+	}
 	return &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: ui.BtnNotMe, CallbackData: cbFn("notme", ip)},
+				{Text: ui.BtnNotMe, CallbackData: cbFn("notme", arg)},
 			},
 		},
 	}

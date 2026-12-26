@@ -113,7 +113,12 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 		ON CONFLICT (node_id, fingerprint)
 		WHERE fingerprint <> '' AND status IN ('open', 'resolving')
 		DO UPDATE SET
+			source = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.source
+				ELSE incidents.source
+			END,
 			title = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.title
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -132,7 +137,28 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 				THEN EXCLUDED.title
 				ELSE incidents.title
 			END,
+			verdict = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.verdict
+				ELSE incidents.verdict
+			END,
+			summary = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.summary
+				ELSE incidents.summary
+			END,
+			recommended_action = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.recommended_action
+				ELSE incidents.recommended_action
+			END,
+			risk_level = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.risk_level
+				ELSE incidents.risk_level
+			END,
+			status = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN 'open'
+				ELSE incidents.status
+			END,
 			evidence = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.evidence
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -152,6 +178,7 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 				ELSE incidents.evidence
 			END,
 			updated_at = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.updated_at
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -171,6 +198,7 @@ func (s *PostgresStore) UpsertSignalIncident(ctx context.Context, inc *core.Inci
 				ELSE incidents.updated_at
 			END,
 			severity = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.severity
 				WHEN (CASE EXCLUDED.severity
 					WHEN 'critical' THEN 4
 					WHEN 'high' THEN 3
@@ -403,9 +431,16 @@ func (s *PostgresStore) ResetOrphanedResolvingIncidents(ctx context.Context) (in
 }
 
 // SaveTriageResult persists only triage/planning fields (with monotonic severity
-// upgrade) for an active ('open'/'resolving') incident, never reopening closed,
-// muted, or ignored rows and never clobbering status, evidence, or tg_message_id.
+// upgrade) for an 'open' incident, never overwriting 'resolving', closed, muted, or
+// ignored rows and never clobbering status, evidence, or tg_message_id.
 func (s *PostgresStore) SaveTriageResult(ctx context.Context, inc core.Incident) error {
+	_, err := s.SaveTriageResultIfOpen(ctx, inc)
+	return err
+}
+
+// SaveTriageResultIfOpen persists triage/planning fields with monotonic severity
+// upgrade only when the incident row is still 'open'.
+func (s *PostgresStore) SaveTriageResultIfOpen(ctx context.Context, inc core.Incident) (bool, error) {
 	updatedAt := inc.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -418,9 +453,9 @@ func (s *PostgresStore) SaveTriageResult(ctx context.Context, inc core.Incident)
 	}
 	plannedJSON, err := marshalPlannedActions(inc.PlannedActions)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE incidents
 		SET summary = $2,
 			verdict = $3,
@@ -447,12 +482,37 @@ func (s *PostgresStore) SaveTriageResult(ctx context.Context, inc core.Incident)
 				ELSE severity
 			END
 		WHERE id = $1
-		  AND status IN ('open', 'resolving')
+		  AND status = $11
 	`,
 		inc.ID, inc.Summary, string(inc.Verdict), inc.CanResolve, string(recAction),
 		inc.ProposedPlan, plannedJSON, inc.RiskLevel, updatedAt, string(inc.Severity),
+		core.IncidentStatusOpen,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// SaveResolvingSummary annotates the summary of an incident currently in 'resolving'
+// status without clobbering status or other resolving state.
+func (s *PostgresStore) SaveResolvingSummary(ctx context.Context, id, summary string, updatedAt time.Time) (bool, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET summary = $2,
+			updated_at = CASE WHEN $3 > updated_at THEN $3 ELSE updated_at END
+		WHERE id = $1
+		  AND status = $4
+	`, id, summary, updatedAt, core.IncidentStatusResolving)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ListActiveTamperIncidents loads active ('open'/'resolving') incidents matching

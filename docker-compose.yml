@@ -29,7 +29,9 @@ services:
       start_period: 5s
 
   vigil:
-    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.5.0}${VIGIL_IMAGE_DIGEST:-}
+    # For immutable production deploys, set VIGIL_IMAGE_DIGEST=@sha256:<digest> in .env
+    # using the digest published in the v0.5.1 GitHub Release / GHCR package manifest.
+    image: ghcr.io/dreamer0iq/vigil:${VIGIL_VERSION:-v0.5.1}${VIGIL_IMAGE_DIGEST:-}
     container_name: vigil
     profiles: ["app"]
     restart: unless-stopped

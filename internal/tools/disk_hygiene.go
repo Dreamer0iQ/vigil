@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	maxFDWalkDepth              = 64
 	diskScanMaxEntries          = 3000
 	tmpCleanMaxEntries          = 50000
 	diskScanTimeout             = 2 * time.Second
@@ -565,13 +566,13 @@ func collectLocalMountInfos() []DiskFilesystemInfo {
 		if err := syscall.Stat(statPath, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			continue
 		}
-		if prev, exists := byDev[st.Dev]; exists {
+		if prev, exists := byDev[statDevUint64(&st)]; exists {
 			// Prefer "/" or the shorter canonical mount point for the same backing block device.
 			if prev.target == "/" || (e.target != "/" && len(e.target) >= len(prev.target)) {
 				continue
 			}
 		}
-		byDev[st.Dev] = mountCandidate{target: e.target}
+		byDev[statDevUint64(&st)] = mountCandidate{target: e.target}
 	}
 
 	for _, c := range byDev {
@@ -811,7 +812,7 @@ func collectOpenFilesCtx(ctx context.Context, procRoot string, perUIDCap int) op
 			var dev, ino uint64
 			if fi, sErr := os.Stat(fdPath); sErr == nil {
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok && fi.Mode().IsRegular() {
-					dev, ino = st.Dev, st.Ino
+					dev, ino = statDevUint64(st), st.Ino
 				}
 			}
 			stopPID, stopGlobal := recordEntry(clean, dev, ino)
@@ -925,7 +926,7 @@ func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter fun
 	var rootDev uint64
 	rootDevOK := false
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		rootDev = st.Dev
+		rootDev = statDevUint64(st)
 		rootDevOK = true
 	}
 
@@ -959,7 +960,7 @@ func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter fun
 				return filepath.SkipDir
 			}
 			if di, serr := d.Info(); serr == nil {
-				if st, ok := di.Sys().(*syscall.Stat_t); ok && rootDevOK && st.Dev != rootDev {
+				if st, ok := di.Sys().(*syscall.Stat_t); ok && rootDevOK && statDevUint64(st) != rootDev {
 					return filepath.SkipDir
 				}
 			}
@@ -974,7 +975,7 @@ func dirSizeBounded(ctx context.Context, root string, maxEntries int, filter fun
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 			if st.Nlink > 1 {
-				key := fileDevIno{dev: st.Dev, ino: st.Ino}
+				key := fileDevIno{dev: statDevUint64(st), ino: st.Ino}
 				if _, dup := seenIno[key]; dup {
 					return nil
 				}
@@ -1162,20 +1163,6 @@ func isAllowedPkgCachePath(raw string) (string, bool) {
 	return clean, true
 }
 
-func statMaxTime(st *syscall.Stat_t) time.Time {
-	m := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
-	a := time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec))
-	c := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
-	maxT := m
-	if a.After(maxT) {
-		maxT = a
-	}
-	if c.After(maxT) {
-		maxT = c
-	}
-	return maxT
-}
-
 func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff time.Time, openSnap openFileSnapshot, maxEntries int) (int64, int) {
 	if ctx != nil && ctx.Err() != nil {
 		return 0, 0
@@ -1187,7 +1174,7 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 	var rootDev uint64
 	rootDevOK := false
 	if st, ok := rootInfo.Sys().(*syscall.Stat_t); ok {
-		rootDev = st.Dev
+		rootDev = statDevUint64(st)
 		rootDevOK = true
 	}
 	skippedMounts := loadSkippedMountTargets()
@@ -1229,7 +1216,7 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 				return filepath.SkipDir
 			}
 			if di, serr := d.Info(); serr == nil {
-				if st, ok := di.Sys().(*syscall.Stat_t); ok && rootDevOK && st.Dev != rootDev {
+				if st, ok := di.Sys().(*syscall.Stat_t); ok && rootDevOK && statDevUint64(st) != rootDev {
 					return filepath.SkipDir
 				}
 			}
@@ -1244,7 +1231,7 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 			if !statMaxTime(st).Before(cutoff) {
 				return nil
 			}
-			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasDevIno(st.Dev, st.Ino) {
+			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasDevIno(statDevUint64(st), st.Ino) {
 				skipped++
 				return nil
 			}
@@ -1258,7 +1245,7 @@ func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff t
 		}
 		if hasStat {
 			if st.Nlink > 1 {
-				key := fileDevIno{dev: st.Dev, ino: st.Ino}
+				key := fileDevIno{dev: statDevUint64(st), ino: st.Ino}
 				if _, dup := seenIno[key]; dup {
 					return nil
 				}
@@ -1367,10 +1354,10 @@ func hasOpenOrMappedFileAtFD(ctx context.Context, dirfd int, logicalPrefix strin
 		}
 		ftype := st.Mode & syscall.S_IFMT
 		if ftype == syscall.S_IFDIR {
-			if st.Dev != rootDev {
+			if statDevUint64(&st) != rootDev {
 				continue
 			}
-			subFD, err := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			subFD, err := openatNoFollowDir(dirfd, name)
 			if err != nil {
 				if isOpenNotExistErr(err) {
 					continue
@@ -1382,7 +1369,7 @@ func hasOpenOrMappedFileAtFD(ctx context.Context, dirfd int, logicalPrefix strin
 				_ = syscall.Close(subFD)
 				return childLogical, true
 			}
-			if subSt.Dev != rootDev {
+			if statDevUint64(&subSt) != rootDev {
 				_ = syscall.Close(subFD)
 				continue
 			}
@@ -1396,7 +1383,7 @@ func hasOpenOrMappedFileAtFD(ctx context.Context, dirfd int, logicalPrefix strin
 		if ftype == syscall.S_IFLNK {
 			continue
 		}
-		if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(childLogical) || openSnap.hasDevIno(st.Dev, st.Ino) {
+		if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(childLogical) || openSnap.hasDevIno(statDevUint64(&st), st.Ino) {
 			return childLogical, true
 		}
 	}
@@ -1442,11 +1429,11 @@ func cleanAllowedPkgCacheCtx(ctx context.Context, logicalTarget string) (int, er
 		return 0, fmt.Errorf("fstat cache path %q: %w", clean, err)
 	}
 
-	if inUsePath, inUse := hasOpenOrMappedFileAtFD(ctx, dirFD, clean, rootSt.Dev, openSnap, 0); inUse {
+	if inUsePath, inUse := hasOpenOrMappedFileAtFD(ctx, dirFD, clean, statDevUint64(&rootSt), openSnap, 0); inUse {
 		return 0, fmt.Errorf("refusing pkg_cache_clean %q: file %q is currently open or memory-mapped", clean, inUsePath)
 	}
 
-	return removeDirContentsAtFD(dirFD, rootSt.Dev, 0)
+	return removeDirContentsAtFD(dirFD, statDevUint64(&rootSt), 0)
 }
 
 // cleanStaleTmp deletes ONLY regular files inside /tmp or /var/tmp whose max(mtime, atime, ctime)
@@ -1528,15 +1515,15 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 				continue
 			}
 			if ftype == syscall.S_IFDIR {
-				if st.Dev != rootSt.Dev {
+				if statDevUint64(&st) != statDevUint64(&rootSt) {
 					continue
 				}
-				subFD, oErr := syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+				subFD, oErr := openatNoFollowDir(dirfd, name)
 				if oErr != nil {
 					continue
 				}
 				var subSt syscall.Stat_t
-				if fErr := syscall.Fstat(subFD, &subSt); fErr != nil || subSt.Dev != rootSt.Dev {
+				if fErr := syscall.Fstat(subFD, &subSt); fErr != nil || statDevUint64(&subSt) != statDevUint64(&rootSt) {
 					_ = syscall.Close(subFD)
 					continue
 				}
@@ -1555,7 +1542,7 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 				continue
 			}
 			logicalPath := filepath.Clean(filepath.Join(clean, relDir, name))
-			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(logicalPath) || openSnap.hasDevIno(st.Dev, st.Ino) {
+			if openSnap.isFileOverflowProtected(st.Uid) || openSnap.hasPath(logicalPath) || openSnap.hasDevIno(statDevUint64(&st), st.Ino) {
 				skipped++
 				continue
 			}
@@ -1564,7 +1551,7 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 			if err := fstatatNoFollow(dirfd, name, &st2); err != nil {
 				continue
 			}
-			if st2.Mode&syscall.S_IFMT != syscall.S_IFREG || st2.Dev != st.Dev || st2.Ino != st.Ino || !statMaxTime(&st2).Before(cutoff) {
+			if st2.Mode&syscall.S_IFMT != syscall.S_IFREG || statDevUint64(&st2) != statDevUint64(&st) || st2.Ino != st.Ino || !statMaxTime(&st2).Before(cutoff) {
 				continue
 			}
 			if rmErr := unlinkatWithFlags(dirfd, name, 0); rmErr == nil {

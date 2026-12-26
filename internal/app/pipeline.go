@@ -41,6 +41,17 @@ const (
 	defaultPerIPDDOSLLMGlobalLimit        = 6
 	defaultPerIPDDOSLLMWindow             = 10 * time.Minute
 	maxPerIPDDOSRateNodes                 = 1024
+	defaultTriageMaxQueuedPerNode         = 6
+	defaultRemoteNodeLLMLimit             = 8
+	defaultRemoteNodeLLMCritBonus         = 2
+	defaultRemoteNodeLLMWindow            = 10 * time.Minute
+	defaultVulnUrgentRemoteLimit          = 2
+	defaultVulnUrgentRemoteWindow         = 6 * time.Hour
+	defaultVulnUrgentRemoteMinGap         = 15 * time.Minute
+	defaultOwnerSSHRemoteLimit            = 5
+	defaultOwnerSSHRemoteWindow           = 10 * time.Minute
+	defaultBenignDismissCooldown          = 6 * time.Hour
+	maxBenignDismissEntries               = 4096
 )
 
 var reOOMTitle = regexp.MustCompile(`(?i)\boom\b`)
@@ -133,6 +144,13 @@ type triagePool struct {
 	ddosLLMWindow            time.Duration
 	ddosLLMByNode            map[string][]time.Time
 	ddosLLMGlobal            []time.Time
+	maxQueuedPerNode         int
+	queuedByNode             map[string]int
+	nodeLLMLimit             int
+	nodeLLMCritBonus         int
+	nodeLLMWindow            time.Duration
+	nodeLLMByNode            map[string][]time.Time
+	nodeLLMCritByNode        map[string][]time.Time
 	now                      func() time.Time
 	wg                       sync.WaitGroup
 	tier0WG                  sync.WaitGroup
@@ -161,8 +179,20 @@ func newTriagePool(workers, bufSize int) *triagePool {
 		ddosLLMGlobalLimit:       defaultPerIPDDOSLLMGlobalLimit,
 		ddosLLMWindow:            defaultPerIPDDOSLLMWindow,
 		ddosLLMByNode:            make(map[string][]time.Time),
+		queuedByNode:             make(map[string]int),
+		nodeLLMLimit:             defaultRemoteNodeLLMLimit,
+		nodeLLMCritBonus:         defaultRemoteNodeLLMCritBonus,
+		nodeLLMWindow:            defaultRemoteNodeLLMWindow,
+		nodeLLMByNode:            make(map[string][]time.Time),
+		nodeLLMCritByNode:        make(map[string][]time.Time),
 		now:                      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func newTriagePoolWithNodeQueueCap(workers, bufSize, maxQueuedPerNode int) *triagePool {
+	p := newTriagePool(workers, bufSize)
+	p.maxQueuedPerNode = maxQueuedPerNode
+	return p
 }
 
 func (p *triagePool) cooldownForIncident(inc *core.Incident) time.Duration {
@@ -286,6 +316,78 @@ func (p *triagePool) allowPerIPDDOSLLM(nodeID string) bool {
 	return true
 }
 
+// allowRemoteNodeLLM enforces a per-node sliding-window LLM triage budget for ALL
+// remote node signals so a compromised node sending unique non-ddos_logs fingerprints
+// cannot burn global DailyBudgetUSD or starve healthy nodes in triagePool.
+// SeverityCritical signals receive a small bounded bonus (+nodeLLMCritBonus) above
+// the normal cap; once exceeded, ingestion degrades cleanly to Tier-0 deterministic triage.
+func (p *triagePool) allowRemoteNodeLLM(nodeID string, sev core.Severity) bool {
+	if p == nil {
+		return true
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	limit := p.nodeLLMLimit
+	if limit <= 0 {
+		limit = defaultRemoteNodeLLMLimit
+	}
+	critBonus := p.nodeLLMCritBonus
+	if critBonus < 0 {
+		critBonus = 0
+	}
+	win := p.nodeLLMWindow
+	if win <= 0 {
+		win = defaultRemoteNodeLLMWindow
+	}
+	now := p.nowTime()
+	cutoff := now.Add(-win)
+
+	if p.nodeLLMByNode == nil {
+		p.nodeLLMByNode = make(map[string][]time.Time)
+	}
+	if p.nodeLLMCritByNode == nil {
+		p.nodeLLMCritByNode = make(map[string][]time.Time)
+	}
+	if len(p.nodeLLMByNode) >= maxPerIPDDOSRateNodes {
+		for k, v := range p.nodeLLMByNode {
+			pruned := pruneTimestamps(v, cutoff)
+			if len(pruned) == 0 {
+				delete(p.nodeLLMByNode, k)
+				delete(p.nodeLLMCritByNode, k)
+			} else {
+				p.nodeLLMByNode[k] = pruned
+			}
+		}
+		if len(p.nodeLLMByNode) >= maxPerIPDDOSRateNodes {
+			if _, exists := p.nodeLLMByNode[nodeID]; !exists {
+				return false
+			}
+		}
+	}
+
+	hist := pruneTimestamps(p.nodeLLMByNode[nodeID], cutoff)
+	if len(hist) < limit {
+		p.nodeLLMByNode[nodeID] = append(hist, now)
+		return true
+	}
+	p.nodeLLMByNode[nodeID] = hist
+
+	if sev == core.SeverityCritical && critBonus > 0 {
+		critHist := pruneTimestamps(p.nodeLLMCritByNode[nodeID], cutoff)
+		if len(critHist) < critBonus {
+			p.nodeLLMCritByNode[nodeID] = append(critHist, now)
+			return true
+		}
+		p.nodeLLMCritByNode[nodeID] = critHist
+	}
+	return false
+}
+
 func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.Incident)) {
 	for w := 0; w < p.workers; w++ {
 		p.wg.Add(1)
@@ -298,6 +400,15 @@ func (p *triagePool) start(ctx context.Context, fn func(context.Context, *core.I
 				case inc, ok := <-p.ch:
 					if !ok {
 						return
+					}
+					if inc != nil && inc.NodeID != "" {
+						p.mu.Lock()
+						if q := p.queuedByNode[inc.NodeID]; q > 1 {
+							p.queuedByNode[inc.NodeID] = q - 1
+						} else {
+							delete(p.queuedByNode, inc.NodeID)
+						}
+						p.mu.Unlock()
 					}
 					fn(ctx, inc)
 					if key := triageIncidentKey(inc); key != "" {
@@ -323,17 +434,24 @@ func (p *triagePool) enqueueWithCooldownResult(inc *core.Incident, isNew bool) e
 	if inc == nil {
 		return enqueueDeduped
 	}
+	nodeID := strings.TrimSpace(inc.NodeID)
 	key := triageIncidentKey(inc)
 	var prevTS time.Time
 	var hadPrev bool
+	now := p.nowTime()
+	cd := p.cooldownForIncident(inc)
+	maxCD := p.reTriageCooldown
+	if p.survivalReTriageCooldown > maxCD {
+		maxCD = p.survivalReTriageCooldown
+	}
+
+	p.mu.Lock()
+	if nodeID != "" && p.maxQueuedPerNode > 0 && p.queuedByNode != nil && p.queuedByNode[nodeID] >= p.maxQueuedPerNode {
+		p.mu.Unlock()
+		slog.Warn("triage per-node queue cap reached; degrading incident triage", "incident", inc.ID, "node", nodeID, "cap", p.maxQueuedPerNode)
+		return enqueueQueueFull
+	}
 	if key != "" {
-		now := p.nowTime()
-		cd := p.cooldownForIncident(inc)
-		maxCD := p.reTriageCooldown
-		if p.survivalReTriageCooldown > maxCD {
-			maxCD = p.survivalReTriageCooldown
-		}
-		p.mu.Lock()
 		if p.inFlight == nil {
 			p.inFlight = make(map[string]struct{})
 		}
@@ -354,22 +472,36 @@ func (p *triagePool) enqueueWithCooldownResult(inc *core.Incident, isNew bool) e
 		prevTS, hadPrev = p.lastTriaged[key]
 		p.inFlight[key] = struct{}{}
 		p.lastTriaged[key] = now
-		p.mu.Unlock()
 	}
+	if nodeID != "" {
+		if p.queuedByNode == nil {
+			p.queuedByNode = make(map[string]int)
+		}
+		p.queuedByNode[nodeID]++
+	}
+	p.mu.Unlock()
+
 	select {
 	case p.ch <- inc:
 		return enqueueAccepted
 	default:
+		p.mu.Lock()
+		if nodeID != "" && p.queuedByNode != nil {
+			if q := p.queuedByNode[nodeID]; q > 1 {
+				p.queuedByNode[nodeID] = q - 1
+			} else {
+				delete(p.queuedByNode, nodeID)
+			}
+		}
 		if key != "" {
-			p.mu.Lock()
 			delete(p.inFlight, key)
 			if hadPrev {
 				p.lastTriaged[key] = prevTS
 			} else {
 				delete(p.lastTriaged, key)
 			}
-			p.mu.Unlock()
 		}
+		p.mu.Unlock()
 		slog.Warn("triage queue full; dropping incident triage", "incident", inc.ID, "source", inc.Source)
 		return enqueueQueueFull
 	}
@@ -605,7 +737,15 @@ func (a *App) AnalyzeIncident(ctx context.Context, incidentID string) (*core.Inc
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := saveIncidentTriage(saveCtx, a.sub.Store, updated); err != nil {
+	if casStore, ok := a.sub.Store.(core.IncidentTriageCASStore); ok {
+		saved, sErr := casStore.SaveTriageResultIfOpen(saveCtx, *updated)
+		if sErr != nil {
+			return nil, fmt.Errorf("persist analyzed incident %s: %w", inc.ID, sErr)
+		}
+		if !saved {
+			return nil, fmt.Errorf("%w: incident %s was modified or closed during analysis", web.ErrIncidentNotAnalyzable, inc.ID)
+		}
+	} else if err := saveIncidentTriage(saveCtx, a.sub.Store, updated); err != nil {
 		return nil, fmt.Errorf("persist analyzed incident %s: %w", inc.ID, err)
 	}
 	if fresh, getErr := a.sub.Store.GetIncident(saveCtx, id); getErr == nil && fresh != nil {
@@ -640,11 +780,25 @@ func saveIncidentTriage(ctx context.Context, st core.Store, inc *core.Incident) 
 var autoBanCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 func isAutoBannablePublicIP(ip string) bool {
-	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
-	if err != nil {
+	canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(ip)
+	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	var addr netip.Addr
+	if isCIDR {
+		pfx, err := netip.ParsePrefix(canonical)
+		if err != nil {
+			return false
+		}
+		addr = pfx.Addr().Unmap()
+	} else {
+		var err error
+		addr, err = netip.ParseAddr(canonical)
+		if err != nil {
+			return false
+		}
+		addr = addr.Unmap()
+	}
 	if !addr.IsGlobalUnicast() ||
 		addr.IsLoopback() ||
 		addr.IsPrivate() ||
@@ -658,10 +812,47 @@ func isAutoBannablePublicIP(ip string) bool {
 	if autoBanCGNATPrefix.Contains(addr) {
 		return false
 	}
-	if policy.IsKnownCDNIP(addr.String()) {
+	if policy.IsKnownCDNIP(canonical) {
 		return false
 	}
 	return true
+}
+
+func extractFallbackConcreteSourceIP(inc *core.Incident, blockedCIDR string, guard core.PolicyGuard) string {
+	if inc == nil || !strings.Contains(blockedCIDR, "/") {
+		return ""
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &raw); err != nil || raw == nil {
+		return ""
+	}
+	var candidates []string
+	if list, ok := raw["source_ips"].([]any); ok {
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	if s, ok := raw["source_ip"].(string); ok {
+		candidates = append(candidates, s)
+	}
+	for _, cand := range candidates {
+		canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(cand)
+		if !ok || isCIDR || !isAutoBannablePublicIP(canonical) {
+			continue
+		}
+		if guard != nil {
+			if guard.IsOwnerIP(canonical) {
+				continue
+			}
+			if err := guard.CheckAction("firewall_action", canonical, map[string]any{"op": "block_ip", "ip": canonical}); err != nil {
+				continue
+			}
+		}
+		return canonical
+	}
+	return ""
 }
 
 func sshBruteFailures(inc *core.Incident) int {
@@ -693,14 +884,36 @@ func isPolicyBlockError(err error) bool {
 		strings.Contains(lower, "dangerous or raw-shell")
 }
 
+var protectedAutoDismissPrefixes = []string{
+	"mayday:",
+	"canary:",
+	"tamper",
+	"log_tampering:",
+	"log_integrity:",
+	"persistence:",
+	"cron_suspicious:",
+	"ssh_non_owner_login:",
+	"binary_sha256:",
+	"node_identity_tampered:",
+	"env_leak:",
+	"open_proxy:",
+	"unauth_",
+	"suid:",
+}
+
 func isProtectedFromAutoDismiss(inc *core.Incident) bool {
 	if inc == nil {
 		return true
 	}
-	if inc.Severity == core.SeverityCritical || isHubTamperOrMaydayIncident(inc) {
+	if inc.Severity == core.SeverityCritical || inc.Severity == core.SeverityHigh || isHubTamperOrMaydayIncident(inc) {
 		return true
 	}
 	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, pfx := range protectedAutoDismissPrefixes {
+		if strings.HasPrefix(fp, pfx) {
+			return true
+		}
+	}
 	title := strings.ToLower(strings.TrimSpace(inc.Title))
 	for _, needle := range []string{"mayday", "canary", "tamper"} {
 		if strings.Contains(fp, needle) || strings.Contains(title, needle) {
@@ -708,6 +921,91 @@ func isProtectedFromAutoDismiss(inc *core.Incident) bool {
 		}
 	}
 	return false
+}
+
+func benignDismissKey(nodeID, fp string) string {
+	fp = strings.TrimSpace(fp)
+	if fp == "" {
+		return ""
+	}
+	return strings.TrimSpace(nodeID) + "\x00" + fp
+}
+
+func (a *App) recordBenignDismiss(nodeID, fp string, sev core.Severity, now time.Time) {
+	if a == nil {
+		return
+	}
+	key := benignDismissKey(nodeID, fp)
+	if key == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	a.benignDismissMu.Lock()
+	defer a.benignDismissMu.Unlock()
+	if a.benignDismissed == nil {
+		a.benignDismissed = make(map[string]benignDismissEntry)
+	}
+	if _, exists := a.benignDismissed[key]; !exists && len(a.benignDismissed) >= maxBenignDismissEntries {
+		for k, entry := range a.benignDismissed {
+			if !now.Before(entry.expiresAt) {
+				delete(a.benignDismissed, k)
+			}
+		}
+		if len(a.benignDismissed) >= maxBenignDismissEntries {
+			type kv struct {
+				k string
+				t time.Time
+			}
+			items := make([]kv, 0, len(a.benignDismissed))
+			for k, entry := range a.benignDismissed {
+				items = append(items, kv{k: k, t: entry.expiresAt})
+			}
+			sort.Slice(items, func(i, j int) bool {
+				if !items[i].t.Equal(items[j].t) {
+					return items[i].t.Before(items[j].t)
+				}
+				return items[i].k < items[j].k
+			})
+			target := maxBenignDismissEntries - max(1, maxBenignDismissEntries/8)
+			for i := 0; i < len(items) && len(a.benignDismissed) > target; i++ {
+				delete(a.benignDismissed, items[i].k)
+			}
+		}
+	}
+	a.benignDismissed[key] = benignDismissEntry{
+		severity:  sev,
+		expiresAt: now.Add(defaultBenignDismissCooldown),
+	}
+}
+
+func (a *App) isBenignDismissSuppressed(nodeID, fp string, sev core.Severity, now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	key := benignDismissKey(nodeID, fp)
+	if key == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	a.benignDismissMu.Lock()
+	defer a.benignDismissMu.Unlock()
+	entry, ok := a.benignDismissed[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(a.benignDismissed, key)
+		return false
+	}
+	if severityLevel(sev) > severityLevel(entry.severity) {
+		delete(a.benignDismissed, key)
+		return false
+	}
+	return true
 }
 
 func shouldAutoDismissBenignNoise(inc *core.Incident) bool {
@@ -729,10 +1027,10 @@ func shouldAutoDismissBenignNoise(inc *core.Incident) bool {
 	return true
 }
 
-// tryAutoDismissBenignNoise transitions non-critical LLM-confirmed benign_noise
-// incidents (with ActionNone and non-mayday/canary/tamper fingerprints) to
-// IncidentStatusIgnored so they stay out of the open queue and suppress noisy
-// push alerts, without ever reopening or overwriting closed incidents.
+// tryAutoDismissBenignNoise transitions non-critical/non-high LLM-confirmed benign_noise
+// incidents (with ActionNone and non-protected fingerprints) to IncidentStatusIgnored so they
+// stay out of the open queue and suppress noisy push alerts, without ever reopening or
+// overwriting closed incidents or triggering a collector re-triage loop.
 func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident) bool {
 	if a == nil || !shouldAutoDismissBenignNoise(inc) {
 		return false
@@ -748,7 +1046,7 @@ func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident)
 			if strings.ToLower(strings.TrimSpace(cur.Status)) != core.IncidentStatusOpen {
 				return false
 			}
-			if cur.Severity == core.SeverityCritical || isProtectedFromAutoDismiss(cur) {
+			if isProtectedFromAutoDismiss(cur) {
 				return false
 			}
 		}
@@ -777,9 +1075,7 @@ func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident)
 	}
 
 	inc.Status = core.IncidentStatusIgnored
-	if a.sub != nil && a.sub.Manager != nil && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
-		a.sub.Manager.ClearFingerprint(inc.Fingerprint)
-	}
+	a.recordBenignDismiss(inc.NodeID, inc.Fingerprint, inc.Severity, now)
 	if a.sub != nil && a.sub.Bus != nil {
 		a.sub.Bus.Publish(core.BusEvent{
 			Type:       "incident_updated",
@@ -816,6 +1112,51 @@ func (a *App) execAutoBanTool(ctx context.Context, nodeID, toolName string, args
 	return a.execActionTool(ctx, nodeID, toolName, args)
 }
 
+func (a *App) isKnownPeerOrInfraIP(ctx context.Context, ip string) bool {
+	if a == nil {
+		return false
+	}
+	canon := extractIPFromRemoteAddr(ip)
+	if canon == "" {
+		return false
+	}
+	if a.sub != nil && a.sub.Guard != nil {
+		if g, ok := interface{}(a.sub.Guard).(interface{ IsStaticOwnerOrInfraIP(string) bool }); ok {
+			if g.IsStaticOwnerOrInfraIP(canon) {
+				return true
+			}
+		}
+	}
+	var peerIPs []string
+	if a.hubSrv != nil {
+		for _, n := range a.hubSrv.ListNodes() {
+			if pip := extractIPFromRemoteAddr(n.RemoteAddr); pip != "" {
+				peerIPs = append(peerIPs, pip)
+			}
+		}
+	} else if a.sub != nil && a.sub.Store != nil {
+		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		nodes, err := a.sub.Store.ListNodes(qCtx)
+		cancel()
+		if err == nil {
+			for _, n := range nodes {
+				if pip := extractIPFromRemoteAddr(n.RemoteAddr); pip != "" {
+					peerIPs = append(peerIPs, pip)
+				}
+			}
+		}
+	}
+	if len(peerIPs) > 0 && a.sub != nil && a.sub.Guard != nil {
+		a.sub.Guard.AddProtectedInfraIPs(peerIPs...)
+	}
+	for _, pip := range peerIPs {
+		if pip == canon {
+			return true
+		}
+	}
+	return false
+}
+
 // tryAutoBanSSHBrute automatically bans confirmed public SSH brute-force
 // attacker IPs on the target node (local or remote via hubRoutingEngine),
 // strictly respecting PolicyConfig.AutoBanSSHBruteEnabled, PolicyGuard
@@ -843,18 +1184,24 @@ func (a *App) tryAutoBanSSHBrute(ctx context.Context, inc *core.Incident, usedTi
 	}
 
 	targetIP := extractBlockableTargetIP(inc)
-	if !isAutoBannablePublicIP(targetIP) {
-		slog.Info("skipping ssh_brute auto-ban for non-public or CDN IP", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP)
+	if !isAutoBannablePublicIP(targetIP) || a.isKnownPeerOrInfraIP(ctx, targetIP) {
+		slog.Info("skipping ssh_brute auto-ban for non-public, CDN, or protected infra/peer IP", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP)
 		return false
 	}
 	if a.sub != nil && a.sub.Guard != nil {
+		var deniedErr error
 		if a.sub.Guard.IsOwnerIP(targetIP) {
-			slog.Info("skipping ssh_brute auto-ban for owner IP", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP)
-			return false
+			deniedErr = policy.ErrAntiLockout
+		} else {
+			deniedErr = a.sub.Guard.CheckAction("firewall_action", targetIP, map[string]any{"op": "block_ip", "ip": targetIP})
 		}
-		if err := a.sub.Guard.CheckAction("firewall_action", targetIP, map[string]any{"op": "block_ip", "ip": targetIP}); err != nil {
-			slog.Info("skipping ssh_brute auto-ban: policy guard denied", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP, "err", err)
-			return false
+		if deniedErr != nil {
+			if fallbackIP := extractFallbackConcreteSourceIP(inc, targetIP, a.sub.Guard); fallbackIP != "" && !a.isKnownPeerOrInfraIP(ctx, fallbackIP) {
+				targetIP = fallbackIP
+			} else {
+				slog.Info("skipping ssh_brute auto-ban: policy guard denied", "incident", inc.ID, "node", inc.NodeID, "ip", targetIP, "err", deniedErr)
+				return false
+			}
 		}
 	}
 
@@ -940,7 +1287,11 @@ func (a *App) tryAutoBanSSHBrute(ctx context.Context, inc *core.Incident, usedTi
 
 	if a.sub != nil && a.sub.Store != nil {
 		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if err := saveIncidentTriage(pCtx, a.sub.Store, inc); err != nil {
+		if casStore, ok := a.sub.Store.(core.IncidentTriageCASStore); ok {
+			if _, err := casStore.SaveResolvingSummary(pCtx, inc.ID, inc.Summary, now); err != nil {
+				slog.Warn("save auto-ban summary failed", "incident", inc.ID, "err", err)
+			}
+		} else if err := saveIncidentTriage(pCtx, a.sub.Store, inc); err != nil {
 			slog.Warn("save auto-ban summary failed", "incident", inc.ID, "err", err)
 		}
 		if err := a.sub.Store.UpdateIncidentStatus(pCtx, inc.ID, core.IncidentStatusContained); err != nil {
@@ -1171,6 +1522,7 @@ func applyDeterministicTriage(inc *core.Incident) {
 	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
 	isGlobalFlood := isGlobalHTTPFloodFingerprint(fpLower)
 	isSYNFlood := isSYNFloodFingerprint(fpLower)
+	isListenDrops := isListenDropsFingerprint(fpLower)
 	ip := extractTargetIP(inc)
 	isCDN := ip != "" && policy.IsKnownCDNIP(ip)
 
@@ -1179,6 +1531,11 @@ func applyDeterministicTriage(inc *core.Incident) {
 		case strings.Contains(lower, "rootkit") || strings.Contains(lower, "canary") || strings.Contains(lower, "tamper"):
 			inc.Severity = core.SeverityCritical
 			inc.Verdict = core.VerdictCompromise
+		case isListenDrops:
+			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
+				inc.Severity = core.SeverityWarn
+			}
+			inc.Verdict = core.VerdictMisconfig
 		case isGlobalFlood || isSYNFlood:
 			if inc.Severity == "" || inc.Severity == core.SeverityInfo {
 				inc.Severity = core.SeverityHigh
@@ -1219,6 +1576,8 @@ func applyDeterministicTriage(inc *core.Incident) {
 			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (distributed L7 flood: enable CDN/Cloudflare Under Attack Mode, WAF rate limits, or nginx limit_req; do not firewall-block a single IP blindly)", firstNonEmpty(base, "Distributed L7 HTTP flood"))
 		case isSYNFlood:
 			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (L4 TCP SYN flood: verify sysctl net.ipv4.tcp_syncookies=1 and engage upstream L3/L4 DDoS filtering)", firstNonEmpty(base, "TCP SYN flood"))
+		case isListenDrops:
+			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (TCP accept-queue / socket listen backlog overflow: inspect application worker saturation with ss -lnt and check net.core.somaxconn)", firstNonEmpty(base, "TCP listen queue drops"))
 		case strings.EqualFold(strings.TrimSpace(inc.Source), "ddos_logs") && isCDN:
 			inc.Summary = fmt.Sprintf("[tier-0 deterministic triage] %s (source IP %s is a known CDN/proxy edge; configure real-IP headers instead of firewall-blocking)", base, ip)
 		case base != "":
@@ -1233,6 +1592,8 @@ func applyDeterministicTriage(inc *core.Incident) {
 			inc.ProposedPlan = "Enable CDN/Cloudflare Under Attack Mode or WAF rate limiting and apply nginx/caddy limit_req rules rather than blocking a single IP."
 		case isSYNFlood:
 			inc.ProposedPlan = "Verify sysctl net.ipv4.tcp_syncookies=1, check net.core.somaxconn / tcp_max_syn_backlog, and enable upstream L3/L4 SYN filtering."
+		case isListenDrops:
+			inc.ProposedPlan = "Inspect listening socket Recv-Q/Send-Q via ss -lnt, verify application worker threads/accept loop capacity, and tune net.core.somaxconn and application listen() backlog."
 		}
 	}
 	inc.UpdatedAt = time.Now().UTC()
@@ -1243,7 +1604,7 @@ func applyDeterministicAction(inc *core.Incident) {
 		return
 	}
 	fpLower := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
-	if isGlobalHTTPFloodFingerprint(fpLower) || isSYNFloodFingerprint(fpLower) {
+	if isGlobalHTTPFloodFingerprint(fpLower) || isSYNFloodFingerprint(fpLower) || isListenDropsFingerprint(fpLower) {
 		inc.RecommendedAction = core.ActionNone
 		inc.CanResolve = false
 		return
@@ -1395,6 +1756,10 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		return true
 	}
 
+	if sig.Fingerprint != "" && a.isBenignDismissSuppressed(sig.NodeID, sig.Fingerprint, sig.Severity, time.Now().UTC()) {
+		return true
+	}
+
 	var prevSeverity core.Severity
 	if sig.Fingerprint != "" && a.sub != nil && a.sub.Store != nil {
 		if existing, err := a.sub.Store.GetIncidentByFingerprint(sCtx, sig.NodeID, sig.Fingerprint); err == nil && existing != nil &&
@@ -1419,6 +1784,11 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 		} else if a.triage != nil && !a.triage.allowPerIPDDOSLLM(inc.NodeID) {
 			routeToTier0 = true
 		}
+	}
+	if !routeToTier0 && shouldTriage && a.isRemoteNode(sig.NodeID) && a.triage != nil && !a.triage.allowRemoteNodeLLM(inc.NodeID, inc.Severity) {
+		slog.Warn("remote node LLM triage quota exceeded; degrading to Tier-0 deterministic triage",
+			"node", sig.NodeID, "source", sig.Source, "severity", inc.Severity, "fingerprint", inc.Fingerprint)
+		routeToTier0 = true
 	}
 
 	if !(routeToTier0 && shouldTriage) && a.sub.Bus != nil {
@@ -1459,6 +1829,11 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 			"incident", inc.ID, "node", inc.NodeID, "source", inc.Source, "severity", inc.Severity)
 		a.triage.dispatchEmergency(inc, func(cp *core.Incident) {
 			a.triageDeterministic(emergCtx, cp)
+		})
+	} else if res == enqueueQueueFull && a.isRemoteNode(sig.NodeID) {
+		tier0Ctx := context.WithoutCancel(sCtx)
+		a.triage.dispatchTier0(inc, func(cp *core.Incident) {
+			a.triageDeterministic(tier0Ctx, cp)
 		})
 	}
 	return true
@@ -1660,6 +2035,38 @@ func isRoutableRemoteEvent(ev core.SignedEvent) bool {
 	return isRemoteSignalEvent(ev) || ev.EventType == "owner_ssh_login"
 }
 
+func isReservedHubFingerprint(fp string) bool {
+	lower := strings.ToLower(strings.TrimSpace(fp))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"heartbeat_timeout:",
+		"log_tampering:",
+		"binary_sha256:",
+		"binary_sha256_changed:",
+		"node_identity_tampered:",
+		"mayday:",
+		"hub:",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeRemoteSignalSource(src, eventType string) string {
+	s := strings.TrimSpace(src)
+	if s == "" || strings.EqualFold(s, "hub") {
+		s = strings.TrimSpace(strings.TrimPrefix(eventType, "signal:"))
+	}
+	if s == "" || strings.EqualFold(s, "hub") {
+		return "remote_signal"
+	}
+	return s
+}
+
 func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(context.Context, core.Signal, bool)) {
 	if !isRemoteSignalEvent(ev) {
 		return
@@ -1670,8 +2077,11 @@ func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(co
 		return
 	}
 	sig.NodeID = ev.NodeID
-	if sig.Source == "" {
-		sig.Source = strings.TrimPrefix(ev.EventType, "signal:")
+	sig.Source = sanitizeRemoteSignalSource(sig.Source, ev.EventType)
+	if isReservedHubFingerprint(sig.Fingerprint) {
+		slog.Warn("remote signed signal attempted reserved hub fingerprint; isolating under remote namespace",
+			"node", ev.NodeID, "seq", ev.Seq, "fingerprint", sig.Fingerprint)
+		sig.Fingerprint = "remote:" + ev.NodeID + ":" + strings.TrimSpace(sig.Fingerprint)
 	}
 	if sig.Severity == "" {
 		sig.Severity = core.SeverityWarn
@@ -1687,6 +2097,57 @@ func processSignedEvent(ctx context.Context, ev core.SignedEvent, ingest func(co
 		sig.Title = fmt.Sprintf("Remote event %s (seq=%d)", ev.EventType, ev.Seq)
 	}
 	ingest(ctx, sig, false)
+}
+
+func (a *App) allowRemoteOwnerSSHAlert(nodeID, ip string, now time.Time) bool {
+	if a == nil {
+		return true
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	ip = strings.TrimSpace(ip)
+	if nodeID == "" || ip == "" {
+		return false
+	}
+	a.ownerSSHAlertMu.Lock()
+	defer a.ownerSSHAlertMu.Unlock()
+
+	if a.ownerSSHAlertsByNode == nil {
+		a.ownerSSHAlertsByNode = make(map[string][]time.Time)
+	}
+	if a.ownerSSHRecentByKey == nil {
+		a.ownerSSHRecentByKey = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-defaultOwnerSSHRemoteWindow)
+	if len(a.ownerSSHRecentByKey) >= 2048 {
+		for k, ts := range a.ownerSSHRecentByKey {
+			if ts.Before(cutoff) {
+				delete(a.ownerSSHRecentByKey, k)
+			}
+		}
+	}
+	if len(a.ownerSSHAlertsByNode) >= maxPerIPDDOSRateNodes {
+		for k, list := range a.ownerSSHAlertsByNode {
+			pruned := pruneTimestamps(list, cutoff)
+			if len(pruned) == 0 {
+				delete(a.ownerSSHAlertsByNode, k)
+			} else {
+				a.ownerSSHAlertsByNode[k] = pruned
+			}
+		}
+	}
+
+	dedupKey := nodeID + "\x00" + ip
+	if ts, ok := a.ownerSSHRecentByKey[dedupKey]; ok && !ts.Before(cutoff) {
+		return false
+	}
+	hist := pruneTimestamps(a.ownerSSHAlertsByNode[nodeID], cutoff)
+	if len(hist) >= defaultOwnerSSHRemoteLimit {
+		a.ownerSSHAlertsByNode[nodeID] = hist
+		return false
+	}
+	a.ownerSSHAlertsByNode[nodeID] = append(hist, now)
+	a.ownerSSHRecentByKey[dedupKey] = now
+	return true
 }
 
 func (a *App) handleSignedEvent(ctx context.Context, ev core.SignedEvent) {
@@ -1712,8 +2173,20 @@ func (a *App) handleSignedEvent(ctx context.Context, ev core.SignedEvent) {
 				fp = parsedFP
 			}
 		}
-		ip := strings.TrimSpace(payload.IP)
-		if ip == "" {
+		rawIP := strings.Trim(strings.TrimSpace(payload.IP), "[]")
+		addr, err := netip.ParseAddr(rawIP)
+		if err != nil || !addr.IsValid() {
+			slog.Warn("ignored remote owner_ssh_login with invalid IP", "node", ev.NodeID, "ip", payload.IP)
+			return
+		}
+		addr = addr.Unmap().WithZone("")
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+			slog.Warn("ignored remote owner_ssh_login with non-routable IP", "node", ev.NodeID, "ip", addr.String())
+			return
+		}
+		ip := addr.String()
+		if !a.allowRemoteOwnerSSHAlert(ev.NodeID, ip, time.Now().UTC()) {
+			slog.Warn("rate-limited remote owner_ssh_login alert", "node", ev.NodeID, "ip", ip)
 			return
 		}
 		if a.lazyNotif != nil {
@@ -2104,6 +2577,35 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 		if !hasUrgentNew && minInterval > 0 && !st.lastAssessed.IsZero() && now.Sub(st.lastAssessed) < minInterval {
 			a.vulnAssessMu.Unlock()
 			return true
+		}
+	}
+
+	if hasUrgentNew && !useDeterministicOnly && a.isRemoteNode(nodeID) {
+		uLimit := a.vulnUrgentLLMLimit
+		if uLimit <= 0 {
+			uLimit = defaultVulnUrgentRemoteLimit
+		}
+		uWin := a.vulnUrgentLLMWindow
+		if uWin <= 0 {
+			uWin = defaultVulnUrgentRemoteWindow
+		}
+		uGap := a.vulnUrgentLLMMinGap
+		if uGap <= 0 {
+			uGap = defaultVulnUrgentRemoteMinGap
+		}
+		if a.vulnUrgentLLMByNode == nil {
+			a.vulnUrgentLLMByNode = make(map[string][]time.Time)
+		}
+		hist := pruneTimestamps(a.vulnUrgentLLMByNode[nodeID], now.Add(-uWin))
+		inMinGap := len(hist) > 0 && now.Sub(hist[len(hist)-1]) < uGap
+		if len(hist) >= uLimit || inMinGap {
+			a.vulnUrgentLLMByNode[nodeID] = hist
+			useDeterministicOnly = true
+			fallbackReason = "remote urgent CVE LLM quota reached"
+			slog.Warn("remote urgent CVE LLM quota reached; falling back to Tier-0 deterministic assessment",
+				"node", nodeID, "count_in_window", len(hist), "limit", uLimit)
+		} else {
+			a.vulnUrgentLLMByNode[nodeID] = append(hist, now)
 		}
 	}
 
