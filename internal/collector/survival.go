@@ -78,15 +78,19 @@ const (
 	survivalSYNRecvHighThreshold       = 128
 	survivalSYNRecvCriticalThreshold   = 512
 	survivalListenDropsHighDelta       = 100
+	survivalListenDropsSevereDelta     = 500
 	survivalListenDropsCriticalWithSYN = 50
+	survivalSyncookiesSentHighDelta    = 50
 )
 
 type survivalSYNFloodStats struct {
 	synRecv              int
 	listenDropsDelta     uint64
 	listenOverflowsDelta uint64
+	syncookiesSentDelta  uint64
 	listenDropsTotal     uint64
 	listenOverflowsTotal uint64
+	syncookiesSentTotal  uint64
 }
 
 var defaultDiskPaths = []string{"/", "/var", "/var/log", "/home", "/opt", "/tmp"}
@@ -116,6 +120,7 @@ type SurvivalCollector struct {
 	hasOOM              bool
 	prevListenDrops     uint64
 	prevListenOverflows uint64
+	prevSyncookiesSent  uint64
 	hasNetstat          bool
 	prevProcs           map[procKey]procIOSample
 
@@ -663,9 +668,10 @@ func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m c
 	// L4 TCP SYN-flood counters from /proc/net/tcp, /proc/net/tcp6, and /proc/net/netstat (TcpExt)
 	synStats.synRecv = countProcNetSYNRecv(filepath.Join(procRoot, "net", "tcp")) +
 		countProcNetSYNRecv(filepath.Join(procRoot, "net", "tcp6"))
-	if curDrops, curOverflows, okNS := parseProcNetstatTCPExt(filepath.Join(procRoot, "net", "netstat")); okNS {
+	if curDrops, curOverflows, curSyncookies, okNS := parseProcNetstatTCPExt(filepath.Join(procRoot, "net", "netstat")); okNS {
 		synStats.listenDropsTotal = curDrops
 		synStats.listenOverflowsTotal = curOverflows
+		synStats.syncookiesSentTotal = curSyncookies
 		if mutate {
 			c.mu.Lock()
 			if c.hasNetstat {
@@ -675,9 +681,13 @@ func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m c
 				if curOverflows >= c.prevListenOverflows {
 					synStats.listenOverflowsDelta = curOverflows - c.prevListenOverflows
 				}
+				if curSyncookies >= c.prevSyncookiesSent {
+					synStats.syncookiesSentDelta = curSyncookies - c.prevSyncookiesSent
+				}
 			}
 			c.prevListenDrops = curDrops
 			c.prevListenOverflows = curOverflows
+			c.prevSyncookiesSent = curSyncookies
 			c.hasNetstat = true
 			c.mu.Unlock()
 		} else {
@@ -685,6 +695,7 @@ func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m c
 			hasNS := c.hasNetstat
 			prevDrops := c.prevListenDrops
 			prevOverflows := c.prevListenOverflows
+			prevSyncookies := c.prevSyncookiesSent
 			c.mu.RUnlock()
 			if hasNS {
 				if curDrops >= prevDrops {
@@ -692,6 +703,9 @@ func (c *SurvivalCollector) sampleMetrics(ctx context.Context, mutate bool) (m c
 				}
 				if curOverflows >= prevOverflows {
 					synStats.listenOverflowsDelta = curOverflows - prevOverflows
+				}
+				if curSyncookies >= prevSyncookies {
+					synStats.syncookiesSentDelta = curSyncookies - prevSyncookies
 				}
 			}
 		}
@@ -1908,12 +1922,12 @@ func countProcNetSYNRecv(path string) int {
 	return count
 }
 
-// parseProcNetstatTCPExt extracts ListenDrops and ListenOverflows from the TcpExt:
-// header/value line pair in /proc/net/netstat.
-func parseProcNetstatTCPExt(path string) (listenDrops, listenOverflows uint64, ok bool) {
+// parseProcNetstatTCPExt extracts ListenDrops, ListenOverflows, and SyncookiesSent
+// from the TcpExt: header/value line pair in /proc/net/netstat.
+func parseProcNetstatTCPExt(path string) (listenDrops, listenOverflows, syncookiesSent uint64, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	defer func() { _ = f.Close() }()
 	scanner := bufio.NewScanner(io.LimitReader(f, maxSurvivalProcNetstatBytes))
@@ -1949,45 +1963,80 @@ func parseProcNetstatTCPExt(path string) (listenDrops, listenOverflows uint64, o
 					listenOverflows = v
 					foundAny = true
 				}
+			case "SyncookiesSent":
+				if v, err := strconv.ParseUint(vals[i], 10, 64); err == nil {
+					syncookiesSent = v
+					foundAny = true
+				}
 			}
 		}
-		return listenDrops, listenOverflows, foundAny
+		return listenDrops, listenOverflows, syncookiesSent, foundAny
 	}
-	return 0, 0, false
+	return 0, 0, 0, false
 }
 
 func buildSurvivalSYNFloodSignal(nodeID string, ts time.Time, st survivalSYNFloodStats) *core.Signal {
 	isCritical := st.synRecv >= survivalSYNRecvCriticalThreshold ||
 		(st.synRecv >= survivalSYNRecvHighThreshold && st.listenDropsDelta >= survivalListenDropsCriticalWithSYN)
 	isHigh := st.synRecv >= survivalSYNRecvHighThreshold ||
-		st.listenDropsDelta >= survivalListenDropsHighDelta
-	if !isCritical && !isHigh {
-		return nil
+		(st.syncookiesSentDelta >= survivalSyncookiesSentHighDelta && st.listenDropsDelta >= survivalListenDropsHighDelta)
+	if isCritical || isHigh {
+		sev := core.SeverityHigh
+		status := core.SurvivalPressure
+		force := false
+		if isCritical {
+			sev = core.SeverityCritical
+			status = core.SurvivalCritical
+			force = true
+		}
+		return &core.Signal{
+			Source:         "survival",
+			NodeID:         nodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:syn_flood", nodeID),
+			Title:          fmt.Sprintf("TCP SYN flood on %s (SYN_RECV=%d, ListenDrops=+%d)", nodeID, st.synRecv, st.listenDropsDelta),
+			Severity:       sev,
+			ForceImmediate: force,
+			RawData: map[string]any{
+				"resource":               "syn_flood",
+				"status":                 status,
+				"syn_recv":               st.synRecv,
+				"listen_drops_delta":     st.listenDropsDelta,
+				"listen_overflows_delta": st.listenOverflowsDelta,
+				"syncookies_sent_delta":  st.syncookiesSentDelta,
+				"listen_drops_total":     st.listenDropsTotal,
+				"listen_overflows_total": st.listenOverflowsTotal,
+				"syncookies_sent_total":  st.syncookiesSentTotal,
+			},
+			TS: ts,
+		}
 	}
-	sev := core.SeverityHigh
-	status := core.SurvivalPressure
-	force := false
-	if isCritical {
-		sev = core.SeverityCritical
-		status = core.SurvivalCritical
-		force = true
+
+	if st.listenDropsDelta >= survivalListenDropsHighDelta {
+		sev := core.SeverityWarn
+		if st.listenDropsDelta >= survivalListenDropsSevereDelta {
+			sev = core.SeverityHigh
+		}
+		return &core.Signal{
+			Source:         "survival",
+			NodeID:         nodeID,
+			Fingerprint:    fmt.Sprintf("survival:%s:listen_drops", nodeID),
+			Title:          fmt.Sprintf("TCP listen queue drops on %s (ListenDrops=+%d, ListenOverflows=+%d, SYN_RECV=%d)", nodeID, st.listenDropsDelta, st.listenOverflowsDelta, st.synRecv),
+			Severity:       sev,
+			ForceImmediate: false,
+			RawData: map[string]any{
+				"resource":               "listen_drops",
+				"status":                 core.SurvivalPressure,
+				"syn_recv":               st.synRecv,
+				"listen_drops_delta":     st.listenDropsDelta,
+				"listen_overflows_delta": st.listenOverflowsDelta,
+				"syncookies_sent_delta":  st.syncookiesSentDelta,
+				"listen_drops_total":     st.listenDropsTotal,
+				"listen_overflows_total": st.listenOverflowsTotal,
+				"syncookies_sent_total":  st.syncookiesSentTotal,
+			},
+			TS: ts,
+		}
 	}
-	return &core.Signal{
-		Source:         "survival",
-		NodeID:         nodeID,
-		Fingerprint:    fmt.Sprintf("survival:%s:syn_flood", nodeID),
-		Title:          fmt.Sprintf("TCP SYN flood on %s (SYN_RECV=%d, ListenDrops=+%d)", nodeID, st.synRecv, st.listenDropsDelta),
-		Severity:       sev,
-		ForceImmediate: force,
-		RawData: map[string]any{
-			"resource":               "syn_flood",
-			"status":                 status,
-			"syn_recv":               st.synRecv,
-			"listen_drops_delta":     st.listenDropsDelta,
-			"listen_overflows_delta": st.listenOverflowsDelta,
-			"listen_drops_total":     st.listenDropsTotal,
-			"listen_overflows_total": st.listenOverflowsTotal,
-		},
-		TS: ts,
-	}
+
+	return nil
 }

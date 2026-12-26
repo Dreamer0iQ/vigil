@@ -48,16 +48,18 @@ func (t Tab) String() string {
 
 // HubMeta describes the currently connected Vigil Hub and its global status.
 type HubMeta struct {
-	Name           string
-	SSHTarget      string
-	AuthLabel      string // e.g. "ssh-key ✓"
-	Version        string
-	Role           string
-	Paused         bool
-	DailySpendUSD  float64
-	DailyBudgetUSD float64
-	LLMProvider    string
-	LLMModel       string
+	Name            string
+	SSHTarget       string
+	AuthLabel       string // e.g. "ssh-key ✓"
+	Version         string
+	LatestVersion   string
+	UpdateAvailable bool
+	Role            string
+	Paused          bool
+	DailySpendUSD   float64
+	DailyBudgetUSD  float64
+	LLMProvider     string
+	LLMModel        string
 }
 
 // NodeRow summarizes a single managed Linux node for fleet views and inspectors.
@@ -122,6 +124,7 @@ type CleanReport struct {
 	ProposedPlan   string
 	IncidentID     string
 	CanResolve     bool
+	Executed       bool
 	Candidates     []CleanCandidate
 	ProtectedDirs  []string
 }
@@ -187,8 +190,9 @@ type HubManager interface {
 
 // Options configures a Vigil TUI session.
 type Options struct {
-	Backend    Backend
-	HubManager HubManager
-	InitialTab Tab
-	Version    string
+	Backend                Backend
+	HubManager             HubManager
+	InitialTab             Tab
+	Version                string
+	UpdateAvailableVersion string
 }

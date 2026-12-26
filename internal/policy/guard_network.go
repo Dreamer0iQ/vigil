@@ -18,9 +18,23 @@ import (
 )
 
 var (
-	tailscalePrefix = netip.MustParsePrefix("100.64.0.0/10")
-	linkLocalV4     = netip.MustParsePrefix("169.254.0.0/16")
-	linkLocalV6     = netip.MustParsePrefix("fe80::/10")
+	tailscalePrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	linkLocalV4        = netip.MustParsePrefix("169.254.0.0/16")
+	linkLocalV6        = netip.MustParsePrefix("fe80::/10")
+	reservedCIDRGuards = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
 
 	// Anchored immediately after syslog header + sshd[pid]: / sshd-session[pid]: and end-anchored
 	// so attacker-controlled usernames cannot inject a fake "Accepted publickey" line.
@@ -524,6 +538,9 @@ func (g *Guard) RevokeOwnerIP(ip string) {
 		return
 	}
 	norm := addr.String()
+	if g.IsStaticOwnerOrInfraIP(norm) {
+		return
+	}
 
 	g.mu.Lock()
 	now := g.nowFn()
@@ -575,16 +592,221 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 	return norm, true, isNewIP
 }
 
-// IsOwnerIP returns true if ip is protected by anti-lockout rules:
-// loopback, link-local, explicit owner CIDRs, Tailscale 100.64.0.0/10, active verified
-// SSH session IPs, active WireGuard subnets, or dynamically whitelisted via owner SSH key.
-// Revoked IPs (via RevokeOwnerIP) override dynamic/active SSH protection for 24h while
-// loopback and link-local addresses always remain protected.
-func (g *Guard) IsOwnerIP(ip string) bool {
-	ip = strings.TrimSpace(ip)
+func stripBracketsAddrOrCIDR(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		host := strings.Trim(strings.TrimSpace(s[:idx]), "[]")
+		return host + "/" + strings.TrimSpace(s[idx+1:])
+	}
+	return strings.Trim(s, "[]")
+}
+
+// NormalizeBlockTarget validates and canonicalizes a single IPv4/IPv6 address or
+// an IPv6 /64 CIDR prefix for firewall/CrowdSec containment. Non-/64 prefixes and IPv4
+// CIDRs are rejected to prevent overly broad blocks.
+func NormalizeBlockTarget(raw string) (canonical string, isCIDR bool, isV6 bool, ok bool) {
+	s := stripBracketsAddrOrCIDR(raw)
+	if s == "" {
+		return "", false, false, false
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if !addr.IsValid() {
+			return "", false, false, false
+		}
+		return addr.String(), false, addr.Is6(), true
+	}
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		addr := pfx.Addr().Unmap().WithZone("")
+		if !addr.Is6() || addr.Is4In6() || pfx.Bits() != 64 {
+			return "", false, false, false
+		}
+		masked := netip.PrefixFrom(addr, 64).Masked()
+		return masked.String(), true, true, true
+	}
+	return "", false, false, false
+}
+
+// AddProtectedInfraIPs registers critical control-plane / peer / infrastructure
+// IP addresses or CIDR prefixes (Hub, enrolled nodes, Telegram, LLM, Cloud, webhook)
+// so automated or panic bans can never lock out the control plane.
+func (g *Guard) AddProtectedInfraIPs(ips ...string) {
+	if g == nil || len(ips) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.protectedInfraIPs == nil {
+		g.protectedInfraIPs = make(map[string]struct{})
+	}
+	for _, raw := range ips {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			s = host
+		}
+		s = stripBracketsAddrOrCIDR(s)
+		if s == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.Unmap().WithZone("")
+			if addr.IsValid() {
+				g.protectedInfraIPs[addr.String()] = struct{}{}
+			}
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(s); err == nil {
+			addr := pfx.Addr().Unmap().WithZone("")
+			if addr.IsValid() && pfx.Bits() > 0 {
+				masked := netip.PrefixFrom(addr, pfx.Bits()).Masked()
+				already := false
+				for _, existing := range g.protectedInfraPFX {
+					if existing == masked {
+						already = true
+						break
+					}
+				}
+				if !already {
+					g.protectedInfraPFX = append(g.protectedInfraPFX, masked)
+				}
+			}
+		}
+	}
+}
+
+// AddProtectedInfraHostURLs extracts host literals from configured URLs synchronously
+// and performs a bounded DNS lookup (<=2s per host) so control-plane API IPs cannot
+// be accidentally banned by SSH brute-force auto-ban or confused-deputy callbacks.
+func (g *Guard) AddProtectedInfraHostURLs(ctx context.Context, rawURLs ...string) {
+	if g == nil || len(rawURLs) == 0 {
+		return
+	}
+	var hostnames []string
+	var literalIPs []string
+	seenHost := make(map[string]struct{})
+	for _, raw := range rawURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		host := raw
+		if strings.Contains(raw, "://") {
+			if u, err := url.Parse(raw); err == nil {
+				host = u.Hostname()
+			}
+		} else if h, _, err := net.SplitHostPort(raw); err == nil {
+			host = h
+		}
+		host = strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), ".")
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			literalIPs = append(literalIPs, host)
+			continue
+		}
+		if _, err := netip.ParsePrefix(host); err == nil {
+			literalIPs = append(literalIPs, host)
+			continue
+		}
+		lower := strings.ToLower(host)
+		if _, dup := seenHost[lower]; !dup {
+			seenHost[lower] = struct{}{}
+			hostnames = append(hostnames, host)
+		}
+	}
+	if len(literalIPs) > 0 {
+		g.AddProtectedInfraIPs(literalIPs...)
+	}
+	if len(hostnames) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var resolved []string
+	for _, h := range hostnames {
+		dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, h)
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipStr := strings.TrimSpace(a.IP.String()); ipStr != "" {
+				resolved = append(resolved, ipStr)
+			}
+		}
+	}
+	if len(resolved) > 0 {
+		g.AddProtectedInfraIPs(resolved...)
+	}
+}
+
+// IsStaticOwnerOrInfraIP reports whether ip (single address or CIDR prefix) matches
+// non-revocable anti-lockout protections: loopback, link-local, configured ownerCIDRs,
+// active Tailscale/WireGuard subnets, or registered control-plane infrastructure IPs.
+func (g *Guard) IsStaticOwnerOrInfraIP(ip string) bool {
+	if g == nil {
+		return false
+	}
+	ip = stripBracketsAddrOrCIDR(ip)
 	if ip == "" {
 		return false
 	}
+	if pfx, err := netip.ParsePrefix(ip); err == nil {
+		addr := pfx.Addr().Unmap().WithZone("")
+		if !addr.IsValid() || pfx.Bits() == 0 {
+			return true
+		}
+		pfx = netip.PrefixFrom(addr, pfx.Bits()).Masked()
+		for _, r := range reservedCIDRGuards {
+			if r.Overlaps(pfx) {
+				return true
+			}
+		}
+		g.mu.RLock()
+		cidrs := append([]netip.Prefix(nil), g.ownerCIDRs...)
+		infraPFX := append([]netip.Prefix(nil), g.protectedInfraPFX...)
+		infraIPs := make([]string, 0, len(g.protectedInfraIPs))
+		for k := range g.protectedInfraIPs {
+			infraIPs = append(infraIPs, k)
+		}
+		wgFn := g.wgSubnetsFn
+		tsFn := g.tailscaleActiveFn
+		g.mu.RUnlock()
+
+		if tailscalePrefix.Overlaps(pfx) && tsFn != nil && tsFn() {
+			return true
+		}
+		for _, oc := range cidrs {
+			if oc.Overlaps(pfx) {
+				return true
+			}
+		}
+		for _, ipfx := range infraPFX {
+			if ipfx.Overlaps(pfx) {
+				return true
+			}
+		}
+		for _, s := range infraIPs {
+			if ia, aErr := netip.ParseAddr(s); aErr == nil && pfx.Contains(ia.Unmap().WithZone("")) {
+				return true
+			}
+		}
+		if wgFn != nil {
+			for _, wg := range wgFn() {
+				if isAllowedWireGuardPrefix(wg) && wg.Overlaps(pfx) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return false
@@ -596,13 +818,114 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 
 	norm := addr.String()
 	g.mu.RLock()
+	cidrs := append([]netip.Prefix(nil), g.ownerCIDRs...)
+	infraPFX := append([]netip.Prefix(nil), g.protectedInfraPFX...)
+	_, isInfra := g.protectedInfraIPs[norm]
+	wgFn := g.wgSubnetsFn
+	tsFn := g.tailscaleActiveFn
+	g.mu.RUnlock()
+
+	if isInfra {
+		return true
+	}
+	for _, pfx := range cidrs {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	for _, pfx := range infraPFX {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	if tailscalePrefix.Contains(addr) && tsFn != nil && tsFn() {
+		return true
+	}
+	if wgFn != nil {
+		for _, pfx := range wgFn() {
+			if isAllowedWireGuardPrefix(pfx) && pfx.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsOwnerIP returns true if ip (single address or CIDR prefix) is protected by
+// anti-lockout rules: loopback, link-local, explicit owner CIDRs, Tailscale
+// 100.64.0.0/10, active WireGuard subnets, registered infrastructure IPs, active
+// verified SSH session IPs, or dynamically whitelisted via owner SSH key. Revoked IPs
+// (via RevokeOwnerIP) override ONLY dynamic owner/active-SSH whitelists for 24h while
+// static owner CIDRs, Tailscale, WireGuard, loopback, link-local, and infrastructure IPs
+// always remain protected.
+func (g *Guard) IsOwnerIP(ip string) bool {
+	if g.IsStaticOwnerOrInfraIP(ip) {
+		return true
+	}
+	ip = stripBracketsAddrOrCIDR(ip)
+	if ip == "" {
+		return false
+	}
+	if pfx, err := netip.ParsePrefix(ip); err == nil {
+		addr := pfx.Addr().Unmap().WithZone("")
+		if !addr.IsValid() || pfx.Bits() == 0 {
+			return true
+		}
+		pfx = netip.PrefixFrom(addr, pfx.Bits()).Masked()
+		g.mu.RLock()
+		now := g.nowFn()
+		revokedCopy := make(map[string]time.Time, len(g.revokedOwnerIPs))
+		for k, v := range g.revokedOwnerIPs {
+			revokedCopy[k] = v
+		}
+		ownerEntries := make(map[string]whitelistEntry, len(g.ownerIPs))
+		for k, v := range g.ownerIPs {
+			ownerEntries[k] = v
+		}
+		activeFn := g.activeSSHIPsFn
+		g.mu.RUnlock()
+
+		for oip, entry := range ownerEntries {
+			if !now.Before(entry.expiresAt) {
+				continue
+			}
+			if revExp, rev := revokedCopy[oip]; rev && now.Before(revExp) {
+				continue
+			}
+			if oa, oErr := netip.ParseAddr(oip); oErr == nil && pfx.Contains(oa.Unmap().WithZone("")) {
+				return true
+			}
+		}
+		if activeFn != nil {
+			for _, sip := range activeFn() {
+				sa, sErr := netip.ParseAddr(strings.TrimSpace(sip))
+				if sErr != nil {
+					continue
+				}
+				sa = sa.Unmap().WithZone("")
+				if revExp, rev := revokedCopy[sa.String()]; rev && now.Before(revExp) {
+					continue
+				}
+				if pfx.Contains(sa) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	norm := addr.String()
+
+	g.mu.RLock()
 	now := g.nowFn()
 	revExp, revoked := g.revokedOwnerIPs[norm]
 	entry, ok := g.ownerIPs[norm]
-	cidrs := append([]netip.Prefix(nil), g.ownerCIDRs...)
 	activeFn := g.activeSSHIPsFn
-	wgFn := g.wgSubnetsFn
-	tsFn := g.tailscaleActiveFn
 	g.mu.RUnlock()
 
 	if revoked && now.Before(revExp) {
@@ -611,27 +934,9 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 	if ok && now.Before(entry.expiresAt) {
 		return true
 	}
-	for _, pfx := range cidrs {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	if tailscalePrefix.Contains(addr) && tsFn != nil && tsFn() {
-		return true
-	}
 	if activeFn != nil {
 		for _, sip := range activeFn() {
 			if sa, err := netip.ParseAddr(strings.TrimSpace(sip)); err == nil && sa.Unmap().WithZone("") == addr {
-				return true
-			}
-		}
-	}
-	if wgFn != nil {
-		for _, pfx := range wgFn() {
-			if !isAllowedWireGuardPrefix(pfx) {
-				continue
-			}
-			if pfx.Contains(addr) {
 				return true
 			}
 		}

@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import {
   Badge,
   Button,
+  Checkbox,
   Divider,
   Group,
   NumberInput,
@@ -45,7 +46,7 @@ export interface ProviderDraft {
 interface ProvidersViewProps {
   provider: any;
   loading?: boolean;
-  onSave: (payload: any) => Promise<void>;
+  onSave: (payload: any) => Promise<boolean>;
   onTest: (draft: ProviderDraft) => Promise<void>;
   testing: boolean;
 }
@@ -55,16 +56,19 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
   const [baseURL, setBaseURL] = useState("");
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [tier2Enabled, setTier2Enabled] = useState(false);
   const [tier2BaseURL, setTier2BaseURL] = useState("");
   const [tier2Model, setTier2Model] = useState("");
   const [tier2APIKey, setTier2APIKey] = useState("");
+  const [clearTier2ApiKey, setClearTier2ApiKey] = useState(false);
   const [tier2InputCost, setTier2InputCost] = useState<string | number>(0);
   const [tier2OutputCost, setTier2OutputCost] = useState<string | number>(0);
   const [fallbackPreset, setFallbackPreset] = useState("");
   const [fallbackBaseURL, setFallbackBaseURL] = useState("");
   const [fallbackModel, setFallbackModel] = useState("");
   const [fallbackAPIKey, setFallbackAPIKey] = useState("");
+  const [clearFallbackApiKey, setClearFallbackApiKey] = useState(false);
   const [budget, setBudget] = useState<string | number>(2);
   const [saving, setSaving] = useState(false);
 
@@ -74,16 +78,19 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
     setBaseURL(provider.base_url || "");
     setModel(provider.model || "");
     setApiKey("");
+    setClearApiKey(false);
     setTier2Enabled(Boolean(provider.tier2_enabled));
     setTier2BaseURL(provider.tier2_base_url || "");
     setTier2Model(provider.tier2_model || "");
     setTier2APIKey("");
+    setClearTier2ApiKey(false);
     setTier2InputCost(provider.tier2_input_cost_per_m ?? 0);
     setTier2OutputCost(provider.tier2_output_cost_per_m ?? 0);
     setFallbackPreset(provider.fallback_preset || "");
     setFallbackBaseURL(provider.fallback_base_url || "");
     setFallbackModel(provider.fallback_model || "");
     setFallbackAPIKey("");
+    setClearFallbackApiKey(false);
     setBudget(provider.daily_budget_usd ?? 2);
   }, [provider]);
 
@@ -108,6 +115,7 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
       setFallbackBaseURL("");
       setFallbackModel("");
       setFallbackAPIKey("");
+      setClearFallbackApiKey(false);
       return;
     }
     const p = provider?.presets?.[val];
@@ -133,10 +141,22 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         fallback_base_url: fallbackPreset ? fallbackBaseURL.trim() : "",
         fallback_model: fallbackPreset ? fallbackModel.trim() : "",
       };
-      if (apiKey.trim()) payload.api_key = apiKey.trim();
-      if (tier2APIKey.trim()) payload.tier2_api_key = tier2APIKey.trim();
-      if (fallbackPreset && fallbackAPIKey.trim()) {
-        payload.fallback_api_key = fallbackAPIKey.trim();
+      if (clearApiKey && !apiKey.trim()) {
+        payload.clear_api_key = true;
+      } else if (apiKey.trim()) {
+        payload.api_key = apiKey.trim();
+      }
+      if (clearTier2ApiKey && !tier2APIKey.trim()) {
+        payload.clear_tier2_api_key = true;
+      } else if (tier2APIKey.trim()) {
+        payload.tier2_api_key = tier2APIKey.trim();
+      }
+      if (fallbackPreset) {
+        if (clearFallbackApiKey && !fallbackAPIKey.trim()) {
+          payload.clear_fallback_api_key = true;
+        } else if (fallbackAPIKey.trim()) {
+          payload.fallback_api_key = fallbackAPIKey.trim();
+        }
       }
       const parsedT2In = Number(tier2InputCost);
       if (tier2InputCost !== "" && Number.isFinite(parsedT2In) && parsedT2In >= 0) {
@@ -150,10 +170,15 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
       if (budget !== "" && Number.isFinite(parsedBudget) && parsedBudget >= 0) {
         payload.daily_budget_usd = parsedBudget;
       }
-      await onSave(payload);
-      setApiKey("");
-      setTier2APIKey("");
-      setFallbackAPIKey("");
+      const ok = await onSave(payload);
+      if (ok) {
+        setApiKey("");
+        setTier2APIKey("");
+        setFallbackAPIKey("");
+        setClearApiKey(false);
+        setClearTier2ApiKey(false);
+        setClearFallbackApiKey(false);
+      }
     } finally {
       setSaving(false);
     }
@@ -200,14 +225,19 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         baseURL.trim() !== String(provider.base_url || "").trim() ||
         model.trim() !== String(provider.model || "").trim() ||
         apiKey.trim() !== "" ||
+        clearApiKey ||
         tier2Enabled !== Boolean(provider.tier2_enabled) ||
         tier2BaseURL.trim() !== String(provider.tier2_base_url || "").trim() ||
         tier2Model.trim() !== String(provider.tier2_model || "").trim() ||
         tier2APIKey.trim() !== "" ||
+        clearTier2ApiKey ||
+        Number(tier2InputCost) !== Number(provider.tier2_input_cost_per_m ?? 0) ||
+        Number(tier2OutputCost) !== Number(provider.tier2_output_cost_per_m ?? 0) ||
         fallbackPreset !== (provider.fallback_preset || "") ||
         fallbackBaseURL.trim() !== String(provider.fallback_base_url || "").trim() ||
         fallbackModel.trim() !== String(provider.fallback_model || "").trim() ||
         fallbackAPIKey.trim() !== "" ||
+        clearFallbackApiKey ||
         Number(budget) !== Number(provider.daily_budget_usd ?? 2))
   );
 
@@ -270,13 +300,32 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
                 onChange={(e) => setModel(e.currentTarget.value)}
                 classNames={{ input: "mono" }}
               />
-              <PasswordInput
-                label="API Key (leave blank to keep existing)"
-                placeholder={provider?.has_api_key ? provider.api_key_masked || "••••••••" : "sk-..."}
-                value={apiKey}
-                onChange={(e) => setApiKey(e.currentTarget.value)}
-                classNames={{ input: "mono" }}
-              />
+              <Stack gap={6}>
+                <PasswordInput
+                  label="API Key (leave blank to keep existing)"
+                  placeholder={provider?.has_api_key ? provider.api_key_masked || "••••••••" : "sk-..."}
+                  value={apiKey}
+                  disabled={clearApiKey}
+                  onChange={(e) => {
+                    const next = e.currentTarget.value;
+                    setApiKey(next);
+                    if (next.trim()) setClearApiKey(false);
+                  }}
+                  classNames={{ input: "mono" }}
+                />
+                {provider?.has_api_key && (
+                  <Checkbox
+                    size="xs"
+                    label="Clear saved API key"
+                    checked={clearApiKey}
+                    onChange={(e) => {
+                      const next = e.currentTarget.checked;
+                      setClearApiKey(next);
+                      if (next) setApiKey("");
+                    }}
+                  />
+                )}
+              </Stack>
               <NumberInput
                 label="Daily Budget (USD)"
                 value={budget}
@@ -330,13 +379,32 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
                     decimalScale={4}
                     classNames={{ input: "mono num" }}
                   />
-                  <PasswordInput
-                    label="Tier-2 API Key (optional, leave blank to inherit/keep)"
-                    placeholder={provider?.has_tier2_api_key ? provider.tier2_api_key_masked || "••••••••" : "sk-..."}
-                    value={tier2APIKey}
-                    onChange={(e) => setTier2APIKey(e.currentTarget.value)}
-                    classNames={{ input: "mono" }}
-                  />
+                  <Stack gap={6}>
+                    <PasswordInput
+                      label="Tier-2 API Key (optional, leave blank to inherit/keep)"
+                      placeholder={provider?.has_tier2_api_key ? provider.tier2_api_key_masked || "••••••••" : "sk-..."}
+                      value={tier2APIKey}
+                      disabled={clearTier2ApiKey}
+                      onChange={(e) => {
+                        const next = e.currentTarget.value;
+                        setTier2APIKey(next);
+                        if (next.trim()) setClearTier2ApiKey(false);
+                      }}
+                      classNames={{ input: "mono" }}
+                    />
+                    {provider?.has_tier2_api_key && (
+                      <Checkbox
+                        size="xs"
+                        label="Clear saved Tier-2 API key"
+                        checked={clearTier2ApiKey}
+                        onChange={(e) => {
+                          const next = e.currentTarget.checked;
+                          setClearTier2ApiKey(next);
+                          if (next) setTier2APIKey("");
+                        }}
+                      />
+                    )}
+                  </Stack>
                 </SimpleGrid>
               )}
             </Stack>
@@ -374,13 +442,32 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
                     onChange={(e) => setFallbackModel(e.currentTarget.value)}
                     classNames={{ input: "mono" }}
                   />
-                  <PasswordInput
-                    label="Fallback API Key (leave blank to keep existing)"
-                    placeholder={provider?.has_fallback_api_key ? provider.fallback_api_key_masked || "••••••••" : "sk-..."}
-                    value={fallbackAPIKey}
-                    onChange={(e) => setFallbackAPIKey(e.currentTarget.value)}
-                    classNames={{ input: "mono" }}
-                  />
+                  <Stack gap={6}>
+                    <PasswordInput
+                      label="Fallback API Key (leave blank to keep existing)"
+                      placeholder={provider?.has_fallback_api_key ? provider.fallback_api_key_masked || "••••••••" : "sk-..."}
+                      value={fallbackAPIKey}
+                      disabled={clearFallbackApiKey}
+                      onChange={(e) => {
+                        const next = e.currentTarget.value;
+                        setFallbackAPIKey(next);
+                        if (next.trim()) setClearFallbackApiKey(false);
+                      }}
+                      classNames={{ input: "mono" }}
+                    />
+                    {provider?.has_fallback_api_key && (
+                      <Checkbox
+                        size="xs"
+                        label="Clear saved fallback API key"
+                        checked={clearFallbackApiKey}
+                        onChange={(e) => {
+                          const next = e.currentTarget.checked;
+                          setClearFallbackApiKey(next);
+                          if (next) setFallbackAPIKey("");
+                        }}
+                      />
+                    )}
+                  </Stack>
                 </SimpleGrid>
               )}
             </Stack>

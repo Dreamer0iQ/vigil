@@ -47,7 +47,7 @@ func (m Model) executeConfirmedAction(c confirmState) (tea.Model, tea.Cmd) {
 		return m, m.trustIncidentCmd(c.id)
 	case confirmExecuteClean:
 		m.busyLabel = "Executing safe disk cleanup..."
-		return m, m.resolveIncidentCmd(c.id)
+		return m, m.resolveCleanupCmd(c.id, c.nodeID)
 	case confirmUndoAudit:
 		m.busyLabel = "Reverting audit action..."
 		return m, m.undoAuditCmd(c.id)
@@ -329,6 +329,20 @@ func (m Model) handleHubModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func isValidTUIProfileName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (m Model) handleSmartConnectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 
@@ -359,16 +373,20 @@ func (m Model) handleSmartConnectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var target, name string
 		if m.hubModal.focus == connectFocusSuggestions && len(m.hubModal.suggestions) > 0 {
 			s := m.hubModal.suggestions[clampInt(m.hubModal.selectedSuggIdx, 0, len(m.hubModal.suggestions)-1)]
-			// Preserve ~/.ssh/config alias so ResolveSSHHost retains IdentityFile & ProxyJump.
+			// Preserve ~/.ssh/config alias so ResolveSSHHost retains IdentityFile & ProxyJump,
+			// and ONLY auto-fill profile Name from validated ~/.ssh/config aliases (never
+			// raw known_hosts aliases like "[2001:db8::1]:2222" which fail IsValidProfileName).
 			if s.Source == "ssh_config" && strings.TrimSpace(s.Alias) != "" {
 				target = strings.TrimSpace(s.Alias)
+				if isValidTUIProfileName(target) {
+					name = target
+				}
 			} else {
 				target = strings.TrimSpace(s.Target)
 				if target == "" {
 					target = strings.TrimSpace(s.Alias)
 				}
 			}
-			name = strings.TrimSpace(s.Alias)
 		} else {
 			target = strings.TrimSpace(m.hubModal.targetInput.Value())
 			name = strings.TrimSpace(m.hubModal.nameInput.Value())

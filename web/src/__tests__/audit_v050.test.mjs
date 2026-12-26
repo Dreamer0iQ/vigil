@@ -127,5 +127,5 @@ test("v0.5.0 Supply-Chain hardening: install.sh, release.yml, docker-compose.yml
   ]) {
     assert.ok(composeYml.includes(k), `docker-compose.yml missing ${k}`);
   }
-  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.0\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
+  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.1\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
 });

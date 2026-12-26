@@ -1,6 +1,6 @@
 export type SettingsSubTab = "providers" | "audit" | "trace";
 
-export const VALID_TABS = new Set(["overview", "graph", "incidents", "vulns", "nodes", "settings"]);
+export const VALID_TABS = new Set(["overview", "graph", "incidents", "vulns", "cron", "nodes", "settings"]);
 export const VALID_SETTINGS_TABS = new Set<SettingsSubTab>(["providers", "audit", "trace"]);
 
 export interface ParsedHashRoute {

@@ -20,6 +20,7 @@ import (
 	"vigil/internal/hub"
 	"vigil/internal/llm"
 	"vigil/internal/netguard"
+	"vigil/internal/policy"
 )
 
 func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) string {
@@ -84,11 +85,40 @@ func sortVulns(vulns []core.VulnFinding) {
 }
 
 func (s *Server) handleVulnScan(w http.ResponseWriter, r *http.Request) {
-	if s.deps.VulnScanFn == nil {
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = s.requestedNodeID(r)
+	}
+
+	var (
+		findings []core.VulnFinding
+		err      error
+		pubNode  string
+	)
+	if s.isRemoteTargetNode(nodeID) {
+		if s.deps.VulnScanNodeFn == nil {
+			writeError(w, http.StatusNotImplemented, "remote vulnerability scanner not configured")
+			return
+		}
+		pubNode = nodeID
+		findings, err = s.deps.VulnScanNodeFn(r.Context(), nodeID)
+	} else if s.deps.VulnScanNodeFn != nil {
+		pubNode = s.localNodeID()
+		findings, err = s.deps.VulnScanNodeFn(r.Context(), pubNode)
+	} else if s.deps.VulnScanFn != nil {
+		pubNode = s.localNodeID()
+		findings, err = s.deps.VulnScanFn(r.Context())
+	} else {
 		writeError(w, http.StatusNotImplemented, "vulnerability scanner not configured")
 		return
 	}
-	findings, err := s.deps.VulnScanFn(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
@@ -102,11 +132,12 @@ func (s *Server) handleVulnScan(w http.ResponseWriter, r *http.Request) {
 	if findings == nil {
 		findings = []core.VulnFinding{}
 	}
-	s.publish("vuln_scan", "", "", map[string]any{"count": len(findings)})
+	s.publish("vuln_scan", pubNode, "", map[string]any{"count": len(findings), "node_id": pubNode})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"count": len(findings),
-		"vulns": findings,
+		"ok":      true,
+		"node_id": pubNode,
+		"count":   len(findings),
+		"vulns":   findings,
 	})
 }
 
@@ -1812,9 +1843,15 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type auditActionResponse struct {
+	core.ActionRecord
+	CanUndo    bool `json:"can_undo"`
+	CanConfirm bool `json:"can_confirm"`
+}
+
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
-		writeJSON(w, http.StatusOK, []core.ActionRecord{})
+		writeJSON(w, http.StatusOK, []auditActionResponse{})
 		return
 	}
 	q := r.URL.Query()
@@ -1824,10 +1861,16 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
-	if actions == nil {
-		actions = []core.ActionRecord{}
+	now := time.Now().UTC()
+	out := make([]auditActionResponse, len(actions))
+	for i, a := range actions {
+		out[i] = auditActionResponse{
+			ActionRecord: a,
+			CanUndo:      policy.CanUndoAction(a, now),
+			CanConfirm:   policy.CanConfirmAction(a, now),
+		}
 	}
-	writeJSON(w, http.StatusOK, actions)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleUndoAudit(w http.ResponseWriter, r *http.Request) {
@@ -1836,6 +1879,10 @@ func (s *Server) handleUndoAudit(w http.ResponseWriter, r *http.Request) {
 		if err := s.deps.UndoFn(r.Context(), id); err != nil {
 			if errors.Is(err, core.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			if errors.Is(err, policy.ErrActionNotUndoable) {
+				writeError(w, http.StatusConflict, s.redact(err.Error()))
 				return
 			}
 			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
@@ -1864,6 +1911,10 @@ func (s *Server) handleConfirmAudit(w http.ResponseWriter, r *http.Request) {
 		if err := s.deps.ConfirmFn(r.Context(), id); err != nil {
 			if errors.Is(err, core.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "action not found")
+				return
+			}
+			if errors.Is(err, policy.ErrActionNotUndoable) {
+				writeError(w, http.StatusConflict, s.redact(err.Error()))
 				return
 			}
 			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))

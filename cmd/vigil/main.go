@@ -212,6 +212,8 @@ func run(args []string) error {
 	case "deadman-revert":
 		return dispatchLocalDeadmanRevert(cfgPath, cmdArgs)
 
+	case "upd", "update":
+		return runUpdate(cfgPath, cmdArgs)
 	case "version", "-v", "--version":
 		fmt.Printf("%s vigil %s (%s, %s)\n", glyphBrand, Version, Commit, BuildDate)
 		return nil
@@ -450,6 +452,7 @@ func printUsage(w *os.File) {
 		{"deadman-revert <id>", "Execute Dead-Man's Switch auto-revert for an unconfirmed action"},
 		{"token", "Print Web UI access token, URL, and SSH tunnel command"},
 		{"healthcheck", "Role-aware liveness probe (API+DB for solo/hub; daemon+key for node)"},
+		{"upd, update", "Check for or install the latest GitHub release (--check, --require-signature)"},
 		{"version", "Print version, commit, and build date"},
 	}
 	for _, r := range daemonRows {

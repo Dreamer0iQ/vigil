@@ -313,6 +313,10 @@ func runStatus(cfgPath string, args []string) error {
 			dailySpend.TotalUSD, cfg.Provider.DailyBudgetUSD, dailySpend.Calls, dailySpend.TokensIn, dailySpend.TokensOut, dailySpend.CachedTokens)
 	}
 
+	if hintVer := cachedUpdateHintVersion(Version, "", true); hintVer != "" {
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ vigil %s available — run 'sudo vigil upd' to update", cleanTerm(hintVer))))
+	}
+
 	return nil
 }
 

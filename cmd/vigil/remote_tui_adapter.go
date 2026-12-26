@@ -231,16 +231,18 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 		version = prof.LastHubVersion
 	}
 	meta := tui.HubMeta{
-		Name:           hubName,
-		SSHTarget:      prof.SSHTarget(),
-		AuthLabel:      "ssh-key ✓",
-		Version:        version,
-		Role:           string(ov.Role),
-		Paused:         ov.Paused,
-		DailySpendUSD:  ov.DailySpendUSD,
-		DailyBudgetUSD: ov.DailyBudgetUSD,
-		LLMProvider:    strings.TrimSpace(ov.LLMProvider),
-		LLMModel:       strings.TrimSpace(ov.LLMModel),
+		Name:            hubName,
+		SSHTarget:       prof.SSHTarget(),
+		AuthLabel:       "ssh-key ✓",
+		Version:         version,
+		LatestVersion:   remote.SanitizeRemoteText(ov.LatestVersion),
+		UpdateAvailable: ov.UpdateAvailable,
+		Role:            string(ov.Role),
+		Paused:          ov.Paused,
+		DailySpendUSD:   ov.DailySpendUSD,
+		DailyBudgetUSD:  ov.DailyBudgetUSD,
+		LLMProvider:     strings.TrimSpace(ov.LLMProvider),
+		LLMModel:        strings.TrimSpace(ov.LLMModel),
 	}
 
 	b.mu.Lock()
@@ -318,10 +320,40 @@ func (b *remoteBackend) AnalyzeIncident(ctx context.Context, id string) (*core.I
 	return b.client.AnalyzeIncident(ctx, id)
 }
 
+func extractResolveFailureReason(summary string) string {
+	s := strings.TrimSpace(summary)
+	if s == "" {
+		return ""
+	}
+	if start := strings.LastIndexByte(s, '['); start >= 0 {
+		if end := strings.LastIndexByte(s[start:], ']'); end > 1 {
+			reason := strings.TrimSpace(s[start+1 : start+end])
+			if reason != "" {
+				return truncate(cleanTerm(reason), 160)
+			}
+		}
+	}
+	return ""
+}
+
 func (b *remoteBackend) ResolveIncident(ctx context.Context, id string) (string, error) {
 	resp, err := b.client.ResolveIncident(ctx, id)
 	if err != nil {
 		return "", err
+	}
+	status := strings.ToLower(strings.TrimSpace(resp.Status))
+	if status == "" && resp.Incident != nil {
+		status = strings.ToLower(strings.TrimSpace(resp.Incident.Status))
+	}
+	if status == core.IncidentStatusOpen {
+		summary := ""
+		if resp.Incident != nil {
+			summary = resp.Incident.Summary
+		}
+		if reason := extractResolveFailureReason(summary); reason != "" {
+			return "", fmt.Errorf("not resolved (still open): %s", reason)
+		}
+		return "", errors.New("incident remained open after resolve attempt")
 	}
 	if strings.TrimSpace(resp.Message) != "" {
 		return resp.Message, nil
@@ -749,7 +781,10 @@ func applyCleanPayload(rep *tui.CleanReport, p *cleanEvidencePayload) {
 			if entry == "" {
 				continue
 			}
-			cat, target, hasSep := strings.Cut(entry, ":")
+			cat, target, hasSep := strings.Cut(entry, "|")
+			if !hasSep {
+				cat, target, hasSep = strings.Cut(entry, ":")
+			}
 			if !hasSep {
 				cat = "cache"
 				target = entry

@@ -847,6 +847,18 @@ func (s *Server) isHTTPS(r *http.Request) bool {
 	return isHTTPSWithTrustedProxies(r, trusted)
 }
 
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	expected := s.currentAuthToken()
+	authenticated := false
+	if expected != "" && s.sessions != nil {
+		if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" {
+			authenticated = s.sessions.validate(c.Value, expected, time.Now())
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": authenticated})
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	now := time.Now()

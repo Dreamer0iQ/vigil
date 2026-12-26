@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -646,14 +645,18 @@ func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
 			// Operator already had a CrowdSec ban for this IP before vigil ran; do not delete it.
 			return nil
 		}
-		addr, err := netip.ParseAddr(strings.TrimSpace(snap.IP))
-		if err != nil {
+		canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(snap.IP)
+		if !ok {
 			return fmt.Errorf("invalid IP in crowdsec_ban snapshot: %q", snap.IP)
 		}
 		if _, err := lookPathFn("cscli"); err != nil {
-			return fmt.Errorf("cscli not available to revert ban for %s", addr.Unmap().String())
+			return fmt.Errorf("cscli not available to revert ban for %s", canonical)
 		}
-		_, err = runCmdFn(ctx, "cscli", "decisions", "delete", "--ip", addr.Unmap().String())
+		flag := "--ip"
+		if isCIDR {
+			flag = "--range"
+		}
+		_, err := runCmdFn(ctx, "cscli", "decisions", "delete", flag, canonical)
 		return err
 	})
 }

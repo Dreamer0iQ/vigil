@@ -20,6 +20,7 @@ import (
 	"vigil/internal/core"
 	"vigil/internal/remote"
 	"vigil/internal/tui"
+	"vigil/internal/updater"
 )
 
 // Overridable in tests for hermetic SSH / terminal control.
@@ -274,11 +275,16 @@ func runTUI(hubFlag string, args []string) error {
 		}
 	}
 
+	updVer := cachedUpdateHintVersion(Version, "", false)
+	if updVer == "" {
+		asyncRefreshUpdateCache(Version, "")
+	}
 	return tui.Run(ctx, tui.Options{
-		Backend:    backend,
-		HubManager: hubMgr,
-		InitialTab: initialTab,
-		Version:    Version,
+		Backend:                backend,
+		HubManager:             hubMgr,
+		InitialTab:             initialTab,
+		Version:                Version,
+		UpdateAvailableVersion: updVer,
 	})
 }
 
@@ -744,6 +750,11 @@ func runRemoteStatus(hubFlag string, args []string) error {
 				cleanTerm(nonEmptyStr(n.CloudProvider, "-")))
 		}
 		_ = ntw.Flush()
+	}
+	if hintVer := cachedUpdateHintVersion(Version, "", true); hintVer != "" {
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ vigil %s available — run 'vigil upd' to update", cleanTerm(hintVer))))
+	} else if ov.UpdateAvailable && updater.ValidTag(ov.LatestVersion) {
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ hub release %s available — run 'sudo vigil upd' on the hub", cleanTerm(ov.LatestVersion))))
 	}
 	return nil
 }

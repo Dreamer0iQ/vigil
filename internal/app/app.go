@@ -10,11 +10,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,6 +37,7 @@ import (
 	"vigil/internal/store"
 	"vigil/internal/telegram"
 	"vigil/internal/tools"
+	"vigil/internal/updater"
 	"vigil/internal/web"
 )
 
@@ -463,6 +466,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	if protectedPorts := collectProtectedServicePorts(cfg); len(protectedPorts) > 0 {
 		guard.AddProtectedPorts(protectedPorts...)
 	}
+	seedGuardInfraLiterals(guard, cfg)
 	redactor := policy.NewRedactor()
 	journal := policy.NewJournal(cfg.DataDir, journalStore, cfg.Security.DeadmanMinutes)
 	journal.SetLocalNodeID(nodeID)
@@ -607,6 +611,160 @@ type App struct {
 	vulnAssessFailBackoff time.Duration
 	vulnAssessNow         func() time.Time
 	vulnAssessWG          sync.WaitGroup
+	vulnUrgentLLMByNode   map[string][]time.Time
+	vulnUrgentLLMLimit    int
+	vulnUrgentLLMWindow   time.Duration
+	vulnUrgentLLMMinGap   time.Duration
+
+	ownerSSHAlertMu      sync.Mutex
+	ownerSSHAlertsByNode map[string][]time.Time
+	ownerSSHRecentByKey  map[string]time.Time
+
+	benignDismissMu sync.Mutex
+	benignDismissed map[string]benignDismissEntry
+
+	latestVersionMu sync.RWMutex
+	latestVersion   string
+	tgTextFn        func(ctx context.Context, text string) error
+}
+
+var (
+	buildVersionMu sync.RWMutex
+	buildVersion   = "dev"
+)
+
+// SetBuildVersion records the binary version injected via main.Version so daemon
+// HTTP APIs and passive update checks know the currently running release.
+func SetBuildVersion(v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = "dev"
+	}
+	buildVersionMu.Lock()
+	buildVersion = v
+	buildVersionMu.Unlock()
+}
+
+// BuildVersion returns the running vigil build version (default "dev").
+func BuildVersion() string {
+	buildVersionMu.RLock()
+	v := buildVersion
+	buildVersionMu.RUnlock()
+	if v == "" {
+		return "dev"
+	}
+	return v
+}
+
+// UpdateStatus returns the running version, cached latest GitHub release tag (if known),
+// and whether a newer release is available.
+func (a *App) UpdateStatus() (current, latest string, available bool) {
+	current = BuildVersion()
+	if a == nil {
+		return current, "", false
+	}
+	a.latestVersionMu.RLock()
+	latest = a.latestVersion
+	a.latestVersionMu.RUnlock()
+	return current, latest, updater.IsUpdateAvailable(current, latest)
+}
+
+func (a *App) sendTelegramText(ctx context.Context, text string) error {
+	if a != nil && a.tgTextFn != nil {
+		return a.tgTextFn(ctx, text)
+	}
+	if a != nil && a.tgBot != nil {
+		return a.tgBot.NotifyText(ctx, text)
+	}
+	return errors.New("telegram notifier unavailable")
+}
+
+func (a *App) updateCheckLoop(ctx context.Context) {
+	if updater.UpdateCheckDisabled() {
+		return
+	}
+	if !updater.ValidTag(BuildVersion()) {
+		return
+	}
+	cli := updater.NewClient()
+	initial := time.NewTimer(30 * time.Second)
+	select {
+	case <-ctx.Done():
+		initial.Stop()
+		return
+	case <-initial.C:
+	}
+	a.checkAndNotifyUpdate(ctx, cli)
+
+	ticker := time.NewTicker(updater.DefaultCheckTTL)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.checkAndNotifyUpdate(ctx, cli)
+		}
+	}
+}
+
+func (a *App) checkAndNotifyUpdate(ctx context.Context, cli *updater.Client) {
+	if a == nil || cli == nil || updater.UpdateCheckDisabled() {
+		return
+	}
+	cur := BuildVersion()
+	if !updater.ValidTag(cur) {
+		return
+	}
+	chkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	latest, err := cli.CheckLatest(chkCtx)
+	cancel()
+	if err != nil {
+		slog.Debug("passive release check failed", "err", err)
+		return
+	}
+	a.latestVersionMu.Lock()
+	a.latestVersion = latest
+	a.latestVersionMu.Unlock()
+
+	if !updater.IsUpdateAvailable(cur, latest) {
+		return
+	}
+	if a.sub == nil || a.sub.Store == nil {
+		return
+	}
+	const baselineKey = "notified_update_version"
+	if b, bErr := a.sub.Store.GetBaseline(ctx, baselineKey); bErr == nil && b != nil && strings.TrimSpace(b.ValueJSON) == latest {
+		return
+	}
+	if a.tgBot == nil && a.tgTextFn == nil {
+		return
+	}
+
+	var msg string
+	if a.isTelegramRussian() {
+		msg = fmt.Sprintf(
+			"🆕 Доступно обновление <b>vigil %s</b> (сейчас: <code>%s</code>)\nОбновить сервер: <code>sudo vigil upd</code>",
+			html.EscapeString(latest), html.EscapeString(cur),
+		)
+	} else {
+		msg = fmt.Sprintf(
+			"🆕 New release <b>vigil %s</b> is available (running <code>%s</code>)\nUpdate this host with: <code>sudo vigil upd</code>",
+			html.EscapeString(latest), html.EscapeString(cur),
+		)
+	}
+	nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer nCancel()
+	if err := a.sendTelegramText(nCtx, msg); err != nil {
+		slog.Warn("telegram update notification failed", "latest", latest, "err", err)
+		return
+	}
+	_ = a.sub.Store.SetBaseline(nCtx, baselineKey, latest)
+}
+
+type benignDismissEntry struct {
+	severity  core.Severity
+	expiresAt time.Time
 }
 
 type vulnAssessNodeState struct {
@@ -813,6 +971,26 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		}
 	}()
 
+	nodeCmdReg.SetScanHandlers(
+		func(sCtx context.Context) (int, error) {
+			sigs := sub.Manager.CollectOnce(sCtx)
+			snapCtx, cancel := context.WithTimeout(sCtx, telemetrySendTimeout)
+			snap := collectNodeSnapshot(snapCtx, cfg.NodeName, sub)
+			cancel()
+			snap.CollectedAt = time.Now().UTC()
+			if err := client.SendTelemetry(sCtx, snap, nil, nil); err != nil {
+				slog.Debug("node scan immediate snapshot push failed", "node", cfg.NodeName, "err", err)
+			}
+			return len(sigs), nil
+		},
+		func(vCtx context.Context) ([]core.VulnFinding, bool, error) {
+			if _, err := sub.Vulns.Collect(vCtx); err != nil {
+				return nil, false, err
+			}
+			return sub.Vulns.LatestVulns(), sub.Vulns.LastScanComplete(), nil
+		},
+	)
+
 	if sub.Journal != nil {
 		sub.Journal.SetOnReverted(func(rec core.ActionRecord) {
 			rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -869,6 +1047,15 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	}
 
 	var wg sync.WaitGroup
+	if urls := collectConfiguredInfraURLs(cfg); len(urls) > 0 && sub.Guard != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer rCancel()
+			sub.Guard.AddProtectedInfraHostURLs(rCtx, urls...)
+		}()
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1023,7 +1210,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		cloudCtrl:    cloud.New(cfg.Cloud),
 		alertWebhook: webhook,
 		lazyNotif:    &lazyNotifier{},
-		triage:       newTriagePool(defaultTriageWorkers, defaultTriageBufSize),
+		triage:       newTriagePoolWithNodeQueueCap(defaultTriageWorkers, defaultTriageBufSize, defaultTriageMaxQueuedPerNode),
 	}
 	a.notifierFn = func(nCtx context.Context, inc *core.Incident) {
 		if a.alertWebhook != nil {
@@ -1125,6 +1312,18 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
+	if sub.Guard != nil {
+		seedKnownNodeInfraIPs(runCtx, sub.Guard, sub.Store)
+		if urls := collectConfiguredInfraURLs(cfg); len(urls) > 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rCtx, rCancel := context.WithTimeout(runCtx, 5*time.Second)
+				defer rCancel()
+				sub.Guard.AddProtectedInfraHostURLs(rCtx, urls...)
+			}()
+		}
+	}
 
 	if sub.Bus != nil && sub.Manager != nil {
 		busCh, unsubBus := sub.Bus.Subscribe(64)
@@ -1145,7 +1344,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 					}
 					if inc, ok := extractBusIncident(ev.Payload); ok && inc.Fingerprint != "" && !a.isRemoteNode(inc.NodeID) {
 						switch inc.Status {
-						case core.IncidentStatusResolved, core.IncidentStatusContained, core.IncidentStatusIgnored, core.IncidentStatusMuted:
+						case core.IncidentStatusResolved, core.IncidentStatusContained:
 							sub.Manager.ClearFingerprint(inc.Fingerprint)
 						}
 					}
@@ -1186,6 +1385,11 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	go func() {
 		defer wg.Done()
 		retentionLoop(runCtx, sub.Store, retentionPolicy, time.Minute, 24*time.Hour)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.updateCheckLoop(runCtx)
 	}()
 
 	if a.hubSrv != nil {
@@ -1294,4 +1498,96 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	a.triage.wait()
 	a.vulnAssessWG.Wait()
 	return runErr
+}
+
+func collectConfiguredInfraURLs(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var urls []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			urls = append(urls, s)
+		}
+	}
+	add(cfg.Hub.URL)
+	add(cfg.Provider.BaseURL)
+	add(cfg.Provider.Tier2BaseURL)
+	add(cfg.Provider.FallbackBaseURL)
+	add(cfg.Alerting.AlertWebhookURL)
+	add(cfg.Cloud.Endpoint)
+	add(cfg.Cloud.WebhookURL)
+	if strings.TrimSpace(cfg.Telegram.BotToken) != "" {
+		add("https://api.telegram.org")
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Cloud.Provider), "hetzner") {
+		add("https://api.hetzner.cloud")
+	}
+	if cfg.EffectiveDBDriver() == "postgres" {
+		if h := strings.TrimSpace(cfg.Database.Host); h != "" && !strings.EqualFold(h, "localhost") && h != "127.0.0.1" && h != "::1" {
+			add(h)
+		}
+	}
+	return urls
+}
+
+func seedGuardInfraLiterals(guard *policy.Guard, cfg *config.Config) {
+	if guard == nil || cfg == nil {
+		return
+	}
+	for _, raw := range collectConfiguredInfraURLs(cfg) {
+		host := strings.TrimSpace(raw)
+		if strings.Contains(host, "://") {
+			if u, err := url.Parse(host); err == nil {
+				host = u.Hostname()
+			}
+		} else if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(strings.TrimSpace(host), "[]")
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			guard.AddProtectedInfraIPs(host)
+		}
+	}
+}
+
+func seedKnownNodeInfraIPs(ctx context.Context, guard *policy.Guard, st core.Store) {
+	if guard == nil || st == nil {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	nodes, err := st.ListNodes(qCtx)
+	if err != nil || len(nodes) == 0 {
+		return
+	}
+	var ips []string
+	for _, n := range nodes {
+		if ip := extractIPFromRemoteAddr(n.RemoteAddr); ip != "" {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) > 0 {
+		guard.AddProtectedInfraIPs(ips...)
+	}
+}
+
+func extractIPFromRemoteAddr(remoteAddr string) string {
+	s := strings.TrimSpace(remoteAddr)
+	if s == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.Trim(strings.TrimSpace(s), "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil || !addr.IsValid() {
+		return ""
+	}
+	return addr.Unmap().WithZone("").String()
 }

@@ -146,7 +146,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	llmModel := strings.TrimSpace(cfg.Provider.Model)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"node_name":          cfg.NodeName,
 		"role":               cfg.Role,
 		"status":             survival.Status,
@@ -171,7 +171,18 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"paused":             s.isPaused(),
 		"theme":              cfg.Web.Theme,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if s.deps.UpdateStatusFn != nil {
+		curVer, latestVer, updAvail := s.deps.UpdateStatusFn()
+		if curVer != "" {
+			payload["version"] = curVer
+		}
+		if latestVer != "" {
+			payload["latest_version"] = latestVer
+		}
+		payload["update_available"] = updAvail
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +217,61 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
+func (s *Server) requestedNodeID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	q := r.URL.Query()
+	id := strings.TrimSpace(q.Get("node_id"))
+	if id == "" {
+		id = strings.TrimSpace(q.Get("node"))
+	}
+	return id
+}
+
+func (s *Server) isRemoteTargetNode(nodeID string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || strings.EqualFold(nodeID, "local") {
+		return false
+	}
+	return nodeID != s.localNodeID()
+}
+
+func (s *Server) lookupNodeSnapshot(ctx context.Context, nodeID string) (*core.NodeSnapshot, error) {
+	if s.deps.Store == nil {
+		return nil, nil
+	}
+	snaps, err := s.deps.Store.ListLatestNodeSnapshots(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for key, snap := range snaps {
+		if snap.NodeID == nodeID || key == nodeID {
+			cp := snap
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
 func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
+	nodeID := s.requestedNodeID(r)
+	if s.isRemoteTargetNode(nodeID) {
+		snap, err := s.lookupNodeSnapshot(r.Context(), nodeID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		var ports []core.PortExposure
+		if snap != nil {
+			ports = snap.Ports
+		}
+		if ports == nil {
+			ports = []core.PortExposure{}
+		}
+		writeJSON(w, http.StatusOK, ports)
+		return
+	}
 	var ports []core.PortExposure
 	if s.deps.PortsFn != nil {
 		ports = s.deps.PortsFn(r.Context())
@@ -218,6 +283,23 @@ func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
+	nodeID := s.requestedNodeID(r)
+	if s.isRemoteTargetNode(nodeID) {
+		snap, err := s.lookupNodeSnapshot(r.Context(), nodeID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+			return
+		}
+		var services []core.ServiceStatus
+		if snap != nil {
+			services = snap.Services
+		}
+		if services == nil {
+			services = []core.ServiceStatus{}
+		}
+		writeJSON(w, http.StatusOK, services)
+		return
+	}
 	var services []core.ServiceStatus
 	if s.deps.ServicesFn != nil {
 		services = s.deps.ServicesFn(r.Context())
@@ -375,16 +457,47 @@ func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
-	if s.deps.ScanFn == nil {
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = s.requestedNodeID(r)
+	}
+	if s.isRemoteTargetNode(nodeID) {
+		if s.deps.ScanNodeFn == nil {
+			writeError(w, http.StatusNotImplemented, "remote node scan not configured")
+			return
+		}
+		if err := s.deps.ScanNodeFn(r.Context(), nodeID); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+		s.publish("scan", nodeID, "", map[string]any{"ok": true, "node_id": nodeID})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": nodeID})
+		return
+	}
+	localNode := s.localNodeID()
+	if s.deps.ScanNodeFn != nil {
+		if err := s.deps.ScanNodeFn(r.Context(), localNode); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+	} else if s.deps.ScanFn != nil {
+		if err := s.deps.ScanFn(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+	} else {
 		writeError(w, http.StatusNotImplemented, "scan handler not configured")
 		return
 	}
-	if err := s.deps.ScanFn(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
-		return
-	}
-	s.publish("scan", "", "", map[string]any{"ok": true})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.publish("scan", localNode, "", map[string]any{"ok": true, "node_id": localNode})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": localNode})
 }
 
 func (s *Server) handleWorkWindow(w http.ResponseWriter, r *http.Request) {

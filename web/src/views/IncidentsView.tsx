@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ActionIcon,
+  Alert,
   Badge,
   Button,
   Divider,
@@ -30,6 +31,7 @@ import {
   Shield,
   Snowflake,
   SpeakerSlash,
+  WarningCircle,
   Wrench,
 } from "@phosphor-icons/react";
 import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, isIncidentResolutionDisabled, sevColor } from "../api";
@@ -38,6 +40,8 @@ import { GroupedIncident, groupIncidents } from "../utils/v050";
 interface IncidentsViewProps {
   incidents: any[];
   loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   filter: string;
   onFilterChange: (f: string) => void;
   onRefresh: () => void;
@@ -46,8 +50,10 @@ interface IncidentsViewProps {
   onOpenIncident: (id: string) => void;
   onCloseDrawer: () => void;
   onAction: (action: string, incident: any) => void | Promise<void>;
+  onAnalyze?: (incident: any) => void | Promise<void>;
   resolvingIds?: Set<string>;
   resolvingActionById?: Record<string, string>;
+  analyzingIds?: ReadonlySet<string>;
 }
 
 const PAGE_SIZE = 25;
@@ -96,6 +102,8 @@ function statusDotColor(status?: string): string {
 export function IncidentsView({
   incidents,
   loading = false,
+  error = null,
+  onRetry,
   filter,
   onFilterChange,
   onRefresh,
@@ -104,8 +112,10 @@ export function IncidentsView({
   onOpenIncident,
   onCloseDrawer,
   onAction,
+  onAnalyze,
   resolvingIds: externalResolvingIds,
   resolvingActionById: externalResolvingActionById,
+  analyzingIds,
 }: IncidentsViewProps) {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -193,6 +203,12 @@ export function IncidentsView({
     ? isIncidentResolutionDisabled(inc.status, inc.id, resolvingIds)
     : true;
   const drawerInFlightAction = inc?.id ? resolvingActionById[String(inc.id)] : undefined;
+  const drawerAnalyzing = Boolean(inc?.id && analyzingIds?.has(String(inc.id)));
+  const drawerAnalyzeDisabled =
+    !inc ||
+    String(inc.status || "").trim().toLowerCase() !== "open" ||
+    Boolean(inc.id && resolvingIds.has(String(inc.id))) ||
+    drawerAnalyzing;
 
   const startIdx = groupedRows.length === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1;
   const endIdx = Math.min(safePage * PAGE_SIZE, groupedRows.length);
@@ -224,6 +240,22 @@ export function IncidentsView({
           </ActionIcon>
         </Group>
       </Group>
+
+      {error && !loading && (
+        <Alert
+          variant="light"
+          color="red"
+          icon={<WarningCircle size={16} />}
+          role="alert"
+        >
+          <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+            <Text size="xs">{error}</Text>
+            <Button size="xs" variant="default" onClick={onRetry || onRefresh}>
+              Retry
+            </Button>
+          </Group>
+        </Alert>
+      )}
 
       <Paper p={0} style={{ overflow: "hidden" }}>
         <Table.ScrollContainer minWidth={640}>
@@ -261,7 +293,7 @@ export function IncidentsView({
                 <Table.Tr>
                   <Table.Td colSpan={showStatusCol ? 7 : 6}>
                     <Text size="xs" c="dimmed" ta="center" py="xl">
-                      No matching incidents.
+                      {error ? "Unable to load incidents." : "No matching incidents."}
                     </Text>
                   </Table.Td>
                 </Table.Tr>
@@ -270,6 +302,11 @@ export function IncidentsView({
                   const vColor = verdictTextColor(row.verdict);
                   const rowResolveDisabled = isIncidentResolutionDisabled(row.status, row.id, resolvingIds);
                   const rowResolving = Boolean(row.id && resolvingIds.has(String(row.id)));
+                  const rowAnalyzing = Boolean(row.id && analyzingIds?.has(String(row.id)));
+                  const rowAnalyzeDisabled =
+                    String(row.status || "").trim().toLowerCase() !== "open" ||
+                    rowResolving ||
+                    rowAnalyzing;
                   const groupSummary =
                     count > 1
                       ? `${count} historical rows with same fingerprint (${row.fingerprint || "—"}) — latest ${row.id || "—"}`
@@ -376,7 +413,7 @@ export function IncidentsView({
                       >
                         <Menu position="bottom-end" width={200}>
                           <Menu.Target>
-                            <ActionIcon variant="subtle" color="gray" size="sm" loading={rowResolving} aria-label="Incident actions">
+                            <ActionIcon variant="subtle" color="gray" size="sm" loading={rowResolving || rowAnalyzing} aria-label="Incident actions">
                               <DotsThree size={16} weight="bold" />
                             </ActionIcon>
                           </Menu.Target>
@@ -395,6 +432,15 @@ export function IncidentsView({
                             >
                               Inspect details
                             </Menu.Item>
+                            {onAnalyze && (
+                              <Menu.Item
+                                leftSection={<MagnifyingGlass size={14} />}
+                                disabled={rowAnalyzeDisabled}
+                                onClick={() => void onAnalyze(row)}
+                              >
+                                {rowAnalyzing ? "Analyzing…" : "Analyze (LLM)"}
+                              </Menu.Item>
+                            )}
                             <Menu.Divider />
                             <Menu.Item
                               leftSection={<Wrench size={14} />}
@@ -531,6 +577,17 @@ export function IncidentsView({
                 >
                   Contain
                 </Button>
+                {onAnalyze && (
+                  <Button
+                    variant="default"
+                    leftSection={<MagnifyingGlass size={14} />}
+                    disabled={drawerAnalyzeDisabled}
+                    loading={drawerAnalyzing}
+                    onClick={() => void onAnalyze(inc)}
+                  >
+                    Analyze (LLM)
+                  </Button>
+                )}
                 <Button
                   variant="default"
                   leftSection={<SpeakerSlash size={14} />}

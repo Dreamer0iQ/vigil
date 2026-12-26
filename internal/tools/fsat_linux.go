@@ -7,12 +7,41 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
+func statDevUint64(st *syscall.Stat_t) uint64 {
+	if st == nil {
+		return 0
+	}
+	return uint64(st.Dev)
+}
+
+func statMaxTime(st *syscall.Stat_t) time.Time {
+	m := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
+	a := time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec))
+	c := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+	maxT := m
+	if a.After(maxT) {
+		maxT = a
+	}
+	if c.After(maxT) {
+		maxT = c
+	}
+	return maxT
+}
+
+func openatNoFollowReadOnly(dirfd int, name string) (int, error) {
+	return syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+}
+
+func openatNoFollowDir(dirfd int, name string) (int, error) {
+	return syscall.Openat(dirfd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+}
+
 const (
-	atRemoveDir    = 0x200
-	maxFDWalkDepth = 64
+	atRemoveDir = 0x200
 )
 
 func unlinkatWithFlags(dirfd int, name string, flags int) error {

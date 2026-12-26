@@ -120,7 +120,7 @@ func (m Model) triggerHuntCmd(nodeID string) tea.Cmd {
 	ctx := m.ctx
 	gen := m.streamGen
 	return func() tea.Msg {
-		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 95*time.Second)
 		defer cancel()
 		inc, err := b.TriggerHunt(rctx, nodeID)
 		return huntDoneMsg{gen: gen, nodeID: nodeID, inc: inc, err: err}
@@ -517,9 +517,17 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 }
 
 func (m Model) openIncidentsForNode(nodeID string) []core.Incident {
+	src := m.incidents
+	if m.overviewIncidentsLoaded {
+		src = m.overviewIncidents
+	}
 	var out []core.Incident
-	for _, inc := range m.incidents {
-		if inc.NodeID == nodeID && (inc.Status == core.IncidentStatusOpen || inc.Status == core.IncidentStatusResolving) && inc.Verdict != core.VerdictBenignNoise {
+	for _, inc := range src {
+		if inc.NodeID != nodeID {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(inc.Status))
+		if (status == core.IncidentStatusOpen || status == core.IncidentStatusResolving) && inc.Verdict != core.VerdictBenignNoise {
 			out = append(out, inc)
 		}
 	}

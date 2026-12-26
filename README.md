@@ -60,7 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/insta
 
 - **Web UI (`127.0.0.1:9090`)** — Embedded zero-CDN React/Mantine dashboard with SSE live stream, Hub → Node Defense Graph, incident traces, vulnerability matrix, and Prometheus `/metrics`.
 - **Telegram Bot (`en` / `ru`, fail-closed)** — In-place incident approvals and slash commands: `/status`, `/scan`, `/hunt`, `/clean`, `/vulns`, `/addnode`, `/undo`, `/stop` (pause), `/resume`, and `/ask`.
-- **CLI & Sentinel TUI** — Local Linux daemon commands (`vigil setup`, `vigil doctor`, `vigil status`, `vigil scan`, `vigil hunt`, `vigil vulns`, `vigil cron`, `vigil undo`, `vigil migrate`, `vigil nodes re-pin --all --sha256 <hex>`, `vigil chain verify <node-id>`, `vigil archive-chain <node-id> --through-seq <N> --out <file>`, `vigil token`) plus a cross-platform SSH key-only Sentinel TUI (`[1] Overview` through `[6] Cron` for cron jobs & systemd timers with suspicious-command flagging and secret redaction, `Actionable` default incident filter, blended priority badges, on-demand `[g] Analyze`, and rendered Markdown + tables in `Ask` & incident dossiers).
+- **Control Plane Updates (`vigil upd`)** — Self-update CLI (`vigil upd --check` / `sudo vigil upd` on Linux or `vigil upd` on macOS/Windows) verifying SHA-256 and Cosign / GitHub attestations (pass `--require-signature` to fail closed if neither is installed), plus passive release update notifications in TUI/CLI/Telegram (`/api/overview`; opt out via `VIGIL_NO_UPDATE_CHECK=1`).
+- **CLI & Sentinel TUI** — Local Linux daemon commands (`vigil setup`, `vigil doctor`, `vigil status`, `vigil scan`, `vigil hunt`, `vigil vulns`, `vigil cron`, `vigil undo`, `vigil upd`, `vigil migrate`, `vigil nodes re-pin --all --sha256 <hex>`, `vigil chain verify <node-id>`, `vigil archive-chain <node-id> --through-seq <N> --out <file>`, `vigil token`) plus a cross-platform SSH key-only Sentinel TUI (`[1] Overview` through `[6] Cron` for cron jobs & systemd timers with suspicious-command flagging and secret redaction, `Actionable` default incident filter, blended priority badges, on-demand `[g] Analyze`, and rendered Markdown + tables in `Ask` & incident dossiers).
 
 ## Laptop Control (SSH Key-Only TUI & CLI)
 
@@ -79,6 +80,7 @@ vigil status                      # fleet health, alerts, and AI spend (--json, 
 vigil cron --suspicious           # audit fleet cron jobs & systemd timers (flagged & secret-redacted)
 vigil clean                       # Smart Disk & Cache Hygiene analysis & confirmation
 vigil ask "why did disk spike?"   # read-only AI check on your Hub or node
+vigil upd                         # self-update CLI/daemon (`--check`, `--require-signature`)
 ```
 
 <details>

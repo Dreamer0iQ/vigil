@@ -116,7 +116,12 @@ func (s *SQLiteStore) UpsertSignalIncident(ctx context.Context, inc *core.Incide
 		ON CONFLICT (node_id, fingerprint)
 		WHERE fingerprint <> '' AND status IN ('open', 'resolving')
 		DO UPDATE SET
+			source = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.source
+				ELSE incidents.source
+			END,
 			title = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.title
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -135,7 +140,28 @@ func (s *SQLiteStore) UpsertSignalIncident(ctx context.Context, inc *core.Incide
 				THEN EXCLUDED.title
 				ELSE incidents.title
 			END,
+			verdict = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.verdict
+				ELSE incidents.verdict
+			END,
+			summary = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.summary
+				ELSE incidents.summary
+			END,
+			recommended_action = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.recommended_action
+				ELSE incidents.recommended_action
+			END,
+			risk_level = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.risk_level
+				ELSE incidents.risk_level
+			END,
+			status = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN 'open'
+				ELSE incidents.status
+			END,
 			evidence = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.evidence
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -155,6 +181,7 @@ func (s *SQLiteStore) UpsertSignalIncident(ctx context.Context, inc *core.Incide
 				ELSE incidents.evidence
 			END,
 			updated_at = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.updated_at
 				WHEN incidents.status = 'open'
 				 AND EXCLUDED.updated_at >= incidents.updated_at
 				 AND (CASE EXCLUDED.severity
@@ -174,6 +201,7 @@ func (s *SQLiteStore) UpsertSignalIncident(ctx context.Context, inc *core.Incide
 				ELSE incidents.updated_at
 			END,
 			severity = CASE
+				WHEN EXCLUDED.source = 'hub' AND incidents.source <> 'hub' THEN EXCLUDED.severity
 				WHEN (CASE EXCLUDED.severity
 					WHEN 'critical' THEN 4
 					WHEN 'high' THEN 3
@@ -423,8 +451,16 @@ func (s *SQLiteStore) ResetOrphanedResolvingIncidents(ctx context.Context) (int6
 }
 
 // SaveTriageResult persists only triage/plan fields with monotonic severity upgrade
-// for an active ('open'/'resolving') incident, never reopening closed/muted/ignored rows.
+// for an 'open' incident, never overwriting 'resolving' or closed rows.
 func (s *SQLiteStore) SaveTriageResult(ctx context.Context, inc core.Incident) error {
+	_, err := s.SaveTriageResultIfOpen(ctx, inc)
+	return err
+}
+
+// SaveTriageResultIfOpen persists triage/plan fields with monotonic severity upgrade
+// only when the incident row is still 'open'. Returns (false, nil) if the incident
+// was claimed for resolve or closed in flight.
+func (s *SQLiteStore) SaveTriageResultIfOpen(ctx context.Context, inc core.Incident) (bool, error) {
 	updatedAt := inc.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -437,12 +473,12 @@ func (s *SQLiteStore) SaveTriageResult(ctx context.Context, inc core.Incident) e
 	}
 	plannedJSON, err := marshalPlannedActions(inc.PlannedActions)
 	if err != nil {
-		return err
+		return false, err
 	}
 	updatedStr := formatSQLiteTime(updatedAt)
 	sevStr := string(inc.Severity)
 
-	_, err = s.writeDB.ExecContext(ctx, `
+	res, err := s.writeDB.ExecContext(ctx, `
 		UPDATE incidents
 		SET summary = ?,
 			verdict = ?,
@@ -469,15 +505,47 @@ func (s *SQLiteStore) SaveTriageResult(ctx context.Context, inc core.Incident) e
 				ELSE severity
 			END
 		WHERE id = ?
-		  AND status IN ('open', 'resolving')
+		  AND status = ?
 	`,
 		inc.Summary, string(inc.Verdict), boolToInt(inc.CanResolve), string(recAction),
 		inc.ProposedPlan, plannedJSON, inc.RiskLevel,
 		updatedStr, updatedStr,
 		sevStr, sevStr,
-		inc.ID,
+		inc.ID, core.IncidentStatusOpen,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// SaveResolvingSummary annotates the summary of an incident currently in 'resolving'
+// status without clobbering status or other resolving state.
+func (s *SQLiteStore) SaveResolvingSummary(ctx context.Context, id, summary string, updatedAt time.Time) (bool, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	updatedStr := formatSQLiteTime(updatedAt)
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE incidents
+		SET summary = ?,
+			updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
+		WHERE id = ? AND status = ?
+	`, summary, updatedStr, updatedStr, id, core.IncidentStatusResolving)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // ListActiveTamperIncidents returns active ('open'/'resolving') incidents for nodeID

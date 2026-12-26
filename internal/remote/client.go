@@ -85,6 +85,8 @@ type Overview struct {
 	LLMModel          string               `json:"llm_model,omitempty"`
 	Theme             string               `json:"theme,omitempty"`
 	Version           string               `json:"version,omitempty"`
+	LatestVersion     string               `json:"latest_version,omitempty"`
+	UpdateAvailable   bool                 `json:"update_available,omitempty"`
 	Timestamp         string               `json:"timestamp,omitempty"`
 }
 
@@ -470,7 +472,10 @@ func (c *Client) Overview(ctx context.Context) (*Overview, error) {
 	}
 	if ov.Version == "" && c.profile.LastHubVersion != "" {
 		ov.Version = c.profile.LastHubVersion
+	} else {
+		ov.Version = SanitizeRemoteText(ov.Version)
 	}
+	ov.LatestVersion = SanitizeRemoteText(ov.LatestVersion)
 	return &ov, nil
 }
 

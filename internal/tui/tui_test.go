@@ -262,6 +262,7 @@ func newFakeBackend(hubName string) *fakeBackend {
 		},
 	}
 
+	undoExp77 := now.Add(24 * time.Hour)
 	return &fakeBackend{
 		meta:      meta,
 		connected: true,
@@ -330,13 +331,14 @@ func newFakeBackend(hubName string) *fakeBackend {
 		},
 		audit: []core.ActionRecord{
 			{
-				ID:         "act-77",
-				IncidentID: "inc-001",
-				NodeID:     "hub-de-1",
-				ActionType: "nft_ban",
-				Target:     "185.220.101.4/32",
-				Status:     core.ActionStatusApplied,
-				CreatedAt:  now.Add(-5 * time.Minute),
+				ID:            "act-77",
+				IncidentID:    "inc-001",
+				NodeID:        "hub-de-1",
+				ActionType:    "nft_ban",
+				Target:        "185.220.101.4/32",
+				Status:        core.ActionStatusApplied,
+				UndoExpiresAt: &undoExp77,
+				CreatedAt:     now.Add(-5 * time.Minute),
 			},
 		},
 		cleanRep: &CleanReport{

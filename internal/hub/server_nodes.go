@@ -786,12 +786,34 @@ func (s *Server) saveHubIncidentLocked(
 	}
 
 	if s.cfg.Store != nil {
+		// Defense-in-depth against fingerprint squatting: if a non-hub row already holds
+		// this reserved Hub witness fingerprint in open/resolving state, retire it first
+		// so the genuine Hub witness incident is persisted fresh and never suppressed.
+		if fingerprint != "" {
+			if existing, gErr := s.cfg.Store.GetIncidentByFingerprint(ctx, node.ID, fingerprint); gErr == nil && existing != nil &&
+				!strings.EqualFold(strings.TrimSpace(existing.Source), "hub") &&
+				(existing.Status == core.IncidentStatusOpen || existing.Status == core.IncidentStatusResolving) {
+				_ = s.cfg.Store.UpdateIncidentStatus(ctx, existing.ID, core.IncidentStatusIgnored)
+			}
+		}
 		saved, isNew, err := s.cfg.Store.UpsertSignalIncident(ctx, inc)
 		if err != nil {
 			s.log.Error("failed to upsert hub incident", "title", title, "node_id", node.ID, "err", err)
 			return inc
 		}
 		if !isNew {
+			if saved != nil && !strings.EqualFold(strings.TrimSpace(saved.Source), "hub") {
+				s.log.Warn("non-hub incident squatted hub fingerprint; saving isolated witness alert",
+					"node_id", node.ID, "fingerprint", fingerprint, "squatter_id", saved.ID, "squatter_source", saved.Source)
+				fallbackInc := *inc
+				if !strings.HasPrefix(strings.ToLower(fallbackInc.Fingerprint), "hub:") {
+					fallbackInc.Fingerprint = "hub:" + fallbackInc.Fingerprint
+				}
+				if sErr := s.cfg.Store.SaveIncident(ctx, &fallbackInc); sErr != nil {
+					s.log.Error("failed to save isolated hub witness incident", "title", title, "node_id", node.ID, "err", sErr)
+				}
+				return &fallbackInc
+			}
 			return nil
 		}
 		if saved != nil {

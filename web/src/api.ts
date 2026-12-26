@@ -103,11 +103,11 @@ export function fmtUptime(sec?: number): string {
   return `${m}m`;
 }
 
-export function fmtRemaining(iso?: string): string {
+export function fmtRemaining(iso?: string, nowMs = Date.now()): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (isNaN(d.getTime())) return "—";
-  const diff = Math.floor((d.getTime() - Date.now()) / 1000);
+  const diff = Math.floor((d.getTime() - nowMs) / 1000);
   if (diff <= 0) return "expired";
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ${diff % 60}s`;
@@ -165,6 +165,9 @@ export const ACTION_LABEL_MAP: Record<string, string> = {
   docker_action: "Docker action",
   crowdsec_ban: "CrowdSec ban",
   node_repin: "Re-pin node binary",
+  node_unquarantine: "Unquarantine node",
+  node_set_cloud: "Update cloud binding",
+  disk_hygiene: "Disk hygiene",
   cloud_firewall_lock: "Cloud firewall lock",
   cloud_snapshot: "Cloud snapshot",
   cloud_power_off: "Cloud power off",
@@ -201,6 +204,47 @@ export function humanizeActionLabel(raw?: string): string {
     .join(" ");
 }
 
+export const NON_REVERSIBLE_ACTION_TYPES = new Set([
+  "patch_package",
+  "clean_cache",
+  "kill_process",
+  "vuln_quarantine",
+  "vuln_restore",
+  "node_repin",
+  "node_unquarantine",
+  "node_set_cloud",
+  "cloud_firewall_lock",
+  "cloud_snapshot",
+  "cloud_power_off",
+  "cloud_suspend",
+  "cloud_snap_off",
+]);
+
+export function canUndoAction(a: any, nowMs = Date.now()): boolean {
+  if (!a) return false;
+  if (typeof a.can_undo === "boolean" && !a.can_undo) return false;
+  if (String(a.status || "").trim().toLowerCase() !== "applied") return false;
+  if (NON_REVERSIBLE_ACTION_TYPES.has(String(a.action_type || "").trim().toLowerCase())) {
+    return false;
+  }
+  if (!a.undo_expires_at) return false;
+  const exp = Date.parse(String(a.undo_expires_at));
+  return Number.isFinite(exp) && exp > nowMs;
+}
+
+export function canConfirmAction(a: any, nowMs = Date.now()): boolean {
+  if (!a) return false;
+  if (typeof a.can_confirm === "boolean" && !a.can_confirm) return false;
+  if (String(a.status || "").trim().toLowerCase() !== "applied") return false;
+  if (!a.deadman_expires_at) return false;
+  const exp = Date.parse(String(a.deadman_expires_at));
+  return Number.isFinite(exp) && exp > nowMs;
+}
+
+export function canQuarantineVuln(v: { service?: string } | null | undefined): boolean {
+  return Boolean(String(v?.service || "").trim());
+}
+
 export const SSE_EVENTS = [
   "ready",
   "agent_step",
@@ -223,6 +267,7 @@ export const SSE_EVENTS = [
   "hunt",
   "scan",
   "deploy_phase",
+  "disk_hygiene",
   "cloud_action",
   "config_updated",
   "message",

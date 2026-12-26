@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionIcon,
+  Alert,
   Anchor,
   Badge,
   Breadcrumbs,
@@ -56,11 +57,22 @@ import { fmtAgo, fmtTimeShort, fmtUptime, handleKeyboardActivate, humanizeAction
 interface GraphViewProps {
   overview: any;
   nodeDetail: any;
+  overviewLoading?: boolean;
+  overviewError?: string | null;
+  nodeLoading?: boolean;
+  nodeError?: string | null;
   selectedNodeId: string | null;
   onSelectNode: (id: string | null) => void;
   onRefresh: () => void;
   onOpenIncident: (incidentId: string) => void;
   onUndoAction: (actionId: string) => void;
+}
+
+function isGraphMitigationUndoable(data: any): boolean {
+  if (!data?.can_undo) return false;
+  if (!data.undo_expires_at) return true;
+  const exp = Date.parse(String(data.undo_expires_at));
+  return Number.isFinite(exp) && exp > Date.now();
 }
 
 interface RawOutcome {
@@ -732,6 +744,10 @@ function FitViewHelper({ trigger }: { trigger: string }) {
 export function GraphView({
   overview,
   nodeDetail,
+  overviewLoading,
+  overviewError,
+  nodeLoading,
+  nodeError,
   selectedNodeId,
   onSelectNode,
   onRefresh,
@@ -749,12 +765,17 @@ export function GraphView({
   const [filter, setFilter] = useState("attention");
   const [inspected, setInspected] = useState<InspectorItem | null>(null);
 
+  useEffect(() => {
+    setInspected(null);
+  }, [selectedNodeId]);
+
   const hub = overview?.hub || {};
   const totals = overview?.totals || {};
   const allNodes: any[] = overview?.nodes || [];
   const activeNode = nodeDetail?.node || null;
-  const isNodeLoading = Boolean(selectedNodeId && !nodeDetail);
-  const isHubLoading = !selectedNodeId && !overview;
+  const activeError = selectedNodeId ? nodeError : overviewError;
+  const isNodeLoading = Boolean(selectedNodeId && (nodeLoading ?? (!nodeDetail && !nodeError)));
+  const isHubLoading = Boolean(!selectedNodeId && (overviewLoading ?? (!overview && !overviewError)));
 
   const { rfNodes, rfEdges, quietSummaryCount } = useMemo(() => {
     const outNodes: Node[] = [];
@@ -1342,6 +1363,47 @@ export function GraphView({
                   : "Loading fleet defense topology…"}
               </Text>
             </div>
+          ) : activeError ? (
+            <div
+              style={{
+                height: "100%",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 24,
+              }}
+            >
+              <Alert
+                variant="light"
+                color="red"
+                icon={<WarningCircle size={16} />}
+                role="alert"
+                maw={460}
+              >
+                <Stack gap="sm">
+                  <Text size="xs">{activeError}</Text>
+                  <Group gap="xs">
+                    <Button size="xs" variant="default" onClick={onRefresh}>
+                      Retry
+                    </Button>
+                    {selectedNodeId && (
+                      <Button
+                        size="xs"
+                        variant="subtle"
+                        color="gray"
+                        onClick={() => {
+                          setInspected(null);
+                          onSelectNode(null);
+                        }}
+                      >
+                        Back to Hub
+                      </Button>
+                    )}
+                  </Group>
+                </Stack>
+              </Alert>
+            </div>
           ) : (
             <ReactFlow
               key={selectedNodeId ? `node-${selectedNodeId}-${filter}` : "hub"}
@@ -1360,7 +1422,7 @@ export function GraphView({
               onNodeClick={handleNodeClick}
               onPaneClick={() => setInspected(null)}
             >
-              <FitViewHelper trigger={`${selectedNodeId || "hub"}:${filter}:${rfNodes.length}`} />
+              <FitViewHelper trigger={`${selectedNodeId || "hub"}:${filter}:${rfNodes.length > 0 ? "ready" : "empty"}`} />
               <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--vigil-dot)" />
               <Controls showInteractive={false} />
             </ReactFlow>
@@ -1558,7 +1620,7 @@ export function GraphView({
                         Open Incident
                       </Button>
                     )}
-                    {single.data.can_undo && (
+                    {isGraphMitigationUndoable(single.data) && (
                       <Button
                         variant="light"
                         color="red"
@@ -1651,7 +1713,7 @@ export function GraphView({
                         Open
                       </Button>
                     )}
-                    {item.kind === "mitigation" && item.data.can_undo && (
+                    {item.kind === "mitigation" && isGraphMitigationUndoable(item.data) && (
                       <Button
                         variant="subtle"
                         color="red"

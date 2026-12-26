@@ -190,15 +190,28 @@ func (m *MemoryStore) UpsertSignalIncident(_ context.Context, inc *core.Incident
 		}
 		if found {
 			incomingUpdated := inc.UpdatedAt.UTC()
-			if match.Status == core.IncidentStatusOpen &&
-				!incomingUpdated.Before(match.UpdatedAt) &&
-				severityRank(inc.Severity) >= severityRank(match.Severity) {
+			if inc.Source == "hub" && match.Source != "hub" {
+				match.Source = inc.Source
 				match.Title = inc.Title
-				match.Evidence = inc.Evidence
-				match.UpdatedAt = incomingUpdated
-			}
-			if severityRank(inc.Severity) > severityRank(match.Severity) {
 				match.Severity = inc.Severity
+				match.Verdict = inc.Verdict
+				match.Summary = inc.Summary
+				match.Evidence = inc.Evidence
+				match.RecommendedAction = inc.RecommendedAction
+				match.RiskLevel = inc.RiskLevel
+				match.Status = core.IncidentStatusOpen
+				match.UpdatedAt = incomingUpdated
+			} else {
+				if match.Status == core.IncidentStatusOpen &&
+					!incomingUpdated.Before(match.UpdatedAt) &&
+					severityRank(inc.Severity) >= severityRank(match.Severity) {
+					match.Title = inc.Title
+					match.Evidence = inc.Evidence
+					match.UpdatedAt = incomingUpdated
+				}
+				if severityRank(inc.Severity) > severityRank(match.Severity) {
+					match.Severity = inc.Severity
+				}
 			}
 			m.incidents[matchID] = match
 			cp := cloneIncident(match)
@@ -410,8 +423,15 @@ func (m *MemoryStore) ResetOrphanedResolvingIncidents(_ context.Context) (int64,
 }
 
 // SaveTriageResult updates triage and planning fields with monotonic severity
-// upgrade only when the incident is still open or resolving.
-func (m *MemoryStore) SaveTriageResult(_ context.Context, inc core.Incident) error {
+// upgrade only when the incident is still open.
+func (m *MemoryStore) SaveTriageResult(ctx context.Context, inc core.Incident) error {
+	_, err := m.SaveTriageResultIfOpen(ctx, inc)
+	return err
+}
+
+// SaveTriageResultIfOpen updates triage and planning fields with monotonic severity
+// upgrade only when the incident is still 'open'.
+func (m *MemoryStore) SaveTriageResultIfOpen(_ context.Context, inc core.Incident) (bool, error) {
 	updatedAt := inc.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -426,8 +446,8 @@ func (m *MemoryStore) SaveTriageResult(_ context.Context, inc core.Incident) err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	existing, ok := m.incidents[inc.ID]
-	if !ok || !isActiveIncidentStatus(existing.Status) {
-		return nil
+	if !ok || existing.Status != core.IncidentStatusOpen {
+		return false, nil
 	}
 	existing.Summary = inc.Summary
 	existing.Verdict = inc.Verdict
@@ -443,7 +463,29 @@ func (m *MemoryStore) SaveTriageResult(_ context.Context, inc core.Incident) err
 		existing.Severity = inc.Severity
 	}
 	m.incidents[inc.ID] = existing
-	return nil
+	return true, nil
+}
+
+// SaveResolvingSummary annotates summary on an incident currently in 'resolving' state.
+func (m *MemoryStore) SaveResolvingSummary(_ context.Context, id, summary string, updatedAt time.Time) (bool, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.incidents[id]
+	if !ok || existing.Status != core.IncidentStatusResolving {
+		return false, nil
+	}
+	existing.Summary = summary
+	if updatedAt.After(existing.UpdatedAt) {
+		existing.UpdatedAt = updatedAt
+	}
+	m.incidents[id] = existing
+	return true, nil
 }
 
 // ListActiveTamperIncidents returns active ('open'/'resolving') incidents matching

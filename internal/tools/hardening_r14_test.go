@@ -730,7 +730,7 @@ func TestDiskHygieneMapsScannerErrHasOpenFailClosedAndCrossUIDOverflow(t *testin
 		if err := syscall.Fstat(fd, &rootSt); err != nil {
 			t.Fatal(err)
 		}
-		if _, found := hasOpenOrMappedFileAtFD(context.Background(), fd, "/root/.cache/pip", rootSt.Dev, openFileSnapshot{}, 0); !found {
+		if _, found := hasOpenOrMappedFileAtFD(context.Background(), fd, "/root/.cache/pip", statDevUint64(&rootSt), openFileSnapshot{}, 0); !found {
 			t.Fatal("expected hasOpenOrMappedFileAtFD to fail closed on EACCES opening subdir")
 		}
 	}

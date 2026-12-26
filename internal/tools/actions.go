@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -676,11 +675,15 @@ func registerActionTools(r *Registry, deps Deps) {
 			if err := unmarshalStrictLower(args, &p); err != nil {
 				return "", err
 			}
-			addr, err := netip.ParseAddr(strings.TrimSpace(p.IP))
-			if err != nil {
-				return "", fmt.Errorf("invalid IP %q", p.IP)
+			canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(p.IP)
+			if !ok {
+				return "", fmt.Errorf("invalid IP or IPv6 /64 CIDR %q", p.IP)
 			}
-			p.IP = addr.Unmap().String()
+			p.IP = canonical
+			targetFlag := "--ip"
+			if isCIDR {
+				targetFlag = "--range"
+			}
 			if deps.Guard != nil {
 				if err := deps.Guard.CheckAction("crowdsec_ban", p.IP, map[string]any{"ip": p.IP, "duration": p.Duration, "reason": p.Reason}); err != nil {
 					return "", fmt.Errorf("policy denied: %w", err)
@@ -705,7 +708,7 @@ func registerActionTools(r *Registry, deps Deps) {
 				p.Reason = "vigil containment"
 			}
 			preexisting := false
-			if listOut, listErr := runCmdFn(ctx, "cscli", "decisions", "list", "--ip", p.IP, "-o", "json"); listErr == nil {
+			if listOut, listErr := runCmdFn(ctx, "cscli", "decisions", "list", targetFlag, p.IP, "-o", "json"); listErr == nil {
 				preexisting = crowdsecHasExistingDecision(listOut, p.IP)
 			}
 			var rec *core.ActionRecord
@@ -720,7 +723,7 @@ func registerActionTools(r *Registry, deps Deps) {
 					return "", fmt.Errorf("record action journal (refusing crowdsec_ban without rollback protection): %w", jErr)
 				}
 			}
-			out, err := runCmdFn(ctx, "cscli", "decisions", "add", "--ip", p.IP, "--duration", p.Duration, "--reason", p.Reason)
+			out, err := runCmdFn(ctx, "cscli", "decisions", "add", targetFlag, p.IP, "--duration", p.Duration, "--reason", p.Reason)
 			if err != nil {
 				if deps.Journal != nil && rec != nil {
 					_ = deps.Journal.MarkFailed(ctx, rec.ID)
@@ -836,7 +839,7 @@ func openRegularNoFollowInRoot(rootDir, relPath string) (*os.File, error) {
 	}
 	defer parentDir.Close()
 
-	fd, err := syscall.Openat(int(parentDir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := openatNoFollowReadOnly(int(parentDir.Fd()), base)
 	runtime.KeepAlive(parentDir)
 	if err != nil {
 		return nil, err

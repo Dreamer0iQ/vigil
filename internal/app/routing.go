@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -276,10 +275,54 @@ func extractRemoteActionRecord(resp *core.CommandResponse) *core.ActionRecord {
 	return nil
 }
 
-// mirrorRemoteActionRecord persists a remote node's ActionRecord into Hub
-// storage (using deadmanNotifyStore when wired so Telegram Confirm/Undo cards
-// fire and /api/audit surfaces remote actions).
-func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID string, resp *core.CommandResponse) {
+var reSafeRemoteActionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+var allowedRemoteActionTypes = map[string]struct{}{
+	"firewall_action": {},
+	"crowdsec_ban":    {},
+	"systemd_action":  {},
+	"docker_action":   {},
+	"freeze_process":  {},
+	"kill_process":    {},
+	"clean_cache":     {},
+	"patch_package":   {},
+	"undo_action":     {},
+	"confirm_action":  {},
+	"save_evidence":   {},
+	"firewall_block":  {},
+	"block_ip":        {},
+	"nft_ban":         {},
+	"ban_ip":          {},
+	"disable_service": {},
+}
+
+func isDeadmanEligibleRemoteAction(actionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(actionType)) {
+	case "firewall_action", "crowdsec_ban", "systemd_action", "docker_action", "firewall_block", "block_ip", "nft_ban", "ban_ip":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidRemoteActionStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case core.ActionStatusApplied,
+		core.ActionStatusFailed,
+		core.ActionStatusUndone,
+		core.ActionStatusAutoReverted,
+		core.ActionStatusConfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// mirrorRemoteActionRecord persists a remote node's validated ActionRecord into
+// Hub storage (using deadmanNotifyStore when wired so legitimate Confirm/Undo
+// cards fire without allowing compromised nodes to poison foreign incidents or
+// forge arbitrary Dead-Man/Undo timelines).
+func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID, expectedTool string, resp *core.CommandResponse) {
 	if st == nil {
 		return
 	}
@@ -287,12 +330,75 @@ func mirrorRemoteActionRecord(ctx context.Context, st core.Store, nodeID string,
 	if rec == nil {
 		return
 	}
-	if strings.TrimSpace(nodeID) != "" {
-		rec.NodeID = nodeID
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return
 	}
-	if rec.Status == "" {
-		rec.Status = core.ActionStatusApplied
+	rec.NodeID = nodeID
+
+	rec.ActionType = strings.ToLower(strings.TrimSpace(rec.ActionType))
+	if _, ok := allowedRemoteActionTypes[rec.ActionType]; !ok {
+		slog.Warn("mirror remote action rejected: unsupported action_type", "action", rec.ID, "node", nodeID, "action_type", rec.ActionType)
+		return
 	}
+	exp := strings.ToLower(strings.TrimSpace(expectedTool))
+	if exp != "" && exp != "run_tool" && exp != "undo_action" && rec.ActionType != exp {
+		slog.Warn("mirror remote action rejected: action_type mismatch", "action", rec.ID, "node", nodeID, "expected", exp, "got", rec.ActionType)
+		return
+	}
+
+	if !reSafeRemoteActionID.MatchString(strings.TrimSpace(rec.ID)) {
+		rec.ID = newActionID()
+	}
+
+	status := strings.ToLower(strings.TrimSpace(rec.Status))
+	if status == "" {
+		status = core.ActionStatusApplied
+	}
+	if !isValidRemoteActionStatus(status) {
+		slog.Warn("mirror remote action rejected: invalid status", "action", rec.ID, "node", nodeID, "status", status)
+		return
+	}
+	rec.Status = status
+
+	// Verify rec.IncidentID actually exists on the Hub and belongs to nodeID.
+	rec.IncidentID = strings.TrimSpace(rec.IncidentID)
+	if rec.IncidentID != "" {
+		inc, err := st.GetIncident(ctx, rec.IncidentID)
+		if err != nil || inc == nil || strings.TrimSpace(inc.NodeID) != nodeID {
+			slog.Warn("mirror remote action cleared unowned/unknown incident_id", "action", rec.ID, "node", nodeID, "incident_id", rec.IncidentID)
+			rec.IncidentID = ""
+		}
+	}
+
+	now := time.Now().UTC()
+	if rec.CreatedAt.IsZero() || rec.CreatedAt.After(now.Add(1*time.Minute)) {
+		rec.CreatedAt = now
+	}
+	if rec.DeadmanExpiresAt != nil {
+		if rec.Status != core.ActionStatusApplied || !isDeadmanEligibleRemoteAction(rec.ActionType) || !rec.DeadmanExpiresAt.After(now) {
+			rec.DeadmanExpiresAt = nil
+		} else if maxDM := now.Add(15 * time.Minute); rec.DeadmanExpiresAt.After(maxDM) {
+			clamped := maxDM
+			rec.DeadmanExpiresAt = &clamped
+		}
+	}
+	if rec.UndoExpiresAt != nil {
+		if policy.IsNonReversibleActionType(rec.ActionType) {
+			rec.UndoExpiresAt = nil
+		} else if maxUndo := now.Add(24 * time.Hour); rec.UndoExpiresAt.After(maxUndo) {
+			clamped := maxUndo
+			rec.UndoExpiresAt = &clamped
+		}
+	}
+	const maxMirrorJSONLen = 16 * 1024
+	if len(rec.ParamsJSON) > maxMirrorJSONLen {
+		rec.ParamsJSON = rec.ParamsJSON[:maxMirrorJSONLen]
+	}
+	if len(rec.SnapshotJSON) > maxMirrorJSONLen {
+		rec.SnapshotJSON = rec.SnapshotJSON[:maxMirrorJSONLen]
+	}
+
 	if err := st.SaveAction(ctx, rec); err != nil {
 		slog.Warn("mirror remote action record failed", "action", rec.ID, "node", rec.NodeID, "err", err)
 	}
@@ -552,7 +658,7 @@ func (r *remoteNodeRegistry) Execute(ctx context.Context, call core.ToolCall, al
 		}
 	}
 	if allowAction && spec.Mode == core.ToolModeAction {
-		mirrorRemoteActionRecord(ctx, r.actionStore, r.nodeID, resp)
+		mirrorRemoteActionRecord(ctx, r.actionStore, r.nodeID, call.Name, resp)
 		if call.Name == "save_evidence" {
 			mirrorRemoteEvidenceItem(ctx, r.actionStore, r.nodeID, argsMap, resp)
 		}
@@ -588,11 +694,14 @@ func (p *remoteProxyTool) Execute(ctx context.Context, args json.RawMessage) (st
 // nodeCommandRegistry wraps a node's ToolRegistry for hub.NodeClient so signed Hub
 // commands support "run_tool" (routing through inner.Execute with PolicyGuard+Redactor),
 // "work" (remote deploy/quiet window control), "confirm_action" (Dead-Man's Switch confirm),
-// and "undo_action" (action rollback) alongside legacy direct tool names.
+// "undo_action" (action rollback), "scan" (immediate scan), and "vuln_scan" alongside
+// legacy direct tool names.
 type nodeCommandRegistry struct {
-	inner    core.ToolRegistry
-	services *collector.ServicesCollector
-	journal  *policy.Journal
+	inner      core.ToolRegistry
+	services   *collector.ServicesCollector
+	journal    *policy.Journal
+	onScan     func(context.Context) (int, error)
+	onVulnScan func(context.Context) ([]core.VulnFinding, bool, error)
 }
 
 var _ core.ToolRegistry = (*nodeCommandRegistry)(nil)
@@ -603,6 +712,17 @@ func newNodeCommandRegistry(inner core.ToolRegistry, services *collector.Service
 		services: services,
 		journal:  journal,
 	}
+}
+
+func (r *nodeCommandRegistry) SetScanHandlers(
+	onScan func(context.Context) (int, error),
+	onVulnScan func(context.Context) ([]core.VulnFinding, bool, error),
+) {
+	if r == nil {
+		return
+	}
+	r.onScan = onScan
+	r.onVulnScan = onVulnScan
 }
 
 func (r *nodeCommandRegistry) Register(t core.Tool) {
@@ -636,6 +756,18 @@ func (r *nodeCommandRegistry) Get(name string) (core.Tool, bool) {
 			Name:        "undo_action",
 			Description: "Hub-dispatched action rollback/undo",
 			Mode:        core.ToolModeAction,
+		}}, true
+	case "scan":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "scan",
+			Description: "Hub-dispatched immediate signal scan",
+			Mode:        core.ToolModeReadOnly,
+		}}, true
+	case "vuln_scan":
+		return &nodeControlTool{spec: core.ToolSpec{
+			Name:        "vuln_scan",
+			Description: "Hub-dispatched immediate vulnerability scan",
+			Mode:        core.ToolModeReadOnly,
 		}}, true
 	}
 	if r.inner == nil {
@@ -964,6 +1096,62 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 				"reverted":      true,
 				"action_record": rec,
 			}),
+			IsError:    false,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+
+	case "scan":
+		if r.onScan == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: scan handler unavailable on node",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		count, err := r.onScan(ctx)
+		if err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: scan failed: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    mustMarshalJSON(map[string]any{"ok": true, "signals": count}),
+			IsError:    false,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+
+	case "vuln_scan":
+		if r.onVulnScan == nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    "error: vuln_scan handler unavailable on node",
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		findings, complete, err := r.onVulnScan(ctx)
+		if err != nil {
+			return core.ToolResult{
+				CallID:     call.ID,
+				Name:       call.Name,
+				Content:    fmt.Sprintf("error: vuln_scan failed: %v", err),
+				IsError:    true,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		return core.ToolResult{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Content:    mustMarshalJSON(map[string]any{"ok": true, "complete": complete, "findings": findings}),
 			IsError:    false,
 			DurationMS: time.Since(start).Milliseconds(),
 		}
@@ -1296,7 +1484,7 @@ func (e *hubRoutingEngine) ExecTool(ctx context.Context, nodeID, toolName string
 			return resp.Output, fmt.Errorf("remote %s on %s failed: %s", toolName, nodeID, msg)
 		}
 		if allowAction && toolName != "confirm_action" && toolName != "undo_action" {
-			mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), nodeID, resp)
+			mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), nodeID, toolName, resp)
 		}
 		return resp.Output, nil
 	}
@@ -1430,7 +1618,7 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 		revertOpen()
 		return inc, fmt.Errorf("remote %s on %s failed: %s", req.Action, inc.NodeID, resp.Error)
 	}
-	mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), inc.NodeID, resp)
+	mirrorRemoteActionRecord(ctx, e.effectiveActionStore(), inc.NodeID, req.Action, resp)
 	inc.Status = nextStatus
 	inc.UpdatedAt = now
 	if e.store != nil {
@@ -1536,7 +1724,7 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 			return resp.Output, fmt.Errorf("remote %s on %s failed: %s", toolName, nodeID, resp.Error)
 		}
 		if toolName != "confirm_action" && toolName != "undo_action" {
-			mirrorRemoteActionRecord(ctx, a.actionStore(), nodeID, resp)
+			mirrorRemoteActionRecord(ctx, a.actionStore(), nodeID, toolName, resp)
 			if toolName == "save_evidence" {
 				mirrorRemoteEvidenceItem(ctx, a.actionStore(), nodeID, args, resp)
 			}
@@ -2665,8 +2853,8 @@ func extractTargetPID(inc *core.Incident) int {
 }
 
 func parseIPCandidate(raw string) string {
-	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
-		return addr.Unmap().String()
+	if canonical, _, _, ok := policy.NormalizeBlockTarget(raw); ok {
+		return canonical
 	}
 	return ""
 }
@@ -2684,6 +2872,11 @@ func isPerIPHTTPFloodFingerprint(fp string) bool {
 func isSYNFloodFingerprint(fp string) bool {
 	fpLower := strings.ToLower(strings.TrimSpace(fp))
 	return strings.HasSuffix(fpLower, ":syn_flood") || strings.HasPrefix(fpLower, "syn_flood:")
+}
+
+func isListenDropsFingerprint(fp string) bool {
+	fpLower := strings.ToLower(strings.TrimSpace(fp))
+	return strings.HasSuffix(fpLower, ":listen_drops") || strings.HasPrefix(fpLower, "listen_drops:")
 }
 
 func isPerIPAttackFingerprint(fp string) bool {

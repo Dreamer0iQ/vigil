@@ -116,7 +116,7 @@ func (m Model) triggerCleanCmd(nodeID string) tea.Cmd {
 	ctx := m.ctx
 	gen := m.streamGen
 	return func() tea.Msg {
-		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 95*time.Second)
 		defer cancel()
 		report, err := b.TriggerClean(rctx, nodeID)
 		return cleanDoneMsg{gen: gen, nodeID: nodeID, report: report, err: err}
@@ -188,6 +188,8 @@ func (m Model) renderCleanupGaugeCard(outerW, outerH int) string {
 		rightMeta = m.spin.View() + " " + stCyanBold.Render("Analyzing "+truncateDisplay(nodeName, 14)+"...")
 	} else if report != nil && report.CanResolve {
 		rightMeta = stEmeraldBold.Render("Reclaimable: "+formatMB(report.TotalReclaimMB)) + "  " + rightMeta
+	} else if report != nil && report.Executed {
+		rightMeta = stEmeraldBold.Render("✓ Cleaned") + "  " + rightMeta
 	}
 
 	var actionRight string
@@ -247,6 +249,12 @@ func (m Model) renderCleanupCandidatesPanel(outerW, outerH int) string {
 
 	rightMeta := stEmeraldBold.Render(fmt.Sprintf("%d targets · %s reclaimable", len(report.Candidates), formatMB(report.TotalReclaimMB)))
 	if len(report.Candidates) == 0 {
+		if report.Executed {
+			body := stEmeraldBold.Render("✓ Safe disk cleanup executed — approved cache targets cleared.\n\n") +
+				stDim.Render("Live data directories, active containers, and open files were untouched.\n\n") +
+				stEmerald.Render("Press [r] to run a fresh disk hygiene scan.")
+			return renderPanel("RECLAIMABLE CANDIDATES", stEmeraldBold.Render("cleaned · [r] rescan"), body, outerW, outerH, true)
+		}
 		return renderPanel("RECLAIMABLE CANDIDATES", rightMeta, stEmerald.Render("✓ Disk hygiene looks clean — no large safe cache candidates found."), outerW, outerH, true)
 	}
 
@@ -371,6 +379,8 @@ func (m Model) renderCleanupPlanPanel(outerW, outerH int) string {
 			planTitle := "SAFE CLEANUP PLAN"
 			if report.CanResolve {
 				planTitle += " · [Enter] Execute"
+			} else if report.Executed {
+				planTitle = "EXECUTED CLEANUP PLAN"
 			}
 			lines = append(lines, renderInnerBox(planTitle, strings.TrimSpace(report.ProposedPlan), contentW, colEmerald))
 			lines = append(lines, "")

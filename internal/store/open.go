@@ -56,6 +56,7 @@ type EventChainArchiver interface {
 var (
 	_ core.Store                    = (*PostgresStore)(nil)
 	_ core.IncidentAtomicStore      = (*PostgresStore)(nil)
+	_ core.IncidentTriageCASStore   = (*PostgresStore)(nil)
 	_ core.TrustRuleAtomicStore     = (*PostgresStore)(nil)
 	_ core.VulnSyncStore            = (*PostgresStore)(nil)
 	_ core.FingerprintResolverStore = (*PostgresStore)(nil)
@@ -64,6 +65,7 @@ var (
 
 	_ core.Store                    = (*SQLiteStore)(nil)
 	_ core.IncidentAtomicStore      = (*SQLiteStore)(nil)
+	_ core.IncidentTriageCASStore   = (*SQLiteStore)(nil)
 	_ core.TrustRuleAtomicStore     = (*SQLiteStore)(nil)
 	_ core.VulnSyncStore            = (*SQLiteStore)(nil)
 	_ core.FingerprintResolverStore = (*SQLiteStore)(nil)
@@ -72,6 +74,7 @@ var (
 
 	_ core.Store                    = (*MemoryStore)(nil)
 	_ core.IncidentAtomicStore      = (*MemoryStore)(nil)
+	_ core.IncidentTriageCASStore   = (*MemoryStore)(nil)
 	_ core.TrustRuleAtomicStore     = (*MemoryStore)(nil)
 	_ core.VulnSyncStore            = (*MemoryStore)(nil)
 	_ core.FingerprintResolverStore = (*MemoryStore)(nil)
