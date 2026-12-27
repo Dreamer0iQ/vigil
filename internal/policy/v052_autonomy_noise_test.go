@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"vigil/internal/config"
@@ -131,5 +132,18 @@ func TestVerifiedOwnerSSHProcessNonInteractiveAndFailClosed(t *testing.T) {
 	}
 	if !g.CanAutoFreeze(8002, "python3", false) {
 		t.Fatal("expected CanAutoFreeze(8002) = true after RevokeOwnerIP")
+	}
+}
+
+func TestV052RedactMapValue(t *testing.T) {
+	red, findings := RedactMapValue("password", "SuperSecretPass123!")
+	if red == "SuperSecretPass123!" || !strings.HasPrefix(red, "[REDACTED:kv_secret:") || len(findings) != 1 {
+		t.Fatalf("RedactMapValue(password) = (%q, %+v), want kv_secret redaction", red, findings)
+	}
+	if again, f2 := RedactMapValue("password", red); again != red || len(f2) != 0 {
+		t.Fatalf("RedactMapValue placeholder altered: (%q, %+v)", again, f2)
+	}
+	if safe, f3 := RedactMapValue("user", "vigil"); safe != "vigil" || len(f3) != 0 {
+		t.Fatalf("RedactMapValue(user, vigil) = (%q, %+v), want unchanged", safe, f3)
 	}
 }

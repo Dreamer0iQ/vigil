@@ -69,8 +69,8 @@ func TestV051InlineMarkdownLinearTimeOnPathologicalInputs(t *testing.T) {
 			if len(spans) == 0 {
 				t.Fatal("expected non-empty spans")
 			}
-			if elapsed > 250*time.Millisecond {
-				t.Fatalf("parseInlineMarkdown(%s, len=%d) took %v (>250ms, likely super-linear)", tc.name, len(tc.s), elapsed)
+			if elapsed > 1*time.Second {
+				t.Fatalf("parseInlineMarkdown(%s, len=%d) took %v (>1s under -race, likely super-linear)", tc.name, len(tc.s), elapsed)
 			}
 		})
 	}

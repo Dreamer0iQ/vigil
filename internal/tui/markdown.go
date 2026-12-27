@@ -899,139 +899,152 @@ type inlineMarkdownIndex struct {
 
 func buildInlineMarkdownIndex(s string) *inlineMarkdownIndex {
 	n := len(s)
-	idx := &inlineMarkdownIndex{
-		codeEnd:      make([]int, n),
-		codeTicks:    make([]int, n),
-		inCode:       make([]bool, n),
-		matchBracket: make([]int, n),
-		matchParen:   make([]int, n),
-	}
-	for i := 0; i < n; i++ {
-		idx.codeEnd[i] = -1
-		idx.matchBracket[i] = -1
-		idx.matchParen[i] = -1
+	idx := &inlineMarkdownIndex{}
+	hasTick := strings.IndexByte(s, '`') >= 0
+	hasLink := strings.IndexByte(s, '[') >= 0 && strings.IndexByte(s, '(') >= 0
+	hasStar := strings.IndexByte(s, '*') >= 0
+	if !hasTick && !hasLink && !hasStar {
+		return idx
 	}
 
-	// Pass 1a: index all maximal contiguous backtick runs by length.
-	backtickRunLen := make([]int, n)
-	runsByLen := make(map[int][]int)
-	for i := 0; i < n; {
-		if s[i] == '`' {
-			run := 1
-			for i+run < n && s[i+run] == '`' {
-				run++
-			}
-			backtickRunLen[i] = run
-			runsByLen[run] = append(runsByLen[run], i)
-			i += run
-			continue
+	if hasTick {
+		idx.codeEnd = make([]int, n)
+		idx.codeTicks = make([]int, n)
+		needInCode := hasLink || hasStar
+		if needInCode {
+			idx.inCode = make([]bool, n)
 		}
-		i++
-	}
 
-	// Pass 1b: greedily pair non-escaped opening backtick runs in O(N) using monotonic cursors.
-	cursors := make(map[int]int, len(runsByLen))
-	for i := 0; i < n; {
-		if s[i] == '\\' && i+1 < n && isMarkdownEscapable(s[i+1]) {
-			i += 2
-			continue
-		}
-		if s[i] == '`' && backtickRunLen[i] > 0 {
-			k := backtickRunLen[i]
-			positions := runsByLen[k]
-			cur := cursors[k]
-			for cur < len(positions) && positions[cur] <= i {
-				cur++
-			}
-			cursors[k] = cur
-			if cur < len(positions) {
-				endPos := positions[cur]
-				idx.codeEnd[i] = endPos
-				idx.codeTicks[i] = k
-				spanEnd := endPos + k
-				for j := i; j < spanEnd; j++ {
-					idx.inCode[j] = true
+		// Pass 1a: index all maximal contiguous backtick runs by length.
+		backtickRunLen := make([]int, n)
+		runsByLen := make(map[int][]int)
+		for i := 0; i < n; {
+			if s[i] == '`' {
+				run := 1
+				for i+run < n && s[i+run] == '`' {
+					run++
 				}
-				i = spanEnd
+				backtickRunLen[i] = run
+				runsByLen[run] = append(runsByLen[run], i)
+				i += run
 				continue
 			}
-			i += k
-			continue
+			i++
 		}
-		i++
+
+		// Pass 1b: greedily pair non-escaped opening backtick runs in O(N) using monotonic cursors.
+		// Stored positions are 1-based (pos + 1) so zero means unmatched without an init loop.
+		cursors := make(map[int]int, len(runsByLen))
+		for i := 0; i < n; {
+			if s[i] == '\\' && i+1 < n && isMarkdownEscapable(s[i+1]) {
+				i += 2
+				continue
+			}
+			if s[i] == '`' && backtickRunLen[i] > 0 {
+				k := backtickRunLen[i]
+				positions := runsByLen[k]
+				cur := cursors[k]
+				for cur < len(positions) && positions[cur] <= i {
+					cur++
+				}
+				cursors[k] = cur
+				if cur < len(positions) {
+					endPos := positions[cur]
+					idx.codeEnd[i] = endPos + 1
+					idx.codeTicks[i] = k
+					spanEnd := endPos + k
+					if needInCode {
+						for j := i; j < spanEnd; j++ {
+							idx.inCode[j] = true
+						}
+					}
+					i = spanEnd
+					continue
+				}
+				i += k
+				continue
+			}
+			i++
+		}
 	}
 
 	// Pass 2: linear stack matching for [ ... ] and ( ... ), respecting code spans and escapes.
-	var bStack []int
-	var pStack []int
-	for i := 0; i < n; i++ {
-		if idx.inCode[i] {
-			continue
-		}
-		if s[i] == '\\' && i+1 < n {
-			i++
-			continue
-		}
-		switch s[i] {
-		case '[':
-			bStack = append(bStack, i)
-		case ']':
-			if len(bStack) > 0 {
-				open := bStack[len(bStack)-1]
-				bStack = bStack[:len(bStack)-1]
-				idx.matchBracket[open] = i
+	if hasLink {
+		idx.matchBracket = make([]int, n)
+		idx.matchParen = make([]int, n)
+		var bStack []int
+		var pStack []int
+		for i := 0; i < n; i++ {
+			if idx.inCode != nil && idx.inCode[i] {
+				continue
 			}
-		case '(':
-			pStack = append(pStack, i)
-		case ')':
-			if len(pStack) > 0 {
-				open := pStack[len(pStack)-1]
-				pStack = pStack[:len(pStack)-1]
-				idx.matchParen[open] = i
+			if s[i] == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			switch s[i] {
+			case '[':
+				bStack = append(bStack, i)
+			case ']':
+				if len(bStack) > 0 {
+					open := bStack[len(bStack)-1]
+					bStack = bStack[:len(bStack)-1]
+					idx.matchBracket[open] = i + 1
+				}
+			case '(':
+				pStack = append(pStack, i)
+			case ')':
+				if len(pStack) > 0 {
+					open := pStack[len(pStack)-1]
+					pStack = pStack[:len(pStack)-1]
+					idx.matchParen[open] = i + 1
+				}
 			}
 		}
 	}
 
 	// Pass 3: collect sorted candidate closing positions for ***, **, and * in O(N).
-	for i := 0; i < n; i++ {
-		if idx.inCode[i] {
-			continue
+	if hasStar {
+		for i := 0; i < n; i++ {
+			if idx.inCode != nil && idx.inCode[i] {
+				continue
+			}
+			if s[i] == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if s[i] != '*' || i == 0 || s[i-1] == ' ' {
+				continue
+			}
+			if i+3 <= n && s[i:i+3] == "***" {
+				idx.closeTriple = append(idx.closeTriple, i)
+			}
+			if i+2 <= n && s[i:i+2] == "**" {
+				idx.closeDouble = append(idx.closeDouble, i)
+			}
 		}
-		if s[i] == '\\' && i+1 < n {
-			i++
-			continue
-		}
-		if s[i] != '*' || i == 0 || s[i-1] == ' ' {
-			continue
-		}
-		if i+3 <= n && s[i:i+3] == "***" {
-			idx.closeTriple = append(idx.closeTriple, i)
-		}
-		if i+2 <= n && s[i:i+2] == "**" {
-			idx.closeDouble = append(idx.closeDouble, i)
-		}
-	}
 
-	// Single-star closers skip paired "**" sequences, matching single "*" delimiters on odd runs.
-	for i := 0; i < n; {
-		if idx.inCode[i] {
-			i++
-			continue
-		}
-		if s[i] == '\\' && i+1 < n {
-			i += 2
-			continue
-		}
-		if s[i] == '*' {
-			if i+1 < n && !idx.inCode[i+1] && s[i+1] == '*' {
+		// Single-star closers skip paired "**" sequences, matching single "*" delimiters on odd runs.
+		for i := 0; i < n; {
+			if idx.inCode != nil && idx.inCode[i] {
+				i++
+				continue
+			}
+			if s[i] == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
-			if i > 0 && s[i-1] != ' ' {
-				idx.closeSingle = append(idx.closeSingle, i)
+			if s[i] == '*' {
+				if i+1 < n && (idx.inCode == nil || !idx.inCode[i+1]) && s[i+1] == '*' {
+					i += 2
+					continue
+				}
+				if i > 0 && s[i-1] != ' ' {
+					idx.closeSingle = append(idx.closeSingle, i)
+				}
 			}
+			i++
 		}
-		i++
 	}
 
 	return idx
@@ -1077,17 +1090,47 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 		boldItalicStyle = base.Bold(true).Italic(true)
 	}
 
-	var spans []mdSpan
-	var plain strings.Builder
-	flushPlain := func() {
-		if plain.Len() > 0 {
-			spans = append(spans, mdSpan{text: plain.String(), style: base})
-			plain.Reset()
-		}
-	}
-
 	if depth >= maxInlineMarkdownDepth {
 		return []mdSpan{{text: s[start:end], style: base}}
+	}
+
+	var spans []mdSpan
+	plainStart := -1
+	var plainBuf strings.Builder
+	useBuf := false
+	flushPlain := func(cur int) {
+		if useBuf {
+			if plainBuf.Len() > 0 {
+				spans = append(spans, mdSpan{text: plainBuf.String(), style: base})
+				plainBuf.Reset()
+			}
+			useBuf = false
+			plainStart = -1
+			return
+		}
+		if plainStart >= 0 && cur > plainStart {
+			spans = append(spans, mdSpan{text: s[plainStart:cur], style: base})
+			plainStart = -1
+		}
+	}
+	appendPlainByte := func(pos int, b byte) {
+		if useBuf {
+			plainBuf.WriteByte(b)
+			return
+		}
+		if plainStart < 0 {
+			plainStart = pos
+		}
+	}
+	appendEscapedByte := func(curPos int, b byte) {
+		if !useBuf {
+			if plainStart >= 0 && curPos > plainStart {
+				plainBuf.WriteString(s[plainStart:curPos])
+			}
+			plainStart = -1
+			useBuf = true
+		}
+		plainBuf.WriteByte(b)
 	}
 
 	for i := start; i < end; {
@@ -1095,41 +1138,47 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 
 		// Backslash escape for ASCII markdown punctuation
 		if ch == '\\' && i+1 < end && isMarkdownEscapable(s[i+1]) {
-			plain.WriteByte(s[i+1])
+			appendEscapedByte(i, s[i+1])
 			i += 2
 			continue
 		}
 
 		// Inline code span (`code` or ``code``)
 		if ch == '`' {
-			if codeEnd := idx.codeEnd[i]; codeEnd >= i && codeEnd+idx.codeTicks[i] <= end {
-				ticks := idx.codeTicks[i]
-				flushPlain()
-				inner := s[i+ticks : codeEnd]
-				if len(inner) >= 2 && inner[0] == ' ' && inner[len(inner)-1] == ' ' && strings.TrimSpace(inner) != "" {
-					inner = inner[1 : len(inner)-1]
+			if len(idx.codeEnd) > 0 {
+				if rawEnd := idx.codeEnd[i]; rawEnd > 0 {
+					codeEnd := rawEnd - 1
+					ticks := idx.codeTicks[i]
+					if codeEnd >= i && codeEnd+ticks <= end {
+						flushPlain(i)
+						inner := s[i+ticks : codeEnd]
+						if len(inner) >= 2 && inner[0] == ' ' && inner[len(inner)-1] == ' ' && strings.TrimSpace(inner) != "" {
+							inner = inner[1 : len(inner)-1]
+						}
+						spans = append(spans, mdSpan{text: inner, style: codeStyle})
+						i = codeEnd + ticks
+						continue
+					}
 				}
-				spans = append(spans, mdSpan{text: inner, style: codeStyle})
-				i = codeEnd + ticks
-				continue
 			}
 			// Unclosed backtick run: consume the entire contiguous run in O(1).
 			for i < end && s[i] == '`' {
-				plain.WriteByte('`')
+				appendPlainByte(i, '`')
 				i++
 			}
 			continue
 		}
 
 		// Markdown link [label](url)
-		if ch == '[' {
-			cb := idx.matchBracket[i]
+		if ch == '[' && len(idx.matchBracket) > 0 && len(idx.matchParen) > 0 {
+			cb := idx.matchBracket[i] - 1
 			if cb > i && cb+1 < end && s[cb+1] == '(' {
-				if cp := idx.matchParen[cb+1]; cp > cb+1 && cp < end {
+				cp := idx.matchParen[cb+1] - 1
+				if cp > cb+1 && cp < end {
 					lbl := strings.TrimSpace(s[i+1 : cb])
 					u := strings.TrimSpace(s[cb+2 : cp])
 					if lbl != "" {
-						flushPlain()
+						flushPlain(i)
 						spans = append(spans, mdSpan{text: lbl, style: stMdLinkLabel})
 						if u != "" && u != lbl {
 							spans = append(spans, mdSpan{text: " ", style: base})
@@ -1143,9 +1192,9 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 		}
 
 		// Bold+Italic ***text***
-		if i+3 <= end && s[i:i+3] == "***" && i+3 < end && s[i+3] != ' ' && s[i+3] != '*' {
+		if len(idx.closeTriple) > 0 && i+3 <= end && s[i:i+3] == "***" && i+3 < end && s[i+3] != ' ' && s[i+3] != '*' {
 			if closePos := findNextCandidate(idx.closeTriple, i+4, end, 3); closePos > i+3 {
-				flushPlain()
+				flushPlain(i)
 				inner := parseInlineMarkdownRange(s, i+3, closePos, idx, boldItalicStyle, true, depth+1)
 				spans = append(spans, inner...)
 				i = closePos + 3
@@ -1154,9 +1203,9 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 		}
 
 		// Bold **text**
-		if i+2 <= end && s[i:i+2] == "**" && i+2 < end && s[i+2] != ' ' && s[i+2] != '*' {
+		if len(idx.closeDouble) > 0 && i+2 <= end && s[i:i+2] == "**" && i+2 < end && s[i+2] != ' ' && s[i+2] != '*' {
 			if closePos := findNextCandidate(idx.closeDouble, i+3, end, 2); closePos > i+2 {
-				flushPlain()
+				flushPlain(i)
 				inner := parseInlineMarkdownRange(s, i+2, closePos, idx, boldStyle, isHeader, depth+1)
 				spans = append(spans, inner...)
 				i = closePos + 2
@@ -1165,9 +1214,9 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 		}
 
 		// Italic *text*
-		if ch == '*' && i+1 < end && s[i+1] != ' ' && s[i+1] != '*' {
+		if len(idx.closeSingle) > 0 && ch == '*' && i+1 < end && s[i+1] != ' ' && s[i+1] != '*' {
 			if closePos := findNextCandidate(idx.closeSingle, i+2, end, 1); closePos > i+1 {
-				flushPlain()
+				flushPlain(i)
 				inner := parseInlineMarkdownRange(s, i+1, closePos, idx, italicStyle, isHeader, depth+1)
 				spans = append(spans, inner...)
 				i = closePos + 1
@@ -1175,10 +1224,10 @@ func parseInlineMarkdownRange(s string, start, end int, idx *inlineMarkdownIndex
 			}
 		}
 
-		plain.WriteByte(ch)
+		appendPlainByte(i, ch)
 		i++
 	}
-	flushPlain()
+	flushPlain(end)
 	return spans
 }
 
