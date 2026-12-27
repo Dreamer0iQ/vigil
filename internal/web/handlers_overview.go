@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"vigil/internal/agent"
+	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/netguard"
 )
@@ -168,7 +170,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"cache_hit_pct":      cacheHitPct,
 		"llm_provider":       llmProvider,
 		"llm_model":          llmModel,
+		"ai_mode":            cfg.Provider.EffectiveAIMode(),
 		"paused":             s.isPaused(),
+		"autonomous_mode":    cfg.Policy.AutonomousMode,
 		"theme":              cfg.Web.Theme,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	}
@@ -650,4 +654,183 @@ func (s *Server) handleSetKillSwitch(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{"ok": true, "paused": stop}
 	s.publish("killswitch", "", "", payload)
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleGetAutonomy(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.snapshotConfig()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"autonomous_mode": cfg.Policy.AutonomousMode,
+	})
+}
+
+func (s *Server) handleSetAutonomy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AutonomousMode *bool `json:"autonomous_mode"`
+		Enabled        *bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.AutonomousMode != nil && req.Enabled != nil && *req.AutonomousMode != *req.Enabled {
+		writeError(w, http.StatusBadRequest, "conflicting autonomous_mode and enabled values")
+		return
+	}
+	var target *bool
+	if req.AutonomousMode != nil {
+		target = req.AutonomousMode
+	} else if req.Enabled != nil {
+		target = req.Enabled
+	}
+	if target == nil {
+		writeError(w, http.StatusBadRequest, "autonomous_mode (boolean) is required")
+		return
+	}
+
+	if s.deps.SetAutonomousModeFn != nil {
+		if err := s.deps.SetAutonomousModeFn(r.Context(), *target); err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+	} else {
+		s.cfgUpdateMu.Lock()
+		var next config.Config
+		s.cfgMu.RLock()
+		if s.deps.Config != nil {
+			next = *s.deps.Config
+		}
+		s.cfgMu.RUnlock()
+		next.Policy.AutonomousMode = *target
+
+		if s.deps.OnConfigUpdate != nil {
+			cfgCopy := next
+			if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+				s.cfgUpdateMu.Unlock()
+				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+				return
+			}
+			next = cfgCopy
+		}
+		s.cfgMu.Lock()
+		if s.deps.Config != nil {
+			*s.deps.Config = next
+		}
+		s.cfgMu.Unlock()
+		s.cfgUpdateMu.Unlock()
+
+		nodeID := s.localNodeID()
+		now := time.Now().UTC()
+		if s.deps.Store != nil {
+			_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+				ID:         newID("act"),
+				NodeID:     nodeID,
+				ActionType: "autonomy_toggle",
+				Target:     "policy",
+				ParamsJSON: fmt.Sprintf(`{"autonomous_mode":%t}`, *target),
+				Status:     core.ActionStatusApplied,
+				CreatedAt:  now,
+			})
+		}
+		s.publish("autonomy_updated", nodeID, "", map[string]any{"autonomous_mode": *target})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"autonomous_mode": *target,
+	})
+}
+
+func (s *Server) handleGetAIMode(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.snapshotConfig()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ai_mode": cfg.Provider.EffectiveAIMode(),
+	})
+}
+
+func (s *Server) handleSetAIMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AIMode *string `json:"ai_mode"`
+		Mode   *string `json:"mode"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.AIMode != nil && req.Mode != nil {
+		m1, ok1 := config.NormalizeAIMode(*req.AIMode)
+		m2, ok2 := config.NormalizeAIMode(*req.Mode)
+		if !ok1 || !ok2 || m1 != m2 {
+			writeError(w, http.StatusBadRequest, "conflicting ai_mode and mode values")
+			return
+		}
+	}
+	var raw string
+	switch {
+	case req.AIMode != nil:
+		raw = *req.AIMode
+	case req.Mode != nil:
+		raw = *req.Mode
+	default:
+		writeError(w, http.StatusBadRequest, "ai_mode (eco, balanced, or deep) is required")
+		return
+	}
+	mode, ok := config.NormalizeAIMode(raw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid ai_mode %q (expected eco, balanced, or deep)", raw))
+		return
+	}
+
+	if s.deps.SetAIModeFn != nil {
+		applied, err := s.deps.SetAIModeFn(r.Context(), mode)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+		mode = applied
+	} else {
+		s.cfgUpdateMu.Lock()
+		var next config.Config
+		s.cfgMu.RLock()
+		if s.deps.Config != nil {
+			next = *s.deps.Config
+		}
+		s.cfgMu.RUnlock()
+		next.Provider.AIMode = mode
+
+		if s.deps.OnConfigUpdate != nil {
+			cfgCopy := next
+			if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+				s.cfgUpdateMu.Unlock()
+				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+				return
+			}
+			next = cfgCopy
+		}
+		s.cfgMu.Lock()
+		if s.deps.Config != nil {
+			*s.deps.Config = next
+		}
+		s.cfgMu.Unlock()
+		s.cfgUpdateMu.Unlock()
+
+		nodeID := s.localNodeID()
+		now := time.Now().UTC()
+		if s.deps.Store != nil {
+			_ = s.deps.Store.SaveAction(r.Context(), &core.ActionRecord{
+				ID:         newID("act"),
+				NodeID:     nodeID,
+				ActionType: "ai_mode_change",
+				Target:     "provider",
+				ParamsJSON: fmt.Sprintf(`{"ai_mode":%q}`, mode),
+				Status:     core.ActionStatusApplied,
+				CreatedAt:  now,
+			})
+		}
+		s.publish("ai_mode_updated", nodeID, "", map[string]any{"ai_mode": mode})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"ai_mode": mode,
+	})
 }

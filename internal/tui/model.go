@@ -46,6 +46,7 @@ const (
 	confirmAcceptVuln
 	confirmExecuteClean
 	confirmKillSwitch
+	confirmAutonomousMode
 	confirmRemoveHub
 )
 
@@ -254,6 +255,18 @@ type killSwitchDoneMsg struct {
 	gen    int
 	paused bool
 	err    error
+}
+
+type autonomousModeDoneMsg struct {
+	gen     int
+	enabled bool
+	err     error
+}
+
+type aiModeDoneMsg struct {
+	gen  int
+	mode string
+	err  error
 }
 
 type streamStartedMsg struct {
@@ -1320,6 +1333,48 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.fetchOverviewCmd())
 		return m, tea.Batch(cmds...)
 
+	case autonomousModeDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("Autonomous mode update failed: "+msg.err.Error(), true)
+		}
+		if m.overview != nil {
+			m.overview.Hub.AutonomousMode = msg.enabled
+		}
+		if msg.enabled {
+			cmds = append(cmds, m.setToast("Autonomous Sentinel Mode ENABLED", false))
+		} else {
+			cmds = append(cmds, m.setToast("Autonomous Sentinel Mode DISABLED (Supervised)", false))
+		}
+		cmds = append(cmds, m.fetchOverviewCmd(), m.fetchAuditCmd())
+		return m, tea.Batch(cmds...)
+
+	case aiModeDoneMsg:
+		if msg.gen != m.streamGen {
+			return m, nil
+		}
+		m.busyLabel = ""
+		if msg.err != nil {
+			return m, m.setToast("AI mode update failed: "+msg.err.Error(), true)
+		}
+		if m.overview != nil {
+			m.overview.Hub.AIMode = msg.mode
+		}
+		var desc string
+		switch msg.mode {
+		case core.AIModeEco:
+			desc = "AI Mode: ECO (min spend, Protected Core + Clean AI)"
+		case core.AIModeDeep:
+			desc = "AI Mode: DEEP (full LLM + deep thinking)"
+		default:
+			desc = "AI Mode: BALANCED (optimal AI, thinking on security)"
+		}
+		cmds = append(cmds, m.setToast(desc, false), m.fetchOverviewCmd(), m.fetchAuditCmd())
+		return m, tea.Batch(cmds...)
+
 	case streamStartedMsg:
 		if msg.gen != m.streamGen {
 			return m, nil
@@ -1356,7 +1411,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.cronUnsupported {
 				m.sseDirtyCron = true
 			}
-		case strings.Contains(evType, "audit") || strings.Contains(evType, "action"):
+		case strings.Contains(evType, "audit") || strings.Contains(evType, "action") || strings.Contains(evType, "autonomy") || strings.Contains(evType, "ai_mode"):
 			m.sseDirtyAudit = true
 			m.sseDirtyIncidents = true
 		default:
@@ -1735,6 +1790,42 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.overlay = overlayConfirm
 		return m, nil
+	case "A":
+		if m.backend == nil {
+			return m, m.setToast("Connect to a hub first ([H])", true)
+		}
+		if _, ok := m.backend.(AutonomousModeBackend); !ok {
+			return m, m.setToast("Connected hub does not support Autonomous Mode toggle", true)
+		}
+		nextAuto := !m.hubMeta().AutonomousMode
+		title := "Enable Autonomous Sentinel Mode"
+		risk := "MEDIUM"
+		summary := "Allow vigil to automatically remediate verified incidents (with PolicyGuard anti-lockout & 24h Undo), auto-close non-sensitive benign noise, and contain/cloud-lock confirmed MAYDAY compromises. Press [P] at any time to pause."
+		if !nextAuto {
+			title = "Disable Autonomous Sentinel Mode"
+			risk = "LOW"
+			summary = "Return to Supervised mode where mutating actions and MAYDAY interventions require operator confirmation."
+		}
+		m.confirm = confirmState{
+			kind:    confirmAutonomousMode,
+			title:   title,
+			target:  m.hubMeta().Name,
+			risk:    risk,
+			summary: summary,
+			boolVal: nextAuto,
+		}
+		m.overlay = overlayConfirm
+		return m, nil
+	case "M":
+		if m.backend == nil {
+			return m, m.setToast("Connect to a hub first ([H])", true)
+		}
+		if _, ok := m.backend.(AIModeBackend); !ok {
+			return m, m.setToast("Connected hub does not support AI mode switching", true)
+		}
+		next := nextAIMode(m.hubMeta().AIMode)
+		m.busyLabel = "Updating AI mode (" + next + ")..."
+		return m, m.setAIModeCmd(next)
 	case "/":
 		return m.jumpToAskForSelectedNode()
 	case "1", "f1":
@@ -2165,9 +2256,22 @@ func (m Model) renderHeader(w int) string {
 		rightParts = append(rightParts, stRed.Render("● OFFLINE"))
 	}
 
-	// Kill switch badge prioritized right after connection status so narrow terminals never drop it first.
+	// Kill switch and Autonomous Sentinel Mode badges prioritized right after connection status.
 	if meta.Paused {
 		rightParts = append(rightParts, stPausedBadge.Render("⏸ PAUSED"))
+	}
+	if meta.AutonomousMode {
+		rightParts = append(rightParts, stAutoBadge.Render("⚡ AUTO"))
+	}
+	if m.backend != nil && (w >= 76 || meta.AIMode != "") {
+		switch strings.ToLower(strings.TrimSpace(meta.AIMode)) {
+		case core.AIModeEco:
+			rightParts = append(rightParts, stModeEcoBadge.Render("ECO"))
+		case core.AIModeDeep:
+			rightParts = append(rightParts, stModeDeepBadge.Render("DEEP"))
+		default:
+			rightParts = append(rightParts, stModeBalBadge.Render("BAL"))
+		}
 	}
 
 	// Fleet node count
@@ -2360,7 +2464,7 @@ func (m Model) renderFooter(w int) string {
 	var hints string
 	switch m.tab {
 	case TabOverview:
-		hints = "↑/↓ Node · s Scan · c Clean · h Hunt · / Ask · P Pause LLM · r Refresh · q Quit"
+		hints = "↑/↓ Node · s Scan · c Clean · h Hunt · / Ask · A Auto · M Mode · P Pause · r Refresh · q Quit"
 	case TabIncidents:
 		hints = "↑/↓ Select · Enter/a Resolve · g Analyze · m Mute · T Trust · t Trace · u Undo · f Filter · n Node · q Quit"
 	case TabVulns:

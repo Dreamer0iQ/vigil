@@ -158,6 +158,30 @@ var (
 			Bold(true).
 			Padding(0, 1)
 
+	stAutoBadge = lipgloss.NewStyle().
+			Foreground(colEmerald).
+			Background(colEmeraldBg).
+			Bold(true).
+			Padding(0, 1)
+
+	stModeEcoBadge = lipgloss.NewStyle().
+			Foreground(colAmber).
+			Background(colAmberBg).
+			Bold(true).
+			Padding(0, 1)
+
+	stModeBalBadge = lipgloss.NewStyle().
+			Foreground(colCyan).
+			Background(colCyanBg).
+			Bold(true).
+			Padding(0, 1)
+
+	stModeDeepBadge = lipgloss.NewStyle().
+			Foreground(colViolet).
+			Background(colNeutralBg).
+			Bold(true).
+			Padding(0, 1)
+
 	stKeyCap = lipgloss.NewStyle().
 			Foreground(colText).
 			Background(colNeutralBg).

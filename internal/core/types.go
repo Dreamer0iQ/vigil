@@ -503,11 +503,19 @@ type Signal struct {
 	TS             time.Time      `json:"ts"`
 }
 
+// AI coverage & depth modes governing routine LLM triage vs Protected Security Core.
+const (
+	AIModeEco      = "eco"
+	AIModeBalanced = "balanced"
+	AIModeDeep     = "deep"
+)
+
 // ProviderStatus reports the current LLM provider configuration, budget, and connectivity.
 type ProviderStatus struct {
 	Preset         string  `json:"preset"`
 	BaseURL        string  `json:"base_url"`
 	Model          string  `json:"model"`
+	AIMode         string  `json:"ai_mode,omitempty"`
 	Tier2Model     string  `json:"tier2_model"`
 	DailyBudgetUSD float64 `json:"daily_budget_usd"`
 	TodaySpendUSD  float64 `json:"today_spend_usd"`

@@ -86,36 +86,38 @@ func (k *keyedLocker) lock(key string) func() {
 
 // Deps supplies all optional and required subsystems wired into the web server.
 type Deps struct {
-	Config             *config.Config
-	ConfigMu           *sync.RWMutex
-	OnConfigUpdate     func(cfg *config.Config) error
-	Store              core.Store
-	EventBus           core.EventBus
-	AgentEngine        core.AgentEngine
-	HubDispatcher      core.HubDispatcher
-	HubFingerprint     string
-	CloudController    core.CloudController
-	CloudForNodeFn     func(node core.NodeInfo) core.CloudController
-	OnNodeCloudBinding func(nodeID, provider, instanceID string)
-	LLMStatusFn        func(ctx context.Context) core.ProviderStatus
-	TestLLMFn          func(ctx context.Context) error
-	SurvivalFn         func(ctx context.Context) core.SurvivalMetrics
-	PortsFn            func(ctx context.Context) []core.PortExposure
-	ServicesFn         func(ctx context.Context) []core.ServiceStatus
-	CronFn             func(ctx context.Context) []core.CronJob
-	ScanFn             func(ctx context.Context) error
-	ScanNodeFn         func(ctx context.Context, nodeID string) error
-	VulnScanFn         func(ctx context.Context) ([]core.VulnFinding, error)
-	VulnScanNodeFn     func(ctx context.Context, nodeID string) ([]core.VulnFinding, error)
-	UndoFn             func(ctx context.Context, actionID string) error
-	ConfirmFn          func(ctx context.Context, actionID string) error
-	DisableServiceFn   func(ctx context.Context, nodeID, service string) error
-	RestoreServiceFn   func(ctx context.Context, nodeID, service string) error
-	WorkWindowFn       func(duration time.Duration) (core.DeployPhase, time.Time)
-	DeployPhaseFn      func() (core.DeployPhase, time.Time)
-	AnalyzeIncidentFn  func(ctx context.Context, incidentID string) (*core.Incident, error)
-	UpdateStatusFn     func() (current, latest string, available bool)
-	RedactorFn         func(s string) string
+	Config              *config.Config
+	ConfigMu            *sync.RWMutex
+	OnConfigUpdate      func(cfg *config.Config) error
+	Store               core.Store
+	EventBus            core.EventBus
+	AgentEngine         core.AgentEngine
+	HubDispatcher       core.HubDispatcher
+	HubFingerprint      string
+	CloudController     core.CloudController
+	CloudForNodeFn      func(node core.NodeInfo) core.CloudController
+	OnNodeCloudBinding  func(nodeID, provider, instanceID string)
+	LLMStatusFn         func(ctx context.Context) core.ProviderStatus
+	TestLLMFn           func(ctx context.Context) error
+	SurvivalFn          func(ctx context.Context) core.SurvivalMetrics
+	PortsFn             func(ctx context.Context) []core.PortExposure
+	ServicesFn          func(ctx context.Context) []core.ServiceStatus
+	CronFn              func(ctx context.Context) []core.CronJob
+	ScanFn              func(ctx context.Context) error
+	ScanNodeFn          func(ctx context.Context, nodeID string) error
+	VulnScanFn          func(ctx context.Context) ([]core.VulnFinding, error)
+	VulnScanNodeFn      func(ctx context.Context, nodeID string) ([]core.VulnFinding, error)
+	UndoFn              func(ctx context.Context, actionID string) error
+	ConfirmFn           func(ctx context.Context, actionID string) error
+	DisableServiceFn    func(ctx context.Context, nodeID, service string) error
+	RestoreServiceFn    func(ctx context.Context, nodeID, service string) error
+	WorkWindowFn        func(duration time.Duration) (core.DeployPhase, time.Time)
+	DeployPhaseFn       func() (core.DeployPhase, time.Time)
+	SetAutonomousModeFn func(ctx context.Context, enabled bool) error
+	SetAIModeFn         func(ctx context.Context, mode string) (string, error)
+	AnalyzeIncidentFn   func(ctx context.Context, incidentID string) (*core.Incident, error)
+	UpdateStatusFn      func() (current, latest string, available bool)
+	RedactorFn          func(s string) string
 }
 
 // Server serves the vigil REST API, SSE stream, and embedded dashboard UI.
@@ -373,6 +375,10 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.HandleFunc("GET /api/killswitch", s.requireAuth(s.handleGetKillSwitch))
 	mux.HandleFunc("POST /api/killswitch", s.requireAuth(s.handleSetKillSwitch))
+	mux.HandleFunc("GET /api/autonomy", s.requireAuth(s.handleGetAutonomy))
+	mux.HandleFunc("POST /api/autonomy", s.requireAuth(s.handleSetAutonomy))
+	mux.HandleFunc("GET /api/ai-mode", s.requireAuth(s.handleGetAIMode))
+	mux.HandleFunc("POST /api/ai-mode", s.requireAuth(s.handleSetAIMode))
 
 	// SSE real-time stream.
 	mux.HandleFunc("GET /api/stream", s.requireAuth(s.handleStream))

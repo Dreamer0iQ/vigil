@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"vigil/internal/agent"
+	"vigil/internal/config"
 	"vigil/internal/core"
 )
 
@@ -157,6 +158,10 @@ func (b *Bot) handleCommand(ctx context.Context, chatID, fromID int64, raw strin
 		b.cmdStop(ctx, chatID)
 	case "/resume":
 		b.cmdResume(ctx, chatID)
+	case "/auto", "/autonomous":
+		b.cmdAutonomous(ctx, chatID, argStr)
+	case "/mode", "/aimode":
+		b.cmdAIMode(ctx, chatID, argStr)
 	default:
 		b.replyHTML(ctx, chatID, fmt.Sprintf(ui.UnknownCmdFmt, FormatCode(cmd)))
 	}
@@ -475,6 +480,87 @@ func (b *Bot) cmdResume(ctx context.Context, chatID int64) {
 	}
 	b.agent.SetPaused(false)
 	b.replyHTML(ctx, chatID, ui.ResumeConfirmed)
+}
+
+func (b *Bot) cmdAutonomous(ctx context.Context, chatID int64, argStr string) {
+	ui := b.ui()
+	trimmed := strings.ToLower(strings.TrimSpace(argStr))
+	switch trimmed {
+	case "", "status":
+		if b.callbacks.OnGetAutonomousMode == nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.AutoNotWired))
+			return
+		}
+		if b.callbacks.OnGetAutonomousMode() {
+			b.replyHTML(ctx, chatID, ui.AutoStatusOn)
+		} else {
+			b.replyHTML(ctx, chatID, ui.AutoStatusOff)
+		}
+	case "on", "enable", "enabled", "1", "true":
+		if b.callbacks.OnSetAutonomousMode == nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.AutoNotWired))
+			return
+		}
+		if err := b.callbacks.OnSetAutonomousMode(ctx, true); err != nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.AutoErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
+			return
+		}
+		b.replyHTML(ctx, chatID, ui.AutoEnabledMsg)
+	case "off", "disable", "disabled", "0", "false":
+		if b.callbacks.OnSetAutonomousMode == nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.AutoNotWired))
+			return
+		}
+		if err := b.callbacks.OnSetAutonomousMode(ctx, false); err != nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.AutoErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
+			return
+		}
+		b.replyHTML(ctx, chatID, ui.AutoDisabledMsg)
+	default:
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode("/auto [status|on|off]"))
+	}
+}
+
+func (b *Bot) cmdAIMode(ctx context.Context, chatID int64, argStr string) {
+	ui := b.ui()
+	arg := strings.ToLower(strings.TrimSpace(argStr))
+	if arg == "" || arg == "status" {
+		if b.callbacks.OnGetAIMode == nil {
+			b.replyHTML(ctx, chatID, EscapeHTML(ui.ModeNotWired))
+			return
+		}
+		cur, ok := config.NormalizeAIMode(b.callbacks.OnGetAIMode())
+		if !ok {
+			cur = core.AIModeBalanced
+		}
+		b.replyHTML(ctx, chatID, fmt.Sprintf(ui.ModeStatusFmt, EscapeHTML(strings.ToUpper(cur)), EscapeHTML(aiModeDesc(ui, cur))))
+		return
+	}
+	target, ok := config.NormalizeAIMode(arg)
+	if !ok {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.UsagePrefix)+FormatCode("/mode [status|eco|balanced|deep]"))
+		return
+	}
+	if b.callbacks.OnSetAIMode == nil {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ModeNotWired))
+		return
+	}
+	if err := b.callbacks.OnSetAIMode(ctx, target); err != nil {
+		b.replyHTML(ctx, chatID, EscapeHTML(ui.ModeErrorPrefix)+EscapeHTML(b.sanitizeErrText(err)))
+		return
+	}
+	b.replyHTML(ctx, chatID, fmt.Sprintf(ui.ModeUpdatedFmt, EscapeHTML(strings.ToUpper(target)), EscapeHTML(aiModeDesc(ui, target))))
+}
+
+func aiModeDesc(ui langStrings, mode string) string {
+	switch mode {
+	case core.AIModeEco:
+		return ui.ModeDescEco
+	case core.AIModeDeep:
+		return ui.ModeDescDeep
+	default:
+		return ui.ModeDescBalanced
+	}
 }
 
 func (b *Bot) cmdClean(ctx context.Context, chatID int64, targetArg string) {

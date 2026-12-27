@@ -9,6 +9,7 @@ import {
   Paper,
   PasswordInput,
   Progress,
+  SegmentedControl,
   Select,
   SimpleGrid,
   Skeleton,
@@ -18,7 +19,7 @@ import {
   TextInput,
 } from "@mantine/core";
 import { FloppyDisk, PlugsConnected } from "@phosphor-icons/react";
-import { fmtNum, fmtUSD } from "../api";
+import { AI_MODE_OPTIONS, AIMode, fmtNum, fmtUSD, normalizeAIMode } from "../api";
 
 const PRIMARY_PRESET_OPTIONS = [
   { label: "OpenRouter", value: "openrouter" },
@@ -46,12 +47,24 @@ export interface ProviderDraft {
 interface ProvidersViewProps {
   provider: any;
   loading?: boolean;
+  aiMode?: AIMode;
+  aiModeUpdating?: boolean;
+  onChangeAIMode?: (mode: AIMode) => Promise<void>;
   onSave: (payload: any) => Promise<boolean>;
   onTest: (draft: ProviderDraft) => Promise<void>;
   testing: boolean;
 }
 
-export function ProvidersView({ provider, loading = false, onSave, onTest, testing }: ProvidersViewProps) {
+export function ProvidersView({
+  provider,
+  loading = false,
+  aiMode,
+  aiModeUpdating = false,
+  onChangeAIMode,
+  onSave,
+  onTest,
+  testing,
+}: ProvidersViewProps) {
   const [preset, setPreset] = useState("openrouter");
   const [baseURL, setBaseURL] = useState("");
   const [model, setModel] = useState("");
@@ -70,13 +83,21 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
   const [fallbackAPIKey, setFallbackAPIKey] = useState("");
   const [clearFallbackApiKey, setClearFallbackApiKey] = useState(false);
   const [budget, setBudget] = useState<string | number>(2);
+  const [selectedAIMode, setSelectedAIMode] = useState<AIMode>(normalizeAIMode(aiMode || provider?.ai_mode));
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (aiMode) {
+      setSelectedAIMode(normalizeAIMode(aiMode));
+    }
+  }, [aiMode]);
 
   useEffect(() => {
     if (!provider) return;
     setPreset(provider.preset || "openrouter");
     setBaseURL(provider.base_url || "");
     setModel(provider.model || "");
+    setSelectedAIMode(normalizeAIMode(aiMode || provider.ai_mode));
     setApiKey("");
     setClearApiKey(false);
     setTier2Enabled(Boolean(provider.tier2_enabled));
@@ -134,6 +155,7 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         preset,
         base_url: baseURL.trim(),
         model: model.trim(),
+        ai_mode: selectedAIMode,
         tier2_enabled: tier2Enabled,
         tier2_base_url: tier2BaseURL.trim(),
         tier2_model: tier2Model.trim(),
@@ -238,8 +260,11 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
         fallbackModel.trim() !== String(provider.fallback_model || "").trim() ||
         fallbackAPIKey.trim() !== "" ||
         clearFallbackApiKey ||
+        selectedAIMode !== normalizeAIMode(provider.ai_mode) ||
         Number(budget) !== Number(provider.daily_budget_usd ?? 2))
   );
+
+  const activeModeInfo = AI_MODE_OPTIONS.find((m) => m.value === selectedAIMode) || AI_MODE_OPTIONS[1];
 
   return (
     <Stack gap="md">
@@ -263,6 +288,44 @@ export function ProvidersView({ provider, loading = false, onSave, onTest, testi
           size="sm"
           radius="sm"
         />
+      </Paper>
+
+      <Paper p="md">
+        <Stack gap="xs">
+          <Group justify="space-between" wrap="wrap" gap="sm">
+            <div>
+              <Group gap="xs">
+                <Text size="sm" fw={600}>AI Coverage &amp; Depth Mode</Text>
+                <Badge variant="light" size="xs" color={selectedAIMode === "eco" ? "yellow" : selectedAIMode === "deep" ? "violet" : "cyan"}>
+                  {activeModeInfo.label}
+                </Badge>
+              </Group>
+              <Text size="xs" c="dimmed">
+                {activeModeInfo.detail}
+              </Text>
+            </div>
+            <SegmentedControl
+              aria-label="AI Coverage and Depth Mode"
+              size="xs"
+              disabled={aiModeUpdating}
+              value={selectedAIMode}
+              onChange={(val) => {
+                const next = normalizeAIMode(val);
+                setSelectedAIMode(next);
+                if (onChangeAIMode) {
+                  void onChangeAIMode(next);
+                }
+              }}
+              data={AI_MODE_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: opt.label,
+              }))}
+            />
+          </Group>
+          <Text size="xs" c="dimmed">
+            Protected Security Core (MAYDAY, intrusion, tamper, cron persistence, new KEV/CVSS ≥ 9, Ask AI, Threat Hunt, Analyze) and Smart Disk Clean always stay LLM-enabled.
+          </Text>
+        </Stack>
       </Paper>
 
       <Paper p="md">

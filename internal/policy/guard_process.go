@@ -335,8 +335,8 @@ func isProtectedProcBase(base string) bool {
 	return false
 }
 
-// CanAutoFreeze strictly forbids Auto-Freeze on protected system processes or
-// interactive owner SSH sessions (pts/* with sshd lineage).
+// CanAutoFreeze strictly forbids Auto-Freeze on protected system processes,
+// interactive owner SSH sessions, or verified owner SSH descendant processes.
 func (g *Guard) CanAutoFreeze(pid int, procName string, isInteractive bool) bool {
 	if pid <= 1 {
 		return false
@@ -344,7 +344,7 @@ func (g *Guard) CanAutoFreeze(pid int, procName string, isInteractive bool) bool
 	if g.IsProtectedProcess(pid, procName, isInteractive) {
 		return false
 	}
-	if g.IsInteractiveOwnerProcess(pid) {
+	if g.IsInteractiveOwnerProcess(pid) || g.IsVerifiedOwnerSSHProcess(pid) {
 		return false
 	}
 	return true
@@ -366,6 +366,63 @@ func (g *Guard) IsInteractiveOwnerProcess(pid int) bool {
 		}
 	}
 	return false
+}
+
+// IsVerifiedOwnerSSHProcess strictly checks (without trusting PTY/comm/env)
+// whether pid is a descendant of a verified root sshd process whose live
+// established TCP peer socket IP(s) all belong to g.IsOwnerIP.
+// Fails closed on missing sshd lineage, EACCES, or empty socket peer list.
+func (g *Guard) IsVerifiedOwnerSSHProcess(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	g.mu.RLock()
+	procRoot := g.procRoot
+	g.mu.RUnlock()
+
+	sshdPID := g.findTrustedSSHDLineage(procRoot, pid)
+	if sshdPID <= 1 {
+		return false
+	}
+	peerIPs, peerErr := readSSHDPeerIPs(procRoot, sshdPID, g.SSHPorts())
+	if peerErr != nil || len(peerIPs) == 0 {
+		return false
+	}
+	for _, peerIP := range peerIPs {
+		if !g.IsOwnerIP(peerIP) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Guard) findTrustedSSHDLineage(procRoot string, pid int) int {
+	// Never trust /proc/<pid>/status Name: (prctl-spoofable), never trust child/shell
+	// /proc/<pid>/environ SSH_CONNECTION (spoofable via `exec env SSH_CONNECTION="127.0.0.1 ..."`),
+	// and never inspect cur == pid at depth 0; walk strict ancestors starting from ppid (depth >= 1).
+	ppid, err := readProcPPID(procRoot, pid)
+	if err != nil || ppid <= 1 || ppid == pid {
+		return 0
+	}
+	visited := map[int]struct{}{pid: {}}
+	cur := ppid
+	for depth := 1; depth <= 16 && cur > 1; depth++ {
+		if _, seen := visited[cur]; seen {
+			break
+		}
+		visited[cur] = struct{}{}
+
+		if isTrustedRootSSHD(procRoot, cur) {
+			return cur
+		}
+
+		nextPPID, err := readProcPPID(procRoot, cur)
+		if err != nil || nextPPID <= 1 || nextPPID == cur {
+			break
+		}
+		cur = nextPPID
+	}
+	return 0
 }
 
 func hasPTY(procRoot string, pid int) bool {

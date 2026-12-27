@@ -1070,6 +1070,7 @@ func (r *Router) Status(ctx context.Context) core.ProviderStatus {
 		Preset:         cfg.Preset,
 		BaseURL:        cfg.BaseURL,
 		Model:          cfg.Model,
+		AIMode:         cfg.EffectiveAIMode(),
 		Tier2Model:     t2Model,
 		DailyBudgetUSD: cfg.DailyBudgetUSD,
 		HasAPIKey:      cfg.APIKey != "",

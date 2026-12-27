@@ -103,6 +103,14 @@ func dispatchLocalWork(cfgPath string, args []string) error {
 	return runWork(cfgPath, args)
 }
 
+func dispatchLocalAutonomy(cfgPath string, args []string) error {
+	return runAutonomy(cfgPath, args)
+}
+
+func dispatchLocalAIMode(cfgPath string, args []string) error {
+	return runAIMode(cfgPath, args)
+}
+
 func dispatchLocalUndo(cfgPath string, args []string) error {
 	return runUndo(cfgPath, args)
 }

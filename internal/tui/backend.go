@@ -56,6 +56,8 @@ type HubMeta struct {
 	UpdateAvailable bool
 	Role            string
 	Paused          bool
+	AutonomousMode  bool
+	AIMode          string
 	DailySpendUSD   float64
 	DailyBudgetUSD  float64
 	LLMProvider     string
@@ -177,6 +179,18 @@ type Backend interface {
 	Ask(ctx context.Context, nodeID, prompt string) (string, error)
 	SetKillSwitch(ctx context.Context, paused bool) (bool, error)
 	Subscribe(ctx context.Context) (<-chan StreamUpdate, error)
+}
+
+// AutonomousModeBackend is an optional Backend extension for toggling
+// opt-in Autonomous Sentinel Mode.
+type AutonomousModeBackend interface {
+	SetAutonomousMode(ctx context.Context, enabled bool) (bool, error)
+}
+
+// AIModeBackend is an optional Backend extension for cycling or setting
+// the AI coverage & depth mode ("eco", "balanced", "deep").
+type AIModeBackend interface {
+	SetAIMode(ctx context.Context, mode string) (string, error)
 }
 
 // HubManager is an optional interface enabling in-TUI hub switching and SSH Smart Connect.

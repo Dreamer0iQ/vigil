@@ -56,12 +56,15 @@ var (
 	maxSUIDDirEntries  = 5000
 )
 
-// selfExeIdentity caches the daemon's own /proc/self/exe (dev, ino) and SHA-256 digest.
+// selfExeIdentity caches the daemon's own /proc/self/exe (dev, ino), inode metadata, and SHA-256 digest.
 type selfExeIdentity struct {
-	dev    uint64
-	ino    uint64
-	sha256 [32]byte
-	valid  bool
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtimeNano int64
+	ctimeNano int64
+	sha256    [32]byte
+	valid     bool
 }
 
 var (
@@ -96,10 +99,13 @@ func computeExeIdentity(path string) (selfExeIdentity, error) {
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
 	return selfExeIdentity{
-		dev:    uint64(st.Dev),
-		ino:    st.Ino,
-		sha256: sum,
-		valid:  true,
+		dev:       uint64(st.Dev),
+		ino:       st.Ino,
+		size:      fi.Size(),
+		mtimeNano: fi.ModTime().UnixNano(),
+		ctimeNano: statCtimeNano(st),
+		sha256:    sum,
+		valid:     true,
 	}, nil
 }
 
@@ -2642,6 +2648,28 @@ func (c *IntrusionCollector) isCLIReadableConfigOrTokenPath(p string) bool {
 	return vigilDir != "" && clean == filepath.Join(filepath.Clean(vigilDir), "ephemeral_web_token")
 }
 
+type ownerSSHProcessChecker interface {
+	IsVerifiedOwnerSSHProcess(pid int) bool
+}
+
+func (c *IntrusionCollector) isOwnerReadAllowedConfigPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	if clean == "/etc/vigil" || clean == "/etc/vigil/config.yaml" {
+		return true
+	}
+	c.mu.Lock()
+	vigilDir := c.vigilConfigDir
+	c.mu.Unlock()
+	if vigilDir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(vigilDir)
+	return clean == cleanDir || clean == filepath.Join(cleanDir, "config.yaml")
+}
+
 func verifySelfBinaryPID(procRoot string, evPID int, selfID selfExeIdentity, hashFn func(string) ([32]byte, error)) bool {
 	if !selfID.valid || evPID <= 0 {
 		return false
@@ -2687,6 +2715,12 @@ func verifySelfBinaryPID(procRoot string, evPID int, selfID selfExeIdentity, has
 	openST, ok := openFI.Sys().(*syscall.Stat_t)
 	if !ok || uint64(openST.Dev) != selfID.dev || openST.Ino != selfID.ino {
 		return false
+	}
+	if selfID.size > 0 && selfID.ctimeNano != 0 && selfID.mtimeNano != 0 &&
+		openFI.Size() == selfID.size &&
+		openFI.ModTime().UnixNano() == selfID.mtimeNano &&
+		statCtimeNano(openST) == selfID.ctimeNano {
+		return true
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
@@ -2809,6 +2843,15 @@ func (c *IntrusionCollector) shouldIgnoreFanotify(procRoot, selfExePath, path st
 	if isReadOnly && c.isVerifiedSelfBinaryReadOnlyWithProc(procRoot, selfExePath, evPID, path, isReadOnly) {
 		slog.Debug("suppressed verified self-binary read-only config/token open", "path", path, "pid", evPID, "process", comm)
 		return true, comm
+	}
+	if isReadOnly && evPID > 0 && c.isOwnerReadAllowedConfigPath(path) {
+		c.mu.Lock()
+		guard := c.guard
+		c.mu.Unlock()
+		if checker, ok := guard.(ownerSSHProcessChecker); ok && checker.IsVerifiedOwnerSSHProcess(evPID) {
+			slog.Info("suppressed authorized owner SSH read of vigil config", "path", path, "pid", evPID, "process", comm)
+			return true, comm
+		}
 	}
 	if isReadOnly && c.isWatchedConfigReadSafePath(path) {
 		if evPID == 0 {

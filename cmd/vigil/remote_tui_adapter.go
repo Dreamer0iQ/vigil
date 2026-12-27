@@ -239,6 +239,8 @@ func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapsho
 		UpdateAvailable: ov.UpdateAvailable,
 		Role:            string(ov.Role),
 		Paused:          ov.Paused,
+		AutonomousMode:  ov.AutonomousMode,
+		AIMode:          ov.AIMode,
 		DailySpendUSD:   ov.DailySpendUSD,
 		DailyBudgetUSD:  ov.DailyBudgetUSD,
 		LLMProvider:     strings.TrimSpace(ov.LLMProvider),
@@ -439,6 +441,28 @@ func (b *remoteBackend) SetKillSwitch(ctx context.Context, paused bool) (bool, e
 	}
 	b.mu.Lock()
 	b.lastMeta.Paused = res
+	b.mu.Unlock()
+	return res, nil
+}
+
+func (b *remoteBackend) SetAutonomousMode(ctx context.Context, enabled bool) (bool, error) {
+	res, err := b.client.SetAutonomousMode(ctx, enabled)
+	if err != nil {
+		return false, err
+	}
+	b.mu.Lock()
+	b.lastMeta.AutonomousMode = res
+	b.mu.Unlock()
+	return res, nil
+}
+
+func (b *remoteBackend) SetAIMode(ctx context.Context, mode string) (string, error) {
+	res, err := b.client.SetAIMode(ctx, mode)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	b.lastMeta.AIMode = res
 	b.mu.Unlock()
 	return res, nil
 }

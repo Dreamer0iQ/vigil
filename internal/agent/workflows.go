@@ -35,18 +35,21 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 
 	e.ensureIncidentDefaults(inc)
 	stepNum := 0
+	aiMode := e.effectiveAIMode(router)
+	protected := isProtectedSecurityIncident(inc)
 
-	// Pass 1: skip LLM sanitize for strictly numeric internal survival collector signals;
-	// all other sources go through the tool-free prompt-injection sanitizer.
+	// Pass 1: skip LLM sanitize for strictly typed/numeric internal survival and
+	// service_down collector signals; all other sources go through the tool-free
+	// prompt-injection sanitizer with compact JSON evidence.
 	var (
 		sanitized       SanitizedEvidence
 		injectionBanner string
 	)
-	if detSan, ok := buildDeterministicSurvivalSanitized(inc); ok {
+	if detSan, ok := buildDeterministicStructuredSanitized(inc); ok {
 		sanitized = detSan
 	} else {
 		var sanErr error
-		sanitized, sanErr = e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
+		sanitized, sanErr = e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID, "title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+compactJSONString(inc.Evidence), &stepNum)
 		if sanErr != nil {
 			if errors.Is(sanErr, llm.ErrBudgetExceeded) || errors.Is(sanErr, llm.ErrCircuitOpen) {
 				applyDeterministicTriage(inc)
@@ -77,14 +80,23 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		survivalEvidenceAcc = newDiskOnlyEvidenceAccumulator()
 	}
 
+	triageDT, triageMT, triageTurns, triageToolBytes := aiModePolicyFor(aiMode, core.PhaseTriage, protected)
+	if aiMode == core.AIModeEco && protected && !isCriticalOrIntrusionIncident(inc) {
+		triageDT = true
+	}
+
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:        inc.ID,
-		nodeID:            inc.NodeID,
-		phase:             core.PhaseTriage,
-		systemPrompt:      sysTriage,
-		hostPrefix:        hostPrefix,
-		userPrompt:        userMsg,
-		evidenceCollector: survivalEvidenceAcc,
+		incidentID:         inc.ID,
+		nodeID:             inc.NodeID,
+		phase:              core.PhaseTriage,
+		systemPrompt:       sysTriage,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		evidenceCollector:  survivalEvidenceAcc,
+		disableThinking:    triageDT,
+		maxTokens:          triageMT,
+		maxTurns:           triageTurns,
+		maxToolOutputBytes: triageToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
@@ -219,14 +231,19 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
+	huntDT, huntMT, huntTurns, huntToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseHunt, true)
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:        inc.ID,
-		nodeID:            nodeID,
-		phase:             core.PhaseHunt,
-		systemPrompt:      sysThreatHunt,
-		hostPrefix:        hostPrefix,
-		userPrompt:        userMsg,
-		evidenceCollector: evidenceAcc,
+		incidentID:         inc.ID,
+		nodeID:             nodeID,
+		phase:              core.PhaseHunt,
+		systemPrompt:       sysThreatHunt,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		evidenceCollector:  evidenceAcc,
+		disableThinking:    huntDT,
+		maxTokens:          huntMT,
+		maxTurns:           huntTurns,
+		maxToolOutputBytes: huntToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
@@ -358,16 +375,31 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 	}
 
 	stepNum := 0
+	aiMode := e.effectiveAIMode(router)
+	diskDT := aiMode != core.AIModeDeep
+	var diskMT, diskTurns, diskToolBytes int
+	switch aiMode {
+	case core.AIModeEco:
+		diskMT, diskTurns, diskToolBytes = 1536, 4, 8192
+	case core.AIModeDeep:
+		diskMT, diskTurns, diskToolBytes = 0, defaultMaxTurns, defaultMaxToolOutputBytes
+	default:
+		diskMT, diskTurns, diskToolBytes = 2048, 5, 12288
+	}
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Inspect disk usage and caches on node %q using inspect_disk_usage and get_survival, distinguish safe reclaimable junk from protected live data, and return the JSON verdict with exact proposed clean_cache planned_actions.", nodeID)
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:        inc.ID,
-		nodeID:            nodeID,
-		phase:             core.PhaseHunt,
-		systemPrompt:      sysDiskHygiene,
-		hostPrefix:        hostPrefix,
-		userPrompt:        userMsg,
-		evidenceCollector: evidenceAcc,
+		incidentID:         inc.ID,
+		nodeID:             nodeID,
+		phase:              core.PhaseHunt,
+		systemPrompt:       sysDiskHygiene,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		evidenceCollector:  evidenceAcc,
+		disableThinking:    diskDT,
+		maxTokens:          diskMT,
+		maxTurns:           diskTurns,
+		maxToolOutputBytes: diskToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if fErr := e.applyDeterministicDiskHygieneFallback(runCtx, inc, evidenceAcc); fErr == nil {
@@ -566,15 +598,28 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	userMsg := fmt.Sprintf("Node: %s\nFinding Count: %d\nPackage-Grouped Vulnerability Digest JSON (prose-free, token-validated):\n%s",
 		nodeID, len(vulns), digestJSON)
 
+	hasUrgentVuln := false
+	for _, v := range vulns {
+		if v.KEV || v.CVSS >= 9.0 {
+			hasUrgentVuln = true
+			break
+		}
+	}
+	vulnDT, vulnMT, vulnTurns, vulnToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseVuln, hasUrgentVuln)
+
 	vulnEvidenceAcc := newCollectorEvidenceAccumulator()
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:        inc.ID,
-		nodeID:            nodeID,
-		phase:             core.PhaseVuln,
-		systemPrompt:      sysVulnAssess,
-		hostPrefix:        hostPrefix,
-		userPrompt:        userMsg,
-		evidenceCollector: vulnEvidenceAcc,
+		incidentID:         inc.ID,
+		nodeID:             nodeID,
+		phase:              core.PhaseVuln,
+		systemPrompt:       sysVulnAssess,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		evidenceCollector:  vulnEvidenceAcc,
+		disableThinking:    vulnDT,
+		maxTokens:          vulnMT,
+		maxTurns:           vulnTurns,
+		maxToolOutputBytes: vulnToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
@@ -638,17 +683,25 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	}
 
 	stepNum := 0
+	aiMode := e.effectiveAIMode(router)
+	protected := isProtectedSecurityIncident(inc)
 
-	// Sanitize raw incident title/source/evidence before entering the action-capable loop.
-	// Deliberately exclude Pass-2-authored Summary/ProposedPlan to prevent second-order taint.
-	sanitized, err := e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID,
-		"title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+inc.Evidence, &stepNum)
-	if err != nil {
-		revertOpen()
-		return inc, err
-	}
-	if injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseResolve, sanitized, &stepNum); injectionBanner != "" {
-		inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
+	// Skip redundant Pass-1 sanitize LLM call ONLY when collector evidence passes strict
+	// deterministic structured validation; untrusted or empty evidence runs Pass-1 normally.
+	var sanitized SanitizedEvidence
+	if detSan, ok := buildDeterministicStructuredSanitized(inc); ok {
+		sanitized = detSan
+	} else {
+		var sanErr error
+		sanitized, sanErr = e.runSanitizePass(runCtx, router, inc.ID, inc.NodeID,
+			"title: "+inc.Title+"\nsource: "+inc.Source+"\nevidence:\n"+compactJSONString(inc.Evidence), &stepNum)
+		if sanErr != nil {
+			revertOpen()
+			return inc, sanErr
+		}
+		if injectionBanner := e.handleInjectionSignals(ctx, inc, core.PhaseResolve, sanitized, &stepNum); injectionBanner != "" {
+			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
+		}
 	}
 
 	allowedActionTools := allowedActionToolsFor(approvedAction)
@@ -701,6 +754,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	resolvePrompt := fmt.Sprintf("Incident ID: %s\nApproved Action: %s\nVerdict: %s\nSanitized Context JSON:\n%s%s\nExecute ONLY the approved action against verified incident targets.",
 		inc.ID, approvedAction, inc.Verdict, resolveContextJSON, plannedSection)
 
+	resDT, resMT, resTurns, resToolBytes := aiModePolicyFor(aiMode, core.PhaseResolve, protected)
 	var mutatingActions atomic.Int32
 	resolveText, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:               inc.ID,
@@ -713,6 +767,10 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		allowedActions:           allowedActionTools,
 		targetScope:              targetScope,
 		mutatingActionsSucceeded: &mutatingActions,
+		disableThinking:          resDT,
+		maxTokens:                resMT,
+		maxTurns:                 resTurns,
+		maxToolOutputBytes:       resToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if mutatingActions.Load() > 0 {
@@ -751,6 +809,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 	verifyPrompt := fmt.Sprintf("Incident ID: %s\nExecuted Approved Action: %s\nSanitized Context JSON:\n%s%s\nRemediation Output Summary:\n%s\nVerify independently with read-only tools against the targets in Sanitized Context JSON that the issue is resolved or contained.",
 		inc.ID, approvedAction, resolveContextJSON, plannedSection, wrapUntrustedToolOutput("phase_resolve_summary", truncateString(resolveText, 4096)))
 
+	verDT, verMT, verTurns, verToolBytes := aiModePolicyFor(aiMode, core.PhaseVerify, protected)
 	var verifyReadOnlyTools atomic.Int32
 	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
 		incidentID:              inc.ID,
@@ -761,6 +820,10 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		userPrompt:              verifyPrompt,
 		readOnlyToolsExecuted:   &verifyReadOnlyTools,
 		requireReadOnlyToolCall: true,
+		disableThinking:         verDT,
+		maxTokens:               verMT,
+		maxTurns:                verTurns,
+		maxToolOutputBytes:      verToolBytes,
 	}, &stepNum)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
@@ -819,24 +882,32 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	}
 	defer cleanup()
 
-	redactedPrompt := truncateString(e.redactText(prompt), maxAskChatPromptBytes)
+	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
+	promptBudget := maxAskChatPromptBytes
+	if pLen := len(strings.TrimSpace(hostPrefix)); pLen > 0 && pLen+64 < promptBudget {
+		promptBudget -= pLen + 2
+	}
+	redactedPrompt := truncateString(e.redactText(prompt), promptBudget)
 
 	stepNum := 0
-	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	historyKey := chatHistoryKey(nodeID, chatScopeFromContext(ctx))
 	prior := e.chatHistoryMessages(historyKey)
 	incidentID := "chat:" + nodeID
 	var usedUntrusted atomic.Bool
+	chatDT, chatMT, chatTurns, chatToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseChat, false)
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:        incidentID,
-		nodeID:            nodeID,
-		phase:             core.PhaseChat,
-		systemPrompt:      sysChat,
-		hostPrefix:        hostPrefix,
-		priorMessages:     prior,
-		userPrompt:        redactedPrompt,
-		usedUntrustedTool: &usedUntrusted,
-		maxTokens:         chatMaxTokens,
+		incidentID:         incidentID,
+		nodeID:             nodeID,
+		phase:              core.PhaseChat,
+		systemPrompt:       sysChat,
+		hostPrefix:         hostPrefix,
+		priorMessages:      prior,
+		userPrompt:         redactedPrompt,
+		usedUntrustedTool:  &usedUntrusted,
+		disableThinking:    chatDT,
+		maxTokens:          chatMT,
+		maxTurns:           chatTurns,
+		maxToolOutputBytes: chatToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) {

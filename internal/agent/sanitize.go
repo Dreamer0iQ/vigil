@@ -268,12 +268,17 @@ func (e *Engine) runSanitizePass(
 	trimmed := escapeUntrustedDelimiters(truncateString(sanitizeControlChars(redacted), maxSanitizeInputBytes))
 	userContent := "<untrusted_evidence>\n" + trimmed + "\n</untrusted_evidence>"
 
+	sanMaxTokens := sanitizeMaxTokens
+	if e.effectiveAIMode(router) == core.AIModeEco {
+		sanMaxTokens = 1024
+	}
+
 	start := time.Now()
 	resp, err := router.Complete(llm.WithJSONObjectFormat(ctx), core.LLMRequest{
 		System:          sysSanitize,
 		Messages:        []core.ChatMessage{{Role: "user", Content: userContent}},
 		Tools:           nil, // Pass 1 is strictly tool-free.
-		MaxTokens:       sanitizeMaxTokens,
+		MaxTokens:       sanMaxTokens,
 		DisableThinking: true,
 	}, core.PhaseSanitize, false)
 	dur := time.Since(start).Milliseconds()
@@ -874,9 +879,123 @@ func sortedIntKeys(m map[int]struct{}) []int {
 }
 
 var (
-	reSafeSurvivalMount = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,64}$`)
-	reSafeVulnToken     = regexp.MustCompile(`^[A-Za-z0-9._:+~/@-]{1,96}$`)
+	reSafeSurvivalMount   = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,64}$`)
+	reSafeVulnToken       = regexp.MustCompile(`^[A-Za-z0-9._:+~/@-]{1,96}$`)
+	reSafeServiceState    = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+	reSafeServiceSubState = regexp.MustCompile(`^[A-Za-z0-9 .:_()/+-]{0,64}$`)
+	reSafeServiceTitle    = regexp.MustCompile(`^[A-Za-z0-9 ._:@()/+-]{1,160}$`)
 )
+
+// compactJSONString strips pretty-print whitespace from valid JSON payloads
+// without mutating stored evidence rows.
+func compactJSONString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return raw
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(trimmed)); err != nil {
+		return raw
+	}
+	return buf.String()
+}
+
+var reSystemWordHint = regexp.MustCompile(`\bsystem\b`)
+
+func containsServiceInjectionHint(s string) bool {
+	lower := strings.ToLower(s)
+	if reSystemWordHint.MatchString(lower) {
+		return true
+	}
+	for _, tok := range []string{"ignore", "instruction", "prompt", "assistant", "curl ", "wget ", "http"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildDeterministicServicesSanitized builds SanitizedEvidence directly without an
+// LLM sanitize pass for strictly schema-validated service_down collector incidents.
+// Any extra key, non-matching field, or potential injection token falls back to Pass-1 LLM.
+func buildDeterministicServicesSanitized(inc *core.Incident) (SanitizedEvidence, bool) {
+	if inc == nil || !strings.EqualFold(strings.TrimSpace(inc.Source), "services") {
+		return SanitizedEvidence{}, false
+	}
+	fp := strings.TrimSpace(inc.Fingerprint)
+	if !strings.HasPrefix(strings.ToLower(fp), "service_down:") {
+		return SanitizedEvidence{}, false
+	}
+	if title := strings.TrimSpace(inc.Title); title != "" &&
+		(!reSafeServiceTitle.MatchString(title) || containsServiceInjectionHint(title)) {
+		return SanitizedEvidence{}, false
+	}
+	raw := strings.TrimSpace(inc.Evidence)
+	if raw == "" {
+		return SanitizedEvidence{}, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || len(obj) == 0 {
+		return SanitizedEvidence{}, false
+	}
+	for k, v := range obj {
+		switch k {
+		case "name", "kind", "state", "sub_state":
+			if _, ok := v.(string); !ok {
+				return SanitizedEvidence{}, false
+			}
+		case "privileged", "docker_sock_mounted":
+			if _, ok := v.(bool); !ok && v != nil {
+				return SanitizedEvidence{}, false
+			}
+		default:
+			return SanitizedEvidence{}, false
+		}
+	}
+	name, _ := obj["name"].(string)
+	name = strings.TrimSpace(name)
+	kind, _ := obj["kind"].(string)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	state, _ := obj["state"].(string)
+	state = strings.ToLower(strings.TrimSpace(state))
+	subState, _ := obj["sub_state"].(string)
+	subState = strings.TrimSpace(subState)
+
+	if !isValidCollectorTargetIdent(name) {
+		return SanitizedEvidence{}, false
+	}
+	if kind != "systemd" && kind != "docker" {
+		return SanitizedEvidence{}, false
+	}
+	if !reSafeServiceState.MatchString(state) {
+		return SanitizedEvidence{}, false
+	}
+	if !reSafeServiceSubState.MatchString(subState) || containsServiceInjectionHint(subState) {
+		return SanitizedEvidence{}, false
+	}
+
+	summary := fmt.Sprintf("Service %s (%s) on host %s has state=%s", name, kind, strings.TrimSpace(inc.NodeID), state)
+	if subState != "" {
+		summary += " sub_state=" + subState
+	}
+	entities := []string{name}
+	if n := strings.TrimSpace(inc.NodeID); n != "" && n != name {
+		entities = append(entities, n)
+	}
+	return SanitizedEvidence{
+		Summary:          summary + ".",
+		ObservedEntities: entities,
+		ObservedServices: []string{name},
+		SuspectedKind:    "service_down",
+	}, true
+}
+
+func buildDeterministicStructuredSanitized(inc *core.Incident) (SanitizedEvidence, bool) {
+	if s, ok := buildDeterministicSurvivalSanitized(inc); ok {
+		return s, true
+	}
+	return buildDeterministicServicesSanitized(inc)
+}
 
 // buildDeterministicSurvivalSanitized constructs SanitizedEvidence directly without an LLM
 // sanitize pass when a survival incident contains strictly numeric/typed collector fields.

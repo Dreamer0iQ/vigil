@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -121,6 +122,8 @@ var unredactedSignalRawKeys = map[string]struct{}{
 	"resource":   {},
 }
 
+var reSSHPubKeyFP = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{16,64}$`)
+
 func redactSignalValue(v any) any {
 	switch val := v.(type) {
 	case string:
@@ -174,6 +177,12 @@ func redactSignalMap(in map[string]any) map[string]any {
 		if _, skip := unredactedSignalRawKeys[k]; skip {
 			out[k] = v
 			continue
+		}
+		if k == "fingerprint" {
+			if fp, ok := v.(string); ok && reSSHPubKeyFP.MatchString(strings.TrimSpace(fp)) {
+				out[k] = fp
+				continue
+			}
 		}
 		out[k] = redactSignalValue(v)
 	}

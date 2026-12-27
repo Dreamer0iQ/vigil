@@ -421,6 +421,13 @@ func (r *Redactor) Redact(text string) (string, []SecretFinding) {
 			if mStart > 0 && out[mStart-1] == ':' && strings.Contains(out[max(0, mStart-24):mStart], "[REDACTED:") {
 				continue
 			}
+			// Preserve public OpenSSH SHA256:<base64> key fingerprints (bounded 16..64 chars, never bearer tokens).
+			if mStart >= 7 && out[mStart-7:mStart] == "SHA256:" && len(match) >= 16 && len(match) <= 64 {
+				isEndBoundary := mEnd == len(out) || !isBase64BodyChar(out[mEnd])
+				if isEndBoundary {
+					continue
+				}
+			}
 			if looksLikeFilesystemPath(out, mStart, match) {
 				continue
 			}

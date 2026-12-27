@@ -205,8 +205,7 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 	checksumsTxt := fmt.Sprintf("%s  vigil-linux-amd64.tar.gz\n%s  vigil-windows-amd64.zip\n", archiveSHA, winSHA)
 	bundleBody := []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle"}`)
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/Dreamer0iQ/vigil/releases/download/v0.5.1/vigil-linux-amd64.tar.gz":
 			_, _ = w.Write(targz)

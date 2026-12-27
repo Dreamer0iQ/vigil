@@ -17,6 +17,11 @@ import (
 	"vigil/internal/updater"
 )
 
+type platformUpdateInfo struct {
+	role   core.Role
+	nodeID string
+}
+
 func preparePlatformUpdate(cfgPath string) platformUpdateInfo {
 	var info platformUpdateInfo
 

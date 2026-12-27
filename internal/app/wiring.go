@@ -351,6 +351,8 @@ func (a *App) initHub(ctx context.Context) error {
 	}
 	hubNotifier := newMultiNotifier(hubNotifiers...)
 
+	recoverSem := make(chan struct{}, 8)
+
 	hubSrv, err := hub.NewServer(hub.ServerConfig{
 		Store:            a.sub.Store,
 		Bus:              newSignedEventBus(a.sub.Bus, a.signedEventCh),
@@ -386,6 +388,39 @@ func (a *App) initHub(ctx context.Context) error {
 					slog.Warn("alert webhook mayday alert failed", "node", node.ID, "err", err)
 				}
 			}
+		},
+		OnNodeTelemetry: func(tCtx context.Context, nodeID string, snap *core.NodeSnapshot, metrics *core.SurvivalMetrics, _ []core.VulnFinding) {
+			if a.sub == nil || a.sub.Store == nil || (snap == nil && metrics == nil) {
+				return
+			}
+			var svcs []core.ServiceStatus
+			if snap != nil && len(snap.Services) > 0 {
+				svcs = append([]core.ServiceStatus(nil), snap.Services...)
+			}
+			var met *core.SurvivalMetrics
+			if metrics != nil {
+				cp := *metrics
+				met = &cp
+			}
+			if len(svcs) == 0 && met == nil {
+				return
+			}
+			select {
+			case recoverSem <- struct{}{}:
+			default:
+				return
+			}
+			go func() {
+				defer func() { <-recoverSem }()
+				rCtx, cancel := context.WithTimeout(context.WithoutCancel(tCtx), 10*time.Second)
+				defer cancel()
+				if len(svcs) > 0 {
+					reconcileRecoveredServices(rCtx, a.sub.Store, a.sub.Bus, nil, nodeID, svcs)
+				}
+				if met != nil {
+					reconcileRecoveredSurvival(rCtx, a.sub.Store, a.sub.Bus, nil, nodeID, *met)
+				}
+			}()
 		},
 		OnNodeVulnsSynced: func(tCtx context.Context, nodeID string, vulns []core.VulnFinding) {
 			// Fired asynchronously once per synced batch after reconciliation and canonical load.
@@ -564,6 +599,13 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 		},
 		OnBanIPOnNode: func(bCtx context.Context, nodeID, ip, reason string) error {
 			return a.handleNotMeBanIP(bCtx, nodeID, ip, reason)
+		},
+		OnGetAutonomousMode: a.autonomousModeEnabled,
+		OnSetAutonomousMode: a.SetAutonomousMode,
+		OnGetAIMode:         a.aiMode,
+		OnSetAIMode: func(mCtx context.Context, mode string) error {
+			_, err := a.SetAIMode(mCtx, mode)
+			return err
 		},
 		OnTrust: func(tCtx context.Context, inc *core.Incident, days int) error {
 			if inc == nil {
@@ -937,10 +979,12 @@ func (a *App) buildWebDeps() web.Deps {
 			_, err := a.execActionTool(rCtx, nodeID, "systemd_action", map[string]any{"op": "enable", "unit": service})
 			return err
 		},
-		WorkWindowFn:      a.setWorkWindow,
-		DeployPhaseFn:     a.getDeployPhase,
-		AnalyzeIncidentFn: a.AnalyzeIncident,
-		UpdateStatusFn:    a.UpdateStatus,
+		WorkWindowFn:        a.setWorkWindow,
+		DeployPhaseFn:       a.getDeployPhase,
+		SetAutonomousModeFn: a.SetAutonomousMode,
+		SetAIModeFn:         a.SetAIMode,
+		AnalyzeIncidentFn:   a.AnalyzeIncident,
+		UpdateStatusFn:      a.UpdateStatus,
 		RedactorFn: func(s string) string {
 			if a.sub == nil || a.sub.Redactor == nil {
 				return s
