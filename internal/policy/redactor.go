@@ -112,6 +112,25 @@ func Redact(text string) (string, []SecretFinding) {
 	return defaultRedactor.Redact(text)
 }
 
+// RedactMapValue redacts a structured map field value using key context so
+// secret-named fields (e.g. password, token, api_key) are always redacted.
+func RedactMapValue(key, value string) (string, []SecretFinding) {
+	if value == "" || rePlaceholder.MatchString(strings.TrimSpace(value)) {
+		return value, nil
+	}
+	if key != "" && reKVSecret.MatchString(key+"=") {
+		repl, h := formatRedaction("kv_secret", value)
+		return repl, []SecretFinding{{
+			Class:   "kv_secret",
+			Hash8:   h,
+			Offset:  0,
+			Length:  len(value),
+			Entropy: round2(ShannonEntropy(value)),
+		}}
+	}
+	return defaultRedactor.Redact(value)
+}
+
 // SecretHash8 returns the first 8 lowercase hex chars of SHA-256(secret).
 func SecretHash8(secret string) string {
 	sum := sha256.Sum256([]byte(secret))

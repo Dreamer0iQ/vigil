@@ -220,11 +220,16 @@ func extractSSHFailedIP(line string) (string, bool) {
 		}
 	}
 	isInvalidPublicKey := strings.Contains(line, "Failed publickey for invalid user ")
-	if isInvalidPublicKey && strings.Contains(line, " ssh2:") {
-		if strings.Count(line, " ssh2:") != 1 ||
-			reSSHTrailingBarePeer.MatchString(line) ||
-			reSSHCertIDUnquotedPeerSpoof.MatchString(line) {
+	if isInvalidPublicKey {
+		if len(extractSSHDMessageBody(line)) >= maxSSHDMultiWordMsgBytes {
 			return "", false
+		}
+		if strings.Contains(line, " ssh2:") {
+			if strings.Count(line, " ssh2:") != 1 ||
+				reSSHTrailingBarePeer.MatchString(line) ||
+				reSSHCertIDUnquotedPeerSpoof.MatchString(line) {
+				return "", false
+			}
 		}
 	}
 	for _, re := range reSSHFailedPublicKeySinglePatterns {

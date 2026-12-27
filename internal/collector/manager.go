@@ -124,13 +124,13 @@ var unredactedSignalRawKeys = map[string]struct{}{
 
 var reSSHPubKeyFP = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{16,64}$`)
 
-func redactSignalValue(v any) any {
+func redactSignalValueForKey(key string, v any) any {
 	switch val := v.(type) {
 	case string:
 		if val == "" {
 			return val
 		}
-		redacted, _ := policy.Redact(val)
+		redacted, _ := policy.RedactMapValue(key, val)
 		return redacted
 	case []string:
 		if len(val) == 0 {
@@ -139,7 +139,7 @@ func redactSignalValue(v any) any {
 		out := make([]string, len(val))
 		for i, s := range val {
 			if s != "" {
-				out[i], _ = policy.Redact(s)
+				out[i], _ = policy.RedactMapValue(key, s)
 			}
 		}
 		return out
@@ -149,7 +149,7 @@ func redactSignalValue(v any) any {
 		}
 		out := make([]any, len(val))
 		for i, item := range val {
-			out[i] = redactSignalValue(item)
+			out[i] = redactSignalValueForKey(key, item)
 		}
 		return out
 	case []map[string]any:
@@ -184,7 +184,7 @@ func redactSignalMap(in map[string]any) map[string]any {
 				continue
 			}
 		}
-		out[k] = redactSignalValue(v)
+		out[k] = redactSignalValueForKey(k, v)
 	}
 	return out
 }
