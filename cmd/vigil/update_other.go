@@ -9,6 +9,8 @@ import (
 	"vigil/internal/updater"
 )
 
+type platformUpdateInfo struct{}
+
 func preparePlatformUpdate(string) platformUpdateInfo {
 	return platformUpdateInfo{}
 }

@@ -1574,6 +1574,84 @@ func runRemoteWork(hubFlag string, args []string) error {
 	return nil
 }
 
+func runRemoteAutonomy(hubFlag string, args []string) error {
+	action, helped, err := parseAutonomyArgs(args)
+	if helped || err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+
+	st := newStyler(os.Stdout)
+	if action == "status" {
+		enabled, err := cli.GetAutonomousMode(ctx)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			st.ok(os.Stdout, "Autonomous Sentinel Mode: ON on %s", cleanTerm(prof.Name))
+		} else {
+			st.info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised) on %s", cleanTerm(prof.Name))
+		}
+		return nil
+	}
+
+	want := action == "on"
+	enabled, err := cli.SetAutonomousMode(ctx, want)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		st.ok(os.Stdout, "Autonomous Sentinel Mode ENABLED on %s", cleanTerm(prof.Name))
+	} else {
+		st.info(os.Stdout, "Autonomous Sentinel Mode DISABLED (Supervised) on %s", cleanTerm(prof.Name))
+	}
+	return nil
+}
+
+func runRemoteAIMode(hubFlag string, args []string) error {
+	mode, helped, err := parseAIModeArgs(args)
+	if helped || err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+
+	st := newStyler(os.Stdout)
+	if mode == "status" {
+		cur, err := cli.GetAIMode(ctx)
+		if err != nil {
+			return err
+		}
+		if cur == "" {
+			cur = core.AIModeBalanced
+		}
+		st.info(os.Stdout, "AI coverage mode on %s: %s", cleanTerm(prof.Name), cur)
+		return nil
+	}
+
+	applied, err := cli.SetAIMode(ctx, mode)
+	if err != nil {
+		return err
+	}
+	st.ok(os.Stdout, "AI coverage mode set to %s on %s", applied, cleanTerm(prof.Name))
+	return nil
+}
+
 func parseOptionalNodeArg(cmd, summary string, args []string) (nodeID string, helped bool, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]

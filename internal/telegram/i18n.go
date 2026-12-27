@@ -145,6 +145,19 @@ type langStrings struct {
 	CostCardFmt           string
 	StopConfirmed         string
 	ResumeConfirmed       string
+	AutoNotWired          string
+	AutoErrorPrefix       string
+	AutoStatusOn          string
+	AutoStatusOff         string
+	AutoEnabledMsg        string
+	AutoDisabledMsg       string
+	ModeNotWired          string
+	ModeErrorPrefix       string
+	ModeStatusFmt         string
+	ModeUpdatedFmt        string
+	ModeDescEco           string
+	ModeDescBalanced      string
+	ModeDescDeep          string
 	CleanErrorPrefix      string
 	CleanEmpty            string
 	AskErrorPrefix        string
@@ -226,6 +239,8 @@ var enStrings = langStrings{
 		"/clean [@node] — analyze disk usage &amp; safe reclaimable caches",
 		"/stop — cancel active tasks and pause the agent",
 		"/resume — resume the paused agent",
+		"/auto [status|on|off] — inspect or toggle Autonomous Sentinel Mode",
+		"/mode [status|eco|balanced|deep] — view or change AI coverage &amp; depth mode",
 	},
 
 	LabelID:       "ID",
@@ -349,6 +364,19 @@ var enStrings = langStrings{
 	CostCardFmt:           "💰 <b>LLM Spend (%s UTC)</b>\nSpend: <b>$%.4f</b> / $%.2f\nCalls: %d\nTokens: in=%d, cached=%d (<b>%.1f%%</b>), out=%d",
 	StopConfirmed:         "🛑 All agent tasks stopped; agent is now paused.",
 	ResumeConfirmed:       "▶️ <b>Agent resumed</b> — triage and approved actions are active again.",
+	AutoNotWired:          "Autonomous Sentinel Mode control is not connected.",
+	AutoErrorPrefix:       "Failed to update Autonomous Sentinel Mode: ",
+	AutoStatusOn:          "🤖 <b>Autonomous Sentinel Mode:</b> ON\nAutomated remediation, non-sensitive noise closure, and MAYDAY rescue are active (bounded by PolicyGuard &amp; 24h Undo).\nUse <code>/auto off</code> to switch to Supervised mode or <code>/stop</code> for emergency pause.",
+	AutoStatusOff:         "🛡 <b>Autonomous Sentinel Mode:</b> OFF (Supervised)\nOperator approval is required for host mutations and MAYDAY containment.\nUse <code>/auto on</code> to enable autonomous remediation &amp; rescue.",
+	AutoEnabledMsg:        "🤖 <b>Autonomous Sentinel Mode ENABLED</b> — vigil will auto-remediate verified issues and rescue MAYDAY compromises (PolicyGuard anti-lockout &amp; 24h Undo remain active).",
+	AutoDisabledMsg:       "🛡 <b>Autonomous Sentinel Mode DISABLED</b> — switched back to Supervised mode.",
+	ModeNotWired:          "AI coverage mode control is not connected.",
+	ModeErrorPrefix:       "Failed to update AI mode: ",
+	ModeStatusFmt:         "🧠 <b>AI Coverage Mode: %s</b>\n%s\nSwitch: <code>/mode eco</code> · <code>/mode balanced</code> · <code>/mode deep</code>",
+	ModeUpdatedFmt:        "🧠 <b>AI Coverage Mode updated to %s</b>\n%s",
+	ModeDescEco:           "Eco — minimal spend ($0 Tier-0 for routine brute/service/survival noise & non-KEV CVEs); Protected Core + Clean AI always active.",
+	ModeDescBalanced:      "Balanced — LLM analysis for outages, vulns, clean & incidents, with DeepSeek thinking disabled on routine phases.",
+	ModeDescDeep:          "Deep — full LLM coverage and DeepSeek thinking across all eligible events & verification.",
 	CleanErrorPrefix:      "Disk analysis failed: ",
 	CleanEmpty:            "Disk check completed: no reclaimable caches found.",
 	AskErrorPrefix:        "AI response error: ",
@@ -429,6 +457,8 @@ var ruStrings = langStrings{
 		"/clean [@узел] — анализ диска и безопасного кеша",
 		"/stop — остановить задачи и поставить агента на паузу",
 		"/resume — возобновить работу агента",
+		"/auto [status|on|off] — статус или переключение автономного режима",
+		"/mode [status|eco|balanced|deep] — статус или выбор режима AI (eco/balanced/deep)",
 	},
 
 	LabelID:       "ID",
@@ -552,6 +582,19 @@ var ruStrings = langStrings{
 	CostCardFmt:           "💰 <b>Расходы LLM (%s UTC)</b>\nРасход: <b>$%.4f</b> / $%.2f\nВызовов: %d\nТокены: вход=%d, кэш=%d (<b>%.1f%%</b>), выход=%d",
 	StopConfirmed:         "🛑 Все задачи агента остановлены, агент поставлен на паузу.",
 	ResumeConfirmed:       "▶️ <b>Агент возобновлён</b> — триаж и автодействия снова активны.",
+	AutoNotWired:          "Управление автономным режимом не подключено.",
+	AutoErrorPrefix:       "Ошибка переключения автономного режима: ",
+	AutoStatusOn:          "🤖 <b>Автономный режим:</b> ВКЛ\nАгент сам применяет проверенные фиксы, закрывает неопасный шум и спасает сервер при MAYDAY (под защитой PolicyGuard и 24ч Undo).\nКоманда <code>/auto off</code> вернёт ручное подтверждение, <code>/stop</code> — экстренная пауза.",
+	AutoStatusOff:         "🛡 <b>Автономный режим:</b> ВЫКЛ (ручной контроль)\nДля изменений на хосте и MAYDAY-мер требуется подтверждение оператора.\nВключить: <code>/auto on</code>.",
+	AutoEnabledMsg:        "🤖 <b>Автономный режим ВКЛЮЧЁН</b> — агент может сам чинить подтверждённые инциденты и спасать сервер при MAYDAY (анти-локаут и 24ч Undo активны).",
+	AutoDisabledMsg:       "🛡 <b>Автономный режим ВЫКЛЮЧЁН</b> — возвращён ручной режим подтверждения.",
+	ModeNotWired:          "Управление режимом AI не подключено.",
+	ModeErrorPrefix:       "Ошибка смены режима AI: ",
+	ModeStatusFmt:         "🧠 <b>Режим покрытия AI: %s</b>\n%s\nПереключить: <code>/mode eco</code> · <code>/mode balanced</code> · <code>/mode deep</code>",
+	ModeUpdatedFmt:        "🧠 <b>Режим AI переключён на %s</b>\n%s",
+	ModeDescEco:           "Eco — минимум токенов ($0 Tier-0 для рутинного шума, сервисов, метрик и не-KEV CVE); ядро безопасности и Clean AI всегда работают.",
+	ModeDescBalanced:      "Balanced — оптимальный баланс: нейронка анализирует сбои, уязвимости, очистку и инциденты без лишнего thinking на рутине.",
+	ModeDescDeep:          "Deep — максимальное покрытие и глубокое thinking-рассуждение на всех допустимых событиях и проверках.",
 	CleanErrorPrefix:      "Ошибка анализа диска: ",
 	CleanEmpty:            "Проверка диска завершена: безопасных кешей для очистки не найдено.",
 	AskErrorPrefix:        "Ошибка AI-ответа: ",

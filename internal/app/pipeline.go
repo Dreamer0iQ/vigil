@@ -1008,34 +1008,19 @@ func (a *App) isBenignDismissSuppressed(nodeID, fp string, sev core.Severity, no
 	return true
 }
 
-func shouldAutoDismissBenignNoise(inc *core.Incident) bool {
-	if inc == nil {
-		return false
-	}
-	if strings.ToLower(strings.TrimSpace(inc.Status)) != core.IncidentStatusOpen {
-		return false
-	}
-	if inc.Verdict != core.VerdictBenignNoise {
-		return false
-	}
-	if inc.RecommendedAction != core.ActionNone {
-		return false
-	}
-	if isProtectedFromAutoDismiss(inc) {
-		return false
-	}
-	return true
-}
-
-// tryAutoDismissBenignNoise transitions non-critical/non-high LLM-confirmed benign_noise
-// incidents (with ActionNone and non-protected fingerprints) to IncidentStatusIgnored so they
-// stay out of the open queue and suppress noisy push alerts, without ever reopening or
-// overwriting closed incidents or triggering a collector re-triage loop.
+// tryAutoDismissBenignNoise transitions LLM-confirmed benign_noise incidents (with ActionNone)
+// to IncidentStatusIgnored so they stay out of the open queue and suppress noisy push alerts.
+// Under Supervised mode, SeverityHigh/Critical and protected prefixes are never auto-dismissed;
+// under Autonomous Sentinel Mode, only hard tamper/key/canary/injection incidents are protected.
 func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident) bool {
-	if a == nil || !shouldAutoDismissBenignNoise(inc) {
+	autonomous := a.autonomousModeEnabled()
+	if a == nil || !shouldAutoDismissBenignNoiseForMode(inc, autonomous) {
 		return false
 	}
 	now := time.Now().UTC()
+	if autonomous {
+		inc.Summary = appendSummaryTag(inc.Summary, "[autonomous: closed benign_noise]")
+	}
 	inc.UpdatedAt = now
 
 	if a.sub != nil && a.sub.Store != nil {
@@ -1046,7 +1031,11 @@ func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident)
 			if strings.ToLower(strings.TrimSpace(cur.Status)) != core.IncidentStatusOpen {
 				return false
 			}
-			if isProtectedFromAutoDismiss(cur) {
+			if autonomous {
+				if isHardProtectedFromAutonomousDismiss(cur) {
+					return false
+				}
+			} else if isProtectedFromAutoDismiss(cur) {
 				return false
 			}
 		}
@@ -1085,7 +1074,7 @@ func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident)
 			TS:         now,
 		})
 	}
-	slog.Info("auto-dismissed benign_noise incident", "incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint)
+	slog.Info("auto-dismissed benign_noise incident", "incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint, "autonomous", autonomous)
 	return true
 }
 
@@ -1400,6 +1389,9 @@ func (a *App) triageIncident(ctx context.Context, inc *core.Incident) {
 	if inc != nil {
 		autoBanned = a.tryAutoBanSSHBrute(ctx, inc, !usedLLM)
 	}
+	if !autoBanned && inc != nil {
+		_ = a.tryAutonomousRemediate(ctx, inc, usedLLM)
+	}
 
 	if runDeterministic && inc != nil && !autoBanned && a.sub != nil && a.sub.Bus != nil {
 		a.sub.Bus.Publish(core.BusEvent{
@@ -1703,6 +1695,68 @@ func isSignalTrusted(ctx context.Context, st core.Store, sig core.Signal) bool {
 	return false
 }
 
+func isProtectedAIModeSignal(sig core.Signal, inc *core.Incident) bool {
+	sev := sig.Severity
+	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
+	src := strings.ToLower(strings.TrimSpace(sig.Source))
+	if inc != nil {
+		if severityLevel(inc.Severity) > severityLevel(sev) {
+			sev = inc.Severity
+		}
+		if fp == "" {
+			fp = strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+		}
+		if src == "" {
+			src = strings.ToLower(strings.TrimSpace(inc.Source))
+		}
+	}
+	if sev == core.SeverityCritical || (sig.ForceImmediate && !isPerIPDDOSSignal(sig)) {
+		return true
+	}
+	switch src {
+	case "intrusion", "mayday", "tamper", "cron", "persistence":
+		return true
+	}
+	for _, pfx := range []string{
+		"mayday:", "canary:", "tamper:", "rootkit:", "extra_uid0:",
+		"log_integrity:", "log_tampering:", "persistence:",
+		"binary_sha256:", "binary_tamper:", "chain_tamper:", "node_identity_",
+		"cron_suspicious:", "ssh_non_owner_login:", "docker_risk:",
+		"open_proxy:", "ssrf:", "heartbeat_timeout:",
+	} {
+		if strings.HasPrefix(fp, pfx) {
+			return true
+		}
+	}
+	if isGlobalHTTPFloodFingerprint(fp) {
+		return true
+	}
+	if src == "survival" && (strings.HasSuffix(fp, ":oom") || strings.Contains(fp, ":oom:")) {
+		return true
+	}
+	if strings.HasPrefix(fp, "path_traversal:") && inc != nil && !isDDOSPathTraversalWithoutSuccess(inc) {
+		return true
+	}
+	return false
+}
+
+func isRoutineServicesOrSurvivalSignal(sig core.Signal, inc *core.Incident) bool {
+	src := strings.ToLower(strings.TrimSpace(sig.Source))
+	fp := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
+	if inc != nil {
+		if src == "" {
+			src = strings.ToLower(strings.TrimSpace(inc.Source))
+		}
+		if fp == "" {
+			fp = strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+		}
+	}
+	if src == "services" && strings.HasPrefix(fp, "service_down:") {
+		return true
+	}
+	return src == "survival"
+}
+
 // ingestSignal persists signals as incidents and dispatches eligible items to the bounded triage pool.
 // Returns true when the signal was accepted/handled and false when suppressed in Deploy Quiet Mode
 // or failed to persist so Manager.SetSignalHandlerWithResult avoids suppressing unaccepted signals.
@@ -1775,14 +1829,37 @@ func (a *App) ingestSignal(sCtx context.Context, sig core.Signal, checkLocalDepl
 	escalated := !isNew && prevSeverity != "" && severityLevel(inc.Severity) > severityLevel(prevSeverity)
 	needsRetry := !isNew && inc.Verdict == ""
 	shouldTriage := isNew || sig.ForceImmediate || escalated || needsRetry
+	aiMode := a.aiMode()
+	protectedCore := isProtectedAIModeSignal(sig, inc)
 	isDDOSWarn := sig.Source == "ddos_logs" && inc.Severity == core.SeverityWarn
 	routeToTier0 := isDDOSWarn
-	if !routeToTier0 && shouldTriage && isPerIPDDOSSignal(sig) {
+	if !routeToTier0 && shouldTriage && !protectedCore {
 		fpLower := strings.ToLower(strings.TrimSpace(sig.Fingerprint))
-		if strings.HasPrefix(fpLower, "id_enum:") {
-			routeToTier0 = true
-		} else if a.triage != nil && !a.triage.allowPerIPDDOSLLM(inc.NodeID) {
-			routeToTier0 = true
+		switch aiMode {
+		case core.AIModeEco:
+			if isPerIPDDOSSignal(sig) || isRoutineServicesOrSurvivalSignal(sig, inc) {
+				routeToTier0 = true
+			}
+		case core.AIModeBalanced:
+			if strings.HasPrefix(fpLower, "id_enum:") {
+				routeToTier0 = true
+			} else if strings.HasPrefix(fpLower, "path_traversal:") && isDDOSPathTraversalWithoutSuccess(inc) {
+				routeToTier0 = true
+			} else if strings.HasPrefix(fpLower, "ssh_brute:") && a.autoBanSSHBruteEnabled() && sshBruteFailures(inc) >= 10 {
+				if ip := extractBlockableTargetIP(inc); isAutoBannablePublicIP(ip) && !policy.IsKnownCDNIP(ip) {
+					routeToTier0 = true
+				}
+			} else if isPerIPDDOSSignal(sig) && a.triage != nil && !a.triage.allowPerIPDDOSLLM(inc.NodeID) {
+				routeToTier0 = true
+			}
+		default: // core.AIModeDeep
+			if isPerIPDDOSSignal(sig) {
+				if strings.HasPrefix(fpLower, "id_enum:") {
+					routeToTier0 = true
+				} else if a.triage != nil && !a.triage.allowPerIPDDOSLLM(inc.NodeID) {
+					routeToTier0 = true
+				}
+			}
 		}
 	}
 	if !routeToTier0 && shouldTriage && a.isRemoteNode(sig.NodeID) && a.triage != nil && !a.triage.allowRemoteNodeLLM(inc.NodeID, inc.Severity) {
@@ -2226,7 +2303,7 @@ func signedEventQueueLoop(ctx context.Context, ch <-chan core.SignedEvent, inges
 	})
 }
 
-func persistMetricsLoop(ctx context.Context, col *collector.SurvivalCollector, st core.Store) {
+func persistMetricsLoopWithRecovery(ctx context.Context, col *collector.SurvivalCollector, st core.Store, nodeID string, bus core.EventBus, mgr *collector.Manager) {
 	if col == nil || st == nil {
 		return
 	}
@@ -2240,6 +2317,12 @@ func persistMetricsLoop(ctx context.Context, col *collector.SurvivalCollector, s
 			m := col.Latest()
 			if !m.Timestamp.IsZero() {
 				_ = st.SaveMetrics(ctx, &m)
+				targetNode := firstNonEmpty(strings.TrimSpace(m.NodeID), strings.TrimSpace(nodeID))
+				if targetNode != "" {
+					rCtx, rCancel := context.WithTimeout(ctx, 10*time.Second)
+					reconcileRecoveredSurvival(rCtx, st, bus, mgr, targetNode, m)
+					rCancel()
+				}
 			}
 		}
 	}
@@ -2291,6 +2374,9 @@ func persistLocalSnapshotLoop(ctx context.Context, nodeID string, sub *Subsystem
 		snap := collectNodeSnapshot(sCtx, nodeID, sub)
 		if err := sub.Store.SaveNodeSnapshot(sCtx, snap); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("local node snapshot save failed", "node", snap.NodeID, "err", err)
+		}
+		if len(snap.Services) > 0 {
+			reconcileRecoveredServices(sCtx, sub.Store, sub.Bus, sub.Manager, snap.NodeID, snap.Services)
 		}
 	}
 
@@ -2578,6 +2664,11 @@ func (a *App) maybeAssessVulns(ctx context.Context, nodeID string, findings []co
 			a.vulnAssessMu.Unlock()
 			return true
 		}
+	}
+
+	if !hasUrgentNew && !useDeterministicOnly && a.aiMode() == core.AIModeEco {
+		useDeterministicOnly = true
+		fallbackReason = "eco mode (non-KEV/CVSS<9)"
 	}
 
 	if hasUrgentNew && !useDeterministicOnly && a.isRemoteNode(nodeID) {

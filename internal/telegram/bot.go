@@ -68,6 +68,10 @@ type Callbacks struct {
 	HasCloudControl        func(nodeID string) bool
 	HasCloudControlCtx     func(ctx context.Context, nodeID string) bool
 	OnGetHubTLSFingerprint func() string
+	OnGetAutonomousMode    func() bool
+	OnSetAutonomousMode    func(ctx context.Context, enabled bool) error
+	OnGetAIMode            func() string
+	OnSetAIMode            func(ctx context.Context, mode string) error
 }
 
 // Options configures a Bot instance.

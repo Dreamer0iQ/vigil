@@ -172,6 +172,16 @@ func run(args []string) error {
 			return runRemoteWork(hubFlag, cmdArgs)
 		}
 		return dispatchLocalWork(cfgPath, cmdArgs)
+	case "autonomy", "auto", "autonomous":
+		if useRemote {
+			return runRemoteAutonomy(hubFlag, cmdArgs)
+		}
+		return dispatchLocalAutonomy(cfgPath, cmdArgs)
+	case "mode", "aimode", "ai-mode":
+		if useRemote {
+			return runRemoteAIMode(hubFlag, cmdArgs)
+		}
+		return dispatchLocalAIMode(cfgPath, cmdArgs)
 	case "undo":
 		if useRemote {
 			return runRemoteUndo(hubFlag, cmdArgs)
@@ -258,6 +268,65 @@ func detectPrimaryCommand(args []string) string {
 		return a
 	}
 	return ""
+}
+
+// parseAutonomyArgs parses optional [status|on|off] arguments for `vigil autonomy`.
+// Returns desiredAction ("status", "on", "off"), helped=true if help was requested, or err.
+func parseAutonomyArgs(args []string) (action string, helped bool, err error) {
+	if len(args) == 0 {
+		return "status", false, nil
+	}
+	for _, a := range args {
+		if isHelpFlag(a) {
+			fmt.Fprintln(os.Stdout, "Usage: vigil autonomy [on|off|status]   (aliases: auto, autonomous)")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Inspect or toggle opt-in Autonomous Sentinel Mode on the connected Vigil Hub or local daemon.")
+			return "", true, nil
+		}
+	}
+	if len(args) > 1 {
+		return "", false, fmt.Errorf("unexpected extra argument %q (usage: vigil autonomy [on|off|status])", args[1])
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "status":
+		return "status", false, nil
+	case "on", "enable", "enabled", "true", "1":
+		return "on", false, nil
+	case "off", "disable", "disabled", "false", "0":
+		return "off", false, nil
+	default:
+		return "", false, fmt.Errorf("invalid argument %q (expected on, off, or status)", args[0])
+	}
+}
+
+// parseAIModeArgs parses optional [status|eco|balanced|deep] arguments for `vigil mode`.
+func parseAIModeArgs(args []string) (mode string, helped bool, err error) {
+	if len(args) == 0 {
+		return "status", false, nil
+	}
+	for _, a := range args {
+		if isHelpFlag(a) {
+			fmt.Fprintln(os.Stdout, "Usage: vigil mode [eco|balanced|deep|status]   (aliases: aimode, ai-mode)")
+			fmt.Fprintln(os.Stdout)
+			fmt.Fprintln(os.Stdout, "Inspect or change LLM coverage & depth mode on the connected Vigil Hub or local daemon.")
+			fmt.Fprintln(os.Stdout, "  eco       Minimal spend (routine noise & simple resolves on $0 Tier-0; Protected Core + Clean AI always active)")
+			fmt.Fprintln(os.Stdout, "  balanced  Optimal balance (LLM on real outages/vulns/incidents without excessive thinking tokens on routine)")
+			fmt.Fprintln(os.Stdout, "  deep      Full LLM triage, verification, and deep thinking across all eligible events")
+			return "", true, nil
+		}
+	}
+	if len(args) > 1 {
+		return "", false, fmt.Errorf("unexpected extra argument %q (usage: vigil mode [eco|balanced|deep|status])", args[1])
+	}
+	arg := strings.ToLower(strings.TrimSpace(args[0]))
+	switch arg {
+	case "status":
+		return "status", false, nil
+	case "eco", "balanced", "deep":
+		return arg, false, nil
+	default:
+		return "", false, fmt.Errorf("invalid argument %q (expected eco, balanced, deep, or status)", args[0])
+	}
 }
 
 // extractGlobalFlags pulls --config / -c, --hub / -H / --remote, --log-level,
@@ -431,6 +500,8 @@ func printUsage(w *os.File) {
 		{"mute <id>", "Mute an incident on the connected Hub"},
 		{"scan / hunt", "Trigger deterministic scan or AI threat hunt"},
 		{"work [dur]", "Open a quiet deploy/maintenance window (default 30m)"},
+		{"autonomy [on|off|status]", "Get or toggle Autonomous Sentinel Mode (aliases: auto)"},
+		{"mode [eco|balanced|deep]", "Get or set AI coverage & depth mode (aliases: aimode)"},
 		{"undo <id>", "Revert a journaled remediation action"},
 	}
 	for _, r := range remoteRows {

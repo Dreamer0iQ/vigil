@@ -1339,6 +1339,7 @@ func (s *Server) buildProviderPayload(ctx context.Context) map[string]any {
 		"preset":                        status.Preset,
 		"base_url":                      status.BaseURL,
 		"model":                         status.Model,
+		"ai_mode":                       cfg.Provider.EffectiveAIMode(),
 		"tier2_enabled":                 cfg.Provider.Tier2Enabled,
 		"tier2_base_url":                cfg.Provider.Tier2BaseURL,
 		"tier2_model":                   status.Tier2Model,
@@ -1425,6 +1426,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		Preset                   *string  `json:"preset"`
 		BaseURL                  *string  `json:"base_url"`
 		Model                    *string  `json:"model"`
+		AIMode                   *string  `json:"ai_mode"`
 		APIKey                   *string  `json:"api_key"`
 		ClearAPIKey              bool     `json:"clear_api_key"`
 		Tier2Enabled             *bool    `json:"tier2_enabled"`
@@ -1476,6 +1478,15 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Model != nil {
 		next.Provider.Model = strings.TrimSpace(*req.Model)
+	}
+	if req.AIMode != nil {
+		mode, ok := config.NormalizeAIMode(*req.AIMode)
+		if !ok {
+			s.cfgUpdateMu.Unlock()
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid ai_mode %q (expected eco, balanced, or deep)", *req.AIMode))
+			return
+		}
+		next.Provider.AIMode = mode
 	}
 	if req.Tier2Enabled != nil {
 		next.Provider.Tier2Enabled = *req.Tier2Enabled
@@ -1615,9 +1626,15 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	s.cfgUpdateMu.Unlock()
 
 	s.publish("config_updated", cfgCopy.NodeName, "", map[string]any{
-		"preset": cfgCopy.Provider.Preset,
-		"model":  cfgCopy.Provider.Model,
+		"preset":  cfgCopy.Provider.Preset,
+		"model":   cfgCopy.Provider.Model,
+		"ai_mode": cfgCopy.Provider.EffectiveAIMode(),
 	})
+	if cfgCopy.Provider.EffectiveAIMode() != prev.Provider.EffectiveAIMode() {
+		s.publish("ai_mode_updated", cfgCopy.NodeName, "", map[string]any{
+			"ai_mode": cfgCopy.Provider.EffectiveAIMode(),
+		})
+	}
 	writeJSON(w, http.StatusOK, s.buildProviderPayload(r.Context()))
 }
 

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"vigil/internal/core"
 	"vigil/internal/updater"
 )
 
@@ -25,11 +24,6 @@ type updateFlags struct {
 	autoRestart      bool
 	yes              bool
 	showHelp         bool
-}
-
-type platformUpdateInfo struct {
-	role   core.Role
-	nodeID string
 }
 
 type updateDeps struct {

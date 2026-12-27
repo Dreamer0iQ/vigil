@@ -1533,6 +1533,22 @@ func (e *hubRoutingEngine) claimTier0Resolve(ctx context.Context, inc *core.Inci
 	}, nil
 }
 
+func canUseEcoDirectResolve(inc *core.Incident, approvedAction core.RecommendedAction) bool {
+	if inc == nil || len(inc.PlannedActions) > 1 {
+		return false
+	}
+	req, _, err := BuildRemoteActionRequest(inc, approvedAction)
+	if err != nil {
+		return false
+	}
+	switch req.Action {
+	case "systemd_action", "docker_action", "firewall_action", "crowdsec_ban", "clean_cache":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Incident, approvedAction core.RecommendedAction) (*core.Incident, error) {
 	if inc == nil {
 		if e.inner != nil {
@@ -1543,7 +1559,11 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	if e.IsPaused() {
 		return inc, agent.ErrPaused
 	}
+	ecoDirect := e.router != nil && e.router.Config().EffectiveAIMode() == core.AIModeEco && canUseEcoDirectResolve(inc, approvedAction)
 	if !e.isRemote(inc.NodeID) {
+		if ecoDirect && e.baseTools != nil {
+			return e.executeLocalDeterministicResolve(ctx, inc, approvedAction)
+		}
 		if e.llmConfigured(ctx) || e.baseTools == nil {
 			if e.inner != nil {
 				res, err := e.inner.ExecuteResolve(ctx, inc, approvedAction)
@@ -1567,10 +1587,8 @@ func (e *hubRoutingEngine) ExecuteResolve(ctx context.Context, inc *core.Inciden
 	}
 
 	// Route through the full agent.Engine PhaseResolve + PhaseVerify loop with remoteNodeRegistry
-	// whenever an LLM provider is configured. Fall back to deterministic direct action dispatch
-	// when operating in Tier-0 (no LLM API key configured) or when the LLM provider is unavailable
-	// or daily budget is exhausted (never if a mutation already ran).
-	if e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
+	// whenever an LLM provider is configured (except eco-mode clean 1-step template plans, which run at $0).
+	if !ecoDirect && e.router != nil && e.baseTools != nil && e.llmConfigured(ctx) {
 		eng, err := e.engineForNode(ctx, inc.NodeID)
 		if err != nil {
 			return inc, err

@@ -948,6 +948,11 @@ func detectAuthorizedKeysFilesWithEnv(home, sudoUser string, lookupHome func(str
 			add(filepath.Join(sudoHome, ".ssh", "authorized_keys"))
 		}
 	}
+	if lookupHome != nil {
+		if vigilHome := strings.TrimSpace(lookupHome("vigil")); vigilHome != "" {
+			add(filepath.Join(vigilHome, ".ssh", "authorized_keys"))
+		}
+	}
 	add("/root/.ssh/authorized_keys")
 	return paths
 }

@@ -6,6 +6,7 @@ import {
   Code,
   Container,
   Group,
+  Menu,
   Modal,
   Paper,
   PasswordInput,
@@ -22,6 +23,7 @@ import {
 } from "@mantine/core";
 import {
   Bug,
+  CaretDown,
   ChatCircleText,
   Check,
   Clock,
@@ -31,15 +33,28 @@ import {
   HardDrives,
   Moon,
   PlayCircle,
+  Robot,
+  ShieldCheck,
   ShieldWarning,
   SignOut,
+  SlidersHorizontal,
   SquaresFour,
   StopCircle,
   Sun,
   Trash,
   X,
 } from "@phosphor-icons/react";
-import { api, ApiError, humanizeActionLabel, SSE_EVENTS } from "./api";
+import {
+  AI_MODE_OPTIONS,
+  AIMode,
+  api,
+  ApiError,
+  extractBooleanSSEField,
+  extractStringSSEField,
+  humanizeActionLabel,
+  normalizeAIMode,
+  SSE_EVENTS,
+} from "./api";
 import { buildUrlHash, formatTabCount, parseUrlHash, SettingsSubTab, VALID_TABS } from "./routes";
 import {
   computeSSEBackoffMs,
@@ -130,6 +145,10 @@ export function App() {
   const [auditLoaded, setAuditLoaded] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
+  const [autonomousMode, setAutonomousMode] = useState(false);
+  const [autonomyUpdating, setAutonomyUpdating] = useState(false);
+  const [aiMode, setAiMode] = useState<AIMode>("balanced");
+  const [aiModeUpdating, setAiModeUpdating] = useState(false);
 
   const [cloudModalNode, setCloudModalNode] = useState<any | null>(null);
   const [cloudProvider, setCloudProvider] = useState("");
@@ -299,6 +318,10 @@ export function App() {
       }
       setOverview(ov);
       setPaused(Boolean(ov?.paused));
+      setAutonomousMode(Boolean(ov?.autonomous_mode));
+      if (ov?.ai_mode) {
+        setAiMode(normalizeAIMode(ov.ai_mode));
+      }
       setHistory(Array.isArray(hist) ? hist : []);
       setPorts(Array.isArray(ps) ? ps : []);
       setServices(Array.isArray(sv) ? sv : []);
@@ -768,16 +791,23 @@ export function App() {
       } else if (type === "scan" || type === "hunt") {
         scheduleRefresh("overview", "cron");
       } else if (type === "killswitch") {
-        const nextPaused =
-          typeof parsed?.paused === "boolean"
-            ? parsed.paused
-            : typeof parsed?.payload?.paused === "boolean"
-              ? parsed.payload.paused
-              : null;
+        const nextPaused = extractBooleanSSEField(parsed, "paused");
         if (nextPaused !== null) {
           setPaused(nextPaused);
         }
         scheduleRefresh("overview", "graph");
+      } else if (type === "autonomy_updated") {
+        const nextAuto = extractBooleanSSEField(parsed, "autonomous_mode");
+        if (nextAuto !== null) {
+          setAutonomousMode(nextAuto);
+        }
+        scheduleRefresh("overview", "audit");
+      } else if (type === "ai_mode_updated") {
+        const nextMode = extractStringSSEField(parsed, "ai_mode");
+        if (nextMode !== null) {
+          setAiMode(normalizeAIMode(nextMode));
+        }
+        scheduleRefresh("overview", "providers", "audit");
       } else if (type === "deploy_phase") {
         scheduleRefresh("overview", "nodes");
       } else if (type === "audit" || type === "cloud_action") {
@@ -874,6 +904,69 @@ export function App() {
       toast(res.paused ? "Agent paused" : "Agent resumed", res.paused ? "err" : "ok");
     } catch (err) {
       handleApiError(err, "Kill switch failed");
+    }
+  };
+
+  const applyAutonomousMode = async (enabled: boolean) => {
+    if (autonomyUpdating) return;
+    setAutonomyUpdating(true);
+    try {
+      const res = await api("/api/autonomy", {
+        method: "POST",
+        body: { autonomous_mode: enabled },
+      });
+      const next = Boolean(res?.autonomous_mode);
+      setAutonomousMode(next);
+      toast(
+        next ? "Autonomous Sentinel Mode ENABLED" : "Autonomous Sentinel Mode DISABLED (Supervised)",
+        next ? "ok" : "err"
+      );
+      await loadOverview();
+    } catch (err) {
+      handleApiError(err, "Failed to update Autonomous Mode");
+    } finally {
+      setAutonomyUpdating(false);
+    }
+  };
+
+  const handleToggleAutonomous = () => {
+    if (autonomyUpdating) return;
+    if (autonomousMode) {
+      void applyAutonomousMode(false);
+      return;
+    }
+    setConfirmState({
+      title: "Enable Autonomous Sentinel Mode",
+      body:
+        "Vigil will automatically remediate verified incidents (with PolicyGuard anti-lockout & 24h Undo), " +
+        "auto-close non-sensitive benign noise, and auto-contain or apply Cloud Firewall Lock on confirmed MAYDAY compromises. " +
+        "Press Pause (kill-switch) at any time to halt autonomous actions immediately.",
+      confirmLabel: "Enable Autonomous",
+      danger: false,
+      onConfirm: async () => {
+        await applyAutonomousMode(true);
+      },
+    });
+  };
+
+  const applyAIMode = async (nextMode: AIMode) => {
+    if (aiModeUpdating || nextMode === aiMode) return;
+    setAiModeUpdating(true);
+    try {
+      const res = await api("/api/ai-mode", {
+        method: "POST",
+        body: { ai_mode: nextMode },
+      });
+      const applied = normalizeAIMode(res?.ai_mode || nextMode);
+      setAiMode(applied);
+      setProvider((prev: any) => (prev ? { ...prev, ai_mode: applied } : prev));
+      const meta = AI_MODE_OPTIONS.find((m) => m.value === applied);
+      toast(`AI mode: ${meta?.label || applied} (${meta?.shortDesc || ""})`, "ok");
+      await loadOverview();
+    } catch (err) {
+      handleApiError(err, "Failed to update AI mode");
+    } finally {
+      setAiModeUpdating(false);
     }
   };
 
@@ -1248,9 +1341,53 @@ export function App() {
               >
                 Ask vigil
               </Button>
+              <Menu position="bottom-end" width={290} shadow="md">
+                <Menu.Target>
+                  <Button
+                    visibleFrom="md"
+                    variant="default"
+                    size="xs"
+                    loading={aiModeUpdating}
+                    leftSection={<SlidersHorizontal size={14} />}
+                    rightSection={<CaretDown size={12} />}
+                    title="AI Coverage & Depth Mode"
+                  >
+                    {AI_MODE_OPTIONS.find((m) => m.value === aiMode)?.label || "Balanced"}
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Label>AI Coverage &amp; Depth Mode</Menu.Label>
+                  {AI_MODE_OPTIONS.map((opt) => (
+                    <Menu.Item
+                      key={opt.value}
+                      rightSection={aiMode === opt.value ? <Check size={14} /> : null}
+                      onClick={() => {
+                        void applyAIMode(opt.value);
+                      }}
+                    >
+                      <Text size="xs" fw={600}>{opt.label}</Text>
+                      <Text size="xs" c="dimmed">{opt.shortDesc}</Text>
+                    </Menu.Item>
+                  ))}
+                  <Menu.Divider />
+                  <Menu.Label>Protected Security Core &amp; Disk Clean always use AI</Menu.Label>
+                </Menu.Dropdown>
+              </Menu>
+              <Button
+                variant={autonomousMode ? "light" : "default"}
+                color={autonomousMode ? "teal" : undefined}
+                size="xs"
+                loading={autonomyUpdating}
+                leftSection={autonomousMode ? <Robot size={14} /> : <ShieldCheck size={14} />}
+                onClick={handleToggleAutonomous}
+                title={autonomousMode ? "Autonomous Sentinel Mode is ON (click to switch to Supervised)" : "Supervised Mode (click to enable Autonomous Sentinel Mode)"}
+              >
+                {autonomousMode ? "Autonomous" : "Supervised"}
+              </Button>
               <Button
                 variant={paused ? "filled" : "subtle"}
                 color={paused ? "red" : "gray"}
+                size="xs"
                 leftSection={paused ? <PlayCircle size={14} /> : <StopCircle size={14} />}
                 onClick={handleKillSwitch}
               >
@@ -1644,11 +1781,17 @@ export function App() {
                 <ProvidersView
                   provider={provider}
                   loading={!providersLoaded}
+                  aiMode={aiMode}
+                  aiModeUpdating={aiModeUpdating}
+                  onChangeAIMode={applyAIMode}
                   testing={testingLLM}
                   onSave={async (payload) => {
                     try {
                       const res = await api("/api/providers", { method: "PUT", body: payload });
                       setProvider(res);
+                      if (res?.ai_mode) {
+                        setAiMode(normalizeAIMode(res.ai_mode));
+                      }
                       toast("Provider settings saved", "ok");
                       return true;
                     } catch (err) {

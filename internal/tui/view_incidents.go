@@ -46,8 +46,8 @@ func incidentFilterLabel(status string) string {
 }
 
 // incidentIsResolvable reports whether an incident can be resolved/contained from the TUI:
-// any open incident with CanResolve == true OR a concrete RecommendedAction (not empty/"none"/"ignore"),
-// enabling one-key containment for Tier-0 incidents such as SSH brute-force ("contain").
+// any open incident with CanResolve == true OR a concrete automated RecommendedAction
+// (not empty/"none"/"manual"/"ignore"), enabling one-key containment or remediation.
 func incidentIsResolvable(inc core.Incident) bool {
 	st := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Status, false)))
 	if st != core.IncidentStatusOpen {
@@ -57,7 +57,7 @@ func incidentIsResolvable(inc core.Incident) bool {
 		return true
 	}
 	act := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.RecommendedAction), false)))
-	return act != "" && act != string(core.ActionNone) && act != "ignore"
+	return act != "" && act != string(core.ActionNone) && act != string(core.ActionManual) && act != "ignore"
 }
 
 func (m Model) filteredIncidents() []core.Incident {
@@ -191,6 +191,9 @@ func (m Model) handleIncidentsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			sel = detail.Incident
 		}
 		if !incidentIsResolvable(sel) {
+			if strings.EqualFold(strings.TrimSpace(string(sel.RecommendedAction)), string(core.ActionManual)) {
+				return m, m.setToast("Manual review required — no automated plan ([m] mute, [T] trust)", true)
+			}
 			return m, m.setToast("Incident has no executable remediation plan (press [g] to analyze)", true)
 		}
 		safeAct := SanitizeTerminalText(string(sel.RecommendedAction), false)

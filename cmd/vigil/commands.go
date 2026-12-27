@@ -1095,6 +1095,158 @@ func runWork(cfgPath string, args []string) error {
 	return nil
 }
 
+func runAutonomy(cfgPath string, args []string) error {
+	action, helped, err := parseAutonomyArgs(args)
+	if helped || err != nil {
+		return err
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	st := newStyler(os.Stdout)
+	st.header(os.Stdout, "autonomous sentinel mode")
+	if cfg.Role == core.RoleNode {
+		st.info(os.Stdout, "node role has no local web API; trigger /auto on|off from Telegram or on the hub")
+		return nil
+	}
+
+	baseURL, dialAddr, client := localWebAPIClient(cfg, 5*time.Second)
+	endpoint := baseURL + "/api/autonomy"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var req *http.Request
+	if action == "status" {
+		// #nosec G704 -- CLI targets locally configured vigil daemon API
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	} else {
+		payload, _ := json.Marshal(map[string]any{"autonomous_mode": action == "on"})
+		// #nosec G704 -- CLI targets locally configured vigil daemon API
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if tok := resolveLocalWebToken(cfg); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	// #nosec G704 -- CLI targets locally configured vigil daemon API
+	resp, err := client.Do(req)
+	if err != nil {
+		if action == "status" {
+			st.info(os.Stdout, "daemon not reachable at %s; config policy.autonomous_mode = %t", dialAddr, cfg.Policy.AutonomousMode)
+			return nil
+		}
+		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return fmt.Errorf("%s returned %d: %s", endpoint, resp.StatusCode, msg)
+	}
+
+	var result struct {
+		AutonomousMode bool `json:"autonomous_mode"`
+	}
+	_ = json.Unmarshal(body, &result)
+	if result.AutonomousMode {
+		st.ok(os.Stdout, "Autonomous Sentinel Mode: ON")
+	} else {
+		st.info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised)")
+	}
+	return nil
+}
+
+func runAIMode(cfgPath string, args []string) error {
+	mode, helped, err := parseAIModeArgs(args)
+	if helped || err != nil {
+		return err
+	}
+
+	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	st := newStyler(os.Stdout)
+	st.header(os.Stdout, "ai coverage mode")
+	if cfg.Role == core.RoleNode {
+		st.info(os.Stdout, "node role has no local web API; change AI mode via /mode on Telegram or on the hub")
+		return nil
+	}
+
+	baseURL, dialAddr, client := localWebAPIClient(cfg, 5*time.Second)
+	endpoint := baseURL + "/api/ai-mode"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var req *http.Request
+	if mode == "status" {
+		// #nosec G704 -- CLI targets locally configured vigil daemon API
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	} else {
+		payload, _ := json.Marshal(map[string]any{"ai_mode": mode})
+		// #nosec G704 -- CLI targets locally configured vigil daemon API
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if tok := resolveLocalWebToken(cfg); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	// #nosec G704 -- CLI targets locally configured vigil daemon API
+	resp, err := client.Do(req)
+	if err != nil {
+		if mode == "status" {
+			st.info(os.Stdout, "daemon not reachable at %s; config provider.ai_mode = %s", dialAddr, cfg.Provider.EffectiveAIMode())
+			return nil
+		}
+		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return fmt.Errorf("%s returned %d: %s", endpoint, resp.StatusCode, msg)
+	}
+
+	var result struct {
+		AIMode string `json:"ai_mode"`
+	}
+	_ = json.Unmarshal(body, &result)
+	applied := result.AIMode
+	if applied == "" {
+		applied = cfg.Provider.EffectiveAIMode()
+	}
+	if mode == "status" {
+		st.info(os.Stdout, "AI coverage mode: %s", applied)
+	} else {
+		st.ok(os.Stdout, "AI coverage mode set to: %s", applied)
+	}
+	return nil
+}
+
 var (
 	undoPrimaryTimeout   = 5 * time.Second
 	undoFallbackTimeout  = 25 * time.Second
@@ -2654,6 +2806,8 @@ func runArchiveChain(cfgPath string, args []string) error {
 	return nil
 }
 
+var tokenFanotifyGrace = 150 * time.Millisecond
+
 func runToken(cfgPath string) error {
 	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
@@ -2684,5 +2838,10 @@ func runToken(cfgPath string) error {
 	fmt.Fprintf(os.Stdout, "Web UI URL:  %s://%s\n", scheme, listen)
 	fmt.Fprintf(os.Stdout, "Access Token: %s\n", tok)
 	fmt.Fprintf(os.Stdout, "SSH Tunnel:  ssh -L %s:127.0.0.1:%s <user>@<server-ip>\n", port, port)
+	_ = os.Stdout.Sync()
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 && tokenFanotifyGrace > 0 {
+		// Brief grace hold so /proc/<pid>/exe remains inspectable by async fanotify self-binary verification.
+		time.Sleep(tokenFanotifyGrace)
+	}
 	return nil
 }

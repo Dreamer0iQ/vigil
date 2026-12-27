@@ -262,6 +262,8 @@ export const SSE_EVENTS = [
   "metrics",
   "audit",
   "killswitch",
+  "autonomy_updated",
+  "ai_mode_updated",
   "vuln",
   "vuln_scan",
   "hunt",
@@ -271,6 +273,55 @@ export const SSE_EVENTS = [
   "cloud_action",
   "config_updated",
   "message",
+];
+
+export function extractBooleanSSEField(parsed: any, key: string): boolean | null {
+  if (parsed && typeof parsed[key] === "boolean") return parsed[key];
+  if (parsed?.payload && typeof parsed.payload[key] === "boolean") return parsed.payload[key];
+  return null;
+}
+
+export function extractStringSSEField(parsed: any, key: string): string | null {
+  if (parsed && typeof parsed[key] === "string") return parsed[key];
+  if (parsed?.payload && typeof parsed.payload[key] === "string") return parsed.payload[key];
+  return null;
+}
+
+export type AIMode = "eco" | "balanced" | "deep";
+
+export function normalizeAIMode(raw?: string | null): AIMode {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "eco" || s === "balanced" || s === "deep") return s;
+  return "balanced";
+}
+
+export const AI_MODE_OPTIONS: ReadonlyArray<{
+  value: AIMode;
+  label: string;
+  shortDesc: string;
+  detail: string;
+}> = [
+  {
+    value: "eco",
+    label: "Eco",
+    shortDesc: "Min spend · Protected Core + Clean AI",
+    detail:
+      "Routes routine brute-force, service outages, non-OOM survival alerts, and non-KEV CVEs to $0 deterministic triage/auto-ban, disables thinking on routine turns, and executes single-step template resolves directly. Protected Security Core & Disk Clean still use AI.",
+  },
+  {
+    value: "balanced",
+    label: "Balanced",
+    shortDesc: "Optimal · LLM without excess thinking",
+    detail:
+      "Uses AI for outages, vulns, disk hygiene, and real incidents while keeping thinking enabled only for critical/intrusion, threat hunts, and chat, and using $0 fast-path for confirmed high-volume ssh_brute & 404 traversal noise.",
+  },
+  {
+    value: "deep",
+    label: "Deep",
+    shortDesc: "Full coverage · Deep thinking ON",
+    detail:
+      "Runs full LLM investigation, DeepSeek thinking reasoning, full 6-turn budgets, and mandatory LLM verification across all eligible alerts.",
+  },
 ];
 
 export const NON_RESOLVABLE_INCIDENT_STATUSES = new Set([

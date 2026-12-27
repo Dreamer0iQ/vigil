@@ -819,7 +819,7 @@ func (c *Client) verifyReleaseSignature(
 			checksumsPath,
 		)
 		if err != nil {
-			return "", fmt.Errorf("Sigstore Cosign verification failed: %v (%s)", err, strings.TrimSpace(string(out)))
+			return "", fmt.Errorf("sigstore cosign verification failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		return SignatureCosign, nil
 	}

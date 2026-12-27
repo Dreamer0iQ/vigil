@@ -81,8 +81,10 @@ type Overview struct {
 	DailyBudgetUSD    float64              `json:"daily_budget_usd"`
 	CacheHitPct       float64              `json:"cache_hit_pct"`
 	Paused            bool                 `json:"paused"`
+	AutonomousMode    bool                 `json:"autonomous_mode"`
 	LLMProvider       string               `json:"llm_provider,omitempty"`
 	LLMModel          string               `json:"llm_model,omitempty"`
+	AIMode            string               `json:"ai_mode,omitempty"`
 	Theme             string               `json:"theme,omitempty"`
 	Version           string               `json:"version,omitempty"`
 	LatestVersion     string               `json:"latest_version,omitempty"`
@@ -857,6 +859,59 @@ func (c *Client) SetKillSwitch(ctx context.Context, paused bool) (bool, error) {
 		return false, err
 	}
 	return res.Paused, nil
+}
+
+// GetAutonomousMode queries GET /api/autonomy on the remote Hub.
+func (c *Client) GetAutonomousMode(ctx context.Context) (bool, error) {
+	var res struct {
+		AutonomousMode bool `json:"autonomous_mode"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/autonomy", nil, &res, defaultAPITimeout); err != nil {
+		return false, err
+	}
+	return res.AutonomousMode, nil
+}
+
+// SetAutonomousMode toggles opt-in Autonomous Sentinel Mode via POST /api/autonomy.
+func (c *Client) SetAutonomousMode(ctx context.Context, enabled bool) (bool, error) {
+	body := map[string]any{
+		"autonomous_mode": enabled,
+	}
+	var res struct {
+		OK             bool `json:"ok"`
+		AutonomousMode bool `json:"autonomous_mode"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/autonomy", body, &res, defaultAPITimeout); err != nil {
+		return false, err
+	}
+	return res.AutonomousMode, nil
+}
+
+// GetAIMode queries GET /api/ai-mode on the remote Hub.
+func (c *Client) GetAIMode(ctx context.Context) (string, error) {
+	var res struct {
+		AIMode string `json:"ai_mode"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/ai-mode", nil, &res, defaultAPITimeout); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.AIMode), nil
+}
+
+// SetAIMode updates the AI coverage & depth mode ("eco", "balanced", or "deep")
+// via POST /api/ai-mode.
+func (c *Client) SetAIMode(ctx context.Context, mode string) (string, error) {
+	body := map[string]any{
+		"ai_mode": strings.ToLower(strings.TrimSpace(mode)),
+	}
+	var res struct {
+		OK     bool   `json:"ok"`
+		AIMode string `json:"ai_mode"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/ai-mode", body, &res, defaultAPITimeout); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.AIMode), nil
 }
 
 // SetWorkWindow activates a deployment maintenance window via POST /api/work.

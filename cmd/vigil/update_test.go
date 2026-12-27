@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -23,12 +24,26 @@ import (
 func buildTestReleaseServer(t *testing.T, tag, goos, goarch string, binBody []byte) *httptest.Server {
 	t.Helper()
 	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-	_ = tw.WriteHeader(&tar.Header{Name: "vigil", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(binBody))})
-	_, _ = tw.Write(binBody)
-	_ = tw.Close()
-	_ = gw.Close()
+	if goos == "windows" {
+		zw := zip.NewWriter(&buf)
+		fw, err := zw.Create("vigil.exe")
+		if err != nil {
+			t.Fatalf("create zip entry: %v", err)
+		}
+		if _, err := fw.Write(binBody); err != nil {
+			t.Fatalf("write zip entry: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zip archive: %v", err)
+		}
+	} else {
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		_ = tw.WriteHeader(&tar.Header{Name: "vigil", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(binBody))})
+		_, _ = tw.Write(binBody)
+		_ = tw.Close()
+		_ = gw.Close()
+	}
 
 	assetName, ok := updater.AssetName(goos, goarch)
 	if !ok {
@@ -135,7 +150,11 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 
 	t.Run("warn_by_default_replaces_binary_and_require_signature_fails_closed", func(t *testing.T) {
 		dir := t.TempDir()
-		exe := filepath.Join(dir, "vigil")
+		exeName := "vigil"
+		if goos == "windows" {
+			exeName = "vigil.exe"
+		}
+		exe := filepath.Join(dir, exeName)
 		_ = os.WriteFile(exe, []byte("OLD_VIGIL_BIN"), 0o755)
 		cachePath := filepath.Join(dir, "update_check.json")
 
@@ -187,6 +206,45 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 		}
 		if !strings.Contains(out2.String(), "updated vigil") {
 			t.Fatalf("expected success line on stdout, got %q", out2.String())
+		}
+	})
+
+	t.Run("windows_zip_archive_extracts_vigil_exe", func(t *testing.T) {
+		winSrv := buildTestReleaseServer(t, "v0.5.1", "windows", "amd64", []byte("NEW_WIN_BIN"))
+		defer winSrv.Close()
+
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "vigil.exe")
+		_ = os.WriteFile(exe, []byte("OLD_WIN_BIN"), 0o755)
+		cachePath := filepath.Join(dir, "update_check.json")
+
+		var outBuf, errBuf bytes.Buffer
+		if err := runUpdateWithDeps(context.Background(), nil, updateDeps{
+			currentVersion: "v0.5.0",
+			stdout:         &outBuf,
+			stderr:         &errBuf,
+			newClient: func() *updater.Client {
+				c := updater.NewClient()
+				c.BaseURL = winSrv.URL
+				c.AllowTestURL = true
+				c.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+				return c
+			},
+			executablePath: func() (string, error) { return exe, nil },
+			cachePath:      cachePath,
+			goos:           "windows",
+			goarch:         "amd64",
+			prepareFn:      func(string) platformUpdateInfo { return platformUpdateInfo{} },
+			finalizeFn: func(context.Context, io.Writer, io.Writer, platformUpdateInfo, string, string, string, updateFlags) error {
+				return nil
+			},
+			selfCheckFn: func(string) error { return nil },
+		}); err != nil {
+			t.Fatalf("windows zip update failed: %v", err)
+		}
+		gotNew, _ := os.ReadFile(exe)
+		if string(gotNew) != "NEW_WIN_BIN" {
+			t.Fatalf("updated windows binary = %q, want NEW_WIN_BIN", string(gotNew))
 		}
 	})
 

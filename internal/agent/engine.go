@@ -133,7 +133,10 @@ type loopParams struct {
 	requireReadOnlyToolCall  bool
 	evidenceCollector        *collectorEvidenceAccumulator
 	escalate                 bool
+	disableThinking          bool
 	maxTokens                int
+	maxTurns                 int
+	maxToolOutputBytes       int
 }
 
 func isJSONVerdictPhase(phase string) bool {
@@ -478,33 +481,49 @@ func (e *Engine) runLoop(
 		sort.Slice(toolSpecs, func(i, j int) bool { return toolSpecs[i].Name < toolSpecs[j].Name })
 	}
 
-	// Prompt-cache-friendly order without consecutive user messages:
-	// combine stable system prompt + stable minimal node_id prefix in System, keep Tools identical across turns.
+	// Keep System strictly static across all nodes so Tools + System share a single
+	// cross-node KV prefix cache; embed Stable Host Context (node_id) inside the
+	// first user prompt without emitting consecutive user messages.
 	fullSystem := p.systemPrompt
+	userContent := p.userPrompt
 	if strings.TrimSpace(p.hostPrefix) != "" {
-		fullSystem = p.systemPrompt + "\n\n" + p.hostPrefix
+		userContent = strings.TrimSpace(p.hostPrefix) + "\n\n" + p.userPrompt
 	}
 
 	messages := make([]core.ChatMessage, 0, len(p.priorMessages)+4)
 	messages = append(messages, p.priorMessages...)
 	messages = append(messages, core.ChatMessage{
 		Role:    "user",
-		Content: p.userPrompt,
+		Content: userContent,
 	})
 
 	maxTokens := p.maxTokens
 	if maxTokens <= 0 {
 		maxTokens = defaultMaxTokens
 	}
+	loopTurns := e.maxTurns
+	if loopTurns <= 0 {
+		loopTurns = defaultMaxTurns
+	}
+	if p.maxTurns > 0 && p.maxTurns < loopTurns {
+		loopTurns = p.maxTurns
+	}
+	toolOutputCap := e.maxToolOutputBytes
+	if toolOutputCap <= 0 {
+		toolOutputCap = defaultMaxToolOutputBytes
+	}
+	if p.maxToolOutputBytes > 0 && p.maxToolOutputBytes < toolOutputCap {
+		toolOutputCap = p.maxToolOutputBytes
+	}
 	jsonPhase := isJSONVerdictPhase(p.phase)
 	verifyReprompted := false
 
-	for turn := 0; turn < e.maxTurns; turn++ {
+	for turn := 0; turn < loopTurns; turn++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 
-		isFinalTurn := turn == e.maxTurns-1
+		isFinalTurn := turn == loopTurns-1
 		// Keep Tools identical on the final turn to preserve KV prompt prefix cache.
 		// After prior tool outputs (last role == "tool"), append a crisp final-turn directive
 		// without ever emitting consecutive user messages.
@@ -529,10 +548,11 @@ func (e *Engine) runLoop(
 
 		start := time.Now()
 		resp, err := router.Complete(reqCtx, core.LLMRequest{
-			System:    fullSystem,
-			Messages:  messages,
-			Tools:     toolSpecs,
-			MaxTokens: maxTokens,
+			System:          fullSystem,
+			Messages:        messages,
+			Tools:           toolSpecs,
+			MaxTokens:       maxTokens,
+			DisableThinking: p.disableThinking,
 		}, p.phase, p.escalate)
 		dur := time.Since(start).Milliseconds()
 		if err != nil {
@@ -543,7 +563,7 @@ func (e *Engine) runLoop(
 			IncidentID:   p.incidentID,
 			StepNum:      nextStep(stepNum),
 			Phase:        p.phase,
-			ToolOutput:   truncateString(e.redactText(resp.Content), e.maxToolOutputBytes),
+			ToolOutput:   truncateString(e.redactText(resp.Content), toolOutputCap),
 			Reasoning:    truncateString(e.redactText(resp.ReasoningContent), maxReplayedReasoningBytes),
 			TokensIn:     resp.TokensIn,
 			TokensOut:    resp.TokensOut,
@@ -613,14 +633,14 @@ func (e *Engine) runLoop(
 				// so large (>16KB) tool outputs are never truncated into invalid JSON first.
 				rawOut = stripCmdlineFromJSON(rawOut)
 			}
-			out := truncateString(rawOut, e.maxToolOutputBytes)
+			out := truncateString(rawOut, toolOutputCap)
 			e.recordStep(ctx, p.nodeID, &core.AgentStep{
 				IncidentID: p.incidentID,
 				StepNum:    nextStep(stepNum),
 				Phase:      p.phase,
 				ToolName:   call.Name,
 				ToolArgs:   truncateString(e.redactText(call.Arguments), 4096),
-				ToolOutput: truncateString(e.redactText(out), e.maxToolOutputBytes),
+				ToolOutput: truncateString(e.redactText(out), toolOutputCap),
 				DurationMS: res.DurationMS,
 			})
 			msgContent := out
@@ -642,7 +662,121 @@ func (e *Engine) runLoop(
 		}
 	}
 
-	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", e.maxTurns, p.phase)
+	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", loopTurns, p.phase)
+}
+
+func (e *Engine) effectiveAIMode(router *llm.Router) string {
+	if router != nil {
+		return router.Config().EffectiveAIMode()
+	}
+	return core.AIModeBalanced
+}
+
+func isCriticalOrIntrusionIncident(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(inc.Source)) {
+	case "intrusion", "mayday", "tamper", "persistence":
+		return true
+	}
+	return false
+}
+
+// isProtectedSecurityIncident reports whether inc belongs to vigil's Protected Security Core
+// that ALWAYS receives LLM analysis regardless of the eco/balanced/deep AI mode.
+func isProtectedSecurityIncident(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if isCriticalOrIntrusionIncident(inc) {
+		return true
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	if src == "cron" {
+		return true
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	for _, pfx := range []string{
+		"mayday:", "canary:", "tamper:", "rootkit:", "extra_uid0:",
+		"log_integrity:", "log_tampering:", "persistence:",
+		"binary_sha256:", "binary_tamper:", "chain_tamper:", "node_identity_",
+		"cron_suspicious:", "ssh_non_owner_login:", "docker_risk:",
+		"open_proxy:", "ssrf:", "heartbeat_timeout:", "http_flood:",
+	} {
+		if strings.HasPrefix(fp, pfx) {
+			if pfx == "http_flood:" && !strings.HasSuffix(fp, ":global") {
+				continue
+			}
+			return true
+		}
+	}
+	if src == "survival" && (strings.HasSuffix(fp, ":oom") || strings.Contains(fp, ":oom:")) {
+		return true
+	}
+	if strings.HasPrefix(fp, "path_traversal:") && !isDDOSPathTraversalWithoutSuccess(inc) {
+		return true
+	}
+	return false
+}
+
+func aiModePolicyFor(mode, phase string, protected bool) (disableThinking bool, maxTokens, maxTurns, maxToolBytes int) {
+	switch mode {
+	case core.AIModeDeep:
+		if phase == core.PhaseChat {
+			return false, chatMaxTokens, defaultMaxTurns, defaultMaxToolOutputBytes
+		}
+		return false, 0, defaultMaxTurns, defaultMaxToolOutputBytes
+	case core.AIModeEco:
+		switch phase {
+		case core.PhaseTriage:
+			if protected {
+				return false, 2048, 5, 8192
+			}
+			return true, 1536, 4, 8192
+		case core.PhaseHunt:
+			return false, 2048, 5, 8192
+		case core.PhaseVuln:
+			if protected {
+				return false, 2048, 4, 8192
+			}
+			return true, 1536, 4, 8192
+		case core.PhaseResolve:
+			return true, 1536, 4, 8192
+		case core.PhaseVerify:
+			return true, 512, 3, 8192
+		case core.PhaseChat:
+			return true, 2048, 5, 8192
+		default:
+			return true, 1536, 4, 8192
+		}
+	default: // core.AIModeBalanced
+		switch phase {
+		case core.PhaseTriage:
+			if protected {
+				return false, 3072, 6, 12288
+			}
+			return true, 2048, 5, 12288
+		case core.PhaseHunt:
+			return false, 3072, 6, 12288
+		case core.PhaseVuln:
+			if protected {
+				return false, 3072, 5, 12288
+			}
+			return true, 2048, 5, 12288
+		case core.PhaseResolve:
+			return true, defaultMaxTokens, 5, 12288
+		case core.PhaseVerify:
+			return true, 768, 3, 8192
+		case core.PhaseChat:
+			return false, chatMaxTokens, 6, 12288
+		default:
+			return true, 2048, 5, 12288
+		}
+	}
 }
 
 func messageByteSize(m core.ChatMessage) int {

@@ -635,6 +635,7 @@ type ProviderConfig struct {
 	BaseURL                  string  `yaml:"base_url" json:"base_url"`
 	APIKey                   string  `yaml:"api_key" json:"api_key"`
 	Model                    string  `yaml:"model" json:"model"`
+	AIMode                   string  `yaml:"ai_mode,omitempty" json:"ai_mode,omitempty"`
 	Tier2Enabled             bool    `yaml:"tier2_enabled" json:"tier2_enabled"`
 	Tier2Preset              string  `yaml:"tier2_preset,omitempty" json:"tier2_preset,omitempty"`
 	Tier2BaseURL             string  `yaml:"tier2_base_url" json:"tier2_base_url"`
@@ -651,6 +652,30 @@ type ProviderConfig struct {
 	InputCostPerM            float64 `yaml:"input_cost_per_m" json:"input_cost_per_m"`
 	OutputCostPerM           float64 `yaml:"output_cost_per_m" json:"output_cost_per_m"`
 	CachedInputCostPerM      float64 `yaml:"cached_input_cost_per_m" json:"cached_input_cost_per_m"`
+}
+
+// NormalizeAIMode validates and canonicalizes an AI coverage mode ("eco",
+// "balanced", or "deep"), returning ("", false) when unrecognized.
+func NormalizeAIMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case core.AIModeEco:
+		return core.AIModeEco, true
+	case core.AIModeBalanced:
+		return core.AIModeBalanced, true
+	case core.AIModeDeep:
+		return core.AIModeDeep, true
+	default:
+		return "", false
+	}
+}
+
+// EffectiveAIMode returns the configured AI coverage & depth mode, defaulting to
+// "balanced" when unset or unrecognized.
+func (p ProviderConfig) EffectiveAIMode() string {
+	if norm, ok := NormalizeAIMode(p.AIMode); ok {
+		return norm
+	}
+	return core.AIModeBalanced
 }
 
 // TelegramConfig configures Telegram bot alerting and operator access control.
@@ -722,6 +747,13 @@ type SecurityConfig struct {
 // PolicyConfig configures automated containment policies (always bounded by PolicyGuard invariants).
 type PolicyConfig struct {
 	AutoBanSSHBrute *bool `yaml:"auto_ban_ssh_brute,omitempty" json:"auto_ban_ssh_brute,omitempty"`
+	AutonomousMode  bool  `yaml:"autonomous_mode,omitempty" json:"autonomous_mode,omitempty"`
+}
+
+// AutonomousModeEnabled reports whether opt-in Autonomous Sentinel Mode is active.
+// Defaults to false so operator approval is required unless explicitly toggled ON.
+func (p PolicyConfig) AutonomousModeEnabled() bool {
+	return p.AutonomousMode
 }
 
 // AutoBanSSHBruteEnabled reports whether automatic IP banning for confirmed SSH
@@ -790,6 +822,7 @@ func DefaultConfig() *Config {
 		},
 		Provider: ProviderConfig{
 			Preset:         "openrouter",
+			AIMode:         core.AIModeBalanced,
 			DailyBudgetUSD: 2.0,
 		},
 		Telegram: TelegramConfig{
@@ -1393,6 +1426,13 @@ func (c *Config) Validate() error {
 	}
 
 	// Provider URLs, budgets, and per-million-token pricing validation.
+	if rawMode := strings.TrimSpace(c.Provider.AIMode); rawMode != "" {
+		norm, ok := NormalizeAIMode(rawMode)
+		if !ok {
+			return fmt.Errorf("provider.ai_mode %q: unsupported mode (expected eco, balanced, or deep)", c.Provider.AIMode)
+		}
+		c.Provider.AIMode = norm
+	}
 	for _, u := range []struct {
 		field string
 		val   string

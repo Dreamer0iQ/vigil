@@ -8,6 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"vigil/internal/core"
 )
 
 // --- Confirm Modal ---
@@ -60,8 +62,54 @@ func (m Model) executeConfirmedAction(c confirmState) (tea.Model, tea.Cmd) {
 	case confirmKillSwitch:
 		m.busyLabel = "Updating AI Kill Switch..."
 		return m, m.setKillSwitchCmd(c.boolVal)
+	case confirmAutonomousMode:
+		m.busyLabel = "Updating Autonomous Mode..."
+		return m, m.setAutonomousModeCmd(c.boolVal)
 	}
 	return m, nil
+}
+
+func nextAIMode(cur string) string {
+	switch strings.ToLower(strings.TrimSpace(cur)) {
+	case core.AIModeEco:
+		return core.AIModeBalanced
+	case core.AIModeBalanced, "":
+		return core.AIModeDeep
+	default:
+		return core.AIModeEco
+	}
+}
+
+func (m Model) setAIModeCmd(mode string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		mb, ok := b.(AIModeBackend)
+		if !ok {
+			return aiModeDoneMsg{gen: gen, err: fmt.Errorf("backend does not support AI mode switching")}
+		}
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		applied, err := mb.SetAIMode(rctx, mode)
+		return aiModeDoneMsg{gen: gen, mode: applied, err: err}
+	}
+}
+
+func (m Model) setAutonomousModeCmd(enabled bool) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		autoB, ok := b.(AutonomousModeBackend)
+		if !ok {
+			return autonomousModeDoneMsg{gen: gen, err: fmt.Errorf("backend does not support Autonomous Mode")}
+		}
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := autoB.SetAutonomousMode(rctx, enabled)
+		return autonomousModeDoneMsg{gen: gen, enabled: res, err: err}
+	}
 }
 
 func (m Model) setKillSwitchCmd(paused bool) tea.Cmd {
@@ -799,6 +847,8 @@ func (m Model) renderHelpOverlay(w, h int) string {
 		row("↑ / ↓", "Move selection (j / k)"),
 		row("/", "Ask LLM about selected node"),
 		row("H", "Hub Switcher & Smart Connect"),
+		row("A", "Toggle Autonomous Sentinel Mode"),
+		row("M", "Cycle AI mode (eco/bal/deep)"),
 		row("P", "Toggle LLM Kill Switch"),
 		row("R", "Refresh fleet telemetry"),
 		row("?", "Toggle Help overlay"),

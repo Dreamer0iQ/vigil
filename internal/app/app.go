@@ -623,6 +623,11 @@ type App struct {
 	benignDismissMu sync.Mutex
 	benignDismissed map[string]benignDismissEntry
 
+	autonomyMu          sync.Mutex
+	autonomyGlobalExecs []time.Time
+	autonomyFPExecs     map[string][]time.Time
+	autonomyNow         func() time.Time
+
 	latestVersionMu sync.RWMutex
 	latestVersion   string
 	tgTextFn        func(ctx context.Context, text string) error
@@ -1369,7 +1374,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		persistMetricsLoop(runCtx, sub.Survival, sub.Store)
+		persistMetricsLoopWithRecovery(runCtx, sub.Survival, sub.Store, cfg.NodeName, sub.Bus, sub.Manager)
 	}()
 	wg.Add(1)
 	go func() {

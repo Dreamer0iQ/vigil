@@ -51,6 +51,7 @@ type CronCollector struct {
 	spoolDirs           []string
 	systemdListTimersFn func(ctx context.Context) (string, error)
 	systemdShowUnitFn   func(ctx context.Context, units []string) (string, error)
+	selfExeMatchFn      func(path string) bool
 }
 
 var _ core.Collector = (*CronCollector)(nil)
@@ -84,6 +85,9 @@ func NewCronCollector(nodeID string, interval time.Duration) *CronCollector {
 		},
 		systemdListTimersFn: defaultSystemdListTimers,
 		systemdShowUnitFn:   defaultSystemdShowUnits,
+		selfExeMatchFn: func(path string) bool {
+			return sameFileIdentity("/proc/self/exe", path)
+		},
 	}
 }
 
@@ -204,6 +208,7 @@ func (c *CronCollector) scan(ctx context.Context) []core.CronJob {
 	spoolDirs := append([]string(nil), c.spoolDirs...)
 	listTimersFn := c.systemdListTimersFn
 	showUnitFn := c.systemdShowUnitFn
+	selfExeMatchFn := c.selfExeMatchFn
 	c.mu.RUnlock()
 
 	if redactor == nil {
@@ -372,6 +377,10 @@ cronLoop:
 	if ctx.Err() == nil && len(jobs) < cronMaxEntries && listTimersFn != nil {
 		timerJobs := collectSystemdTimers(ctx, nodeID, listTimersFn, showUnitFn, redactor, cronMaxEntries-len(jobs))
 		for _, job := range timerJobs {
+			if isVerifiedSelfDeadmanTimer(job, selfExeMatchFn) {
+				job.Suspicious = false
+				job.RiskReason = ""
+			}
 			if !addJobCapped(job, cronMaxEntries) {
 				return jobs
 			}
@@ -497,11 +506,6 @@ func parseCrontabContent(content, path, nodeID, defaultUser string, hasUserField
 		})
 	}
 	return jobs
-}
-
-func isCronEnvLine(line string) bool {
-	isEnv, _, _ := analyzeCronEnvLine(line)
-	return isEnv
 }
 
 func analyzeCronEnvLine(line string) (isEnv, suspicious bool, reason string) {
@@ -1134,7 +1138,54 @@ var (
 
 	// LD_PRELOAD hijacking or /etc/ld.so.preload manipulation.
 	reCronLDPreload = regexp.MustCompile(`\bLD_PRELOAD\s*=|/etc/ld\.so\.preload\b`)
+
+	reSafeDeadmanActionID = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 )
+
+func isVerifiedSelfDeadmanTimer(job core.CronJob, selfExeMatchFn func(path string) bool) bool {
+	if selfExeMatchFn == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(job.Kind), "timer") {
+		return false
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(job.Source))
+	if !strings.HasPrefix(srcLower, "vigil-deadman-") {
+		return false
+	}
+	cmd := strings.TrimSpace(job.Command)
+	if cmd == "" || strings.ContainsAny(cmd, ";&|$`<>\"'\n\r\\") {
+		return false
+	}
+	toks := strings.Fields(cmd)
+	if len(toks) < 3 {
+		return false
+	}
+	if !selfExeMatchFn(toks[0]) {
+		return false
+	}
+	// Only permit `<selfExe> [--config <path> | -c <path>] deadman-revert <safeActionID>`.
+	idx := 1
+	for idx < len(toks) {
+		switch {
+		case toks[idx] == "--config" || toks[idx] == "-c":
+			if idx+1 >= len(toks) {
+				return false
+			}
+			idx += 2
+		case strings.HasPrefix(toks[idx], "--config="):
+			idx++
+		case toks[idx] == "deadman-revert":
+			if idx+1 != len(toks)-1 {
+				return false
+			}
+			return reSafeDeadmanActionID.MatchString(toks[idx+1])
+		default:
+			return false
+		}
+	}
+	return false
+}
 
 func analyzeCronRisk(command, scriptBody string) (bool, string) {
 	corpus := command
