@@ -10,6 +10,7 @@ interface VulnPatchModalProps {
   loading: boolean;
   applying: boolean;
   error: string | null;
+  applyError?: string | null;
   onClose: () => void;
   onConfirmApply: (vulnId: string) => void | Promise<void>;
 }
@@ -38,6 +39,7 @@ export function VulnPatchModal({
   loading,
   applying,
   error,
+  applyError = null,
   onClose,
   onConfirmApply,
 }: VulnPatchModalProps) {
@@ -217,6 +219,12 @@ export function VulnPatchModal({
             )}
           </Stack>
         ) : null}
+
+        {applyError && (
+          <Alert color="red" icon={<WarningCircle size={16} />} title="Patch failed" role="alert">
+            <Text size="xs">{applyError}</Text>
+          </Alert>
+        )}
 
         <Group justify="flex-end" gap="xs" pt="xs">
           <Button variant="default" disabled={applying} onClick={onClose}>

@@ -1165,10 +1165,12 @@ func isExposureOrPortIncident(inc *core.Incident) bool {
 			return true
 		}
 	}
-	title := strings.ToLower(inc.Title)
-	for _, needle := range []string{"open proxy", "open port", "exposed on port", "http exposure", "unauthenticated"} {
-		if strings.Contains(title, needle) {
-			return true
+	if strings.TrimSpace(inc.Source) == "" && strings.TrimSpace(inc.Fingerprint) == "" && strings.TrimSpace(string(inc.Verdict)) == "" {
+		title := strings.ToLower(inc.Title)
+		for _, needle := range []string{"open proxy", "open port", "exposed on port", "http exposure", "unauthenticated"} {
+			if strings.Contains(title, needle) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1255,7 +1257,11 @@ func extractTargetContainer(inc *core.Incident) string {
 	}
 
 	if !isStructuredJSON {
-		for _, field := range []string{inc.Evidence, inc.Title} {
+		fields := []string{inc.Evidence}
+		if strings.TrimSpace(string(inc.Verdict)) == "" {
+			fields = append(fields, inc.Title)
+		}
+		for _, field := range fields {
 			if m := reDockerContainerToken.FindStringSubmatch(field); len(m) > 1 && isSafeContainerName(m[1]) {
 				return m[1]
 			}
@@ -1326,7 +1332,11 @@ func extractTargetPort(inc *core.Incident) (int, string) {
 	}
 
 	if !isStructuredJSON {
-		for _, field := range []string{inc.Evidence, inc.Title} {
+		fields := []string{inc.Evidence}
+		if strings.TrimSpace(string(inc.Verdict)) == "" {
+			fields = append(fields, inc.Title)
+		}
+		for _, field := range fields {
 			if m := rePortToken.FindStringSubmatch(field); len(m) > 1 {
 				if port := parseValidPort(m[1]); port > 0 {
 					return port, normalizePortProto(m[2])
@@ -1415,14 +1425,20 @@ func ExtractServiceUnit(inc *core.Incident) (string, error) {
 	}
 
 	if !isStructuredJSON {
-		for _, field := range []string{inc.Evidence, inc.Title} {
+		fields := []string{inc.Evidence}
+		if strings.TrimSpace(string(inc.Verdict)) == "" {
+			fields = append(fields, inc.Title)
+		}
+		for _, field := range fields {
 			if m := reUnitToken.FindStringSubmatch(field); len(m) > 1 && isSafeUnitName(m[1]) {
 				return m[1], nil
 			}
 		}
-		title := strings.TrimSpace(inc.Title)
-		if isSafeUnitName(title) {
-			return title, nil
+		if strings.TrimSpace(string(inc.Verdict)) == "" {
+			title := strings.TrimSpace(inc.Title)
+			if isSafeUnitName(title) {
+				return title, nil
+			}
 		}
 	}
 	return "", fmt.Errorf("no valid systemd unit found in incident %s", inc.ID)
@@ -1481,7 +1497,11 @@ func extractTargetPID(inc *core.Incident) int {
 	}
 
 	if !isStructuredJSON {
-		for _, field := range []string{inc.Evidence, inc.Title} {
+		fields := []string{inc.Evidence}
+		if strings.TrimSpace(string(inc.Verdict)) == "" {
+			fields = append(fields, inc.Title)
+		}
+		for _, field := range fields {
 			if m := rePIDToken.FindStringSubmatch(field); len(m) > 1 {
 				if p, err := strconv.Atoi(m[1]); err == nil && p > 1 {
 					return p

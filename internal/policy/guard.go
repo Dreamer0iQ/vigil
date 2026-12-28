@@ -483,10 +483,46 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 			if !reStrictPkgName.MatchString(rawPkg) {
 				return fmt.Errorf("%w: invalid package name %q", ErrDangerousAction, rawPkg)
 			}
+			if IsKernelPackageName(rawPkg) {
+				return fmt.Errorf("%w: kernel package %q requires manual maintenance upgrade & host reboot", ErrDangerousAction, rawPkg)
+			}
 		}
 	}
 
 	return nil
+}
+
+// IsKernelPackageName reports whether pkg refers to a host OS kernel image/headers
+// package whose upgrade requires a host reboot rather than a live service-safe patch.
+func IsKernelPackageName(pkg string) bool {
+	p := strings.ToLower(strings.TrimSpace(pkg))
+	if p == "" {
+		return false
+	}
+	if p == "linux" || p == "kernel" {
+		return true
+	}
+	for _, prefix := range []string{
+		"linux-image",
+		"linux-headers",
+		"linux-generic",
+		"linux-virtual",
+		"linux-modules",
+		"linux-signed",
+		"linux-base",
+		"linux-aws",
+		"linux-gcp",
+		"linux-azure",
+		"linux-hwe",
+		"linux-cloud-tools",
+		"linux-tools",
+		"kernel-",
+	} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanDangerous(s string) error {

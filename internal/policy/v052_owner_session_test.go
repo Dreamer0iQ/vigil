@@ -122,11 +122,28 @@ func TestOwnerVerifiedSession12hTTLPreserves4hKeyLoginAndRevoke(t *testing.T) {
 		}
 	}
 
-	// Explicit static ownerCIDRs still satisfies IsVerifiedOwnerSSHProcess.
+	// Broad /24 ownerCIDRs (e.g. shared office/VPN/NAT subnet) MUST NOT pass
+	// IsVerifiedOwnerSSHProcess, even without configured key fingerprints.
 	gCIDR := NewGuard(config.DefaultConfig())
 	gCIDR.SetProcRoot(procRoot)
 	gCIDR.AddOwnerCIDRs("203.0.113.0/24")
-	if !gCIDR.IsVerifiedOwnerSSHProcess(7001) {
-		t.Fatal("explicit AddOwnerCIDRs should still satisfy IsVerifiedOwnerSSHProcess")
+	if gCIDR.IsVerifiedOwnerSSHProcess(7001) {
+		t.Fatal("broad /24 ownerCIDRs MUST NOT satisfy IsVerifiedOwnerSSHProcess")
+	}
+
+	// Single-host /32 CIDR passes only when no owner SSH key fingerprints are configured.
+	gSingle := NewGuard(config.DefaultConfig())
+	gSingle.SetProcRoot(procRoot)
+	gSingle.AddOwnerCIDRs("203.0.113.55/32")
+	if !gSingle.IsVerifiedOwnerSSHProcess(7001) {
+		t.Fatal("explicit /32 ownerCIDRs without ownerKeyFingerprints should satisfy IsVerifiedOwnerSSHProcess")
+	}
+	cfgKeysOnly := config.DefaultConfig()
+	cfgKeysOnly.Security.OwnerSSHFingerprints = []string{"SHA256:TestOwnerKey12h"}
+	gKeyCIDR := NewGuard(cfgKeysOnly)
+	gKeyCIDR.SetProcRoot(procRoot)
+	gKeyCIDR.AddOwnerCIDRs("203.0.113.55/32")
+	if gKeyCIDR.IsVerifiedOwnerSSHProcess(7001) {
+		t.Fatal("single-host /32 CIDR without verified key login MUST NOT satisfy IsVerifiedOwnerSSHProcess when owner_ssh_fingerprints is set")
 	}
 }

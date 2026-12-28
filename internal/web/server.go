@@ -40,6 +40,9 @@ const (
 	defaultMaxConcurrentAnalyzes   = 2
 	defaultAnalyzeRatePerMin       = 10
 	defaultAnalyzeBurst            = 4
+	defaultMaxConcurrentPatchPlans = 2
+	defaultPatchPlanRatePerMin     = 10
+	defaultPatchPlanBurst          = 4
 )
 
 var cryptoRandRead = rand.Read
@@ -147,6 +150,9 @@ type Server struct {
 	analyzingIncidents   sync.Map
 	analyzeSem           chan struct{}
 	analyzeLimiter       *metricsRateLimiter
+	planningVulns        sync.Map
+	patchPlanSem         chan struct{}
+	patchPlanLimiter     *metricsRateLimiter
 	vulnLocks            keyedLocker
 
 	healthPingMu  sync.Mutex
@@ -208,6 +214,8 @@ func New(deps Deps) *Server {
 		metricsPublicLimiter: newMetricsRateLimiter(defaultMetricsPublicRatePerMin, defaultMetricsPublicBurst, defaultMetricsPublicMaxEntries),
 		analyzeSem:           make(chan struct{}, defaultMaxConcurrentAnalyzes),
 		analyzeLimiter:       newMetricsRateLimiter(defaultAnalyzeRatePerMin, defaultAnalyzeBurst, 1),
+		patchPlanSem:         make(chan struct{}, defaultMaxConcurrentPatchPlans),
+		patchPlanLimiter:     newMetricsRateLimiter(defaultPatchPlanRatePerMin, defaultPatchPlanBurst, 1),
 		sessions:             newSessionStore(maxWebSessions, webSessionTTL, token),
 		healthPingTTL:        defaultHealthPingCacheTTL,
 		metricsCacheTTL:      defaultMetricsCacheTTL,

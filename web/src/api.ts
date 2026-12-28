@@ -213,7 +213,6 @@ export const NON_REVERSIBLE_ACTION_TYPES = new Set([
   "node_repin",
   "node_unquarantine",
   "node_set_cloud",
-  "cloud_firewall_lock",
   "cloud_snapshot",
   "cloud_power_off",
   "cloud_suspend",

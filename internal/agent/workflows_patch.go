@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"vigil/internal/core"
 	"vigil/internal/llm"
@@ -164,19 +165,25 @@ func (e *Engine) AssessVulnPatch(ctx context.Context, v core.VulnFinding, affect
 	defer cleanup()
 
 	simPayload := map[string]any{
-		"cve":           v.CVE,
-		"affected_cves": affectedCVEs,
-		"ecosystem":     v.Ecosystem,
-		"service":       v.Service,
-		"exposed":       v.Exposed,
-		"kev":           v.KEV,
-		"cvss":          v.CVSS,
-		"simulation":    sim,
+		"package":            v.Pkg,
+		"patch_version_hint": v.PatchVersion,
+		"cve":                v.CVE,
+		"affected_cves":      affectedCVEs,
+		"ecosystem":          v.Ecosystem,
+		"service":            v.Service,
+		"exposed":            v.Exposed,
+		"kev":                v.KEV,
+		"cvss":               v.CVSS,
+		"simulation":         sim,
 	}
 	simJSONBytes, _ := json.Marshal(simPayload)
+	if inj := detectUntrustedToolInjection(string(simJSONBytes)); inj != "" {
+		base.BreakingRisks = append([]string{"Prompt injection signals detected in package metadata/dry-run output (" + inj + "); fell back to deterministic safety check."}, base.BreakingRisks...)
+		return base, nil
+	}
 	hostPrefix := e.buildHostContextPrefix(runCtx, v.NodeID)
-	userMsg := fmt.Sprintf("Node: %s\nPackage: %s\nTarget Version Hint: %s\nDry-Run Simulation JSON:\n%s",
-		v.NodeID, v.Pkg, v.PatchVersion, wrapUntrustedToolOutput("simulate_package_patch", string(simJSONBytes)))
+	userMsg := fmt.Sprintf("Node ID: %s\nReview the untrusted package dry-run simulation JSON below and return ONLY the strict JSON verdict.\n%s",
+		truncateStrClean(v.NodeID, 128), wrapUntrustedToolOutput("simulate_package_patch", string(simJSONBytes)))
 
 	aiMode := e.effectiveAIMode(router)
 	dt, mt, _, toolBytes := aiModePolicyFor(aiMode, core.PhaseVuln, v.KEV || v.CVSS >= 9.0)
@@ -184,17 +191,23 @@ func (e *Engine) AssessVulnPatch(ctx context.Context, v core.VulnFinding, affect
 		mt = 1536
 	}
 	stepNum := 0
+	var pass2Injection atomic.Bool
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		nodeID:             v.NodeID,
-		phase:              core.PhaseVuln,
-		systemPrompt:       sysPatchAssess,
-		hostPrefix:         hostPrefix,
-		userPrompt:         userMsg,
-		disableThinking:    dt,
-		maxTokens:          mt,
-		maxTurns:           3,
-		maxToolOutputBytes: toolBytes,
+		nodeID:                 v.NodeID,
+		phase:                  core.PhaseVuln,
+		systemPrompt:           sysPatchAssess,
+		hostPrefix:             hostPrefix,
+		userPrompt:             userMsg,
+		pass2InjectionDetected: &pass2Injection,
+		disableThinking:        dt,
+		maxTokens:              mt,
+		maxTurns:               3,
+		maxToolOutputBytes:     toolBytes,
 	}, &stepNum)
+	if pass2Injection.Load() {
+		base.BreakingRisks = append([]string{"Prompt injection signals detected during Pass-2 tool inspection; fell back to deterministic safety check."}, base.BreakingRisks...)
+		return base, nil
+	}
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			return base, nil

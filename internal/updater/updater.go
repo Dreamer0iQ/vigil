@@ -1233,6 +1233,9 @@ func ReplaceExecutable(targetPath, newBinPath string, selfCheckFn func(binPath s
 
 	dir := filepath.Dir(realTarget)
 	base := filepath.Base(realTarget)
+	if err := checkTargetDirSafeForRoot(dir); err != nil {
+		return "", wrapPerm(err)
+	}
 	stagedPath := filepath.Join(dir, fmt.Sprintf(".%s.new.%s", base, randomStagingSuffix()))
 	backupPath := filepath.Join(dir, fmt.Sprintf(".%s.prev.%s", base, randomStagingSuffix()))
 
@@ -1248,6 +1251,11 @@ func ReplaceExecutable(targetPath, newBinPath string, selfCheckFn func(binPath s
 		}
 	}()
 
+	if preCheckSHA, hErr := fileSHA256Hex(stagedPath); hErr != nil {
+		return "", fmt.Errorf("verify staged binary integrity before self-check: %w", hErr)
+	} else if preCheckSHA != stagedSHA {
+		return "", errors.New("staged binary digest changed before self-check; aborting update")
+	}
 	if err := selfCheckFn(stagedPath); err != nil {
 		return "", fmt.Errorf("staged binary failed self-check: %w", err)
 	}

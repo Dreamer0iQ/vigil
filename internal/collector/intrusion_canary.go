@@ -590,7 +590,7 @@ type ownerSSHProcessChecker interface {
 	IsVerifiedOwnerSSHProcess(pid int) bool
 }
 
-func (c *IntrusionCollector) isOwnerConfigOrEnvPath(p string) bool {
+func (c *IntrusionCollector) isOwnerConfigReadOnlyPath(p string) bool {
 	if p == "" {
 		return false
 	}
@@ -609,7 +609,6 @@ func (c *IntrusionCollector) isOwnerConfigOrEnvPath(p string) bool {
 
 	c.mu.Lock()
 	vigilDir := c.vigilConfigDir
-	defaultDataDir := c.defaultDataDir
 	defaultKeyDir := c.defaultKeyDir
 	keyPaths := append([]string(nil), c.keyPaths...)
 	c.mu.Unlock()
@@ -632,27 +631,15 @@ func (c *IntrusionCollector) isOwnerConfigOrEnvPath(p string) bool {
 	}
 
 	switch clean {
-	case "/etc/vigil", "/etc/vigil/config.yaml", "/etc/vigil/vigil.env", "/etc/vigil/ephemeral_web_token", "/var/lib/vigil/ephemeral_web_token":
-		return true
-	}
-	if defaultDataDir != "" && clean == filepath.Join(filepath.Clean(defaultDataDir), "ephemeral_web_token") {
+	case "/etc/vigil", "/etc/vigil/config.yaml":
 		return true
 	}
 	if vigilDir != "" {
 		cleanDir := filepath.Clean(vigilDir)
 		switch clean {
-		case cleanDir,
-			filepath.Join(cleanDir, "config.yaml"),
-			filepath.Join(cleanDir, "vigil.env"),
-			filepath.Join(cleanDir, "ephemeral_web_token"):
+		case cleanDir, filepath.Join(cleanDir, "config.yaml"):
 			return true
 		}
-		if isAtomicTempFileName(base) && filepath.Dir(clean) == cleanDir {
-			return true
-		}
-	}
-	if isAtomicTempFileName(base) && filepath.Dir(clean) == "/etc/vigil" {
-		return true
 	}
 	return false
 }
@@ -831,14 +818,16 @@ func (c *IntrusionCollector) shouldIgnoreFanotify(procRoot, selfExePath, path st
 		slog.Debug("suppressed verified self-binary read-only config/token open", "path", path, "pid", evPID, "process", comm)
 		return true, comm
 	}
-	if evPID > 0 && c.isOwnerConfigOrEnvPath(path) {
-		c.mu.Lock()
-		guard := c.guard
-		c.mu.Unlock()
-		if checker, ok := guard.(ownerSSHProcessChecker); ok && checker.IsVerifiedOwnerSSHProcess(evPID) {
-			c.SuppressSelfWrite(path, 5*time.Second)
-			slog.Info("suppressed authorized owner SSH access to vigil config/env", "path", path, "pid", evPID, "process", comm, "read_only", isReadOnly)
-			return true, comm
+	if isReadOnly && evPID > 0 && c.isOwnerConfigReadOnlyPath(path) {
+		statusData, sErr := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(evPID), "status"))
+		if sErr == nil && procStatusIsRootUID(statusData) {
+			c.mu.Lock()
+			guard := c.guard
+			c.mu.Unlock()
+			if checker, ok := guard.(ownerSSHProcessChecker); ok && checker.IsVerifiedOwnerSSHProcess(evPID) {
+				slog.Info("suppressed authorized root owner SSH read-only access to vigil config", "path", path, "pid", evPID, "process", comm)
+				return true, comm
+			}
 		}
 	}
 	if isReadOnly && c.isWatchedConfigReadSafePath(path) {

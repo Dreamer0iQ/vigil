@@ -647,13 +647,18 @@ func TestPatchPackageDefaultTimeoutFiveMinutes(t *testing.T) {
 	}
 	var upgradeRemaining time.Duration
 	runCmdFn = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name == "apk" && len(args) > 0 && args[0] == "upgrade" {
+		isRealAPKUpgrade := (name == "apk" && len(args) > 0 && args[0] == "upgrade" && !slices.Contains(args, "--simulate")) ||
+			(name == "env" && slices.Contains(args, "apk") && slices.Contains(args, "upgrade") && !slices.Contains(args, "--simulate"))
+		if isRealAPKUpgrade {
 			dl, ok := ctx.Deadline()
 			if !ok {
 				return nil, fmt.Errorf("missing deadline")
 			}
 			upgradeRemaining = time.Until(dl)
 			return []byte("OK: 1 upgraded"), nil
+		}
+		if name == "env" && slices.Contains(args, "--simulate") {
+			return []byte("(1/1) Upgrading openssl (3.0 -> 3.0.1)\n"), nil
 		}
 		return []byte("openssl-3.0"), nil
 	}

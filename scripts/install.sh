@@ -7,16 +7,14 @@ BIN_PATH="${INSTALL_DIR}/vigil"
 VIGIL_VERSION="${VIGIL_VERSION:-}"
 VIGIL_COMMIT_SHA="${VIGIL_COMMIT_SHA:-}"
 VIGIL_EXPECTED_SHA256="${VIGIL_EXPECTED_SHA256:-}"
-if [ -n "${VIGIL_VERSION}" ]; then
-  RELEASE_BASE="https://github.com/${REPO}/releases/download/${VIGIL_VERSION}"
-else
-  RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
-fi
+RESOLVED_TAG=""
+TAG_REGEX=""
+RELEASE_BASE=""
 SKIP_SETUP=0
 NO_RESTART=0
 AUTO_RESTART=0
 FROM_SOURCE=0
-REQUIRE_SIGNATURE=0
+REQUIRE_SIGNATURE="${VIGIL_REQUIRE_SIGNATURE:-0}"
 EXPECTED_SHA256_SET=0
 CONFIG_PATH="/etc/vigil/config.yaml"
 SETUP_ARG_COUNT=0
@@ -288,6 +286,28 @@ is_valid_sha256() {
   [ "${#_sha}" -eq 64 ]
 }
 
+is_valid_release_tag() {
+  _tag="$1"
+  printf '%s\n' "${_tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+}
+
+escape_regex() {
+  printf '%s' "$1" | sed -e 's#[\\.[*$^()+?{}|]#\\&#g' -e 's#]#\\]#g'
+}
+
+resolve_latest_tag() {
+  _eff="$(curl -fsSIL -o /dev/null -w '%{url_effective}' --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 30 "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  if [ -z "${_eff}" ]; then
+    _eff="$(curl -fsSL -o /dev/null -w '%{url_effective}' --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 30 "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  fi
+  _tag="${_eff##*/releases/tag/}"
+  _tag="${_tag%%[?#]*}"
+  if [ "${_tag}" = "${_eff}" ] || ! is_valid_release_tag "${_tag}"; then
+    return 1
+  fi
+  printf '%s\n' "${_tag}"
+}
+
 validate_tarball_entries() {
   _archive="$1"
   _list_file="${WORK_DIR}/tar-entries.txt"
@@ -402,7 +422,23 @@ else
     fi
   fi
 
-  printf '● downloading release binary (%s/%s)\n' "${OS}" "${ARCH}"
+  if [ -n "${VIGIL_VERSION}" ]; then
+    if ! is_valid_release_tag "${VIGIL_VERSION}"; then
+      printf '✕ invalid VIGIL_VERSION %s (expected semver release tag like v0.5.3)\n' "${VIGIL_VERSION}" >&2
+      exit 1
+    fi
+    RESOLVED_TAG="${VIGIL_VERSION}"
+  else
+    RESOLVED_TAG="$(resolve_latest_tag || true)"
+    if [ -z "${RESOLVED_TAG}" ]; then
+      printf '✕ failed to resolve concrete latest release tag from https://github.com/%s/releases/latest; set VIGIL_VERSION=vX.Y.Z\n' "${REPO}" >&2
+      exit 1
+    fi
+  fi
+  RELEASE_BASE="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}"
+  TAG_REGEX="$(escape_regex "${RESOLVED_TAG}")"
+
+  printf '● downloading release binary (%s/%s, tag %s)\n' "${OS}" "${ARCH}" "${RESOLVED_TAG}"
   if ! fetch_https "${RELEASE_BASE}/${TARBALL}" "${WORK_DIR}/${TARBALL}" 2>/dev/null; then
     printf '✕ failed to download %s from %s\n' "${TARBALL}" "${RELEASE_BASE}" >&2
     printf '  If %s is private or the release asset is unavailable, download it with an authenticated token\n' "${REPO}" >&2
@@ -465,10 +501,10 @@ else
       printf '✕ failed to download checksums.txt.bundle from %s; refusing to install unverified release\n' "${RELEASE_BASE}" >&2
       exit 1
     fi
-    REPO_REGEX="$(printf '%s' "${REPO}" | sed 's/\./\\./g')"
+    REPO_REGEX="$(escape_regex "${REPO}")"
     if ! cosign verify-blob \
       --bundle "${WORK_DIR}/checksums.txt.bundle" \
-      --certificate-identity-regexp "^https://github\\.com/${REPO_REGEX}/\\.github/workflows/release\\.yml@refs/tags/" \
+      --certificate-identity-regexp "^https://github\\.com/${REPO_REGEX}/\\.github/workflows/release\\.yml@refs/tags/${TAG_REGEX}$" \
       --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
       "${WORK_DIR}/checksums.txt" >"${WORK_DIR}/verify.log" 2>&1; then
       printf '✕ Sigstore Cosign signature verification failed for checksums.txt; aborting install\n' >&2
@@ -477,11 +513,12 @@ else
       fi
       exit 1
     fi
-    printf '✓ verified Sigstore Cosign signature for checksums.txt\n'
+    printf '✓ verified Sigstore Cosign signature for checksums.txt (tag %s)\n' "${RESOLVED_TAG}"
   elif command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
     if ! gh attestation verify "${WORK_DIR}/${TARBALL}" \
       --repo "${REPO}" \
       --signer-workflow "${REPO}/.github/workflows/release.yml" \
+      --source-ref "refs/tags/${RESOLVED_TAG}" \
       >"${WORK_DIR}/verify.log" 2>&1; then
       printf '✕ GitHub build provenance attestation verification failed for %s; aborting install\n' "${TARBALL}" >&2
       if [ -s "${WORK_DIR}/verify.log" ]; then
@@ -489,7 +526,7 @@ else
       fi
       exit 1
     fi
-    printf '✓ verified GitHub build provenance attestation\n'
+    printf '✓ verified GitHub build provenance attestation (tag %s)\n' "${RESOLVED_TAG}"
   elif [ "${REQUIRE_SIGNATURE}" = "1" ]; then
     printf '✕ --require-signature specified, but neither cosign nor gh (with attestation support) is installed\n' >&2
     exit 1
@@ -554,9 +591,15 @@ run_install_cmd mkdir -p "${INSTALL_DIR}"
 STAGED_BIN="${INSTALL_DIR}/.vigil.new.$$"
 run_install_cmd install -m 0755 "${WORK_DIR}/vigil" "${STAGED_BIN}"
 
-if ! "${STAGED_BIN}" version >/dev/null 2>&1; then
+if ! VERSION_CHECK="$("${STAGED_BIN}" version 2>/dev/null)"; then
   printf '✕ staged binary failed self-check (vigil version); aborting install\n' >&2
   exit 1
+fi
+if [ "${FROM_SOURCE}" -eq 0 ] && [ -n "${RESOLVED_TAG}" ]; then
+  if ! printf '%s\n' "${VERSION_CHECK}" | grep -Eq "(^|[[:space:]])${TAG_REGEX}([[:space:]]|\$)"; then
+    printf '✕ staged binary version (%s) does not match expected release tag %s; aborting install\n' "${VERSION_CHECK}" "${RESOLVED_TAG}" >&2
+    exit 1
+  fi
 fi
 
 run_install_cmd mv -f "${STAGED_BIN}" "${BIN_PATH}"

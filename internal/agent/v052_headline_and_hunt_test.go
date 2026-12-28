@@ -58,7 +58,7 @@ func TestV052ThreatHuntEmptyPlanDowngradesResolveAndAppliesHeadline(t *testing.T
 		t.Fatalf("huntInc.Title = %q, want LLM headline", huntInc.Title)
 	}
 
-	// Verify TriageIncident persists headline via UpdateActiveIncidentTitle cleanly.
+	// Verify TriageIncident persists sanitized headline via UpdateActiveIncidentTitle for JSON-evidenced incidents.
 	rawTitle := "MAYDAY: /etc/vigil accessed (/etc/vigil/config.yaml) by PID 187337 (python3)"
 	now := time.Now().UTC()
 	inc := &core.Incident{
@@ -69,7 +69,7 @@ func TestV052ThreatHuntEmptyPlanDowngradesResolveAndAppliesHeadline(t *testing.T
 		Severity:    core.SeverityCritical,
 		Status:      core.IncidentStatusOpen,
 		Fingerprint: "canary:hub-de-1:/etc/vigil/config.yaml",
-		Evidence:    "unstructured event log line so Pass-1 sanitize runs",
+		Evidence:    `{"path":"/etc/vigil/config.yaml","pid":187337,"process":"python3"}`,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -86,6 +86,30 @@ func TestV052ThreatHuntEmptyPlanDowngradesResolveAndAppliesHeadline(t *testing.T
 	stored, _ := st.GetIncident(ctx, inc.ID)
 	if stored.Title != "Operator python3 checked vigil config" {
 		t.Fatalf("stored.Title = %q, expected UpdateActiveIncidentTitle to persist", stored.Title)
+	}
+
+	// Non-empty plain-text Evidence MUST preserve original Title (never overwrite with LLM headline).
+	plainInc := &core.Incident{
+		ID:          "inc-triage-plain-hl",
+		NodeID:      "hub-de-1",
+		Source:      "services",
+		Title:       "nginx.service crashed",
+		Severity:    core.SeverityHigh,
+		Status:      core.IncidentStatusOpen,
+		Fingerprint: "plain:hl:1",
+		Evidence:    "nginx.service exited with status 1",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.SaveIncident(ctx, plainInc); err != nil {
+		t.Fatal(err)
+	}
+	triagedPlain, err := eng.TriageIncident(ctx, plainInc)
+	if err != nil {
+		t.Fatalf("TriageIncident plain: %v", err)
+	}
+	if triagedPlain.Title != "nginx.service crashed" {
+		t.Fatalf("plain-text Evidence incident Title should stay immutable, got %q", triagedPlain.Title)
 	}
 }
 

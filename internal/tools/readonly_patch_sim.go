@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 const (
@@ -26,37 +27,10 @@ var (
 	reApkDeleting    = regexp.MustCompile(`^Deleting\s+(\S+)`)
 )
 
-// IsKernelPackageName reports whether pkg refers to a host OS kernel image/headers
-// package whose upgrade requires a host reboot rather than a live service-safe patch.
+// IsKernelPackageName delegates to policy.IsKernelPackageName so simulation and
+// runtime execution enforce the exact same kernel-package refusal set.
 func IsKernelPackageName(pkg string) bool {
-	p := strings.ToLower(strings.TrimSpace(pkg))
-	if p == "" {
-		return false
-	}
-	if p == "linux" || p == "kernel" {
-		return true
-	}
-	for _, prefix := range []string{
-		"linux-image",
-		"linux-headers",
-		"linux-generic",
-		"linux-virtual",
-		"linux-modules",
-		"linux-signed",
-		"linux-base",
-		"linux-aws",
-		"linux-gcp",
-		"linux-azure",
-		"linux-hwe",
-		"linux-cloud-tools",
-		"linux-tools",
-		"kernel-",
-	} {
-		if strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	return false
+	return policy.IsKernelPackageName(pkg)
 }
 
 func registerSimulatePackagePatchTool(r *Registry, deps Deps) {
@@ -176,15 +150,16 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 	}
 	sim.ResolvedPackages = resolved
 
-	// Query local apt-cache policy for Installed / Candidate versions.
+	// Query local apt-cache policy for Installed / Candidate versions under C locale.
 	if hasBinary("apt-cache") {
-		polArgs := append([]string{"policy", "--"}, resolved...)
-		if polOut, polErr := runCmdFn(ctx, "apt-cache", polArgs...); polErr == nil {
+		polArgs := append([]string{"LC_ALL=C", "apt-cache", "policy", "--"}, resolved...)
+		if polOut, polErr := runCmdFn(ctx, "env", polArgs...); polErr == nil {
 			parseAptPolicyVersions(string(polOut), sim.InstalledVersions, sim.CandidateVersions)
 		}
 	}
 
 	simArgs := []string{
+		"LC_ALL=C",
 		"DEBIAN_FRONTEND=noninteractive",
 		"apt-get", "install", "--simulate", "--only-upgrade", "--no-remove", "--",
 	}
@@ -258,8 +233,8 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 	}
 
 	if hasBinary("apt-cache") {
-		rdArgs := append([]string{"rdepends", "--installed", "--"}, resolved...)
-		if rdOut, rdErr := runCmdFn(ctx, "apt-cache", rdArgs...); rdErr == nil {
+		rdArgs := append([]string{"LC_ALL=C", "apt-cache", "rdepends", "--installed", "--"}, resolved...)
+		if rdOut, rdErr := runCmdFn(ctx, "env", rdArgs...); rdErr == nil {
 			sim.ReverseDeps = parseAptReverseDeps(string(rdOut), resolved, maxSimulateReverseDeps)
 		}
 	}
@@ -272,7 +247,7 @@ func simulateApkPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		return
 	}
 	sim.ResolvedPackages = []string{pkg}
-	out, err := runCmdFn(ctx, "apk", "upgrade", "--simulate", "--", pkg)
+	out, err := runCmdFn(ctx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 	for _, rawLine := range strings.Split(outStr, "\n") {
@@ -314,7 +289,7 @@ func simulateDNFOrYumPatch(ctx context.Context, sim *core.VulnPatchSimulation, m
 		return
 	}
 	sim.ResolvedPackages = []string{pkg}
-	out, err := runCmdFn(ctx, mgr, "upgrade", "--assumeno", "--", pkg)
+	out, err := runCmdFn(ctx, "env", "LC_ALL=C", mgr, "upgrade", "--assumeno", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 	lower := strings.ToLower(outStr)

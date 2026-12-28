@@ -637,7 +637,47 @@ type App struct {
 	llmLimitNotifiedMu sync.Mutex
 	llmLimitNotifiedAt map[string]time.Time
 
+	vulnPatchMu     sync.Mutex
+	vulnPatchNodeMu map[string]*nodePatchMutexEntry
+
 	remoteDisp core.HubDispatcher
+}
+
+type nodePatchMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (a *App) lockNodePatch(nodeID string) func() {
+	if a == nil {
+		return func() {}
+	}
+	key := strings.ToLower(strings.TrimSpace(nodeID))
+	if key == "" {
+		key = "local"
+	}
+	a.vulnPatchMu.Lock()
+	if a.vulnPatchNodeMu == nil {
+		a.vulnPatchNodeMu = make(map[string]*nodePatchMutexEntry)
+	}
+	entry, ok := a.vulnPatchNodeMu[key]
+	if !ok {
+		entry = &nodePatchMutexEntry{}
+		a.vulnPatchNodeMu[key] = entry
+	}
+	entry.refs++
+	a.vulnPatchMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		a.vulnPatchMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(a.vulnPatchNodeMu, key)
+		}
+		a.vulnPatchMu.Unlock()
+	}
 }
 
 var (

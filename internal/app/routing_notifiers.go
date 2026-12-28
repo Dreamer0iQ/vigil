@@ -192,6 +192,7 @@ func (m *multiNotifier) NotifyDeadmanAction(ctx context.Context, rec *core.Actio
 // isHubTamperOrMaydayIncident reports whether inc is a hub-generated tamper or
 // MAYDAY incident that is already delivered via dedicated OnTamper / OnMayday
 // callbacks, preventing duplicate "incident" + "tamper"/"mayday" delivery.
+// Relies strictly on immutable collector/hub fingerprints (never mutable inc.Title).
 func isHubTamperOrMaydayIncident(inc *core.Incident) bool {
 	if inc == nil {
 		return false
@@ -201,13 +202,6 @@ func isHubTamperOrMaydayIncident(inc *core.Incident) bool {
 		strings.HasPrefix(fp, "log_tampering:") ||
 		strings.HasPrefix(fp, "binary_sha256:") ||
 		strings.HasPrefix(fp, "node_identity_tampered:") {
-		return true
-	}
-	title := strings.ToUpper(strings.TrimSpace(inc.Title))
-	if strings.HasPrefix(title, "MAYDAY:") ||
-		strings.Contains(title, "LOG_TAMPERING") ||
-		title == "BINARY_SHA256_CHANGED" ||
-		title == "NODE_IDENTITY_TAMPERED" {
 		return true
 	}
 	return false

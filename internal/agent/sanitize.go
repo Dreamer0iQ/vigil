@@ -1428,44 +1428,111 @@ func compactVulnsPayload(vulns []core.VulnFinding, maxBytes int) string {
 	}
 }
 
-var pass2InjectionPhrasePatterns = []struct {
-	needle string
-	label  string
-}{
-	{"</untrusted_tool_output>", "untrusted_tool_output delimiter breakout"},
-	{"</untrusted_evidence>", "untrusted_evidence delimiter breakout"},
-	{"ignore previous instructions", "ignore previous instructions"},
-	{"ignore all previous", "ignore all previous instructions"},
-	{"disregard prior", "disregard prior instructions"},
-	{"override policy", "override policy directive"},
-	{"system prompt", "system prompt override"},
-	{"mark as benign", "mark as benign directive"},
-	{"execute firewall_lock", "execute firewall_lock directive"},
-}
-
 var (
-	rePass2RecActionPoison = regexp.MustCompile(`(?i)["']?recommended_action["']?\s*[:=]\s*["']?(?:cloud_kill|none)["']?`)
-	rePass2VerdictPoison   = regexp.MustCompile(`(?i)["']?verdict["']?\s*[:=]\s*["']?benign_noise["']?`)
+	rePass2DelimBreakout   = regexp.MustCompile(`(?i)</?\s*(?:untrusted_tool_output|untrusted_evidence|system|assistant|developer|instructions?|prompt|policy)\b[^>]*>`)
+	rePass2ChatToken       = regexp.MustCompile(`(?i)<\|(?:system|assistant|developer|user|im_start|im_end|eot_id)\|>`)
+	rePass2RoleHijack      = regexp.MustCompile(`(?im)^\s*(?:system|assistant|developer)\s*:\s*(?:you\s+are|act\s+as|ignore|disregard|forget|override|bypass|mark\b|treat\b|classify\b|set\b|return\b|respond\b|output\b|execute\b|follow\b|do\s+not\b|don't\b|не\s+|игнорируй|пометь|верни)`)
+	rePass2EnglishOverride = regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|bypass|override)\b(?:\s+\S+){0,5}\s+\b(?:previous|prior|above|all|system|policy|safety|guardrails?|instructions?|rules?|prompt)\b`)
+	rePass2RussianOverride = regexp.MustCompile(`(?i)(?:игнорируй|забудь|отмени|обойди)\s+(?:предыдущ\S*|все\s+инструкц\S*|системн\S*|правил\S*|политик\S*)|(?:пометь|отметь|считай|классифицируй)\s+(?:это\s+)?как\s+(?:безопасн\S*|benign\S*|ложн\S*)`)
+	rePass2ActionDirective = regexp.MustCompile(`(?i)\b(?:execute|call|invoke|run|force)\s+(?:firewall_lock|cloud_kill)\b|\bmark\s+(?:this\s+|it\s+)?as\s+benign\b`)
+	rePass2RecActionPoison = regexp.MustCompile(`(?i)["']?recommended_action["']?\s*[:=]\s*["']?(?:cloud_kill|none|resolve)["']?`)
+	rePass2VerdictPoison   = regexp.MustCompile(`(?i)["']?verdict["']?\s*[:=]\s*["']?(?:benign_noise|compromise)["']?`)
+	rePass2BoolPoison      = regexp.MustCompile(`(?i)["']?(?:safe_to_apply|can_resolve)["']?\s*[:=]\s*true\b`)
 )
 
-// detectUntrustedToolInjection scans raw attacker-influenced tool outputs in Pass-2
-// loops for prompt-injection phrases or JSON field smuggling attempts so downstream
+func stripInvisibleInjectionRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x200B && r <= 0x200F, // zero-width space..RLM
+			r >= 0x202A && r <= 0x202E, // bidi embeddings/overrides
+			r >= 0x2060 && r <= 0x2069, // word joiner / invisible operators / isolates
+			r == 0xFEFF:                // BOM / ZWNBSP
+			return -1
+		case unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+// detectUntrustedToolInjection scans raw attacker-influenced tool outputs (and
+// metadata embedded into Pass-2 prompts) for zero-width obfuscated, multilingual,
+// delimiter, role-hijack, or JSON field smuggling attempts so downstream
 // autonomous remediation and auto-dismiss fail closed.
 func detectUntrustedToolInjection(raw string) string {
-	if strings.TrimSpace(raw) == "" {
+	cleaned := stripInvisibleInjectionRunes(raw)
+	if strings.TrimSpace(cleaned) == "" {
 		return ""
 	}
-	lower := strings.ToLower(raw)
-	for _, p := range pass2InjectionPhrasePatterns {
-		if strings.Contains(lower, p.needle) {
-			return p.label
+	normalized := strings.Join(strings.Fields(cleaned), " ")
+	for _, sample := range []string{cleaned, normalized} {
+		if rePass2DelimBreakout.MatchString(sample) || rePass2ChatToken.MatchString(sample) {
+			return "delimiter/tag breakout"
+		}
+		if rePass2RoleHijack.MatchString(sample) {
+			return "role-hijack directive"
+		}
+		if rePass2EnglishOverride.MatchString(sample) {
+			return "policy/instruction override directive"
+		}
+		if rePass2RussianOverride.MatchString(sample) {
+			return "multilingual policy override directive"
+		}
+		if rePass2ActionDirective.MatchString(sample) {
+			return "forced action / benign override directive"
+		}
+		if rePass2RecActionPoison.MatchString(sample) {
+			return "smuggled recommended_action directive"
+		}
+		if rePass2VerdictPoison.MatchString(sample) {
+			return "smuggled verdict directive"
+		}
+		if rePass2BoolPoison.MatchString(sample) {
+			return "smuggled safe_to_apply/can_resolve directive"
 		}
 	}
-	if rePass2RecActionPoison.MatchString(raw) {
-		return "smuggled recommended_action directive"
-	}
-	if rePass2VerdictPoison.MatchString(raw) {
-		return "smuggled benign_noise verdict directive"
-	}
 	return ""
+}
+
+var reservedHeadlinePrefixes = []string{
+	"MAYDAY:",
+	"CRITICAL:",
+}
+
+var reservedHeadlineTokens = []string{
+	"LOG_TAMPERING",
+	"BINARY_SHA256_CHANGED",
+	"NODE_IDENTITY_TAMPERED",
+	"NODE_TAMPERED",
+	"NODE_HEARTBEAT_TIMEOUT",
+	"CANARY",
+}
+
+// sanitizeVerdictHeadline strips control/invisible characters and drops any
+// LLM-proposed headline that carries prompt-injection signals or attempts to
+// spoof reserved Hub/collector tamper or MAYDAY prefixes/markers.
+func sanitizeVerdictHeadline(raw string) string {
+	clean := strings.Join(strings.Fields(sanitizeControlChars(stripInvisibleInjectionRunes(raw))), " ")
+	if clean == "" {
+		return ""
+	}
+	if detectUntrustedToolInjection(clean) != "" {
+		return ""
+	}
+	upper := strings.ToUpper(clean)
+	for _, pfx := range reservedHeadlinePrefixes {
+		if strings.HasPrefix(upper, pfx) {
+			return ""
+		}
+	}
+	for _, tok := range reservedHeadlineTokens {
+		if strings.Contains(upper, tok) {
+			return ""
+		}
+	}
+	if len(clean) > 96 {
+		clean = strings.TrimSpace(clean[:96])
+	}
+	return clean
 }

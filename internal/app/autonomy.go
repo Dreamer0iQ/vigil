@@ -418,8 +418,7 @@ func isCollectorConfirmedEmergency(inc *core.Incident) bool {
 	}
 	src := strings.ToLower(strings.TrimSpace(inc.Source))
 	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
-	titleUpper := strings.ToUpper(strings.TrimSpace(inc.Title))
-	if src == "intrusion" && (strings.Contains(fp, "mayday") || strings.Contains(fp, "canary") || strings.HasPrefix(titleUpper, "MAYDAY:")) {
+	if src == "intrusion" && (strings.Contains(fp, "mayday") || strings.Contains(fp, "canary")) {
 		return true
 	}
 	return false
@@ -608,6 +607,7 @@ func (a *App) executeAutonomousCloudLock(ctx context.Context, inc *core.Incident
 	if snapJSON == "" {
 		snapMap := map[string]any{"instance_id": n.CloudInstanceID}
 		if !supportsUnlock {
+			snapMap["reversible"] = false
 			snapMap["non_reversible"] = true
 		}
 		snapJSON = mustMarshalJSON(snapMap)

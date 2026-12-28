@@ -112,9 +112,13 @@ test("v0.5.0 Supply-Chain hardening: install.sh, release.yml, docker-compose.yml
   const composeYml = fs.readFileSync(path.join(repoDir, "docker-compose.yml"), "utf8");
 
   // install.sh
-  assert.match(installSh, /REPO_REGEX="\$\(printf '%s' "\$\{REPO\}" \| sed 's\/\\\.\//);
-  assert.match(installSh, /--certificate-identity-regexp "\^https:\/\/github\\\\\.com\/\$\{REPO_REGEX\}\/\\\\\.github\/workflows\/release\\\\\.yml@refs\/tags\/"/);
+  assert.match(installSh, /REQUIRE_SIGNATURE="\$\{VIGIL_REQUIRE_SIGNATURE:-0\}"/);
+  assert.match(installSh, /resolve_latest_tag\(\)/);
+  assert.match(installSh, /RESOLVED_TAG="/);
+  assert.match(installSh, /--certificate-identity-regexp "\^https:\/\/github\\\\\.com\/\$\{REPO_REGEX\}\/\\\\\.github\/workflows\/release\\\\\.yml@refs\/tags\/\$\{TAG_REGEX\}\$"/);
   assert.match(installSh, /--signer-workflow "\$\{REPO\}\/\.github\/workflows\/release\.yml"/);
+  assert.match(installSh, /--source-ref "refs\/tags\/\$\{RESOLVED_TAG\}"/);
+  assert.match(installSh, /does not match expected release tag/);
   assert.match(installSh, /tar -tvzf "\$\{_archive\}"/);
   assert.match(installSh, /VIGIL_EXPECTED_SHA256/);
   assert.match(installSh, /--expected-sha256/);
@@ -140,5 +144,5 @@ test("v0.5.0 Supply-Chain hardening: install.sh, release.yml, docker-compose.yml
   ]) {
     assert.ok(composeYml.includes(k), `docker-compose.yml missing ${k}`);
   }
-  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.3\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
+  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.4\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
 });

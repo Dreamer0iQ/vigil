@@ -307,7 +307,6 @@ func IsNonReversibleActionType(actionType string) bool {
 		"node_repin",
 		"node_unquarantine",
 		"node_set_cloud",
-		"cloud_firewall_lock",
 		"cloud_snapshot",
 		"cloud_power_off",
 		"cloud_suspend",
@@ -365,12 +364,13 @@ func isSnapshotMarkedNonReversible(snapshotJSON string) bool {
 		return false
 	}
 	var obj struct {
-		Reversible *bool `json:"reversible"`
+		Reversible    *bool `json:"reversible"`
+		NonReversible bool  `json:"non_reversible"`
 	}
 	if err := json.Unmarshal([]byte(snapshotJSON), &obj); err != nil {
 		return false
 	}
-	return obj.Reversible != nil && !*obj.Reversible
+	return (obj.Reversible != nil && !*obj.Reversible) || obj.NonReversible
 }
 
 func isSnapshotUndoAttempted(snapshotJSON string) bool {

@@ -157,3 +157,100 @@ func TestSimulatePackagePatchDryRunAndSafeguards(t *testing.T) {
 		t.Fatalf("expected stale cache flagged patchable so apply refreshes apt-get update, got %+v", simStale)
 	}
 }
+
+func TestV053AuditPatchPackageKernelLocaleTOCTOUAndDistroRemovals(t *testing.T) {
+	oldLook := lookPathFn
+	oldRun := runCmdFn
+	oldProtect := isProtectSystemFn
+	t.Cleanup(func() {
+		lookPathFn = oldLook
+		runCmdFn = oldRun
+		isProtectSystemFn = oldProtect
+	})
+	isProtectSystemFn = func() bool { return false }
+
+	var avail map[string]bool
+	lookPathFn = func(file string) (string, error) {
+		if avail[file] {
+			return "/usr/bin/" + file, nil
+		}
+		return "", fmt.Errorf("%s not found", file)
+	}
+
+	reg := NewRegistry(Deps{NodeID: "n1"})
+
+	// 1. Kernel packages are refused fail-closed directly in patch_package (even with Guard == nil).
+	ranAny := false
+	runCmdFn = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		ranAny = true
+		return nil, nil
+	}
+	avail = map[string]bool{"apt-get": true}
+	resKern := reg.Execute(context.Background(), core.ToolCall{
+		ID:        "pp-kern",
+		Name:      "patch_package",
+		Arguments: `{"package":"linux-image-6.8.0-generic"}`,
+	}, true)
+	if !resKern.IsError || !strings.Contains(resKern.Content, "kernel package") || ranAny {
+		t.Fatalf("expected kernel package refused without shelling out, res=%+v ran=%v", resKern, ranAny)
+	}
+
+	// 2. LC_ALL=C passed in simulate_package_patch + post-update apt simulate Remv blocks real apt install!
+	var cmds []string
+	avail = map[string]bool{"apt-get": true, "apt-cache": true}
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		joined := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, joined)
+		switch {
+		case name == "dpkg-query":
+			return []byte("install ok installed\tcurl\t\n"), nil
+		case strings.Contains(joined, "apt-get install --simulate"):
+			return []byte("Inst curl [7.88] (7.89)\nRemv openssh-server\n"), nil
+		}
+		return []byte(""), nil
+	}
+	resTOCTOU := reg.Execute(context.Background(), core.ToolCall{
+		ID:        "pp-toctou",
+		Name:      "patch_package",
+		Arguments: `{"package":"curl"}`,
+	}, true)
+	if !resTOCTOU.IsError || !strings.Contains(resTOCTOU.Content, "dry-run refused") {
+		t.Fatalf("expected post-update Remv simulation to abort install, got %+v", resTOCTOU)
+	}
+	for _, c := range cmds {
+		if strings.Contains(c, "apt-get install -y") {
+			t.Fatalf("real apt-get install -y ran despite post-update Remv simulation: %v", cmds)
+		}
+	}
+
+	// 3. apk Deleting in --simulate and dnf Removing: in --assumeno block real upgrades!
+	avail = map[string]bool{"apk": true}
+	cmds = nil
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		joined := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, joined)
+		if strings.Contains(joined, "--simulate") {
+			return []byte("(1/2) Deleting openssh\n"), nil
+		}
+		return []byte("OK"), nil
+	}
+	resAPK := reg.Execute(context.Background(), core.ToolCall{ID: "pp-apk-rem", Name: "patch_package", Arguments: `{"package":"openssl"}`}, true)
+	if !resAPK.IsError || len(cmds) != 2 {
+		t.Fatalf("expected apk Deleting in --simulate to stop before real upgrade, res=%+v cmds=%v", resAPK, cmds)
+	}
+
+	avail = map[string]bool{"dnf": true}
+	cmds = nil
+	runCmdFn = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		joined := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, joined)
+		if strings.Contains(joined, "--assumeno") {
+			return []byte("Removing:\n openssh-server x86_64\n"), fmt.Errorf("exit status 1")
+		}
+		return []byte("OK"), nil
+	}
+	resDNF := reg.Execute(context.Background(), core.ToolCall{ID: "pp-dnf-rem", Name: "patch_package", Arguments: `{"package":"openssl"}`}, true)
+	if !resDNF.IsError || len(cmds) != 2 {
+		t.Fatalf("expected dnf Removing in --assumeno to stop before real upgrade, res=%+v cmds=%v", resDNF, cmds)
+	}
+}

@@ -960,9 +960,10 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 
 // isVerifiedOwnerSessionPeerIP checks whether an SSH peer IP belongs to a
 // cryptographically/explicitly verified owner session (`ownerSessionIPs`, active
-// `ownerIPs` whitelist, or explicit `ownerCIDRs`) and has not been revoked.
-// Loopback, link-local, infrastructure peer IPs, Tailscale, WireGuard, and
-// generic `activeSSHIPsFn` sessions are NEVER trusted here.
+// `ownerIPs` whitelist, or single-host `ownerCIDRs` when no SSH key fingerprints
+// are configured) and has not been revoked. Loopback, link-local, broad CIDR
+// subnets, infrastructure peer IPs, Tailscale, WireGuard, and generic
+// `activeSSHIPsFn` sessions are NEVER trusted here.
 func (g *Guard) isVerifiedOwnerSessionPeerIP(ip string) bool {
 	if g == nil {
 		return false
@@ -999,10 +1000,15 @@ func (g *Guard) isVerifiedOwnerSessionPeerIP(ip string) bool {
 		g.mu.RUnlock()
 		return true
 	}
-	for _, pfx := range g.ownerCIDRs {
-		if pfx.Contains(addr) {
-			g.mu.RUnlock()
-			return true
+	// Never trust broad shared subnets (/24 VPN/office/NAT) for fanotify / freeze
+	// suppression, and when owner SSH key fingerprints are configured, require a
+	// cryptographic key-login / explicit runtime owner session rather than any CIDR.
+	if len(g.ownerFPs) == 0 {
+		for _, pfx := range g.ownerCIDRs {
+			if pfx.Bits() == addr.BitLen() && pfx.Contains(addr) {
+				g.mu.RUnlock()
+				return true
+			}
 		}
 	}
 	g.mu.RUnlock()

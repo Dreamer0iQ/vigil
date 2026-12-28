@@ -202,4 +202,31 @@ func TestJournalReversibilityAndConfirmHelpers(t *testing.T) {
 	if CanConfirmAction(core.ActionRecord{Status: core.ActionStatusConfirmed, DeadmanExpiresAt: &futureDM}, now) {
 		t.Fatal("expected CanConfirmAction=false for confirmed action")
 	}
+
+	// v0.5.3: cloud_firewall_lock is 24h undoable when applied + UndoExpiresAt set, and
+	// rejected when non_reversible/reversible=false is flagged in SnapshotJSON.
+	if IsNonReversibleActionType("cloud_firewall_lock") {
+		t.Fatal("cloud_firewall_lock must NOT be permanently non-reversible")
+	}
+	if !CanUndoAction(core.ActionRecord{ActionType: "cloud_firewall_lock", Status: core.ActionStatusApplied, UndoExpiresAt: &futureUndo}, now) {
+		t.Fatal("expected CanUndoAction=true for applied cloud_firewall_lock with valid UndoExpiresAt")
+	}
+	if CanUndoAction(core.ActionRecord{ActionType: "cloud_firewall_lock", Status: core.ActionStatusApplied, UndoExpiresAt: &futureUndo, SnapshotJSON: `{"non_reversible":true}`}, now) {
+		t.Fatal("expected CanUndoAction=false when snapshot sets non_reversible=true")
+	}
+
+	// v0.5.3: IsKernelPackageName & Guard.CheckAction("patch_package", kernel...) fail closed.
+	g := NewGuard(config.DefaultConfig())
+	for _, kp := range []string{"linux", "kernel", "linux-image-6.8.0-generic", "linux-headers-generic", "kernel-core"} {
+		if !IsKernelPackageName(kp) {
+			t.Fatalf("expected IsKernelPackageName(%q) = true", kp)
+		}
+		err := g.CheckAction("patch_package", kp, map[string]any{"package": kp})
+		if !errors.Is(err, ErrDangerousAction) {
+			t.Fatalf("expected CheckAction(patch_package, %q) ErrDangerousAction, got %v", kp, err)
+		}
+	}
+	if IsKernelPackageName("openssl") {
+		t.Fatal("openssl must not be classified as kernel package")
+	}
 }

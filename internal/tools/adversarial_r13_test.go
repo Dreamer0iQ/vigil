@@ -351,15 +351,19 @@ func TestAdversarialPatchPackageHardeningMultiDistroAndProtectSystem(t *testing.
 	avail = map[string]bool{"apk": true}
 	cmds = nil
 	resAPK := reg.Execute(ctx, core.ToolCall{ID: "pp-apk", Name: "patch_package", Arguments: `{"package":"openssl"}`}, true)
-	if resAPK.IsError || !slices.Contains(cmds, "apk upgrade --no-cache -- openssl") {
-		t.Fatalf("expected apk upgrade --no-cache branch, res=%+v cmds=%v", resAPK, cmds)
+	if resAPK.IsError ||
+		!slices.Contains(cmds, "env LC_ALL=C apk upgrade --simulate --no-cache -- openssl") ||
+		!slices.Contains(cmds, "env LC_ALL=C apk upgrade --no-cache -- openssl") {
+		t.Fatalf("expected apk simulate + upgrade --no-cache branch, res=%+v cmds=%v", resAPK, cmds)
 	}
 
 	avail = map[string]bool{"dnf": true}
 	cmds = nil
 	resDNF := reg.Execute(ctx, core.ToolCall{ID: "pp-dnf", Name: "patch_package", Arguments: `{"package":"openssl"}`}, true)
-	if resDNF.IsError || !slices.Contains(cmds, "dnf upgrade -y -- openssl") {
-		t.Fatalf("expected dnf upgrade -y branch, res=%+v cmds=%v", resDNF, cmds)
+	if resDNF.IsError ||
+		!slices.Contains(cmds, "env LC_ALL=C dnf upgrade --assumeno -- openssl") ||
+		!slices.Contains(cmds, "env LC_ALL=C dnf upgrade -y --setopt=clean_requirements_on_remove=False -- openssl") {
+		t.Fatalf("expected dnf assumeno + non-removing upgrade branch, res=%+v cmds=%v", resDNF, cmds)
 	}
 }
 

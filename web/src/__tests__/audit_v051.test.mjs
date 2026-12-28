@@ -84,6 +84,22 @@ test("v0.5.1 B9: canUndoAction and canConfirmAction reject confirmed, expired, a
     false
   );
 
+  // cloud_firewall_lock IS undoable for 24h when backed by an unlock snapshot,
+  // and fails closed without undo_expires_at or when can_undo=false.
+  assert.equal(NON_REVERSIBLE_ACTION_TYPES.has("cloud_firewall_lock"), false);
+  assert.equal(
+    canUndoAction({ status: "applied", action_type: "cloud_firewall_lock", undo_expires_at: futureUndo }, now),
+    true
+  );
+  assert.equal(
+    canUndoAction({ status: "applied", action_type: "cloud_firewall_lock" }, now),
+    false
+  );
+  assert.equal(
+    canUndoAction({ status: "applied", action_type: "cloud_firewall_lock", undo_expires_at: futureUndo, can_undo: false }, now),
+    false
+  );
+
   // Non-reversible actions must NEVER be undoable.
   for (const actType of [
     "patch_package",
@@ -94,7 +110,6 @@ test("v0.5.1 B9: canUndoAction and canConfirmAction reject confirmed, expired, a
     "node_repin",
     "node_unquarantine",
     "node_set_cloud",
-    "cloud_firewall_lock",
     "cloud_snapshot",
     "cloud_power_off",
     "cloud_suspend",

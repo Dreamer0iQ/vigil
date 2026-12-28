@@ -269,6 +269,9 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 			if !reValidAptPkg.MatchString(pkg) {
 				return "", fmt.Errorf("invalid package name %q", p.Package)
 			}
+			if policy.IsKernelPackageName(pkg) {
+				return "", fmt.Errorf("patch_package %s refused: kernel package requires manual maintenance upgrade & host reboot", pkg)
+			}
 			if deps.Guard != nil {
 				if err := deps.Guard.CheckAction("patch_package", pkg, map[string]any{"package": pkg}); err != nil {
 					return "", fmt.Errorf("policy denied: %w", err)
@@ -291,6 +294,11 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 				resolved, rErr := resolveAptTargets(cmdCtx, pkg)
 				if rErr != nil || len(resolved) == 0 {
 					return "", fmt.Errorf("patch_package %s refused (fail-closed): %w", pkg, rErr)
+				}
+				for _, tgt := range resolved {
+					if policy.IsKernelPackageName(tgt) {
+						return "", fmt.Errorf("patch_package %s refused: resolved kernel package %q requires manual maintenance upgrade & host reboot", pkg, tgt)
+					}
 				}
 				targets = resolved
 			case hasBinary("apk"):
@@ -352,7 +360,22 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 					return failAction(strings.TrimSpace(string(updOut)), fmt.Errorf("apt-get update failed: %w", updErr))
 				}
 
+				// Re-verify post-update dependency resolution BEFORE applying real install (eliminates update TOCTOU).
+				simArgs := append([]string{
+					"LC_ALL=C",
+					"DEBIAN_FRONTEND=noninteractive",
+					"apt-get", "install", "--simulate", "--only-upgrade", "--no-remove",
+					"-o", "DPkg::Lock::Timeout=15",
+					"--",
+				}, targets...)
+				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", simArgs...)
+				simOutStr := strings.TrimSpace(string(simOut))
+				if simErr != nil || aptSimulateOutputHasRemovalOrError(simOutStr) {
+					return failAction(simOutStr, fmt.Errorf("post-update dry-run refused upgrade (conflicts or removals): %v", simErr))
+				}
+
 				cmdArgs := []string{
+					"LC_ALL=C",
 					"DEBIAN_FRONTEND=noninteractive",
 					"UCF_FORCE_CONFFOLD=1",
 					"APT_LISTCHANGES_FRONTEND=none",
@@ -366,11 +389,19 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 				cmdArgs = append(cmdArgs, targets...)
 				out, err = runPkgManagerCmd(cmdCtx, "env", cmdArgs...)
 			case "apk":
-				out, err = runPkgManagerCmd(cmdCtx, "apk", "upgrade", "--no-cache", "--", pkg)
-			case "dnf":
-				out, err = runPkgManagerCmd(cmdCtx, "dnf", "upgrade", "-y", "--", pkg)
-			case "yum":
-				out, err = runPkgManagerCmd(cmdCtx, "yum", "upgrade", "-y", "--", pkg)
+				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--no-cache", "--", pkg)
+				simOutStr := strings.TrimSpace(string(simOut))
+				if simErr != nil || apkSimulateHasDeletion(simOutStr) {
+					return failAction(simOutStr, fmt.Errorf("apk pre-apply simulate refused upgrade: %v", simErr))
+				}
+				out, err = runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--no-cache", "--", pkg)
+			case "dnf", "yum":
+				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "--assumeno", "--", pkg)
+				simOutStr := strings.TrimSpace(string(simOut))
+				if rpmSimulateHasRemovalOrError(simOutStr, simErr) {
+					return failAction(simOutStr, fmt.Errorf("%s pre-apply simulate refused upgrade (conflicts or removals): %v", pkgMgr, simErr))
+				}
+				out, err = runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "-y", "--setopt=clean_requirements_on_remove=False", "--", pkg)
 			}
 
 			outStr := strings.TrimSpace(string(out))
@@ -395,6 +426,45 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 func hasBinary(name string) bool {
 	_, err := lookPathFn(name)
 	return err == nil
+}
+
+func aptSimulateOutputHasRemovalOrError(outStr string) bool {
+	for _, rawLine := range strings.Split(outStr, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "Remv ") || strings.HasPrefix(line, "E:") {
+			return true
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "unmet dependencies") ||
+			strings.Contains(lower, "broken packages") ||
+			strings.Contains(lower, "unable to correct problems") {
+			return true
+		}
+	}
+	return false
+}
+
+func apkSimulateHasDeletion(outStr string) bool {
+	for _, rawLine := range strings.Split(outStr, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Deleting ") ||
+			strings.HasPrefix(line, "Purging ") ||
+			strings.Contains(line, ") Deleting ") ||
+			strings.Contains(line, ") Purging ") {
+			return true
+		}
+	}
+	return false
+}
+
+func rpmSimulateHasRemovalOrError(outStr string, simErr error) bool {
+	lower := strings.ToLower(outStr)
+	hasRemove := strings.Contains(lower, "\nremoving:") || strings.HasPrefix(lower, "removing:")
+	hasError := strings.Contains(lower, "error:") || strings.Contains(lower, "problem:") || strings.Contains(lower, "conflicting requests")
+	return hasRemove || hasError || (simErr != nil && !strings.Contains(lower, "operation aborted"))
 }
 
 const (

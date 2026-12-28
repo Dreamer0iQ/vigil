@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -373,10 +374,13 @@ func vulnPatchErrorStatus(err error) int {
 		return http.StatusForbidden
 	}
 	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "invalid ") || strings.Contains(lower, "required") || strings.Contains(lower, "kernel package") {
+	if strings.Contains(lower, "quarantined") || strings.Contains(lower, "not open") || strings.Contains(lower, "cannot be patched") {
+		return http.StatusConflict
+	}
+	if strings.Contains(lower, "invalid ") || strings.Contains(lower, "required") || strings.Contains(lower, "kernel package") || strings.Contains(lower, "dry-run") {
 		return http.StatusBadRequest
 	}
-	if strings.Contains(lower, "policy denied") {
+	if strings.Contains(lower, "policy denied") || strings.Contains(lower, "refused") {
 		return http.StatusForbidden
 	}
 	return http.StatusInternalServerError
@@ -396,6 +400,34 @@ func (s *Server) handlePlanVulnPatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "vulnerability id is required")
 		return
 	}
+	if _, loaded := s.planningVulns.LoadOrStore(id, struct{}{}); loaded {
+		writeError(w, http.StatusConflict, fmt.Sprintf("patch plan for vulnerability %s is already running", id))
+		return
+	}
+	defer s.planningVulns.Delete(id)
+
+	if s.patchPlanSem != nil {
+		select {
+		case s.patchPlanSem <- struct{}{}:
+			defer func() { <-s.patchPlanSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusTooManyRequests, "too many concurrent patch pre-flight checks in progress; retry shortly")
+			return
+		}
+	}
+	if s.patchPlanLimiter != nil {
+		if allowed, retryAfter := s.patchPlanLimiter.allow("global", time.Now()); !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "patch pre-flight rate limit exceeded; retry shortly")
+			return
+		}
+	}
+
 	plan, err := s.deps.PlanVulnPatchFn(r.Context(), id)
 	if err != nil {
 		writeError(w, vulnPatchErrorStatus(err), s.redact(netguard.SanitizeURLError(err).Error()))
@@ -427,7 +459,11 @@ func (s *Server) handleApplyVulnPatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 		return
 	}
-	lockKey := "vuln-patch:" + strings.ToLower(strings.TrimSpace(v.NodeID)) + ":" + strings.ToLower(strings.TrimSpace(v.Pkg))
+	nodeKey := strings.ToLower(strings.TrimSpace(v.NodeID))
+	if nodeKey == "" {
+		nodeKey = "local"
+	}
+	lockKey := "vuln-patch:" + nodeKey
 	unlockPatch := s.vulnLocks.lock(lockKey)
 	defer unlockPatch()
 
@@ -892,6 +928,10 @@ func (s *Server) applyNodeCloudBinding(w http.ResponseWriter, r *http.Request, n
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type cloudLockSnapshotter interface {
+	FirewallLockWithSnapshot(ctx context.Context, node core.NodeInfo) (string, error)
+}
+
 func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.PathValue("id"))
 	var req nodeCloudRequest
@@ -956,10 +996,15 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var snapshotID string
+	var lockSnapJSON string
 	var err error
 	switch action {
 	case "firewall_lock":
-		err = ctrl.FirewallLock(r.Context(), *target)
+		if snapCtrl, ok := ctrl.(cloudLockSnapshotter); ok {
+			lockSnapJSON, err = snapCtrl.FirewallLockWithSnapshot(r.Context(), *target)
+		} else {
+			err = ctrl.FirewallLock(r.Context(), *target)
+		}
 	case "snapshot":
 		snapshotID, err = ctrl.Snapshot(r.Context(), *target)
 	case "power_off":
@@ -980,19 +1025,41 @@ func (s *Server) handleNodeCloudAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status = core.ActionStatusFailed
 	}
+	_, canUnlock := ctrl.(core.CloudUnlocker)
+	now := time.Now().UTC()
+	var undoExp *time.Time
+	if action == "firewall_lock" && err == nil && canUnlock {
+		exp := now.Add(24 * time.Hour)
+		undoExp = &exp
+	}
 	var auditWarn string
 	if s.deps.Store != nil {
 		params, _ := json.Marshal(map[string]any{"provider": ctrl.ProviderName(), "action": action})
-		snap, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
+		snapJSON := strings.TrimSpace(lockSnapJSON)
+		if snapJSON == "" {
+			if action == "firewall_lock" {
+				snapMap := map[string]any{"instance_id": target.CloudInstanceID}
+				if !canUnlock {
+					snapMap["reversible"] = false
+					snapMap["non_reversible"] = true
+				}
+				snapBytes, _ := json.Marshal(snapMap)
+				snapJSON = string(snapBytes)
+			} else {
+				snapBytes, _ := json.Marshal(map[string]any{"snapshot_id": snapshotID})
+				snapJSON = string(snapBytes)
+			}
+		}
 		auditWarn = s.saveAuditAction(r.Context(), &core.ActionRecord{
-			ID:           newID("act"),
-			NodeID:       target.ID,
-			ActionType:   "cloud_" + action,
-			Target:       target.Name,
-			ParamsJSON:   string(params),
-			SnapshotJSON: string(snap),
-			Status:       status,
-			CreatedAt:    time.Now().UTC(),
+			ID:            newID("act"),
+			NodeID:        target.ID,
+			ActionType:    "cloud_" + action,
+			Target:        target.Name,
+			ParamsJSON:    string(params),
+			SnapshotJSON:  snapJSON,
+			Status:        status,
+			UndoExpiresAt: undoExp,
+			CreatedAt:     now,
 		})
 	}
 	if err != nil {

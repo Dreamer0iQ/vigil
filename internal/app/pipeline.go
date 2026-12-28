@@ -528,7 +528,39 @@ func (a *App) triageDeterministic(ctx context.Context, inc *core.Incident) {
 	if a.notifierFn != nil {
 		nCtx, nCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer nCancel()
-		a.notifierFn(nCtx, inc)
+		skipDuplicateRemoteMayday := inc != nil && a.isRemoteNode(inc.NodeID) && isHubTamperOrMaydayIncident(inc) && inc.Status == core.IncidentStatusOpen
+		if !skipDuplicateRemoteMayday {
+			a.notifierFn(nCtx, inc)
+		}
+	}
+}
+
+// enqueueRemoteMaydayForTriage subjects incoming remote MAYDAY events to the per-node
+// LLM quota/USD budget and falls back to bounded deterministic Tier-0 triage instead
+// of spawning parallel LLM calls on an emergency storm.
+func (a *App) enqueueRemoteMaydayForTriage(ctx context.Context, nodeID string, inc *core.Incident) {
+	if a == nil || inc == nil || a.triage == nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(inc.Status), core.IncidentStatusOpen) {
+		return
+	}
+	detCtx := context.WithoutCancel(ctx)
+	if !a.triage.allowRemoteNodeLLMWithBudget(nodeID, core.SeverityCritical, a.dailyBudgetUSD()) {
+		slog.Warn("remote node MAYDAY LLM triage quota exceeded; degrading to Tier-0 deterministic triage",
+			"node", nodeID, "incident", inc.ID, "fingerprint", inc.Fingerprint)
+		a.triage.dispatchTier0(inc, func(cp *core.Incident) {
+			a.triageDeterministic(detCtx, cp)
+		})
+		return
+	}
+	res := a.triage.enqueueWithCooldownResult(inc, true)
+	if res == enqueueQueueFull {
+		slog.Warn("triage queue full for remote MAYDAY; dispatching bounded deterministic triage without LLM",
+			"node", nodeID, "incident", inc.ID, "fingerprint", inc.Fingerprint)
+		a.triage.dispatchEmergency(inc, func(cp *core.Incident) {
+			a.triageDeterministic(detCtx, cp)
+		})
 	}
 }
 

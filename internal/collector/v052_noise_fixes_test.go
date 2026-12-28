@@ -90,11 +90,13 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 		}
 	}
 
-	// Owner non-interactive SSH tree: sshd (9000) -> sudo (9001) -> python3 (9002)
+	// Owner non-interactive root SSH tree: sshd (9000) -> sudo (9001) -> python3 (9002),
+	// plus non-root child (9003) from the same verified SSH session (UID 1000).
 	mkProc(9000, 1, "sshd", "/usr/sbin/sshd", 0, 0)
 	_ = os.Symlink("socket:[90001]", filepath.Join(procRoot, "9000", "fd", "3"))
 	mkProc(9001, 9000, "sudo", "/usr/bin/sudo", 0, 0)
 	mkProc(9002, 9001, "python3", pyBin, 0, 0)
+	mkProc(9003, 9000, "python3", pyBin, 1000, 1000)
 
 	// Non-owner / attacker SSH tree: sshd (9100) -> python3 (9101)
 	mkProc(9100, 1, "sshd", "/usr/sbin/sshd", 0, 0)
@@ -132,9 +134,8 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 	})
 	now := time.Now().UTC()
 
-	// 1. Owner non-interactive SSH read AND write/swap on config.yaml, vigil.env, ephemeral_web_token -> SUPPRESSED
-	//    AND activates SuppressSelfWrite so immediate inotify write/swap events stay quiet too.
-	swapPath := filepath.Join(vigilDir, ".config.yaml.swp")
+	// 1. Owner non-interactive root SSH read-only access on config dir and config.yaml -> SUPPRESSED
+	//    and MUST NOT trigger SuppressSelfWrite (must not blind inotify for other PIDs).
 	for _, tc := range []struct {
 		label string
 		path  string
@@ -142,39 +143,40 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 	}{
 		{"owner read config dir", vigilDir, fanOpen},
 		{"owner read config.yaml", cfgPath, fanOpen},
-		{"owner write config.yaml", cfgPath, fanModify},
-		{"owner read vigil.env", envPath, fanOpen},
-		{"owner write vigil.env", envPath, fanModify},
-		{"owner read ephemeral_web_token", ephTok, fanOpen},
-		{"owner write editor swap", swapPath, fanModify},
 	} {
 		maydays = nil
 		_, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", tc.path, tc.mask, 9002, 1, now, nil)
 		if !suppressed || len(maydays) != 0 {
-			t.Fatalf("%s: expected verified owner SSH access suppressed without MAYDAY, suppressed=%v maydays=%d", tc.label, suppressed, len(maydays))
+			t.Fatalf("%s: expected verified root owner SSH read-only access suppressed without MAYDAY, suppressed=%v maydays=%d", tc.label, suppressed, len(maydays))
 		}
 	}
-	if !ic.isSelfWriteSuppressed(cfgPath, now.Add(time.Second)) {
-		t.Fatal("expected config.yaml marked in selfWriteUntil during owner SuppressSelfWrite window")
-	}
-	if !ic.isBenignAtomicTempPath(swapPath) || !ic.hasActiveSelfWriteForTemp(swapPath, now.Add(time.Second)) {
-		t.Fatal("expected editor swap in config dir eligible for inotify suppression during owner SuppressSelfWrite window")
+	if ic.isSelfWriteSuppressed(cfgPath, now.Add(time.Second)) {
+		t.Fatal("fanotify read-only owner suppression MUST NOT arm SuppressSelfWrite / inotify blind window")
 	}
 
-	// 2. Private keys and custom canaries MUST ALWAYS fire CRITICAL MAYDAY, even for verified owner SSH!
+	// 2. Owner SSH write/modify on config.yaml, ANY access to vigil.env / ephemeral_web_token / swap files,
+	//    non-root UID reads, private keys, and custom canaries MUST ALWAYS fire CRITICAL MAYDAY!
+	swapPath := filepath.Join(vigilDir, ".config.yaml.swp")
 	for _, tc := range []struct {
 		label string
 		path  string
 		mask  uint64
+		pid   int
 	}{
-		{"owner read node.key", nodeKey, fanOpen},
-		{"owner write node.key", nodeKey, fanModify},
-		{"owner read tls.key", tlsKey, fanOpen},
-		{"owner read key swap", filepath.Join(dataDir, "keys", "node.key.swp"), fanModify},
-		{"owner read custom canary", customCanary, fanOpen},
+		{"owner write config.yaml", cfgPath, fanModify, 9002},
+		{"owner read vigil.env", envPath, fanOpen, 9002},
+		{"owner write vigil.env", envPath, fanModify, 9002},
+		{"owner read ephemeral_web_token", ephTok, fanOpen, 9002},
+		{"owner write editor swap", swapPath, fanModify, 9002},
+		{"owner non-root read config.yaml", cfgPath, fanOpen, 9003},
+		{"owner read node.key", nodeKey, fanOpen, 9002},
+		{"owner write node.key", nodeKey, fanModify, 9002},
+		{"owner read tls.key", tlsKey, fanOpen, 9002},
+		{"owner read key swap", filepath.Join(dataDir, "keys", "node.key.swp"), fanModify, 9002},
+		{"owner read custom canary", customCanary, fanOpen, 9002},
 	} {
 		maydays = nil
-		sig, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", tc.path, tc.mask, 9002, 1, now, nil)
+		sig, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", tc.path, tc.mask, tc.pid, 1, now, nil)
 		if suppressed || len(maydays) != 1 || sig.Severity != core.SeverityCritical {
 			t.Fatalf("%s: expected CRITICAL MAYDAY, got suppressed=%v maydays=%d sig=%+v", tc.label, suppressed, len(maydays), sig)
 		}

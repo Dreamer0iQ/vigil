@@ -311,12 +311,76 @@ func (a *App) ApplyVulnPatch(ctx context.Context, vulnID string) (*core.VulnPatc
 	if err != nil {
 		return nil, err
 	}
+	unlockNode := a.lockNodePatch(v.NodeID)
+	defer unlockNode()
+
+	// Re-read after acquiring the per-node patch lock to avoid TOCTOU races.
+	if freshV, gErr := a.sub.Store.GetVuln(ctx, vulnID); gErr == nil && freshV != nil {
+		v = freshV
+	} else if gErr != nil {
+		return nil, gErr
+	}
+	if !strings.EqualFold(strings.TrimSpace(v.Status), core.VulnStatusOpen) {
+		return nil, fmt.Errorf("vulnerability %s has status %q (not open)", v.ID, v.Status)
+	}
 	pkg := strings.TrimSpace(v.Pkg)
 	if !reSafePkgName.MatchString(pkg) {
 		return nil, fmt.Errorf("%w: invalid package name %q", errInvalidPatchTarget, v.Pkg)
 	}
 	if tools.IsKernelPackageName(pkg) {
 		return nil, fmt.Errorf("%w: kernel package %q requires a manual maintenance upgrade & host reboot", errInvalidPatchTarget, pkg)
+	}
+
+	if a.isRemoteNode(v.NodeID) {
+		if nodeInfo, nErr := a.sub.Store.GetNode(ctx, v.NodeID); nErr == nil && nodeInfo != nil {
+			if strings.EqualFold(string(nodeInfo.Status), string(core.NodeStatusTampered)) ||
+				strings.EqualFold(string(nodeInfo.Status), "quarantined") {
+				return nil, fmt.Errorf("node %s is quarantined (%s); unquarantine before patching", v.NodeID, nodeInfo.Status)
+			}
+		}
+		if disp := a.remoteHub(); disp != nil {
+			for _, ln := range disp.ListNodes() {
+				if ln.ID == v.NodeID &&
+					(strings.EqualFold(string(ln.Status), string(core.NodeStatusTampered)) ||
+						strings.EqualFold(string(ln.Status), "quarantined")) {
+					return nil, fmt.Errorf("node %s is quarantined (%s); unquarantine before patching", v.NodeID, ln.Status)
+				}
+			}
+		}
+	}
+
+	// Mandatory dry-run verification right before mutating host packages.
+	simCtx, simCancel := context.WithTimeout(ctx, 45*time.Second)
+	simOut, simErr := a.execReadOnlyTool(simCtx, v.NodeID, "simulate_package_patch", map[string]any{
+		"package":        pkg,
+		"service":        v.Service,
+		"target_version": v.PatchVersion,
+	})
+	simCancel()
+	if simErr == nil {
+		var sim core.VulnPatchSimulation
+		if uErr := json.Unmarshal([]byte(simOut), &sim); uErr != nil {
+			return nil, fmt.Errorf("dry-run simulation returned invalid JSON for %s: %w", pkg, uErr)
+		}
+		if sim.IsKernel || sim.RequiresReboot {
+			return nil, fmt.Errorf("%w: kernel package %q requires a manual maintenance upgrade & host reboot", errInvalidPatchTarget, pkg)
+		}
+		if !sim.CanPatch || len(sim.RemovedPackages) > 0 {
+			reason := strings.TrimSpace(sim.BlockReason)
+			if reason == "" && len(sim.RemovedPackages) > 0 {
+				reason = fmt.Sprintf("would remove packages: %s", strings.Join(sim.RemovedPackages, ", "))
+			}
+			if reason == "" {
+				reason = "package is not safely patchable"
+			}
+			return nil, fmt.Errorf("dry-run refused patch for %s: %s", pkg, reason)
+		}
+	} else if strings.Contains(strings.ToLower(simErr.Error()), "unknown tool") {
+		if !v.PatchAvailable {
+			return nil, fmt.Errorf("dry-run unavailable on older node agent and vulnerability %s is not marked patch_available", v.ID)
+		}
+	} else {
+		return nil, fmt.Errorf("dry-run pre-check failed for %s: %w", pkg, simErr)
 	}
 
 	preOpenIDs, _ := collectSiblingOpenVulns(ctx, a.sub.Store, v)

@@ -68,6 +68,7 @@ export function VulnsView({
   const [patchPlan, setPatchPlan] = useState<VulnPatchPlan | null>(null);
   const [patchPlanLoading, setPatchPlanLoading] = useState(false);
   const [patchPlanError, setPatchPlanError] = useState<string | null>(null);
+  const [patchApplyError, setPatchApplyError] = useState<string | null>(null);
   const [patchApplying, setPatchApplying] = useState(false);
 
   const buckets = useMemo(() => {
@@ -204,6 +205,7 @@ export function VulnsView({
     setPatchTarget(v);
     setPatchPlan(null);
     setPatchPlanError(null);
+    setPatchApplyError(null);
     setPatchPlanLoading(true);
     try {
       const plan = await onPlanPatch(v.id);
@@ -225,18 +227,21 @@ export function VulnsView({
     setPatchTarget(null);
     setPatchPlan(null);
     setPatchPlanError(null);
+    setPatchApplyError(null);
   };
 
   const confirmPatchApply = async (vulnId: string) => {
     if (!onApplyPatch) return;
+    setPatchApplyError(null);
     setPatchApplying(true);
     try {
       await onApplyPatch(vulnId);
       setPatchTarget(null);
       setPatchPlan(null);
       setPatchPlanError(null);
-    } catch {
-      // Toast handled by handleApplyVulnPatch; keep modal open so user sees failure context.
+      setPatchApplyError(null);
+    } catch (err: any) {
+      setPatchApplyError(String(err?.message || "Package patch failed"));
     } finally {
       setPatchApplying(false);
     }
@@ -380,6 +385,7 @@ export function VulnsView({
         loading={patchPlanLoading}
         applying={patchApplying}
         error={patchPlanError}
+        applyError={patchApplyError}
         onClose={closePatchModal}
         onConfirmApply={confirmPatchApply}
       />

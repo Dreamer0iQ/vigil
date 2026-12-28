@@ -59,14 +59,15 @@ var untrustedContentTools = map[string]struct{}{
 // PhaseResolve because they expose raw or high-risk attacker-influenced free-text
 // fields (paths, cron/unit details, HTTP status lines, OSV summaries, logs, argv).
 var phaseResolveExcludedReadTools = map[string]struct{}{
-	"read_logs":           {},
-	"http_probe":          {},
-	"read_config_snippet": {},
-	"inspect_process":     {},
-	"check_persistence":   {},
-	"audit_isolation":     {},
-	"check_proxy":         {},
-	"list_vulns":          {},
+	"read_logs":              {},
+	"http_probe":             {},
+	"read_config_snippet":    {},
+	"inspect_process":        {},
+	"check_persistence":      {},
+	"audit_isolation":        {},
+	"check_proxy":            {},
+	"list_vulns":             {},
+	"simulate_package_patch": {},
 }
 
 // partialUntrustedTools return structured telemetry that can still carry
@@ -75,15 +76,16 @@ var phaseResolveExcludedReadTools = map[string]struct{}{
 // Their outputs are wrapped inside escaped <untrusted_tool_output> delimiters in every phase
 // and also taint AskChat replies so they are never replayed as trusted assistant history.
 var partialUntrustedTools = map[string]struct{}{
-	"get_survival":       {},
-	"list_ports":         {},
-	"list_services":      {},
-	"check_persistence":  {},
-	"audit_isolation":    {},
-	"list_vulns":         {},
-	"check_proxy":        {},
-	"inspect_disk_usage": {},
-	"firewall_status":    {},
+	"get_survival":           {},
+	"list_ports":             {},
+	"list_services":          {},
+	"check_persistence":      {},
+	"audit_isolation":        {},
+	"list_vulns":             {},
+	"check_proxy":            {},
+	"inspect_disk_usage":     {},
+	"firewall_status":        {},
+	"simulate_package_patch": {},
 }
 
 type chatScopeContextKey struct{}

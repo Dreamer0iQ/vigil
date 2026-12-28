@@ -391,13 +391,8 @@ func (a *App) initHub(ctx context.Context) error {
 				qCtx, qCancel := context.WithTimeout(context.WithoutCancel(mCtx), 5*time.Second)
 				inc, gErr := a.sub.Store.GetIncidentByFingerprint(qCtx, node.ID, fmt.Sprintf("mayday:%s:%d", node.ID, ev.Seq))
 				qCancel()
-				if gErr == nil && inc != nil && strings.EqualFold(strings.TrimSpace(inc.Status), core.IncidentStatusOpen) {
-					res := a.triage.enqueueWithCooldownResult(inc, true)
-					if res == enqueueQueueFull {
-						a.triage.dispatchEmergency(inc, func(cp *core.Incident) {
-							a.triageIncident(context.Background(), cp)
-						})
-					}
+				if gErr == nil && inc != nil {
+					a.enqueueRemoteMaydayForTriage(mCtx, node.ID, inc)
 				}
 			}
 		},
@@ -534,7 +529,7 @@ func (a *App) isTelegramRussian() bool {
 	return config.NormalizeLang(a.cfg.Telegram.Lang) == "ru"
 }
 
-func (a *App) recordCloudActionAudit(ctx context.Context, node core.NodeInfo, provider, action, snapshotID, lockSnapshotJSON string, actionErr error) {
+func (a *App) recordCloudActionAudit(ctx context.Context, node core.NodeInfo, provider, action, snapshotID, lockSnapshotJSON string, canUnlock bool, actionErr error) {
 	now := time.Now().UTC()
 	status := core.ActionStatusApplied
 	if actionErr != nil {
@@ -543,18 +538,29 @@ func (a *App) recordCloudActionAudit(ctx context.Context, node core.NodeInfo, pr
 	if a.sub != nil && a.sub.Store != nil {
 		snapJSON := strings.TrimSpace(lockSnapshotJSON)
 		if snapJSON == "" {
-			snapJSON = mustMarshalJSON(map[string]any{"snapshot_id": snapshotID})
+			snapMap := map[string]any{"snapshot_id": snapshotID}
+			if action == "firewall_lock" && !canUnlock {
+				snapMap["reversible"] = false
+				snapMap["non_reversible"] = true
+			}
+			snapJSON = mustMarshalJSON(snapMap)
+		}
+		var undoExp *time.Time
+		if action == "firewall_lock" && actionErr == nil && canUnlock {
+			t := now.Add(24 * time.Hour)
+			undoExp = &t
 		}
 		sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_ = a.sub.Store.SaveAction(sCtx, &core.ActionRecord{
-			ID:           newActionID(),
-			NodeID:       firstNonEmpty(node.ID, a.localNodeName()),
-			ActionType:   "cloud_" + action,
-			Target:       firstNonEmpty(node.Name, firstNonEmpty(node.ID, a.localNodeName())),
-			ParamsJSON:   mustMarshalJSON(map[string]any{"provider": provider, "action": action, "via": "telegram"}),
-			SnapshotJSON: snapJSON,
-			Status:       status,
-			CreatedAt:    now,
+			ID:            newActionID(),
+			NodeID:        firstNonEmpty(node.ID, a.localNodeName()),
+			ActionType:    "cloud_" + action,
+			Target:        firstNonEmpty(node.Name, firstNonEmpty(node.ID, a.localNodeName())),
+			ParamsJSON:    mustMarshalJSON(map[string]any{"provider": provider, "action": action, "via": "telegram"}),
+			SnapshotJSON:  snapJSON,
+			Status:        status,
+			UndoExpiresAt: undoExp,
+			CreatedAt:     now,
 		})
 		cancel()
 	}
@@ -692,7 +698,8 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			} else {
 				err = ctrl.FirewallLock(cCtx, n)
 			}
-			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "firewall_lock", "", lockSnapJSON, err)
+			_, canUnlock := ctrl.(cloudLockUnlocker)
+			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "firewall_lock", "", lockSnapJSON, canUnlock, err)
 			if err != nil {
 				return "", err
 			}
@@ -706,14 +713,14 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			ctrl := a.cloudForNodeScoped(n, isLocal)
 			snap, err := ctrl.Snapshot(cCtx, n)
 			if err != nil {
-				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", "", "", err)
+				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", "", "", false, err)
 				return "", err
 			}
 			if err := ctrl.PowerOff(cCtx, n); err != nil {
-				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", err)
+				a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", false, err)
 				return "", fmt.Errorf("snapshot %s taken, poweroff failed: %w", snap, err)
 			}
-			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", nil)
+			a.recordCloudActionAudit(cCtx, n, ctrl.ProviderName(), "snap_off", snap, "", false, nil)
 			if a.isTelegramRussian() {
 				return fmt.Sprintf("Снимок %s создан, узел %s выключен", snap, n.Name), nil
 			}

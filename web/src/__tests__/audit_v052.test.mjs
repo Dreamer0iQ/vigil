@@ -135,6 +135,7 @@ test("v0.5.2: Safe Fix / Patch modal, helpers, and API wiring exist across Web U
   const dataSrc = fs.readFileSync(path.join(webDir, "src/hooks/useVigilData.ts"), "utf8");
   const tablesSrc = fs.readFileSync(path.join(webDir, "src/views/vulns/VulnTables.tsx"), "utf8");
   const modalSrc = fs.readFileSync(path.join(webDir, "src/views/vulns/VulnPatchModal.tsx"), "utf8");
+  const viewSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
 
   assert.match(dataSrc, /\/patch-plan/);
   assert.match(dataSrc, /\/patch`/);
@@ -142,6 +143,10 @@ test("v0.5.2: Safe Fix / Patch modal, helpers, and API wiring exist across Web U
   assert.match(tablesSrc, /onRequestPackagePatch/);
   assert.match(modalSrc, /Apply Patch/);
   assert.match(modalSrc, /Dry-run simulation output/);
+  assert.match(modalSrc, /applyError/);
+  assert.match(modalSrc, /title="Patch failed"/);
+  assert.match(viewSrc, /setPatchApplyError\(/);
+  assert.match(viewSrc, /applyError=\{patchApplyError\}/);
 });
 
 test("v0.5.2: audit UX regressions (NodesView cloud binding, ProvidersView dirty/rollback, GraphView SSE/inspected, CronView, clearSensitiveState)", () => {

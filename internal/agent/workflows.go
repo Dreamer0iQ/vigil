@@ -183,10 +183,11 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	if len(sanitized.InjectionSignals) > 0 || pass2Injection.Load() {
 		verdict.Headline = ""
 	}
-	verdict.Headline = e.redactText(verdict.Headline)
+	verdict.Headline = sanitizeVerdictHeadline(e.redactText(verdict.Headline))
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 
+	prevTitle := inc.Title
 	applyVerdictToIncident(inc, verdict)
 	inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 	saveCtx := ctx
@@ -207,7 +208,7 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 			}
 		}
 	}
-	if strings.TrimSpace(verdict.Headline) != "" && e.store != nil {
+	if inc.Title != prevTitle && strings.TrimSpace(inc.Title) != "" && e.store != nil {
 		if titleUpdater, ok := e.store.(core.IncidentTitleUpdater); ok {
 			if err := titleUpdater.UpdateActiveIncidentTitle(saveCtx, inc.ID, inc.Title); err != nil {
 				slog.Warn("agent: narrow incident title update failed", "incident_id", inc.ID, "err", err)
@@ -336,7 +337,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		verdict.RecommendedAction = core.ActionManual
 	}
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
-	verdict.Headline = e.redactText(verdict.Headline)
+	verdict.Headline = sanitizeVerdictHeadline(e.redactText(verdict.Headline))
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 	if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", planned); ev != "" {
@@ -1008,8 +1009,15 @@ func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
 			inc.Verdict = v.Verdict
 		}
 	}
-	if hl := strings.TrimSpace(v.Headline); hl != "" {
-		inc.Title = hl
+	if hl := sanitizeVerdictHeadline(v.Headline); hl != "" {
+		// Preserve Hub tamper/heartbeat titles and non-JSON legacy collector titles
+		// so LLM headlines never suppress alerts or pollute text-based extractors.
+		isHubSrc := strings.EqualFold(strings.TrimSpace(inc.Source), "hub")
+		trimmedEv := strings.TrimSpace(inc.Evidence)
+		hasPlainTextEv := trimmedEv != "" && !json.Valid([]byte(trimmedEv))
+		if !isHubSrc && !hasPlainTextEv {
+			inc.Title = hl
+		}
 	}
 	inc.Summary = v.Summary
 	inc.CanResolve = v.CanResolve

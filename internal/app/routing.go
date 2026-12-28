@@ -510,11 +510,13 @@ func (e *hubRoutingEngine) verifyDeterministicResolve(ctx context.Context, inc *
 		} else {
 			_ = json.Unmarshal([]byte(out), &svcs)
 		}
+		found := false
 		for _, sv := range svcs {
 			normName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sv.Name), ".service"))
 			if normName != normTarget && !strings.EqualFold(strings.TrimSpace(sv.Name), targetName) {
 				continue
 			}
+			found = true
 			wantActive := op == "restart" || op == "start" || op == ""
 			wantStopped := op == "stop" || op == "disable"
 			if wantActive && !sv.Active {
@@ -529,6 +531,11 @@ func (e *hubRoutingEngine) verifyDeterministicResolve(ctx context.Context, inc *
 			}
 			break
 		}
+		if len(svcs) == 0 || !found {
+			reason := fmt.Sprintf("target %s missing from %s verification snapshot", targetName, verifyTool)
+			saveVerifyStep(false, reason)
+			return false, reason
+		}
 		saveVerifyStep(true, "service state confirmed")
 		return true, ""
 
@@ -538,7 +545,12 @@ func (e *hubRoutingEngine) verifyDeterministicResolve(ctx context.Context, inc *
 			return true, ""
 		}
 		trimmed := strings.TrimSpace(out)
-		if trimmed != "" {
+		if op == "block_ip" || op == "close_port" {
+			if trimmed == "" {
+				reason := fmt.Sprintf("empty %s output; cannot confirm %s", verifyTool, op)
+				saveVerifyStep(false, reason)
+				return false, reason
+			}
 			if op == "block_ip" {
 				ip := strParam("ip")
 				bareIP := strings.TrimSuffix(strings.TrimSuffix(ip, "/32"), "/128")
@@ -566,7 +578,12 @@ func (e *hubRoutingEngine) verifyDeterministicResolve(ctx context.Context, inc *
 			saveVerifyStep(true, "firewall CLI unavailable; verification skipped")
 			return true, ""
 		}
-		if strings.TrimSpace(out) != "" && ip != "" && !strings.Contains(out, ip) && !strings.Contains(out, bareIP) {
+		if strings.TrimSpace(out) == "" {
+			reason := fmt.Sprintf("empty %s output; cannot verify ban", verifyTool)
+			saveVerifyStep(false, reason)
+			return false, reason
+		}
+		if ip != "" && !strings.Contains(out, ip) && !strings.Contains(out, bareIP) {
 			reason := fmt.Sprintf("banned target %s missing from %s output", ip, verifyTool)
 			saveVerifyStep(false, reason)
 			return false, reason
