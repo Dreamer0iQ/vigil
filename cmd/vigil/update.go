@@ -120,8 +120,8 @@ func printUpdateUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --require-signature        Abort if neither cosign nor gh attestation is available")
 	fmt.Fprintln(w, "  --force                    Reinstall even when current version matches target")
 	fmt.Fprintln(w, "  --no-restart               (Linux) Skip restarting vigil systemd service after update")
-	fmt.Fprintln(w, "  --auto-restart             (Linux node) Restart vigil service without prompting")
-	fmt.Fprintln(w, "  -y, --yes                  Non-interactive confirmation")
+	fmt.Fprintln(w, "  --auto-restart             (Linux node) Restart vigil service without prompting (use after Hub re-pin)")
+	fmt.Fprintln(w, "  -y, --yes                  Non-interactive confirmation (skips node restart so Hub re-pin runs first)")
 	fmt.Fprintln(w, "  -h, --help                 Show this help")
 }
 
@@ -220,13 +220,14 @@ func runUpdateWithDeps(ctx context.Context, args []string, deps updateDeps) erro
 
 	st.info(deps.stdout, "updating vigil %s %s %s (%s/%s) at %s", cleanTerm(curVer), glyphArrow, cleanTerm(targetTag), deps.goos, deps.goarch, cleanTerm(exePath))
 
+	requireSig := opts.requireSignature || updater.RequireSignatureFromEnv()
 	dlCtx, dlCancel := context.WithTimeout(ctx, 2*time.Minute)
 	dlRes, err := cli.DownloadAndExtract(dlCtx, updater.DownloadOptions{
 		Tag:              targetTag,
 		GOOS:             deps.goos,
 		GOARCH:           deps.goarch,
 		ExpectedSHA256:   opts.expectedSHA256,
-		RequireSignature: opts.requireSignature,
+		RequireSignature: requireSig,
 	})
 	dlCancel()
 	if err != nil {
@@ -251,7 +252,11 @@ func runUpdateWithDeps(ctx context.Context, args []string, deps updateDeps) erro
 	// Inspect role/node identity BEFORE replacing binary (preserving /proc/self/exe trust on Linux).
 	platInfo := deps.prepareFn(deps.cfgPath)
 
-	backupPath, err := deps.replaceFn(exePath, dlRes.BinaryPath, deps.selfCheckFn)
+	selfCheckFn := deps.selfCheckFn
+	if selfCheckFn == nil {
+		selfCheckFn = updater.VerifyVersionSelfCheck(targetTag)
+	}
+	backupPath, err := deps.replaceFn(exePath, dlRes.BinaryPath, selfCheckFn)
 	if err != nil {
 		if errors.Is(err, updater.ErrPermissionDenied) {
 			if deps.goos == "windows" {

@@ -677,6 +677,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			return mustJSON(rep), nil
 		},
 	})
+
+	// 17. simulate_package_patch (read-only dry-run & service blast-radius check)
+	registerSimulatePackagePatchTool(r, deps)
 }
 
 func servicePriorityTier(s core.ServiceStatus) int {

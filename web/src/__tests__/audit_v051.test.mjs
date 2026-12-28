@@ -129,13 +129,33 @@ test("v0.5.1 B7/B8: #cron route helper, action labels/SSE, and service-required 
 });
 
 test("v0.5.1 Web UI source contracts for B7..B15 fixes", () => {
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const readGroup = (...relPaths) =>
+    relPaths.map((p) => fs.readFileSync(path.join(webDir, p), "utf8")).join("\n");
+  const appSrc = readGroup(
+    "src/App.tsx",
+    "src/hooks/useVigilData.ts",
+    "src/hooks/useVigilSSE.ts",
+    "src/components/LoginScreen.tsx",
+    "src/components/AppTopbar.tsx",
+    "src/components/AppModals.tsx"
+  );
   const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
   const nodesSrc = fs.readFileSync(path.join(webDir, "src/views/NodesView.tsx"), "utf8");
-  const vulnsSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
+  const vulnsSrc = readGroup(
+    "src/views/VulnsView.tsx",
+    "src/views/vulns/vulnHelpers.ts",
+    "src/views/vulns/VulnQuarantineModal.tsx",
+    "src/views/vulns/VulnTables.tsx"
+  );
   const auditSrc = fs.readFileSync(path.join(webDir, "src/views/AuditView.tsx"), "utf8");
   const providersSrc = fs.readFileSync(path.join(webDir, "src/views/ProvidersView.tsx"), "utf8");
-  const graphSrc = fs.readFileSync(path.join(webDir, "src/views/GraphView.tsx"), "utf8");
+  const graphSrc = readGroup(
+    "src/views/GraphView.tsx",
+    "src/views/graph/graphTypes.ts",
+    "src/views/graph/GraphNodes.tsx",
+    "src/views/graph/GraphInspector.tsx",
+    "src/views/graph/graphLayout.ts"
+  );
   const cronSrc = fs.readFileSync(path.join(webDir, "src/views/CronView.tsx"), "utf8");
 
   // B15-5: boot auth session probe avoids 429 trap.

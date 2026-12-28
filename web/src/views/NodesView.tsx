@@ -25,6 +25,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import { fmtAgo, fmtRemaining } from "../api";
+import { hasNodeCloudBinding } from "../utils/v052";
 
 interface NodesViewProps {
   nodes: any[];
@@ -164,6 +165,7 @@ export function NodesView({
               ) : (
                 nodes.map((n) => {
                   const isDanger = n.status === "tampered" || n.status === "offline";
+                  const hasCloudBinding = hasNodeCloudBinding(n);
                   return (
                     <Table.Tr key={n.id}>
                       <Table.Td>
@@ -241,8 +243,12 @@ export function NodesView({
                               {((isHub && onRepinNode) ||
                                 (onUnquarantineNode && String(n.status || "").toLowerCase() === "tampered") ||
                                 onEditCloudBinding) && <Menu.Divider />}
+                              {!hasCloudBinding && (
+                                <Menu.Label>Bind cloud provider first</Menu.Label>
+                              )}
                               <Menu.Item
                                 color="red"
+                                disabled={!hasCloudBinding}
                                 leftSection={<Lock size={14} />}
                                 onClick={() => onCloudAction(n.id, "firewall_lock")}
                               >
@@ -250,6 +256,7 @@ export function NodesView({
                               </Menu.Item>
                               <Menu.Item
                                 color="red"
+                                disabled={!hasCloudBinding}
                                 leftSection={<Power size={14} />}
                                 onClick={() => onCloudAction(n.id, "snap_off")}
                               >

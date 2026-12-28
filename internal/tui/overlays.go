@@ -22,6 +22,9 @@ func (m Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.confirm = confirmState{}
 		return m, m.setToast("Action cancelled", false)
 	case "y", "Y":
+		if m.confirm.blocked {
+			return m, nil
+		}
 		c := m.confirm
 		m.overlay = c.returnOverlay
 		m.confirm = confirmState{}
@@ -59,6 +62,9 @@ func (m Model) executeConfirmedAction(c confirmState) (tea.Model, tea.Cmd) {
 	case confirmAcceptVuln:
 		m.busyLabel = "Accepting risk for " + SanitizeTerminalText(c.extra, false) + "..."
 		return m, m.acceptVulnCmd(c.id, c.extra)
+	case confirmPatchVuln:
+		m.busyLabel = "Upgrading package " + SanitizeTerminalText(c.extra, false) + "..."
+		return m, m.applyVulnPatchCmd(c.id)
 	case confirmKillSwitch:
 		m.busyLabel = "Updating AI Kill Switch..."
 		return m, m.setKillSwitchCmd(c.boolVal)
@@ -143,7 +149,7 @@ func (m Model) renderConfirmOverlay(w, h int) string {
 	borderCol := colBorderWarn
 	icon := "▲"
 	switch safeRisk {
-	case "CRITICAL", "HIGH":
+	case "CRITICAL", "HIGH", "BLOCKED":
 		borderCol = colBorderCrit
 		icon = "⚠"
 	case "LOW", "SAFE":
@@ -195,9 +201,14 @@ func (m Model) renderConfirmOverlay(w, h int) string {
 	} else if borderCol == colBorderWarn {
 		confirmAccent = "amber"
 	}
-	buttons := keyChipAccent("y", "Confirm", confirmAccent) + "    " + keyChip("n / Esc", "Cancel")
-	if lipgloss.Width(buttons) > contentW {
-		buttons = keyChipAccent("y", "Confirm", confirmAccent) + " " + keyChip("n", "Cancel")
+	var buttons string
+	if m.confirm.blocked {
+		buttons = keyChip("Esc / n", "Close")
+	} else {
+		buttons = keyChipAccent("y", "Confirm", confirmAccent) + "    " + keyChip("n / Esc", "Cancel")
+		if lipgloss.Width(buttons) > contentW {
+			buttons = keyChipAccent("y", "Confirm", confirmAccent) + " " + keyChip("n", "Cancel")
+		}
 	}
 	if h > 14 {
 		body = append(body, "", divider, buttons)
@@ -874,6 +885,7 @@ func (m Model) renderHelpOverlay(w, h int) string {
 		"",
 		stAmberBold.Render("[3] VULNS & [4] CLEANUP"),
 		row("k / n", "KEV+Exposed / Node filter"),
+		row("f", "Fix/Patch pkg (dry-run + AI)"),
 		row("S", "Rescan OSV + CISA KEV"),
 		row("q / x", "Quarantine / Accept risk"),
 		row("r / ⏎", "Analyze disk / Execute plan"),

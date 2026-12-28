@@ -16,6 +16,8 @@ import (
 const (
 	defaultAutonomyGlobalLimit  = 6
 	defaultAutonomyGlobalWindow = 10 * time.Minute
+	defaultAutonomyNodeLimit    = 3
+	defaultAutonomyNodeWindow   = 10 * time.Minute
 	defaultAutonomyFPLimit      = 2
 	defaultAutonomyFPWindow     = 1 * time.Hour
 	maxAutonomyFPKeys           = 4096
@@ -47,24 +49,17 @@ func (a *App) SetAutonomousMode(ctx context.Context, enabled bool) error {
 		return errors.New("app is not initialized")
 	}
 	a.cfgMu.RLock()
-	if a.cfg == nil {
-		a.cfgMu.RUnlock()
+	cfgNil := a.cfg == nil
+	a.cfgMu.RUnlock()
+	if cfgNil {
 		return errors.New("config is not loaded")
 	}
-	next := *a.cfg
-	a.cfgMu.RUnlock()
 
-	next.Policy.AutonomousMode = enabled
-	if strings.TrimSpace(a.cfgPath) != "" {
-		if err := a.handleConfigUpdate(&next); err != nil {
-			return fmt.Errorf("persist autonomous_mode: %w", err)
-		}
-	} else {
-		a.cfgMu.Lock()
-		if a.cfg != nil {
-			a.cfg.Policy.AutonomousMode = enabled
-		}
-		a.cfgMu.Unlock()
+	if _, err := a.updateConfig(func(cur config.Config) (config.Config, error) {
+		cur.Policy.AutonomousMode = enabled
+		return cur, nil
+	}); err != nil {
+		return fmt.Errorf("persist autonomous_mode: %w", err)
 	}
 
 	now := time.Now().UTC()
@@ -123,29 +118,17 @@ func (a *App) SetAIMode(ctx context.Context, rawMode string) (string, error) {
 		return "", fmt.Errorf("invalid AI mode %q (expected eco, balanced, or deep)", rawMode)
 	}
 	a.cfgMu.RLock()
-	if a.cfg == nil {
-		a.cfgMu.RUnlock()
+	cfgNil := a.cfg == nil
+	a.cfgMu.RUnlock()
+	if cfgNil {
 		return "", errors.New("config is not loaded")
 	}
-	next := *a.cfg
-	a.cfgMu.RUnlock()
 
-	next.Provider.AIMode = mode
-	if strings.TrimSpace(a.cfgPath) != "" {
-		if err := a.handleConfigUpdate(&next); err != nil {
-			return "", fmt.Errorf("persist ai_mode: %w", err)
-		}
-	} else {
-		a.cfgMu.Lock()
-		var provCfg config.ProviderConfig
-		if a.cfg != nil {
-			a.cfg.Provider.AIMode = mode
-			provCfg = a.cfg.Provider
-		}
-		a.cfgMu.Unlock()
-		if a.router != nil {
-			a.router.UpdateConfig(provCfg)
-		}
+	if _, err := a.updateConfig(func(cur config.Config) (config.Config, error) {
+		cur.Provider.AIMode = mode
+		return cur, nil
+	}); err != nil {
+		return "", fmt.Errorf("persist ai_mode: %w", err)
 	}
 
 	now := time.Now().UTC()
@@ -185,30 +168,46 @@ func hasInjectionWarning(inc *core.Incident) bool {
 	return strings.Contains(lower, "prompt injection") || strings.Contains(lower, "injection_signals")
 }
 
-// isHardProtectedFromAutonomousDismiss enforces a minimal hard floor that even
-// Autonomous Mode never auto-closes as benign_noise: active tamper, key/secret/env
+// isHardProtectedFromAutonomousDismiss enforces a hard security floor that even
+// Autonomous Mode never auto-closes as benign_noise: active tamper, persistence,
+// cron drift, rootkit/suid/UID0/deleted_exe, non-owner SSH logins, key/secret/env
 // access, canary trips, and write/modification MAYDAYs.
 func isHardProtectedFromAutonomousDismiss(inc *core.Incident) bool {
 	if inc == nil {
+		return true
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	if src == "persistence" || src == "rootkit" {
+		return true
+	}
+	if src == "cron" && (inc.Severity == core.SeverityHigh || inc.Severity == core.SeverityCritical) {
 		return true
 	}
 	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
 	for _, pfx := range []string{
 		"canary:",
 		"binary_sha256:",
+		"binary_sha256_changed:",
 		"node_identity_tampered:",
 		"node_identity_spoof:",
 		"log_tampering:",
 		"log_integrity:",
 		"binary_tamper:",
 		"chain_tamper:",
+		"persistence:",
+		"cron_suspicious:",
+		"rootkit:",
+		"suid:",
+		"extra_uid0:",
+		"deleted_exe:",
+		"ssh_non_owner_login:",
 	} {
 		if strings.HasPrefix(fp, pfx) {
 			return true
 		}
 	}
 	titleUpper := strings.ToUpper(strings.TrimSpace(inc.Title))
-	for _, needle := range []string{"NODE_TAMPERED", "BINARY_SHA256_CHANGED", "NODE_IDENTITY_TAMPERED", "LOG_TAMPERING", "CANARY"} {
+	for _, needle := range []string{"NODE_TAMPERED", "BINARY_SHA256_CHANGED", "NODE_IDENTITY_TAMPERED", "LOG_TAMPERING", "CANARY", "ROOTKIT"} {
 		if strings.Contains(titleUpper, needle) {
 			return true
 		}
@@ -217,14 +216,21 @@ func isHardProtectedFromAutonomousDismiss(inc *core.Incident) bool {
 		return true
 	}
 
-	if strings.HasPrefix(fp, "mayday:") || strings.Contains(fp, "mayday") || strings.HasPrefix(titleUpper, "MAYDAY:") {
+	isMaydayAlert := strings.HasPrefix(fp, "mayday:") || strings.Contains(fp, "mayday") || strings.HasPrefix(titleUpper, "MAYDAY:")
+	if inc.Severity == core.SeverityCritical && !isMaydayAlert {
+		return true
+	}
+	if isMaydayAlert {
 		if strings.Contains(fp, "watcher_") {
 			return true
 		}
 		var ev map[string]any
 		if json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &ev) == nil && ev != nil {
-			if acc, ok := ev["access"].(string); ok && strings.EqualFold(strings.TrimSpace(acc), "write") {
-				return true
+			if acc, ok := ev["access"].(string); ok {
+				accLower := strings.ToLower(strings.TrimSpace(acc))
+				if accLower == "write" || accLower == "modify" || accLower == "delete" || accLower == "unlink" {
+					return true
+				}
 			}
 			if rawPath, ok := ev["path"].(string); ok && isSensitiveAutonomousMaydayPath(rawPath) {
 				return true
@@ -287,9 +293,11 @@ func (a *App) allowAutonomousExecution(nodeID, fp, fallbackID string) bool {
 	}
 	now := a.autonomyNowTime()
 	cutoffGlobal := now.Add(-defaultAutonomyGlobalWindow)
+	cutoffNode := now.Add(-defaultAutonomyNodeWindow)
 	cutoffFP := now.Add(-defaultAutonomyFPWindow)
 
-	key := strings.TrimSpace(nodeID) + "\x00" + firstNonEmpty(strings.TrimSpace(fp), strings.TrimSpace(fallbackID))
+	normNode := firstNonEmpty(strings.TrimSpace(nodeID), "local")
+	key := normNode + "\x00" + firstNonEmpty(strings.TrimSpace(fp), strings.TrimSpace(fallbackID))
 
 	a.autonomyMu.Lock()
 	defer a.autonomyMu.Unlock()
@@ -298,6 +306,31 @@ func (a *App) allowAutonomousExecution(nodeID, fp, fallbackID string) bool {
 	if len(a.autonomyGlobalExecs) >= defaultAutonomyGlobalLimit {
 		return false
 	}
+
+	if a.autonomyNodeExecs == nil {
+		a.autonomyNodeExecs = make(map[string][]time.Time)
+	}
+	if len(a.autonomyNodeExecs) >= maxAutonomyFPKeys {
+		for k, v := range a.autonomyNodeExecs {
+			pruned := pruneTimestamps(v, cutoffNode)
+			if len(pruned) == 0 {
+				delete(a.autonomyNodeExecs, k)
+			} else {
+				a.autonomyNodeExecs[k] = pruned
+			}
+		}
+		if len(a.autonomyNodeExecs) >= maxAutonomyFPKeys {
+			if _, exists := a.autonomyNodeExecs[normNode]; !exists {
+				return false
+			}
+		}
+	}
+	nodeHist := pruneTimestamps(a.autonomyNodeExecs[normNode], cutoffNode)
+	if len(nodeHist) >= defaultAutonomyNodeLimit {
+		a.autonomyNodeExecs[normNode] = nodeHist
+		return false
+	}
+
 	if a.autonomyFPExecs == nil {
 		a.autonomyFPExecs = make(map[string][]time.Time)
 	}
@@ -324,6 +357,7 @@ func (a *App) allowAutonomousExecution(nodeID, fp, fallbackID string) bool {
 	}
 
 	a.autonomyGlobalExecs = append(a.autonomyGlobalExecs, now)
+	a.autonomyNodeExecs[normNode] = append(nodeHist, now)
 	a.autonomyFPExecs[key] = append(fpHist, now)
 	return true
 }
@@ -347,6 +381,50 @@ func appendSummaryTag(summary, tag string) string {
 	return trimmed + "\n" + tag
 }
 
+func isCollectorConfirmedMaydayOrTamper(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if strings.Contains(fp, "watcher_") {
+		return false
+	}
+	for _, pfx := range []string{
+		"mayday:",
+		"canary:",
+		"binary_sha256:",
+		"binary_sha256_changed:",
+		"node_identity_tampered:",
+		"node_identity_spoof:",
+		"log_tampering:",
+		"binary_tamper:",
+		"chain_tamper:",
+		"rootkit:",
+		"extra_uid0:",
+	} {
+		if strings.HasPrefix(fp, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCollectorConfirmedEmergency(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	if isCollectorConfirmedMaydayOrTamper(inc) {
+		return true
+	}
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	titleUpper := strings.ToUpper(strings.TrimSpace(inc.Title))
+	if src == "intrusion" && (strings.Contains(fp, "mayday") || strings.Contains(fp, "canary") || strings.HasPrefix(titleUpper, "MAYDAY:")) {
+		return true
+	}
+	return false
+}
+
 // tryAutonomousRemediate executes LLM-triaged remediation or MAYDAY containment
 // / cloud firewall lock when opt-in Autonomous Sentinel Mode is enabled, subject
 // to Kill-Switch, prompt-injection exclusion, Deploy/Work window rules, sliding-
@@ -367,11 +445,12 @@ func (a *App) tryAutonomousRemediate(ctx context.Context, inc *core.Incident, us
 	}
 
 	act := inc.RecommendedAction
-	isEmergency := inc.Severity == core.SeverityCritical || inc.Verdict == core.VerdictCompromise
+	isEmergency := isCollectorConfirmedEmergency(inc)
 
 	isCloudKillCase := act == core.ActionCloudKill &&
 		inc.Verdict == core.VerdictCompromise &&
-		inc.Severity == core.SeverityCritical
+		inc.Severity == core.SeverityCritical &&
+		isCollectorConfirmedMaydayOrTamper(inc)
 
 	isContainCase := (act == core.ActionContain || act == core.ActionFreeze || act == core.ActionDisableService) &&
 		(inc.Verdict == core.VerdictCompromise || inc.Verdict == core.VerdictAttack || inc.Severity == core.SeverityCritical)
@@ -453,14 +532,32 @@ func (a *App) tryAutonomousRemediate(ctx context.Context, inc *core.Incident, us
 }
 
 func (a *App) executeAutonomousCloudLock(ctx context.Context, inc *core.Incident) bool {
+	if a == nil || inc == nil {
+		return false
+	}
+	if !isCollectorConfirmedMaydayOrTamper(inc) || hasInjectionWarning(inc) {
+		slog.Warn("autonomous MAYDAY cloud_kill refused: requires collector-confirmed MAYDAY/tamper without injection",
+			"incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint)
+		return false
+	}
 	execCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
 	n, isLocal := a.resolveNodeInfoScoped(execCtx, inc.NodeID)
+	if isLocal {
+		slog.Warn("autonomous MAYDAY cloud_kill refused on local Hub/solo host; operator confirmation required",
+			"incident", inc.ID, "node", inc.NodeID)
+		return false
+	}
 	ctrl := a.cloudForNodeScoped(n, isLocal)
 	if !isConfiguredCloudController(ctrl) {
 		slog.Warn("autonomous MAYDAY cloud_kill skipped: no cloud controller configured for node",
 			"incident", inc.ID, "node", inc.NodeID)
+		return false
+	}
+	if strings.TrimSpace(n.CloudInstanceID) == "" && !strings.EqualFold(strings.TrimSpace(ctrl.ProviderName()), "webhook") {
+		slog.Warn("autonomous MAYDAY cloud_kill skipped: remote node has no explicit cloud_instance_id binding",
+			"incident", inc.ID, "node", inc.NodeID, "provider", ctrl.ProviderName())
 		return false
 	}
 	if !a.allowAutonomousExecution(inc.NodeID, inc.Fingerprint, inc.ID) {
@@ -506,27 +603,37 @@ func (a *App) executeAutonomousCloudLock(ctx context.Context, inc *core.Incident
 
 	now := time.Now().UTC()
 	targetLabel := firstNonEmpty(n.CloudInstanceID, firstNonEmpty(n.Name, inc.NodeID))
+	_, supportsUnlock := ctrl.(cloudLockUnlocker)
 	snapJSON := strings.TrimSpace(lockSnapJSON)
 	if snapJSON == "" {
-		snapJSON = mustMarshalJSON(map[string]any{"instance_id": n.CloudInstanceID})
+		snapMap := map[string]any{"instance_id": n.CloudInstanceID}
+		if !supportsUnlock {
+			snapMap["non_reversible"] = true
+		}
+		snapJSON = mustMarshalJSON(snapMap)
 	}
 	actStatus := core.ActionStatusApplied
+	var undoExpPtr *time.Time
 	if lockErr != nil {
 		actStatus = core.ActionStatusFailed
+	} else if supportsUnlock {
+		undoExp := now.Add(24 * time.Hour)
+		undoExpPtr = &undoExp
 	}
 
 	if st != nil {
 		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_ = st.SaveAction(sCtx, &core.ActionRecord{
-			ID:           newActionID(),
-			NodeID:       firstNonEmpty(n.ID, a.localNodeName()),
-			IncidentID:   inc.ID,
-			ActionType:   "autonomous_cloud_lock",
-			Target:       targetLabel,
-			ParamsJSON:   mustMarshalJSON(map[string]any{"provider": ctrl.ProviderName(), "action": "firewall_lock", "via": "autonomous_mayday"}),
-			SnapshotJSON: snapJSON,
-			Status:       actStatus,
-			CreatedAt:    now,
+			ID:            newActionID(),
+			NodeID:        firstNonEmpty(n.ID, a.localNodeName()),
+			IncidentID:    inc.ID,
+			ActionType:    "autonomous_cloud_lock",
+			Target:        targetLabel,
+			ParamsJSON:    mustMarshalJSON(map[string]any{"provider": ctrl.ProviderName(), "action": "firewall_lock", "via": "autonomous_mayday"}),
+			SnapshotJSON:  snapJSON,
+			Status:        actStatus,
+			UndoExpiresAt: undoExpPtr,
+			CreatedAt:     now,
 		})
 		sCancel()
 	}

@@ -57,6 +57,15 @@
   background-color: var(--vigil-primary-bg-hover) !important;
 }
 
+.vigil-btn-primary:disabled,
+.vigil-btn-primary[data-disabled] {
+  background-color: var(--vigil-surface-2) !important;
+  color: var(--vigil-muted) !important;
+  border-color: var(--vigil-border) !important;
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
 .vigil-progress-primary .mantine-Progress-section {
   background-color: var(--vigil-primary-bg);
 }

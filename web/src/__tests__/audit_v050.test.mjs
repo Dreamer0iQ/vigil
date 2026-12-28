@@ -17,9 +17,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, "../..");
 const repoDir = path.resolve(webDir, "..");
 
+function readAppSources() {
+  return [
+    "src/App.tsx",
+    "src/hooks/useVigilData.ts",
+    "src/hooks/useVigilSSE.ts",
+    "src/components/LoginScreen.tsx",
+    "src/components/AppTopbar.tsx",
+    "src/components/AppModals.tsx",
+  ]
+    .map((p) => fs.readFileSync(path.join(webDir, p), "utf8"))
+    .join("\n");
+}
+
 test("v0.5.0 Audit #56: IncidentsView and App.tsx group strictly by fingerprint (never title)", () => {
   const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
 
   assert.equal(
     incidentsSrc.includes("${node}||${title}||${status}"),
@@ -45,7 +58,7 @@ test("v0.5.0 Audit #56: IncidentsView and App.tsx group strictly by fingerprint 
 });
 
 test("v0.5.0 Audit #23: bulk vuln quarantine/restore executes sequentially and surfaces partial failures + audit_warning", async () => {
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
   const bulkMatch = appSrc.match(/onBulkAction=\{async[\s\S]*?\n              \}\}/);
   assert.ok(bulkMatch, "onBulkAction handler missing in App.tsx");
   assert.equal(
@@ -77,7 +90,7 @@ test("v0.5.0 Audit #23: bulk vuln quarantine/restore executes sequentially and s
 });
 
 test("v0.5.0 Audit #55: SSE resets openedOnce on error/reconnect so 429 exponential backoff still works", () => {
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
   const onErrorMatch = appSrc.match(/nextEs\.onerror = \(\) => \{[\s\S]*?\n      \};/);
   assert.ok(onErrorMatch, "nextEs.onerror handler missing in App.tsx");
   assert.match(onErrorMatch[0], /openedOnce = false;/, "nextEs.onerror must reset openedOnce = false");
@@ -127,5 +140,5 @@ test("v0.5.0 Supply-Chain hardening: install.sh, release.yml, docker-compose.yml
   ]) {
     assert.ok(composeYml.includes(k), `docker-compose.yml missing ${k}`);
   }
-  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.1\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
+  assert.match(composeYml, /image: ghcr\.io\/dreamer0iq\/vigil:\$\{VIGIL_VERSION:-v0\.5\.3\}\$\{VIGIL_IMAGE_DIGEST:-\}/);
 });

@@ -251,8 +251,8 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 		if res.SigStatus != SignatureCosign || res.ArchiveSHA256 != archiveSHA {
 			t.Fatalf("unexpected DownloadResult: %+v", res)
 		}
-		if !strings.Contains(sawRegex, `github\.com`) || !strings.Contains(sawRegex, `release\.yml`) {
-			t.Fatalf("expected escaped cosign cert regex, got %q", sawRegex)
+		if !strings.Contains(sawRegex, `github\.com`) || !strings.Contains(sawRegex, `release\.yml`) || !strings.HasSuffix(sawRegex, `@refs/tags/v0\.5\.1$`) {
+			t.Fatalf("expected tag-anchored cosign cert regex, got %q", sawRegex)
 		}
 
 		// Failed cosign must fail closed even when SHA-256 matches!
@@ -276,7 +276,13 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 			}
 			return "", os.ErrNotExist
 		}
-		cli.RunCmdFn = func(context.Context, string, ...string) ([]byte, error) {
+		var sawSourceRef string
+		cli.RunCmdFn = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--source-ref" {
+					sawSourceRef = args[i+1]
+				}
+			}
 			return []byte("verified"), nil
 		}
 		res, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
@@ -288,6 +294,9 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 		_ = os.RemoveAll(res.TempDir)
 		if res.SigStatus != SignatureGHAttestation || !strings.HasSuffix(res.BinaryPath, "vigil.exe") {
 			t.Fatalf("unexpected windows gh result: %+v", res)
+		}
+		if sawSourceRef != "refs/tags/v0.5.1" {
+			t.Fatalf("expected --source-ref refs/tags/v0.5.1, got %q", sawSourceRef)
 		}
 
 		// Neither cosign nor gh: warn-by-default succeeds with SignatureSkippedWarning; --require-signature fails!
@@ -443,6 +452,50 @@ func TestReplaceExecutableAndRollbackAndCache(t *testing.T) {
 		crDis, err := cli.CachedCheck(context.Background(), "v0.5.0", cachePath, 12*time.Hour)
 		if err != nil || crDis.UpdateAvailable || hits != 1 {
 			t.Fatalf("expected VIGIL_NO_UPDATE_CHECK=1 to skip check, got (%+v, %v, hits=%d)", crDis, err, hits)
+		}
+	})
+
+	t.Run("h4_verify_version_self_check_bomb_cap_and_env_sig", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "vigil-ver")
+		_ = os.WriteFile(script, []byte("#!/bin/sh\necho 'vigil v0.5.10 (abc, 2026-12-27)'\n"), 0o755)
+		if err := VerifyVersionSelfCheck("v0.5.10")(script); err != nil {
+			t.Fatalf("exact expected tag v0.5.10 should pass: %v", err)
+		}
+		if err := VerifyVersionSelfCheck("v0.5.1")(script); err == nil {
+			t.Fatal("substring prefix mismatch v0.5.1 vs v0.5.10 MUST fail self-check")
+		}
+		if err := VerifyVersionSelfCheck("v0.5.11")(script); err == nil {
+			t.Fatal("wrong version tag MUST fail self-check")
+		}
+
+		// Gzip bomb / bounded decompressed stream test.
+		var bombBuf bytes.Buffer
+		br := &boundedArchiveReader{
+			r:         bytes.NewReader(bytes.Repeat([]byte("A"), 20)),
+			remaining: 8,
+		}
+		tmp := make([]byte, 32)
+		if _, err := br.Read(tmp); err != nil {
+			t.Fatalf("first bounded read failed: %v", err)
+		}
+		if _, err := br.Read(tmp); err == nil {
+			t.Fatal("expected boundedArchiveReader error after exceeding limit")
+		}
+		_ = bombBuf
+
+		// Pre-existing file / symlink refused by openExclusiveExecutable.
+		sym := filepath.Join(dir, "planted-link")
+		_ = os.Symlink(filepath.Join(dir, "target"), sym)
+		if f, err := openExclusiveExecutable(sym); err == nil {
+			_ = f.Close()
+			t.Fatal("expected openExclusiveExecutable to refuse pre-planted symlink")
+		}
+
+		// VIGIL_REQUIRE_SIGNATURE env helper.
+		t.Setenv("VIGIL_REQUIRE_SIGNATURE", "1")
+		if !RequireSignatureFromEnv() {
+			t.Fatal("expected RequireSignatureFromEnv() == true for VIGIL_REQUIRE_SIGNATURE=1")
 		}
 	})
 }

@@ -107,6 +107,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	activeIncidents, criticalIncidents := 0, 0
 	openVulns, kevVulns, actionableVulns := 0, 0, 0
+	cronSuspicious := 0
+	localNode := s.localNodeID()
+	seenLocalSnap := false
 	var dailySpendUSD, cacheHitPct float64
 	if s.deps.Store != nil {
 		if counts, err := s.deps.Store.CountIncidentsByStatus(ctx); err == nil {
@@ -120,10 +123,33 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			kevVulns = vCounts["kev"]
 			actionableVulns = vCounts["actionable"]
 		}
+		if snaps, err := s.deps.Store.ListLatestNodeSnapshots(ctx); err == nil {
+			for snapKey, snap := range snaps {
+				snapNodeID := strings.TrimSpace(snap.NodeID)
+				if snapNodeID == "" {
+					snapNodeID = strings.TrimSpace(snapKey)
+				}
+				if snapNodeID == localNode || snapKey == localNode {
+					seenLocalSnap = true
+				}
+				for _, job := range snap.CronJobs {
+					if job.Suspicious {
+						cronSuspicious++
+					}
+				}
+			}
+		}
 		if spend, err := s.deps.Store.GetDailySpend(ctx, time.Now().UTC().Format("2006-01-02")); err == nil && spend != nil {
 			dailySpendUSD = spend.TotalUSD
 			if spend.TokensIn > 0 {
 				cacheHitPct = float64(spend.CachedTokens) / float64(spend.TokensIn) * 100
+			}
+		}
+	}
+	if !seenLocalSnap && s.deps.CronFn != nil {
+		for _, job := range s.deps.CronFn(ctx) {
+			if job.Suspicious {
+				cronSuspicious++
 			}
 		}
 	}
@@ -163,6 +189,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"open_vulns":         openVulns,
 		"kev_vulns":          kevVulns,
 		"actionable_vulns":   actionableVulns,
+		"cron_suspicious":    cronSuspicious,
 		"node_count":         len(nodes),
 		"online_nodes":       onlineNodes,
 		"daily_spend_usd":    dailySpendUSD,
@@ -693,30 +720,40 @@ func (s *Server) handleSetAutonomy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		s.cfgUpdateMu.Lock()
-		var next config.Config
-		s.cfgMu.RLock()
-		if s.deps.Config != nil {
-			next = *s.deps.Config
-		}
-		s.cfgMu.RUnlock()
-		next.Policy.AutonomousMode = *target
-
-		if s.deps.OnConfigUpdate != nil {
-			cfgCopy := next
-			if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
-				s.cfgUpdateMu.Unlock()
+		if s.deps.UpdateConfigFn != nil {
+			if _, err := s.deps.UpdateConfigFn(func(cur config.Config) (config.Config, error) {
+				cur.Policy.AutonomousMode = *target
+				return cur, nil
+			}); err != nil {
 				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 				return
 			}
-			next = cfgCopy
+		} else {
+			s.cfgUpdateMu.Lock()
+			var next config.Config
+			s.cfgMu.RLock()
+			if s.deps.Config != nil {
+				next = *s.deps.Config
+			}
+			s.cfgMu.RUnlock()
+			next.Policy.AutonomousMode = *target
+
+			if s.deps.OnConfigUpdate != nil {
+				cfgCopy := next
+				if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+					s.cfgUpdateMu.Unlock()
+					writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+					return
+				}
+				next = cfgCopy
+			}
+			s.cfgMu.Lock()
+			if s.deps.Config != nil {
+				*s.deps.Config = next
+			}
+			s.cfgMu.Unlock()
+			s.cfgUpdateMu.Unlock()
 		}
-		s.cfgMu.Lock()
-		if s.deps.Config != nil {
-			*s.deps.Config = next
-		}
-		s.cfgMu.Unlock()
-		s.cfgUpdateMu.Unlock()
 
 		nodeID := s.localNodeID()
 		now := time.Now().UTC()
@@ -788,30 +825,40 @@ func (s *Server) handleSetAIMode(w http.ResponseWriter, r *http.Request) {
 		}
 		mode = applied
 	} else {
-		s.cfgUpdateMu.Lock()
-		var next config.Config
-		s.cfgMu.RLock()
-		if s.deps.Config != nil {
-			next = *s.deps.Config
-		}
-		s.cfgMu.RUnlock()
-		next.Provider.AIMode = mode
-
-		if s.deps.OnConfigUpdate != nil {
-			cfgCopy := next
-			if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
-				s.cfgUpdateMu.Unlock()
+		if s.deps.UpdateConfigFn != nil {
+			if _, err := s.deps.UpdateConfigFn(func(cur config.Config) (config.Config, error) {
+				cur.Provider.AIMode = mode
+				return cur, nil
+			}); err != nil {
 				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 				return
 			}
-			next = cfgCopy
+		} else {
+			s.cfgUpdateMu.Lock()
+			var next config.Config
+			s.cfgMu.RLock()
+			if s.deps.Config != nil {
+				next = *s.deps.Config
+			}
+			s.cfgMu.RUnlock()
+			next.Provider.AIMode = mode
+
+			if s.deps.OnConfigUpdate != nil {
+				cfgCopy := next
+				if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+					s.cfgUpdateMu.Unlock()
+					writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+					return
+				}
+				next = cfgCopy
+			}
+			s.cfgMu.Lock()
+			if s.deps.Config != nil {
+				*s.deps.Config = next
+			}
+			s.cfgMu.Unlock()
+			s.cfgUpdateMu.Unlock()
 		}
-		s.cfgMu.Lock()
-		if s.deps.Config != nil {
-			*s.deps.Config = next
-		}
-		s.cfgMu.Unlock()
-		s.cfgUpdateMu.Unlock()
 
 		nodeID := s.localNodeID()
 		now := time.Now().UTC()

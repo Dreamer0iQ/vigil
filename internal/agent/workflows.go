@@ -85,18 +85,20 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		triageDT = true
 	}
 
+	var pass2Injection atomic.Bool
 	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:         inc.ID,
-		nodeID:             inc.NodeID,
-		phase:              core.PhaseTriage,
-		systemPrompt:       sysTriage,
-		hostPrefix:         hostPrefix,
-		userPrompt:         userMsg,
-		evidenceCollector:  survivalEvidenceAcc,
-		disableThinking:    triageDT,
-		maxTokens:          triageMT,
-		maxTurns:           triageTurns,
-		maxToolOutputBytes: triageToolBytes,
+		incidentID:             inc.ID,
+		nodeID:                 inc.NodeID,
+		phase:                  core.PhaseTriage,
+		systemPrompt:           sysTriage,
+		hostPrefix:             hostPrefix,
+		userPrompt:             userMsg,
+		pass2InjectionDetected: &pass2Injection,
+		evidenceCollector:      survivalEvidenceAcc,
+		disableThinking:        triageDT,
+		maxTokens:              triageMT,
+		maxTurns:               triageTurns,
+		maxToolOutputBytes:     triageToolBytes,
 	}, &stepNum)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
@@ -124,13 +126,14 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
 			inc.ID, inc.Source, sanitizedJSON, wrapUntrustedToolOutput("tier1_verdict", mustMarshalJSON(verdict)))
 		escText, escErr := e.runLoop(runCtx, router, loopParams{
-			incidentID:   inc.ID,
-			nodeID:       inc.NodeID,
-			phase:        core.PhaseTriage,
-			systemPrompt: sysEscalate,
-			hostPrefix:   hostPrefix,
-			userPrompt:   escPrompt,
-			escalate:     true,
+			incidentID:             inc.ID,
+			nodeID:                 inc.NodeID,
+			phase:                  core.PhaseTriage,
+			systemPrompt:           sysEscalate,
+			hostPrefix:             hostPrefix,
+			userPrompt:             escPrompt,
+			pass2InjectionDetected: &pass2Injection,
+			escalate:               true,
 		}, &stepNum)
 		if escErr == nil {
 			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
@@ -170,10 +173,17 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}
 	}
 
+	if pass2Injection.Load() && injectionBanner == "" {
+		injectionBanner = "[WARNING: prompt injection signals detected during Pass-2 tool inspection; autonomous actions disabled]"
+	}
 	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	if len(sanitized.InjectionSignals) > 0 || pass2Injection.Load() {
+		verdict.Headline = ""
+	}
+	verdict.Headline = e.redactText(verdict.Headline)
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 
@@ -194,6 +204,13 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}); ok {
 			if err := evUpdater.UpdateActiveIncidentEvidence(saveCtx, inc.ID, inc.Evidence); err != nil {
 				slog.Warn("agent: narrow incident evidence update failed", "incident_id", inc.ID, "err", err)
+			}
+		}
+	}
+	if strings.TrimSpace(verdict.Headline) != "" && e.store != nil {
+		if titleUpdater, ok := e.store.(core.IncidentTitleUpdater); ok {
+			if err := titleUpdater.UpdateActiveIncidentTitle(saveCtx, inc.ID, inc.Title); err != nil {
+				slog.Warn("agent: narrow incident title update failed", "incident_id", inc.ID, "err", err)
 			}
 		}
 	}
@@ -314,7 +331,12 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	validationScope := evidenceAcc.ToValidationScope("threat_hunt", verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
 	verdict.PlannedActions = planned
+	if len(planned) == 0 && (verdict.CanResolve || verdict.RecommendedAction == core.ActionResolve) {
+		verdict.CanResolve = false
+		verdict.RecommendedAction = core.ActionManual
+	}
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Headline = e.redactText(verdict.Headline)
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 	if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", planned); ev != "" {
@@ -985,6 +1007,9 @@ func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
 		} else {
 			inc.Verdict = v.Verdict
 		}
+	}
+	if hl := strings.TrimSpace(v.Headline); hl != "" {
+		inc.Title = hl
 	}
 	inc.Summary = v.Summary
 	inc.CanResolve = v.CanResolve

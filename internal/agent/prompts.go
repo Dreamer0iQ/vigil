@@ -34,8 +34,9 @@ Action contract (STRICT):
 - "contain"/"disable_service"/"freeze"/"cloud_kill": containment or emergency isolation.
 - Whenever recommended_action is "resolve", "contain", "disable_service", or "freeze", populate "planned_actions" with the exact minimal list of collector-confirmed actions [{"tool":"...","op":"...","target":"..."}].
 Return your final answer as a SINGLE JSON object with no markdown fences:
-{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
+{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","headline":"4-10 word plain-English title of what actually happened","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
 Rules:
+- Keep "headline" clear, factual, and human-readable (<= 96 chars; describe WHAT happened instead of raw file paths or PID numbers when avoidable, e.g. "Authorized operator python3 read config" or "SSH brute-force from 203.0.113.5").
 - Mark verdict="compromise" for confirmed unauthorized execution, persistence, C2, rootkit, or tampered logs.
 - Never claim an action was already taken; you are in read-only triage mode.
 - When diagnosing high disk usage or cache bloat, call inspect_disk_usage to separate safe caches from protected data directories.
@@ -46,7 +47,7 @@ const sysEscalate = `You are vigil's Tier-2 incident escalation analyst.
 A Tier-1 triage flagged a potential COMPROMISE. Independently corroborate using read-only tools and the sanitized facts (aim for 2-4 turns).
 Action contract: "none" (can_resolve=false) for benign/close-only; "manual" (can_resolve=false) for human/external fixes; "resolve" (can_resolve=true) ONLY for direct automated vigil tool mutations; "contain"/"disable_service"/"freeze"/"cloud_kill" for containment.
 Return ONLY a JSON object matching:
-{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
+{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","headline":"4-10 word plain-English title (<= 96 chars)","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
 - Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
 - ` + untrustedToolOutputRule
 
@@ -62,7 +63,7 @@ Issue independent read-only tool calls in parallel and finish in 2-4 turns once 
 Action contract: "none" (can_resolve=false) if clean/benign; "manual" (can_resolve=false) for config/hardening fixes; "resolve" (can_resolve=true) ONLY when automated vigil action tools should mutate the host; "contain"/"freeze" for active threats.
 When proposing automated actions, list ONLY the exact confirmed threat targets in "planned_actions" (never unrelated healthy services/ports).
 Return ONLY a JSON object matching:
-{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
+{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","headline":"4-10 word plain-English title (<= 96 chars)","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
 - Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
 - ` + untrustedToolOutputRule
 
@@ -88,7 +89,7 @@ Evaluate:
 Action contract: set recommended_action="resolve", can_resolve=true ONLY when non-kernel packages can be upgraded safely with patch_package; use recommended_action="manual", can_resolve=false when only kernel reboots or unpatchable/external changes remain; use "disable_service" for actively exploited unpatched exposed services.
 Populate "planned_actions" with the exact validated actions (e.g. {"tool":"patch_package","target":"openssl"} or {"tool":"systemd_action","op":"disable","target":"nginx"}).
 Return ONLY a JSON object matching:
-{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
+{"severity":"info|warn|high|critical","verdict":"benign_noise|misconfig|outage|attack|compromise|vuln_risk","headline":"4-10 word plain-English title (<= 96 chars)","summary":"string","can_resolve":false,"recommended_action":"none|resolve|contain|disable_service|freeze|cloud_kill|manual","proposed_plan":"string","planned_actions":[{"tool":"string","op":"string","target":"string"}],"risk_level":"low|medium|high"}
 - Keep "summary" concise (<= 600 chars) and "proposed_plan" concise and actionable (<= 1200 chars).
 - ` + untrustedToolOutputRule
 
@@ -110,6 +111,14 @@ Return ONLY a JSON object matching:
 const sysChat = `You are vigil's read-only security assistant.
 Answer the operator's question accurately using read-only tools against the host state (including inspect_disk_usage for disk/cache hygiene questions).
 Never claim to have mutated the host. Be concise and factual.
+- ` + untrustedToolOutputRule
+
+const sysPatchAssess = `You are vigil's package-upgrade safety reviewer (strictly read-only pre-flight check).
+The operator wants to know whether upgrading an installed OS package to fix CVEs is safe or could break running services, active connections, configs, or dependencies.
+Review the deterministic dry-run report (candidate/installed versions, resolved binary packages, package removals, installed reverse dependencies, and affected running services). You may issue read-only checks (list_services, list_ports, read_config_snippet) in at most 1-2 quick turns if needed to verify config/exposure impact, then return your final verdict.
+Never run mutation/action tools. Never approve kernel upgrades or upgrades proposing package removals.
+Return ONLY a SINGLE JSON object with no markdown fences:
+{"safe_to_apply":true,"risk_level":"low|medium|high|blocked","verdict":"safe_patch|caution_restart|high_risk|reboot_required|not_patchable|already_patched","requires_restart":false,"summary":"concise 1-2 sentence assessment of what changes and break risk (<= 500 chars)","breaking_risks":["string"],"post_check_steps":["string"]}
 - ` + untrustedToolOutputRule
 
 // buildHostContextPrefix builds a strictly minimal, untrusted-free system context prefix.

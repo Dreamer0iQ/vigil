@@ -140,4 +140,49 @@ func TestV052_TUI_ManualNotResolvableAndAutonomousToggle(t *testing.T) {
 			t.Fatalf("expected ECO header badge after second M press, got:\n%s", stripANSI(m.View()))
 		}
 	})
+
+	t.Run("Tab 2 Incidents fetches and retains resolving incidents alongside open", func(t *testing.T) {
+		m, fb, _ := bootstrapTestModel(t, 144, 44)
+		fb.mu.Lock()
+		fb.incidents = []core.Incident{
+			{
+				ID:        "inc-open-1",
+				NodeID:    "hub-de-1",
+				Source:    "services",
+				Title:     "Open service alert",
+				Severity:  core.SeverityHigh,
+				Status:    core.IncidentStatusOpen,
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:        "inc-resolving-1",
+				NodeID:    "hub-de-1",
+				Source:    "services",
+				Title:     "Currently resolving service alert",
+				Severity:  core.SeverityCritical,
+				Status:    core.IncidentStatusResolving,
+				CreatedAt: now.Add(-time.Minute),
+				UpdatedAt: now.Add(time.Minute),
+			},
+		}
+		fb.mu.Unlock()
+
+		m, cmd := pressKey(m, "2")
+		m = drainCmd(m, cmd, 12)
+
+		var seenResolving bool
+		for _, inc := range m.filteredIncidents() {
+			if inc.ID == "inc-resolving-1" {
+				seenResolving = true
+				break
+			}
+		}
+		if !seenResolving {
+			t.Fatalf("expected Tab 2 Actionable filter to fetch & display resolving incident, got %+v", m.filteredIncidents())
+		}
+		if !strings.Contains(stripANSI(m.View()), "Currently resolving") {
+			t.Fatalf("expected resolving incident visible in Tab 2 view, got:\n%s", stripANSI(m.View()))
+		}
+	})
 }

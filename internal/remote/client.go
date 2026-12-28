@@ -711,6 +711,36 @@ func (c *Client) AcceptVuln(ctx context.Context, id string, days int, note strin
 	return c.doJSON(ctx, http.MethodPost, path, body, nil, defaultAPITimeout)
 }
 
+// PlanVulnPatch requests a dry-run simulation and AI/Tier-0 safety review for
+// patching a vulnerable OS package via POST /api/vulns/{id}/patch-plan.
+func (c *Client) PlanVulnPatch(ctx context.Context, id string) (*core.VulnPatchPlan, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("vuln id is required")
+	}
+	path := "/api/vulns/" + url.PathEscape(id) + "/patch-plan"
+	var out core.VulnPatchPlan
+	if err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, &out, longAPITimeout); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ApplyVulnPatch executes a confirmed targeted OS package upgrade via
+// POST /api/vulns/{id}/patch with a 5m timeout.
+func (c *Client) ApplyVulnPatch(ctx context.Context, id string) (*core.VulnPatchResult, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("vuln id is required")
+	}
+	path := "/api/vulns/" + url.PathEscape(id) + "/patch"
+	var out core.VulnPatchResult
+	if err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, &out, 5*time.Minute); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Ports lists listening port exposures from GET /api/ports.
 func (c *Client) Ports(ctx context.Context, nodeID string) ([]core.PortExposure, error) {
 	path := "/api/ports"

@@ -401,6 +401,21 @@ func (s *PostgresStore) UpdateIncidentTGMessageID(ctx context.Context, id string
 	return nil
 }
 
+// UpdateActiveIncidentTitle updates only title for an active ('open' or 'resolving')
+// incident without clobbering closed rows or concurrent status/triage updates.
+func (s *PostgresStore) UpdateActiveIncidentTitle(ctx context.Context, id, title string) error {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE incidents
+		SET title = $1
+		WHERE id = $2 AND status IN ($3, $4)
+	`, trimmed, id, core.IncidentStatusOpen, core.IncidentStatusResolving)
+	return err
+}
+
 // ClaimIncidentForResolve atomically transitions an incident from 'open' to
 // 'resolving' using compare-and-swap so concurrent Web/Telegram clicks cannot
 // execute duplicate remediation.

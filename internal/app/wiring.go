@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -386,6 +385,19 @@ func (a *App) initHub(ctx context.Context) error {
 			if a.alertWebhook != nil {
 				if err := a.alertWebhook.NotifyMayday(mCtx, node.ID, title, summary); err != nil {
 					slog.Warn("alert webhook mayday alert failed", "node", node.ID, "err", err)
+				}
+			}
+			if a.sub != nil && a.sub.Store != nil && a.triage != nil {
+				qCtx, qCancel := context.WithTimeout(context.WithoutCancel(mCtx), 5*time.Second)
+				inc, gErr := a.sub.Store.GetIncidentByFingerprint(qCtx, node.ID, fmt.Sprintf("mayday:%s:%d", node.ID, ev.Seq))
+				qCancel()
+				if gErr == nil && inc != nil && strings.EqualFold(strings.TrimSpace(inc.Status), core.IncidentStatusOpen) {
+					res := a.triage.enqueueWithCooldownResult(inc, true)
+					if res == enqueueQueueFull {
+						a.triage.dispatchEmergency(inc, func(cp *core.Incident) {
+							a.triageIncident(context.Background(), cp)
+						})
+					}
 				}
 			}
 		},
@@ -790,22 +802,17 @@ func (a *App) initTelegramWithClient(ctx context.Context, tgClient *telegram.Cli
 	return bot
 }
 
-// handleConfigUpdate serializes provider config persistence and router updates,
-// saving the exact updated snapshot to disk under cfgUpdateMu before updating
-// a.cfg and a.router so failed writes or concurrent rollbacks never desync disk
-// and runtime state.
-func (a *App) handleConfigUpdate(updated *config.Config) error {
+func (a *App) saveAndCommitConfigLocked(updated *config.Config) error {
 	if updated == nil {
 		return errors.New("config is required")
 	}
-	a.cfgUpdateMu.Lock()
-	defer a.cfgUpdateMu.Unlock()
-
 	snap := *updated
 
-	a.suppressSelfWrite(a.cfgPath, 3*time.Second)
-	if err := snap.Save(a.cfgPath); err != nil {
-		return err
+	if strings.TrimSpace(a.cfgPath) != "" {
+		a.suppressSelfWrite(a.cfgPath, 3*time.Second)
+		if err := snap.Save(a.cfgPath); err != nil {
+			return err
+		}
 	}
 	a.cfgMu.Lock()
 	if a.cfg != nil {
@@ -818,6 +825,48 @@ func (a *App) handleConfigUpdate(updated *config.Config) error {
 	return nil
 }
 
+// updateConfig atomically executes read -> mut -> persist -> commit under a.cfgUpdateMu
+// so concurrent SetAutonomousMode, SetAIMode, and PUT /api/providers updates never
+// overwrite each other's config changes.
+func (a *App) updateConfig(mut func(cur config.Config) (config.Config, error)) (config.Config, error) {
+	if a == nil {
+		return config.Config{}, errors.New("app is not initialized")
+	}
+	a.cfgUpdateMu.Lock()
+	defer a.cfgUpdateMu.Unlock()
+
+	a.cfgMu.RLock()
+	if a.cfg == nil {
+		a.cfgMu.RUnlock()
+		return config.Config{}, errors.New("config is not loaded")
+	}
+	cur := *a.cfg
+	a.cfgMu.RUnlock()
+
+	next, err := mut(cur)
+	if err != nil {
+		return cur, err
+	}
+	if err := a.saveAndCommitConfigLocked(&next); err != nil {
+		return cur, err
+	}
+	return next, nil
+}
+
+// handleConfigUpdate serializes provider config persistence and router updates,
+// saving the exact updated snapshot to disk under cfgUpdateMu before updating
+// a.cfg and a.router so failed writes or concurrent rollbacks never desync disk
+// and runtime state.
+func (a *App) handleConfigUpdate(updated *config.Config) error {
+	if updated == nil {
+		return errors.New("config is required")
+	}
+	a.cfgUpdateMu.Lock()
+	defer a.cfgUpdateMu.Unlock()
+
+	return a.saveAndCommitConfigLocked(updated)
+}
+
 func (a *App) buildWebDeps() web.Deps {
 	var hubDisp core.HubDispatcher
 	if a.hubSrv != nil {
@@ -827,6 +876,7 @@ func (a *App) buildWebDeps() web.Deps {
 		Config:          a.cfg,
 		ConfigMu:        &a.cfgMu,
 		OnConfigUpdate:  a.handleConfigUpdate,
+		UpdateConfigFn:  a.updateConfig,
 		Store:           a.sub.Store,
 		EventBus:        a.sub.Bus,
 		AgentEngine:     a.routedEngine,
@@ -897,75 +947,11 @@ func (a *App) buildWebDeps() web.Deps {
 			return nil
 		},
 		VulnScanFn: func(vCtx context.Context) ([]core.VulnFinding, error) {
-			if _, err := a.sub.Vulns.Collect(vCtx); err != nil {
-				return nil, err
-			}
-			findings := a.sub.Vulns.LatestVulns()
-			complete := a.sub.Vulns.LastScanComplete()
-			syncErr := syncLocalNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings, complete)
-			if syncErr != nil {
-				slog.Warn("sync local vulns failed", "node", a.localNodeName(), "count", len(findings), "complete", complete, "err", syncErr)
-			}
-			a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
-			if syncErr != nil {
-				return findings, syncErr
-			}
-			return findings, nil
+			return a.runNodeVulnScan(vCtx, a.localNodeName())
 		},
-		VulnScanNodeFn: func(vCtx context.Context, nodeID string) ([]core.VulnFinding, error) {
-			nodeID = strings.TrimSpace(nodeID)
-			if nodeID == "" || nodeID == "local" || nodeID == a.localNodeName() {
-				if _, err := a.sub.Vulns.Collect(vCtx); err != nil {
-					return nil, err
-				}
-				findings := a.sub.Vulns.LatestVulns()
-				complete := a.sub.Vulns.LastScanComplete()
-				syncErr := syncLocalNodeVulns(vCtx, a.sub.Store, a.localNodeName(), findings, complete)
-				if syncErr != nil {
-					slog.Warn("sync local vulns failed", "node", a.localNodeName(), "count", len(findings), "complete", complete, "err", syncErr)
-				}
-				a.maybeAssessVulns(vCtx, a.localNodeName(), findings)
-				if syncErr != nil {
-					return findings, syncErr
-				}
-				return findings, nil
-			}
-			if a.hubSrv == nil {
-				return nil, fmt.Errorf("hub dispatcher unavailable for remote vuln scan on %q", nodeID)
-			}
-			resp, err := a.hubSrv.DispatchCommand(vCtx, nodeID, core.CommandRequest{
-				ID:         newIncidentID(),
-				NodeID:     nodeID,
-				Action:     "vuln_scan",
-				Params:     map[string]any{},
-				TimeoutSec: 120,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("remote vuln scan on %s: %w", nodeID, err)
-			}
-			if resp == nil || !resp.OK {
-				errMsg := "remote vuln scan failed"
-				if resp != nil {
-					errMsg = firstNonEmpty(resp.Error, firstNonEmpty(resp.Output, errMsg))
-				}
-				return nil, fmt.Errorf("remote vuln scan on %s: %s", nodeID, errMsg)
-			}
-			var out struct {
-				Complete bool               `json:"complete"`
-				Findings []core.VulnFinding `json:"findings"`
-			}
-			if err := json.Unmarshal([]byte(resp.Output), &out); err != nil {
-				return nil, fmt.Errorf("parse remote vuln scan output from %s: %w", nodeID, err)
-			}
-			for i := range out.Findings {
-				out.Findings[i].NodeID = nodeID
-			}
-			if err := syncLocalNodeVulns(vCtx, a.sub.Store, nodeID, out.Findings, out.Complete); err != nil {
-				slog.Warn("sync remote vulns failed", "node", nodeID, "count", len(out.Findings), "complete", out.Complete, "err", err)
-			}
-			a.maybeAssessVulns(vCtx, nodeID, out.Findings)
-			return out.Findings, nil
-		},
+		VulnScanNodeFn:   a.runNodeVulnScan,
+		PlanVulnPatchFn:  a.PlanVulnPatch,
+		ApplyVulnPatchFn: a.ApplyVulnPatch,
 		UndoFn: func(uCtx context.Context, actionID string) error {
 			_, err := a.undoActionByID(uCtx, actionID)
 			return err

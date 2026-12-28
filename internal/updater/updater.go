@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -41,11 +42,19 @@ const (
 	// DefaultFailureBackoff limits repeated release lookups after transient network errors.
 	DefaultFailureBackoff = 1 * time.Hour
 
-	maxArchiveBytes   int64 = 128 << 20 // 128 MiB cap on release archives and extracted binary
-	maxChecksumsBytes int64 = 1 << 20   // 1 MiB cap on checksums.txt
-	maxBundleBytes    int64 = 4 << 20   // 4 MiB cap on checksums.txt.bundle
-	maxRedirectHops         = 10
+	maxArchiveBytes         int64 = 128 << 20 // 128 MiB cap on release archives and extracted binary
+	maxUncompressedTarBytes int64 = 256 << 20 // 256 MiB cap on cumulative decompressed archive stream
+	maxChecksumsBytes       int64 = 1 << 20   // 1 MiB cap on checksums.txt
+	maxBundleBytes          int64 = 4 << 20   // 4 MiB cap on checksums.txt.bundle
+	maxRedirectHops               = 10
 )
+
+// RequireSignatureFromEnv reports whether VIGIL_REQUIRE_SIGNATURE requests
+// strict fail-closed cryptographic release signature verification.
+func RequireSignatureFromEnv() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("VIGIL_REQUIRE_SIGNATURE")))
+	return v == "1" || v == "true" || v == "yes"
+}
 
 // ErrPermissionDenied indicates the target executable or directory is not writable
 // by the current user (for example /usr/local/bin owned by root).
@@ -773,7 +782,7 @@ func (c *Client) DownloadAndExtract(ctx context.Context, opts DownloadOptions) (
 		}
 	}
 
-	sigStatus, err := c.verifyReleaseSignature(ctx, workDir, releaseBase, archivePath, checksumsPath, ensureChecksumsVerified, pinnedHex != "", opts.RequireSignature)
+	sigStatus, err := c.verifyReleaseSignature(ctx, tag, workDir, releaseBase, archivePath, checksumsPath, ensureChecksumsVerified, pinnedHex != "", opts.RequireSignature || RequireSignatureFromEnv())
 	if err != nil {
 		return nil, err
 	}
@@ -797,11 +806,14 @@ func (c *Client) DownloadAndExtract(ctx context.Context, opts DownloadOptions) (
 
 func (c *Client) verifyReleaseSignature(
 	ctx context.Context,
-	workDir, releaseBase, archivePath, checksumsPath string,
+	tag, workDir, releaseBase, archivePath, checksumsPath string,
 	ensureChecksumsVerified func() error,
 	hasPinnedSHA, requireSig bool,
 ) (SignatureStatus, error) {
 	repo := c.repoSlug()
+	if strings.TrimSpace(tag) == "" {
+		return "", errors.New("release tag is required for signature verification")
+	}
 
 	if _, err := c.lookPath("cosign"); err == nil {
 		if err := ensureChecksumsVerified(); err != nil {
@@ -811,7 +823,7 @@ func (c *Client) verifyReleaseSignature(
 		if _, err := c.downloadFile(ctx, releaseBase+"/checksums.txt.bundle", bundlePath, maxBundleBytes); err != nil {
 			return "", fmt.Errorf("download checksums.txt.bundle for Sigstore verification: %w", err)
 		}
-		certRegex := fmt.Sprintf(`^https://github\.com/%s/\.github/workflows/release\.yml@refs/tags/`, regexp.QuoteMeta(repo))
+		certRegex := fmt.Sprintf(`^https://github\.com/%s/\.github/workflows/release\.yml@refs/tags/%s$`, regexp.QuoteMeta(repo), regexp.QuoteMeta(tag))
 		out, err := c.runCmd(ctx, "cosign", "verify-blob",
 			"--bundle", bundlePath,
 			"--certificate-identity-regexp", certRegex,
@@ -829,6 +841,7 @@ func (c *Client) verifyReleaseSignature(
 			out, err := c.runCmd(ctx, "gh", "attestation", "verify", archivePath,
 				"--repo", repo,
 				"--signer-workflow", repo+"/.github/workflows/release.yml",
+				"--source-ref", "refs/tags/"+tag,
 			)
 			if err != nil {
 				return "", fmt.Errorf("GitHub attestation verification failed: %v (%s)", err, strings.TrimSpace(string(out)))
@@ -883,6 +896,31 @@ func extractReleaseBinary(archivePath, workDir, goos, goarch string) (binPath, s
 	return extractBinaryFromTarGz(archivePath, workDir, goos, goarch)
 }
 
+type boundedArchiveReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (b *boundedArchiveReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("decompressed archive exceeds %d byte safety limit", maxUncompressedTarBytes)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
 func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -896,7 +934,8 @@ func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, 
 	}
 	defer func() { _ = gz.Close() }()
 
-	tr := tar.NewReader(gz)
+	boundedGZ := &boundedArchiveReader{r: gz, remaining: maxUncompressedTarBytes}
+	tr := tar.NewReader(boundedGZ)
 	var outPath, outSHA string
 	found := false
 
@@ -942,8 +981,7 @@ func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, 
 			dstName = "vigil.exe"
 		}
 		outPath = filepath.Join(workDir, dstName)
-		// #nosec G302 -- extracted executable intentionally requires 0755 permissions
-		outF, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		outF, err := openExclusiveExecutable(outPath)
 		if err != nil {
 			return "", "", err
 		}
@@ -977,6 +1015,7 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 	defer func() { _ = zr.Close() }()
 
 	var outPath, outSHA string
+	var totalDeclared uint64
 	found := false
 
 	for _, zf := range zr.File {
@@ -999,6 +1038,10 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 		if zf.UncompressedSize64 > uint64(maxArchiveBytes) {
 			return "", "", fmt.Errorf("refusing oversized zip entry %q", zf.Name)
 		}
+		if totalDeclared+zf.UncompressedSize64 > uint64(maxUncompressedTarBytes) {
+			return "", "", fmt.Errorf("refusing zip archive exceeding %d uncompressed bytes", maxUncompressedTarBytes)
+		}
+		totalDeclared += zf.UncompressedSize64
 		if !isExpectedBinaryEntry(clean, goos, goarch) {
 			continue
 		}
@@ -1015,14 +1058,13 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 			dstName = "vigil"
 		}
 		outPath = filepath.Join(workDir, dstName)
-		// #nosec G302 -- extracted executable intentionally requires 0755 permissions
-		outF, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		outF, err := openExclusiveExecutable(outPath)
 		if err != nil {
 			_ = rc.Close()
 			return "", "", err
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(outF, h), io.LimitReader(rc, maxArchiveBytes+1))
+		n, copyErr := io.Copy(io.MultiWriter(outF, h), &boundedArchiveReader{r: io.LimitReader(rc, maxArchiveBytes+1), remaining: maxUncompressedTarBytes})
 		closeOut := outF.Close()
 		_ = rc.Close()
 		if copyErr != nil {
@@ -1044,15 +1086,94 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 	return outPath, outSHA, nil
 }
 
-func defaultSelfCheck(binPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath, "version")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+// VerifyVersionSelfCheck returns a ReplaceExecutable selfCheckFn that executes
+// `binPath version` and requires the output to report the exact expectedTag
+// (stopping cross-tag rollback/replay of older signed binaries).
+func VerifyVersionSelfCheck(expectedTag string) func(binPath string) error {
+	expectedTag = strings.TrimSpace(expectedTag)
+	return func(binPath string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binPath, "version")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if expectedTag != "" {
+			matched := false
+			for _, tok := range strings.Fields(string(out)) {
+				clean := strings.Trim(tok, "(),;:")
+				if clean == expectedTag {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("version self-check mismatch: expected %q, got %q", expectedTag, strings.TrimSpace(string(out)))
+			}
+		}
+		return nil
 	}
-	return nil
+}
+
+func defaultSelfCheck(binPath string) error {
+	return VerifyVersionSelfCheck("")(binPath)
+}
+
+func randomStagingSuffix() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxArchiveBytes+1)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyExecutableFileExclusive(src, dst string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = in.Close() }()
+
+	out, err := openExclusiveExecutable(dst)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, maxArchiveBytes+1))
+	if copyErr != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", copyErr
+	}
+	if n > maxArchiveBytes || n == 0 {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("executable %s has invalid size %d", src, n)
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func copyExecutableFile(src, dst string) error {
@@ -1093,12 +1214,6 @@ func ReplaceExecutable(targetPath, newBinPath string, selfCheckFn func(binPath s
 		realTarget = resolved
 	}
 
-	dir := filepath.Dir(realTarget)
-	base := filepath.Base(realTarget)
-	pid := os.Getpid()
-	stagedPath := filepath.Join(dir, fmt.Sprintf(".%s.new.%d", base, pid))
-	backupPath := filepath.Join(dir, fmt.Sprintf(".%s.prev.%d", base, pid))
-
 	wrapPerm := func(err error) error {
 		if err != nil && os.IsPermission(err) {
 			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
@@ -1106,7 +1221,23 @@ func ReplaceExecutable(targetPath, newBinPath string, selfCheckFn func(binPath s
 		return err
 	}
 
-	if err := copyExecutableFile(newBinPath, stagedPath); err != nil {
+	targetExists := false
+	if info, statErr := os.Lstat(realTarget); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to replace non-regular executable target %s", realTarget)
+		}
+		targetExists = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", wrapPerm(fmt.Errorf("stat target executable %s: %w", realTarget, statErr))
+	}
+
+	dir := filepath.Dir(realTarget)
+	base := filepath.Base(realTarget)
+	stagedPath := filepath.Join(dir, fmt.Sprintf(".%s.new.%s", base, randomStagingSuffix()))
+	backupPath := filepath.Join(dir, fmt.Sprintf(".%s.prev.%s", base, randomStagingSuffix()))
+
+	stagedSHA, err := copyExecutableFileExclusive(newBinPath, stagedPath)
+	if err != nil {
 		_ = os.Remove(stagedPath)
 		return "", wrapPerm(fmt.Errorf("stage updated binary in %s: %w", dir, err))
 	}
@@ -1121,26 +1252,34 @@ func ReplaceExecutable(targetPath, newBinPath string, selfCheckFn func(binPath s
 		return "", fmt.Errorf("staged binary failed self-check: %w", err)
 	}
 
-	targetExists := false
-	if _, statErr := os.Stat(realTarget); statErr == nil {
-		targetExists = true
-	}
-
 	isWindowsTarget := runtime.GOOS == "windows" || strings.EqualFold(filepath.Ext(realTarget), ".exe")
 	if targetExists {
 		if isWindowsTarget {
 			// On Windows a running .exe cannot be overwritten in-place, but CAN be renamed away.
-			_ = os.Remove(backupPath)
 			if err := os.Rename(realTarget, backupPath); err != nil {
 				return "", wrapPerm(fmt.Errorf("move current executable to backup: %w", err))
 			}
 		} else {
-			if err := copyExecutableFile(realTarget, backupPath); err != nil {
+			if _, err := copyExecutableFileExclusive(realTarget, backupPath); err != nil {
 				return "", wrapPerm(fmt.Errorf("backup current executable to %s: %w", backupPath, err))
 			}
 		}
 	} else {
 		backupPath = ""
+	}
+
+	// Re-verify staged binary SHA-256 immediately before rename to prevent TOCTOU swap.
+	preSwapSHA, hashErr := fileSHA256Hex(stagedPath)
+	if hashErr != nil || preSwapSHA != stagedSHA {
+		if backupPath != "" && isWindowsTarget {
+			_ = os.Rename(backupPath, realTarget)
+		} else if backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
+		if hashErr != nil {
+			return "", fmt.Errorf("verify staged binary integrity before swap: %w", hashErr)
+		}
+		return "", errors.New("staged binary changed between self-check and atomic swap")
 	}
 
 	if err := os.Rename(stagedPath, realTarget); err != nil {

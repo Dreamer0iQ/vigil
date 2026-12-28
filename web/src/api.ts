@@ -245,6 +245,58 @@ export function canQuarantineVuln(v: { service?: string } | null | undefined): b
   return Boolean(String(v?.service || "").trim());
 }
 
+export function canPatchVuln(v: { status?: string } | null | undefined): boolean {
+  return String(v?.status || "").trim().toLowerCase() === "open";
+}
+
+export interface VulnPatchPlan {
+  vuln_id: string;
+  node_id: string;
+  cve: string;
+  package: string;
+  current_version?: string;
+  target_version?: string;
+  ecosystem?: string;
+  service?: string;
+  affected_vuln_ids?: string[];
+  affected_cves?: string[];
+  can_patch: boolean;
+  safe_to_apply: boolean;
+  risk_level: string;
+  verdict: string;
+  analyzed_by: string;
+  package_manager?: string;
+  resolved_packages?: string[];
+  upgraded_packages?: string[];
+  removed_packages?: string[];
+  reverse_deps?: string[];
+  affected_services?: string[];
+  requires_restart?: boolean;
+  requires_reboot?: boolean;
+  major_version_jump?: boolean;
+  summary: string;
+  breaking_risks?: string[];
+  post_check_steps?: string[];
+  dry_run_excerpt?: string;
+}
+
+export interface VulnPatchResult {
+  ok: boolean;
+  vuln_id: string;
+  node_id: string;
+  package: string;
+  package_manager?: string;
+  resolved_packages?: string[];
+  upgraded: boolean;
+  action_id?: string;
+  fixed_vuln_ids?: string[];
+  fixed_count: number;
+  post_check_ok: boolean;
+  post_check_summary: string;
+  audit_warning?: string;
+  output?: string;
+}
+
 export const SSE_EVENTS = [
   "ready",
   "agent_step",
@@ -333,13 +385,120 @@ export const NON_RESOLVABLE_INCIDENT_STATUSES = new Set([
   "resolving",
 ]);
 
+export function isIncidentResolvable(inc?: {
+  status?: string;
+  source?: string;
+  can_resolve?: boolean;
+  recommended_action?: string;
+  planned_actions?: unknown[];
+} | null): boolean {
+  if (!inc) return false;
+  const st = String(inc.status || "").trim().toLowerCase();
+  if (st !== "open") return false;
+  const src = String(inc.source || "").trim().toLowerCase();
+  const act = String(inc.recommended_action || "").trim().toLowerCase();
+  const plannedCount = Array.isArray(inc.planned_actions) ? inc.planned_actions.length : 0;
+  if (src === "threat_hunt" && plannedCount === 0) {
+    if (act === "" || act === "resolve" || act === "manual" || act === "none" || act === "ignore") {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isIncidentResolutionDisabled(
   status?: string,
   id?: string,
-  resolvingIds?: ReadonlySet<string>
+  resolvingIds?: ReadonlySet<string>,
+  inc?: {
+    source?: string;
+    can_resolve?: boolean;
+    recommended_action?: string;
+    planned_actions?: unknown[];
+  } | null
 ): boolean {
   if (id && resolvingIds?.has(id)) return true;
-  return NON_RESOLVABLE_INCIDENT_STATUSES.has(String(status || "").trim().toLowerCase());
+  if (NON_RESOLVABLE_INCIDENT_STATUSES.has(String(status || "").trim().toLowerCase())) return true;
+  if (inc && !isIncidentResolvable({ status, ...inc })) return true;
+  return false;
+}
+
+export function humanizeIncidentTitle(inc?: {
+  title?: string;
+  source?: string;
+  node_id?: string;
+  verdict?: string;
+  severity?: string;
+  summary?: string;
+  evidence?: string;
+} | null): string {
+  const raw = String(inc?.title || "").trim();
+  if (!raw) {
+    return inc?.source ? `${inc.source} alert` : "Security incident";
+  }
+  const lower = raw.toLowerCase();
+  const src = String(inc?.source || "").trim().toLowerCase();
+
+  if (lower.startsWith("mayday:") || lower.includes(" accessed (")) {
+    let targetLabel = "Protected file";
+    if (lower.includes("config.yaml") || lower.includes("/etc/vigil")) {
+      targetLabel = "Vigil config";
+    } else if (lower.includes("vigil.env") || lower.includes(".env")) {
+      targetLabel = "Env secrets file";
+    } else if (lower.includes("ephemeral_web_token")) {
+      targetLabel = "Web session token";
+    } else if (lower.includes(".key") || lower.includes(".pem") || lower.includes("/keys/")) {
+      targetLabel = "Private key";
+    } else if (lower.includes("canary")) {
+      targetLabel = "Canary file";
+    }
+
+    let verb = "accessed";
+    if (lower.includes("modified") || lower.includes("written")) {
+      verb = "modified";
+    } else if (lower.includes("deleted") || lower.includes("removed")) {
+      verb = "deleted";
+    } else if (inc?.evidence) {
+      try {
+        const ev = JSON.parse(String(inc.evidence));
+        const acc = String(ev?.access || "").trim().toLowerCase();
+        if (acc === "write" || acc === "modify") verb = "modified";
+        else if (acc === "delete" || acc === "unlink") verb = "deleted";
+      } catch {
+        // Ignore non-JSON evidence.
+      }
+    }
+
+    const m = /by\s+PID\s+\d+\s*\(([^)]+)\)/i.exec(raw);
+    const proc = m?.[1]?.trim() || "";
+    if (proc && proc.toLowerCase() !== "unknown") {
+      return `${targetLabel} ${verb} by ${proc}`;
+    }
+    if (lower.includes("by pid")) {
+      return `${targetLabel} ${verb}`;
+    }
+  }
+
+  if (src === "threat_hunt" && lower.startsWith("threat hunt:")) {
+    const node = raw.slice("threat hunt:".length).trim() || String(inc?.node_id || "").trim();
+    const verdict = String(inc?.verdict || "").trim().toLowerCase();
+    const summaryLower = String(inc?.summary || "").toLowerCase();
+    if (verdict === "benign_noise") {
+      return node ? `Host cleanliness check clean (${node})` : "Host cleanliness check clean";
+    }
+    if (verdict === "compromise" || verdict === "attack") {
+      return node ? `Active threat hunt alert (${node})` : "Active threat hunt alert";
+    }
+    if (verdict === "misconfig") {
+      if (summaryLower.includes("hygiene") || summaryLower.includes("hardening") || summaryLower.includes("sshd")) {
+        return node ? `Host hardening findings (${node})` : "Host hardening findings";
+      }
+      return node ? `Security hygiene report (${node})` : "Security hygiene report";
+    }
+    return node ? `Threat hunt report (${node})` : "Threat hunt report";
+  }
+
+  return raw;
 }
 
 export interface KeyboardActivationEvent {

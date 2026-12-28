@@ -370,7 +370,8 @@ func (g *Guard) IsInteractiveOwnerProcess(pid int) bool {
 
 // IsVerifiedOwnerSSHProcess strictly checks (without trusting PTY/comm/env)
 // whether pid is a descendant of a verified root sshd process whose live
-// established TCP peer socket IP(s) all belong to g.IsOwnerIP.
+// established TCP peer socket IP(s) all belong to verified owner SSH sessions
+// or explicit ownerCIDRs (never loopback, infra peers, or generic VPN ranges).
 // Fails closed on missing sshd lineage, EACCES, or empty socket peer list.
 func (g *Guard) IsVerifiedOwnerSSHProcess(pid int) bool {
 	if pid <= 1 {
@@ -389,7 +390,7 @@ func (g *Guard) IsVerifiedOwnerSSHProcess(pid int) bool {
 		return false
 	}
 	for _, peerIP := range peerIPs {
-		if !g.IsOwnerIP(peerIP) {
+		if !g.isVerifiedOwnerSessionPeerIP(peerIP) {
 			return false
 		}
 	}

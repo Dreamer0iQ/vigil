@@ -37,6 +37,7 @@ const (
 	webSessionTTL            = 7 * 24 * time.Hour
 	defaultWriteDeadline     = 30 * time.Second
 	longRunningWriteDeadline = 120 * time.Second
+	patchWriteDeadline       = 300 * time.Second
 )
 
 type authKind int
@@ -522,10 +523,14 @@ func writeDeadlineForPath(urlPath string) (time.Duration, bool) {
 		return 0, false
 	}
 	switch urlPath {
-	case "/api/ask", "/api/hunt", "/api/clean", "/api/vulns/scan":
+	case "/api/ask", "/api/hunt", "/api/clean", "/api/scan", "/api/vulns/scan":
 		return longRunningWriteDeadline, true
 	}
-	if matchSingleSegmentPath(urlPath, "/api/incidents/", "/resolve") ||
+	if matchSingleSegmentPath(urlPath, "/api/vulns/", "/patch") {
+		return patchWriteDeadline, true
+	}
+	if matchSingleSegmentPath(urlPath, "/api/vulns/", "/patch-plan") ||
+		matchSingleSegmentPath(urlPath, "/api/incidents/", "/resolve") ||
 		matchSingleSegmentPath(urlPath, "/api/incidents/", "/analyze") ||
 		matchSingleSegmentPath(urlPath, "/api/nodes/", "/cloud") {
 		return longRunningWriteDeadline, true

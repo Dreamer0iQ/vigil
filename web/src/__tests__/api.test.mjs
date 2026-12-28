@@ -173,13 +173,47 @@ test("WCAG 2.1 AA contrast tokens stay >= 4.5:1 and match styles.css", () => {
   }
 });
 
+function readWebFiles(...relPaths) {
+  return relPaths.map((p) => fs.readFileSync(path.join(webDir, p), "utf8")).join("\n");
+}
+
+function readAppSources() {
+  return readWebFiles(
+    "src/App.tsx",
+    "src/hooks/useVigilData.ts",
+    "src/hooks/useVigilSSE.ts",
+    "src/components/LoginScreen.tsx",
+    "src/components/AppTopbar.tsx",
+    "src/components/AppModals.tsx"
+  );
+}
+
+function readGraphSources() {
+  return readWebFiles(
+    "src/views/GraphView.tsx",
+    "src/views/graph/graphTypes.ts",
+    "src/views/graph/GraphNodes.tsx",
+    "src/views/graph/GraphInspector.tsx",
+    "src/views/graph/graphLayout.ts"
+  );
+}
+
+function readVulnsSources() {
+  return readWebFiles(
+    "src/views/VulnsView.tsx",
+    "src/views/vulns/vulnHelpers.ts",
+    "src/views/vulns/VulnQuarantineModal.tsx",
+    "src/views/vulns/VulnTables.tsx"
+  );
+}
+
 test("OverviewView, IncidentsView, VulnsView, GraphView have keyboard a11y, App lazy-loads GraphView, and ProvidersView exposes all 8 presets", () => {
   const overviewSrc = fs.readFileSync(path.join(webDir, "src/views/OverviewView.tsx"), "utf8");
   const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
-  const vulnsSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
-  const graphSrc = fs.readFileSync(path.join(webDir, "src/views/GraphView.tsx"), "utf8");
+  const vulnsSrc = readVulnsSources();
+  const graphSrc = readGraphSources();
   const providersSrc = fs.readFileSync(path.join(webDir, "src/views/ProvidersView.tsx"), "utf8");
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
   const mainSrc = fs.readFileSync(path.join(webDir, "src/main.tsx"), "utf8");
 
   for (const [name, src] of [
@@ -289,9 +323,9 @@ test("isIncidentResolutionDisabled blocks closed, resolving, and in-flight incid
 test("Round-9 UI polish: bootError recovery, node_updated SSE, incident guards, a11y labels, and ProvidersView form", () => {
   assert.equal(SSE_EVENTS.includes("node_updated"), true, "SSE_EVENTS must include node_updated");
 
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
   const incidentsSrc = fs.readFileSync(path.join(webDir, "src/views/IncidentsView.tsx"), "utf8");
-  const vulnsSrc = fs.readFileSync(path.join(webDir, "src/views/VulnsView.tsx"), "utf8");
+  const vulnsSrc = readVulnsSources();
   const providersSrc = fs.readFileSync(path.join(webDir, "src/views/ProvidersView.tsx"), "utf8");
 
   assert.match(appSrc, /const \[bootError,\s*setBootError\]/, "App must track bootError state");
@@ -311,7 +345,7 @@ test("Round-9 UI polish: bootError recovery, node_updated SSE, incident guards, 
 });
 
 test("Round-10 fixes: single-request unauthenticated boot probe, no handleLogin double-fetch, and TraceView Nodes filter", () => {
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
+  const appSrc = readAppSources();
   const traceSrc = fs.readFileSync(path.join(webDir, "src/views/TraceView.tsx"), "utf8");
 
   // 1a. Unauthenticated loadOverview must probe ONLY /api/overview before fetching history/ports/services.

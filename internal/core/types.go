@@ -523,6 +523,9 @@ type ProviderStatus struct {
 	HasAPIKey      bool    `json:"has_api_key"`
 	OK             bool    `json:"ok"`
 	Message        string  `json:"message"`
+	CircuitOpen    bool    `json:"circuit_open,omitempty"`
+	CircuitReason  string  `json:"circuit_reason,omitempty"`
+	BudgetExceeded bool    `json:"budget_exceeded,omitempty"`
 }
 
 // CronJob describes a scheduled cron entry or systemd timer discovered on a node.
@@ -700,6 +703,12 @@ type AgentEngine interface {
 	IsPaused() bool
 }
 
+// VulnPatchAssessor is an optional AgentEngine extension performing pre-flight
+// break-risk evaluation for a simulated OS package upgrade.
+type VulnPatchAssessor interface {
+	AssessVulnPatch(ctx context.Context, v VulnFinding, affectedCVEs []string, sim *VulnPatchSimulation) (*VulnPatchPlan, error)
+}
+
 // Tool is a single capability exposed to the AI agent.
 type Tool interface {
 	Spec() ToolSpec
@@ -762,6 +771,13 @@ type IncidentAtomicStore interface {
 type IncidentTriageCASStore interface {
 	SaveTriageResultIfOpen(ctx context.Context, inc Incident) (bool, error)
 	SaveResolvingSummary(ctx context.Context, id, summary string, updatedAt time.Time) (bool, error)
+}
+
+// IncidentTitleUpdater is an optional Store extension that updates an active
+// ('open' or 'resolving') incident's display title without clobbering status,
+// severity, triage, or closed incidents.
+type IncidentTitleUpdater interface {
+	UpdateActiveIncidentTitle(ctx context.Context, id, title string) error
 }
 
 // VulnSyncStore is an optional Store extension that atomically upserts and
@@ -831,4 +847,81 @@ func ValidateTrustRuleMatchExpr(expr string) error {
 		}
 	}
 	return nil
+}
+
+// VulnPatchSimulation captures the deterministic, read-only package manager
+// dry-run and service blast-radius assessment produced by simulate_package_patch.
+type VulnPatchSimulation struct {
+	Package           string            `json:"package"`
+	PackageManager    string            `json:"package_manager,omitempty"`
+	ResolvedPackages  []string          `json:"resolved_packages,omitempty"`
+	InstalledVersions map[string]string `json:"installed_versions,omitempty"`
+	CandidateVersions map[string]string `json:"candidate_versions,omitempty"`
+	UpgradedPackages  []string          `json:"upgraded_packages,omitempty"`
+	NewlyInstalled    []string          `json:"newly_installed,omitempty"`
+	RemovedPackages   []string          `json:"removed_packages,omitempty"`
+	ReverseDeps       []string          `json:"reverse_deps,omitempty"`
+	AffectedServices  []string          `json:"affected_services,omitempty"`
+	CanPatch          bool              `json:"can_patch"`
+	AlreadyLatest     bool              `json:"already_latest,omitempty"`
+	CacheMayBeStale   bool              `json:"cache_may_be_stale,omitempty"`
+	IsKernel          bool              `json:"is_kernel,omitempty"`
+	RequiresRestart   bool              `json:"requires_restart,omitempty"`
+	RequiresReboot    bool              `json:"requires_reboot,omitempty"`
+	MajorVersionJump  bool              `json:"major_version_jump,omitempty"`
+	BlockReason       string            `json:"block_reason,omitempty"`
+	BreakingRisks     []string          `json:"breaking_risks,omitempty"`
+	DryRunExcerpt     string            `json:"dry_run_excerpt,omitempty"`
+}
+
+// VulnPatchPlan is the combined pre-flight patch assessment returned to operators
+// before confirming an automated OS package upgrade.
+type VulnPatchPlan struct {
+	VulnID           string   `json:"vuln_id"`
+	NodeID           string   `json:"node_id"`
+	CVE              string   `json:"cve"`
+	Package          string   `json:"package"`
+	CurrentVersion   string   `json:"current_version,omitempty"`
+	TargetVersion    string   `json:"target_version,omitempty"`
+	Ecosystem        string   `json:"ecosystem,omitempty"`
+	Service          string   `json:"service,omitempty"`
+	AffectedVulnIDs  []string `json:"affected_vuln_ids,omitempty"`
+	AffectedCVEs     []string `json:"affected_cves,omitempty"`
+	CanPatch         bool     `json:"can_patch"`
+	SafeToApply      bool     `json:"safe_to_apply"`
+	RiskLevel        string   `json:"risk_level"`  // low, medium, high, blocked
+	Verdict          string   `json:"verdict"`     // safe_patch, caution_restart, high_risk, reboot_required, not_patchable, already_patched
+	AnalyzedBy       string   `json:"analyzed_by"` // llm, deterministic
+	PackageManager   string   `json:"package_manager,omitempty"`
+	ResolvedPackages []string `json:"resolved_packages,omitempty"`
+	UpgradedPackages []string `json:"upgraded_packages,omitempty"`
+	RemovedPackages  []string `json:"removed_packages,omitempty"`
+	ReverseDeps      []string `json:"reverse_deps,omitempty"`
+	AffectedServices []string `json:"affected_services,omitempty"`
+	RequiresRestart  bool     `json:"requires_restart,omitempty"`
+	RequiresReboot   bool     `json:"requires_reboot,omitempty"`
+	MajorVersionJump bool     `json:"major_version_jump,omitempty"`
+	Summary          string   `json:"summary"`
+	BreakingRisks    []string `json:"breaking_risks,omitempty"`
+	PostCheckSteps   []string `json:"post_check_steps,omitempty"`
+	DryRunExcerpt    string   `json:"dry_run_excerpt,omitempty"`
+}
+
+// VulnPatchResult describes the outcome of a confirmed package upgrade and
+// post-patch health/vulnerability verification.
+type VulnPatchResult struct {
+	OK               bool     `json:"ok"`
+	VulnID           string   `json:"vuln_id"`
+	NodeID           string   `json:"node_id"`
+	Package          string   `json:"package"`
+	PackageManager   string   `json:"package_manager,omitempty"`
+	ResolvedPackages []string `json:"resolved_packages,omitempty"`
+	Upgraded         bool     `json:"upgraded"`
+	ActionID         string   `json:"action_id,omitempty"`
+	FixedVulnIDs     []string `json:"fixed_vuln_ids,omitempty"`
+	FixedCount       int      `json:"fixed_count"`
+	PostCheckOK      bool     `json:"post_check_ok"`
+	PostCheckSummary string   `json:"post_check_summary"`
+	AuditWarning     string   `json:"audit_warning,omitempty"`
+	Output           string   `json:"output,omitempty"`
 }

@@ -142,8 +142,9 @@ var (
 )
 
 const (
-	ownerKeyLoginTTL  = 4 * time.Hour
-	revokedOwnerIPTTL = 24 * time.Hour
+	ownerKeyLoginTTL        = 4 * time.Hour
+	ownerVerifiedSessionTTL = 12 * time.Hour
+	revokedOwnerIPTTL       = 24 * time.Hour
 
 	defaultWireGuardPort = 51820
 	defaultTailscalePort = 41641
@@ -519,6 +520,14 @@ func (g *Guard) WhitelistOwnerIP(ip string, ttl time.Duration, reason string) {
 		expiresAt: now.Add(ttl),
 		reason:    reason,
 	}
+	sessTTL := ownerVerifiedSessionTTL
+	if ttl > sessTTL {
+		sessTTL = ttl
+	}
+	if g.ownerSessionIPs == nil {
+		g.ownerSessionIPs = make(map[string]time.Time)
+	}
+	g.ownerSessionIPs[norm] = now.Add(sessTTL)
 	if _, seen := g.ownerSeenEver[norm]; !seen {
 		g.ownerSeenEver[norm] = now
 	}
@@ -546,6 +555,7 @@ func (g *Guard) RevokeOwnerIP(ip string) {
 	now := g.nowFn()
 	delete(g.ownerIPs, norm)
 	delete(g.ownerKeyLoginIPs, norm)
+	delete(g.ownerSessionIPs, norm)
 	delete(g.ownerSeenEver, norm)
 	if g.revokedOwnerIPs == nil {
 		g.revokedOwnerIPs = make(map[string]time.Time)
@@ -585,6 +595,10 @@ func (g *Guard) ProcessSSHLogLine(line string) (ip string, matched bool, isNewIP
 	isNewIP = !seen
 	g.ownerSeenEver[norm] = now
 	g.ownerKeyLoginIPs[norm] = now.Add(ownerKeyLoginTTL)
+	if g.ownerSessionIPs == nil {
+		g.ownerSessionIPs = make(map[string]time.Time)
+	}
+	g.ownerSessionIPs[norm] = now.Add(ownerVerifiedSessionTTL)
 	g.ownerIPs[norm] = whitelistEntry{
 		expiresAt: now.Add(2 * time.Hour),
 		reason:    fmt.Sprintf("owner ssh key %s user=%s", fp, user),
@@ -941,6 +955,57 @@ func (g *Guard) IsOwnerIP(ip string) bool {
 			}
 		}
 	}
+	return false
+}
+
+// isVerifiedOwnerSessionPeerIP checks whether an SSH peer IP belongs to a
+// cryptographically/explicitly verified owner session (`ownerSessionIPs`, active
+// `ownerIPs` whitelist, or explicit `ownerCIDRs`) and has not been revoked.
+// Loopback, link-local, infrastructure peer IPs, Tailscale, WireGuard, and
+// generic `activeSSHIPsFn` sessions are NEVER trusted here.
+func (g *Guard) isVerifiedOwnerSessionPeerIP(ip string) bool {
+	if g == nil {
+		return false
+	}
+	trimmed := strings.Trim(strings.TrimSpace(ip), "[]")
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast() ||
+		linkLocalV4.Contains(addr) ||
+		linkLocalV6.Contains(addr) {
+		return false
+	}
+	norm := addr.String()
+
+	g.mu.RLock()
+	now := g.nowFn()
+	revExp, revoked := g.revokedOwnerIPs[norm]
+	if revoked && now.Before(revExp) {
+		g.mu.RUnlock()
+		return false
+	}
+	if sessExp, hasSess := g.ownerSessionIPs[norm]; hasSess && now.Before(sessExp) {
+		g.mu.RUnlock()
+		return true
+	}
+	if entry, hasOwner := g.ownerIPs[norm]; hasOwner && now.Before(entry.expiresAt) {
+		g.mu.RUnlock()
+		return true
+	}
+	for _, pfx := range g.ownerCIDRs {
+		if pfx.Contains(addr) {
+			g.mu.RUnlock()
+			return true
+		}
+	}
+	g.mu.RUnlock()
 	return false
 }
 

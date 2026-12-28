@@ -193,6 +193,13 @@ type AIModeBackend interface {
 	SetAIMode(ctx context.Context, mode string) (string, error)
 }
 
+// VulnPatchBackend is an optional Backend extension providing read-only pre-flight
+// dry-run + AI break-risk checks and confirmed OS package upgrades for CVEs.
+type VulnPatchBackend interface {
+	PlanVulnPatch(ctx context.Context, id string) (*core.VulnPatchPlan, error)
+	ApplyVulnPatch(ctx context.Context, id string) (*core.VulnPatchResult, error)
+}
+
 // HubManager is an optional interface enabling in-TUI hub switching and SSH Smart Connect.
 type HubManager interface {
 	ListHubs() []SavedHub

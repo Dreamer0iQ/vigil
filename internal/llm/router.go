@@ -23,7 +23,9 @@ import (
 const (
 	cbFailureThreshold        = 3
 	cbOpenCooldown            = 60 * time.Second
+	cbRateLimitCooldown       = 2 * time.Minute
 	cbAuthCooldown            = 5 * time.Minute
+	cbQuotaCooldown           = 15 * time.Minute
 	failoverPrimaryTimeout    = 20 * time.Second
 	failoverPrimaryMaxRetries = 1
 )
@@ -34,6 +36,27 @@ var ErrBudgetExceeded = errors.New("daily LLM budget exceeded")
 // ErrCircuitOpen is returned when a single-provider Tier 1 circuit breaker is open so
 // callers can fast-fail to Tier-0 deterministic triage instead of hammering a failing provider.
 var ErrCircuitOpen = errors.New("LLM provider circuit breaker open")
+
+type nodeIDContextKey struct{}
+
+// WithNodeID attaches the target node ID to ctx so Router usage callbacks can
+// attribute per-node LLM spend in Hub multi-node deployments.
+func WithNodeID(ctx context.Context, nodeID string) context.Context {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, nodeIDContextKey{}, nodeID)
+}
+
+// NodeIDFromContext extracts the target node ID attached via WithNodeID, if any.
+func NodeIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(nodeIDContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
 
 // Router dispatches LLM requests between Tier 1 (cheap default), optional failover,
 // and optional Tier 2 (escalation) clients while enforcing the daily USD budget and recording usage.
@@ -48,6 +71,7 @@ type Router struct {
 	tier2Pricing *Pricing
 	lastOK       bool
 	lastMsg      string
+	onUsage      func(ctx context.Context, usage core.LLMUsage)
 
 	cbMu         sync.Mutex
 	cbEpoch      uint64
@@ -92,6 +116,13 @@ func (r *Router) SetTier2Pricing(p Pricing) {
 	cfg := r.cfg
 	r.mu.Unlock()
 	r.UpdateConfig(cfg)
+}
+
+// SetUsageCallback registers an optional callback notified after every completed LLM call.
+func (r *Router) SetUsageCallback(fn func(ctx context.Context, usage core.LLMUsage)) {
+	r.mu.Lock()
+	r.onUsage = fn
+	r.mu.Unlock()
 }
 
 // defaultPricingForModel returns conservative per-million-token USD pricing for a model
@@ -501,6 +532,19 @@ func (r *Router) recordPrimaryFailure(ctx context.Context, epoch uint64, err err
 
 	var statusErr *HTTPStatusError
 	if errors.As(err, &statusErr) {
+		if isQuotaExhaustedError(statusErr.StatusCode, statusErr.diagnosticMessage()) {
+			d := cbQuotaCooldown
+			if statusErr.RetryAfter > 0 {
+				d = statusErr.RetryAfter
+				if d > maxRateLimitCooldown {
+					d = maxRateLimitCooldown
+				}
+			}
+			r.cbFailures = threshold
+			r.cbOpenUntil = r.now().Add(d)
+			r.cbOpenReason = "LLM quota/balance exhausted"
+			return
+		}
 		switch statusErr.StatusCode {
 		case http.StatusUnauthorized:
 			r.cbFailures = threshold
@@ -518,6 +562,7 @@ func (r *Router) recordPrimaryFailure(ctx context.Context, epoch uint64, err err
 				r.cbOpenReason = "HTTP 429 rate limited"
 				return
 			}
+			cooldown = cbRateLimitCooldown
 		}
 	}
 
@@ -755,7 +800,11 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 		return nil, err
 	}
 
-	if r.store != nil {
+	r.mu.RLock()
+	usageCb := r.onUsage
+	r.mu.RUnlock()
+
+	if resp != nil && (r.store != nil || usageCb != nil) {
 		now := time.Now().UTC()
 		usage := &core.LLMUsage{
 			ID:           newUsageID(),
@@ -770,12 +819,17 @@ func (r *Router) Complete(ctx context.Context, req core.LLMRequest, task string,
 			Task:         task,
 			CreatedAt:    now,
 		}
-		if reservedSlot {
-			r.recordAndReleaseBudget(ctx, budgetDay, reservedAmt, usage, task, tier)
-			released = true
-		} else if err := r.store.RecordLLMUsage(ctx, usage); err != nil {
-			slog.Warn("llm router: record usage failed; retaining local fallback spend accounting", "task", task, "tier", tier, "err", err)
-			r.recordUnrecordedSpend(usage.Date, usage.CostUSD)
+		if usageCb != nil {
+			usageCb(ctx, *usage)
+		}
+		if r.store != nil {
+			if reservedSlot {
+				r.recordAndReleaseBudget(ctx, budgetDay, reservedAmt, usage, task, tier)
+				released = true
+			} else if err := r.store.RecordLLMUsage(ctx, usage); err != nil {
+				slog.Warn("llm router: record usage failed; retaining local fallback spend accounting", "task", task, "tier", tier, "err", err)
+				r.recordUnrecordedSpend(usage.Date, usage.CostUSD)
+			}
 		}
 	}
 
@@ -1090,6 +1144,14 @@ func (r *Router) Status(ctx context.Context) core.ProviderStatus {
 	r.budgetMu.Lock()
 	st.TodaySpendUSD += r.unrecordedSpendUSD[today]
 	r.budgetMu.Unlock()
+
+	st.BudgetExceeded = cfg.DailyBudgetUSD > 0 && st.TodaySpendUSD >= cfg.DailyBudgetUSD
+	r.cbMu.Lock()
+	if !r.cbOpenUntil.IsZero() && r.now().Before(r.cbOpenUntil) {
+		st.CircuitOpen = true
+		st.CircuitReason = r.cbOpenReason
+	}
+	r.cbMu.Unlock()
 	return st
 }
 

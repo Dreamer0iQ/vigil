@@ -479,7 +479,7 @@ func (m Model) renderNodeInspectorPanel(outerW, outerH int) string {
 					titleW = 10
 				}
 				row := joinLeftRight(
-					priorityShort(inc)+" "+stSoft.Render(truncateDisplay(inc.Title, titleW)),
+					priorityShort(inc)+" "+stSoft.Render(truncateDisplay(humanizeIncidentTitle(inc), titleW)),
 					stDim.Render(age),
 					contentW,
 				)

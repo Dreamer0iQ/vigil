@@ -54,8 +54,25 @@ test("api() attaches default AbortSignal.timeout(30000) and honors caller AbortS
 });
 
 test("v0.4.2 Web UI hardening: sensitive state wipe, SSE 401/429 + 400ms debounce + events, and GraphView guards", () => {
-  const appSrc = fs.readFileSync(path.join(webDir, "src/App.tsx"), "utf8");
-  const graphSrc = fs.readFileSync(path.join(webDir, "src/views/GraphView.tsx"), "utf8");
+  const appSrc = [
+    "src/App.tsx",
+    "src/hooks/useVigilData.ts",
+    "src/hooks/useVigilSSE.ts",
+    "src/components/LoginScreen.tsx",
+    "src/components/AppTopbar.tsx",
+    "src/components/AppModals.tsx",
+  ]
+    .map((p) => fs.readFileSync(path.join(webDir, p), "utf8"))
+    .join("\n");
+  const graphSrc = [
+    "src/views/GraphView.tsx",
+    "src/views/graph/graphTypes.ts",
+    "src/views/graph/GraphNodes.tsx",
+    "src/views/graph/GraphInspector.tsx",
+    "src/views/graph/graphLayout.ts",
+  ]
+    .map((p) => fs.readFileSync(path.join(webDir, p), "utf8"))
+    .join("\n");
 
   // 1. Sensitive state cleared on logout, 401, and closing/regenerating Add Node modal.
   assert.match(appSrc, /const clearSensitiveState = useCallback\(/);

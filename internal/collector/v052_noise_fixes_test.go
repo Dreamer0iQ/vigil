@@ -132,26 +132,45 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 	})
 	now := time.Now().UTC()
 
-	// 1. Owner non-interactive SSH python3 reading /etc/vigil/config.yaml & /etc/vigil -> SUPPRESSED!
-	for _, p := range []string{cfgPath, vigilDir} {
-		maydays = nil
-		_, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", p, fanOpen, 9002, 1, now, nil)
-		if !suppressed || len(maydays) != 0 {
-			t.Fatalf("expected verified owner SSH read of %s suppressed without MAYDAY, suppressed=%v maydays=%d", p, suppressed, len(maydays))
-		}
-	}
-
-	// 2. Writes to config.yaml, and ANY read of sensitive keys/env/token/canary even by owner SSH -> ALWAYS CRITICAL MAYDAY!
+	// 1. Owner non-interactive SSH read AND write/swap on config.yaml, vigil.env, ephemeral_web_token -> SUPPRESSED
+	//    AND activates SuppressSelfWrite so immediate inotify write/swap events stay quiet too.
+	swapPath := filepath.Join(vigilDir, ".config.yaml.swp")
 	for _, tc := range []struct {
 		label string
 		path  string
 		mask  uint64
 	}{
-		{"owner write to config.yaml", cfgPath, fanModify},
+		{"owner read config dir", vigilDir, fanOpen},
+		{"owner read config.yaml", cfgPath, fanOpen},
+		{"owner write config.yaml", cfgPath, fanModify},
 		{"owner read vigil.env", envPath, fanOpen},
-		{"owner read node.key", nodeKey, fanOpen},
-		{"owner read tls.key", tlsKey, fanOpen},
+		{"owner write vigil.env", envPath, fanModify},
 		{"owner read ephemeral_web_token", ephTok, fanOpen},
+		{"owner write editor swap", swapPath, fanModify},
+	} {
+		maydays = nil
+		_, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", tc.path, tc.mask, 9002, 1, now, nil)
+		if !suppressed || len(maydays) != 0 {
+			t.Fatalf("%s: expected verified owner SSH access suppressed without MAYDAY, suppressed=%v maydays=%d", tc.label, suppressed, len(maydays))
+		}
+	}
+	if !ic.isSelfWriteSuppressed(cfgPath, now.Add(time.Second)) {
+		t.Fatal("expected config.yaml marked in selfWriteUntil during owner SuppressSelfWrite window")
+	}
+	if !ic.isBenignAtomicTempPath(swapPath) || !ic.hasActiveSelfWriteForTemp(swapPath, now.Add(time.Second)) {
+		t.Fatal("expected editor swap in config dir eligible for inotify suppression during owner SuppressSelfWrite window")
+	}
+
+	// 2. Private keys and custom canaries MUST ALWAYS fire CRITICAL MAYDAY, even for verified owner SSH!
+	for _, tc := range []struct {
+		label string
+		path  string
+		mask  uint64
+	}{
+		{"owner read node.key", nodeKey, fanOpen},
+		{"owner write node.key", nodeKey, fanModify},
+		{"owner read tls.key", tlsKey, fanOpen},
+		{"owner read key swap", filepath.Join(dataDir, "keys", "node.key.swp"), fanModify},
 		{"owner read custom canary", customCanary, fanOpen},
 	} {
 		maydays = nil
@@ -161,12 +180,14 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 		}
 	}
 
-	// 3. Non-owner SSH (9101) or local awk (9200) reading secret config.yaml -> ALWAYS CRITICAL MAYDAY!
+	// 3. Non-owner SSH (9101) or local awk (9200) reading/writing config/env/token -> ALWAYS CRITICAL MAYDAY!
 	for _, pid := range []int{9101, 9200} {
-		maydays = nil
-		sig, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", cfgPath, fanOpen, pid, 1, now, nil)
-		if suppressed || len(maydays) != 1 || sig.Severity != core.SeverityCritical {
-			t.Fatalf("untrusted pid %d reading config.yaml: expected CRITICAL MAYDAY, suppressed=%v maydays=%d", pid, suppressed, len(maydays))
+		for _, p := range []string{cfgPath, envPath, ephTok} {
+			maydays = nil
+			sig, suppressed := ic.handleFanotifyEvent(procRoot, "/proc/self/exe", p, fanOpen, pid, 1, now, nil)
+			if suppressed || len(maydays) != 1 || sig.Severity != core.SeverityCritical {
+				t.Fatalf("untrusted pid %d reading %s: expected CRITICAL MAYDAY, suppressed=%v maydays=%d", pid, p, suppressed, len(maydays))
+			}
 		}
 	}
 
@@ -279,5 +300,41 @@ func TestV052PreservesPublicOpenSSHSHA256Fingerprint(t *testing.T) {
 	}
 	if strings.Contains(redOut, "sk-proj-secret1234567890") {
 		t.Fatalf("expected secret api_key still redacted, got:\n%s", redOut)
+	}
+}
+
+func TestV052SeedOwnerIPsFromRecentLogsSilent(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Security.OwnerSSHFingerprints = []string{"SHA256:SeedOwnerKey01"}
+	g := policy.NewGuard(cfg)
+	g.SetActiveSSHIPsFunc(func() []string { return nil })
+	g.SetWireGuardSubnetsFunc(func() []netip.Prefix { return nil })
+	g.SetTailscaleActiveFunc(func() bool { return false })
+
+	authLog := filepath.Join(t.TempDir(), "auth.log")
+	content := strings.Join([]string{
+		"Dec 27 07:50:00 host sshd[100]: Accepted publickey for vigil from 198.51.100.44 port 55555 ssh2: ED25519 SHA256:UntrustedKey",
+		"Dec 27 07:55:00 host sshd[101]: Accepted publickey for vigil from 203.0.113.199 port 51234 ssh2: ED25519 SHA256:SeedOwnerKey01",
+	}, "\n") + "\n"
+	if err := os.WriteFile(authLog, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dc := NewDDOSLogsCollector("hub-de-1", 15*time.Second, g, []string{authLog}, nil)
+	// Prevent running host journalctl in unit test.
+	dc.journalCmdFn = func(context.Context) ([]byte, error) { return nil, nil }
+	alertCalls := 0
+	dc.SetOwnerNewIPCallback(func(OwnerLoginEvent) { alertCalls++ })
+
+	dc.SeedOwnerIPsFromRecentLogs(context.Background())
+
+	if !g.IsOwnerIP("203.0.113.199") {
+		t.Fatal("expected SeedOwnerIPsFromRecentLogs to whitelist owner key IP 203.0.113.199")
+	}
+	if g.IsOwnerIP("198.51.100.44") {
+		t.Fatal("expected non-owner SSH key IP NOT to be whitelisted")
+	}
+	if alertCalls != 0 {
+		t.Fatalf("expected 0 owner login alert callbacks during silent seeding, got %d", alertCalls)
 	}
 }

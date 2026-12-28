@@ -151,6 +151,7 @@ type Guard struct {
 	ownerIPs          map[string]whitelistEntry
 	ownerSeenEver     map[string]time.Time
 	ownerKeyLoginIPs  map[string]time.Time
+	ownerSessionIPs   map[string]time.Time
 	revokedOwnerIPs   map[string]time.Time
 	ownerCIDRs        []netip.Prefix
 	protectedInfraIPs map[string]struct{}
@@ -188,6 +189,7 @@ func NewGuard(cfg *config.Config) *Guard {
 		ownerIPs:          make(map[string]whitelistEntry),
 		ownerSeenEver:     make(map[string]time.Time),
 		ownerKeyLoginIPs:  make(map[string]time.Time),
+		ownerSessionIPs:   make(map[string]time.Time),
 		revokedOwnerIPs:   make(map[string]time.Time),
 		protectedInfraIPs: make(map[string]struct{}),
 		ownerFPs:          make(map[string]struct{}),

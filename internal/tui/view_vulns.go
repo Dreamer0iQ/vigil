@@ -156,6 +156,19 @@ func (m Model) handleVulnsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.overlay = overlayConfirm
 		return m, nil
+	case "f":
+		if m.backend == nil {
+			return m, m.setToast("No hub connected ([H])", true)
+		}
+		v, ok := m.selectedVuln()
+		if !ok {
+			return m, m.setToast("No vulnerability selected", true)
+		}
+		if v.Status != "" && v.Status != core.VulnStatusOpen {
+			return m, m.setToast("Vulnerability is already "+SanitizeTerminalText(v.Status, false), false)
+		}
+		m.busyLabel = "Running dry-run & AI safety check for " + SanitizeTerminalText(v.Pkg, false) + "..."
+		return m, m.planVulnPatchCmd(v.ID)
 	case "r":
 		if m.backend != nil {
 			return m, tea.Batch(
@@ -221,6 +234,55 @@ func (m Model) acceptVulnCmd(id, cve string) tea.Cmd {
 			toast:           "Accepted risk for " + cve,
 			refreshOverview: true,
 			refreshVulns:    true,
+		}
+	}
+}
+
+func (m Model) planVulnPatchCmd(id string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		pb, ok := b.(VulnPatchBackend)
+		if !ok {
+			return vulnPatchPlanDoneMsg{gen: gen, id: id, err: fmt.Errorf("hub backend does not support package patch pre-flight")}
+		}
+		rctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		plan, err := pb.PlanVulnPatch(rctx, id)
+		return vulnPatchPlanDoneMsg{gen: gen, id: id, plan: plan, err: err}
+	}
+}
+
+func (m Model) applyVulnPatchCmd(id string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	gen := m.streamGen
+	return func() tea.Msg {
+		pb, ok := b.(VulnPatchBackend)
+		if !ok {
+			return actionDoneMsg{gen: gen, toast: "Hub backend does not support package patching", isErr: true}
+		}
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		res, err := pb.ApplyVulnPatch(rctx, id)
+		if err != nil {
+			return actionDoneMsg{gen: gen, toast: "Patch failed: " + err.Error(), isErr: true}
+		}
+		toast := fmt.Sprintf("Patched %s", res.Package)
+		if res.FixedCount > 0 {
+			toast = fmt.Sprintf("Patched %s (%d CVE(s) fixed)", res.Package, res.FixedCount)
+		}
+		if res.PostCheckSummary != "" {
+			toast += " — " + res.PostCheckSummary
+		}
+		return actionDoneMsg{
+			gen:             gen,
+			toast:           toast,
+			isErr:           !res.PostCheckOK,
+			refreshOverview: true,
+			refreshVulns:    true,
+			refreshAudit:    true,
 		}
 	}
 }
@@ -482,12 +544,22 @@ func (m Model) renderVulnDetailPanel(outerW, outerH int) string {
 		lines = append(lines, "")
 	}
 
-	actionBar := keyChipAccent("q", "Quarantine", "red") + "  " +
+	fixChip := keyChip("f", "Fix/Patch")
+	if v.Status == core.VulnStatusOpen && v.PatchAvailable {
+		fixChip = keyChipAccent("f", "Fix/Patch", "emerald")
+	}
+	actionBar := fixChip + "  " +
+		keyChipAccent("q", "Quarantine", "red") + "  " +
 		keyChip("x", "Accept Risk") + "  " +
 		keyChipAccent("S", "Rescan Vulns", "emerald") + "  " +
 		keyChip("k", "Toggle KEV/Exposed")
 	if lipgloss.Width(actionBar) > contentW {
-		actionBar = keyChipAccent("q", "Quarantine", "red") + " " +
+		fixShort := keyChip("f", "Fix")
+		if v.Status == core.VulnStatusOpen && v.PatchAvailable {
+			fixShort = keyChipAccent("f", "Fix", "emerald")
+		}
+		actionBar = fixShort + " " +
+			keyChipAccent("q", "Quarantine", "red") + " " +
 			keyChip("x", "Accept") + " " +
 			keyChipAccent("S", "Rescan", "emerald")
 	}

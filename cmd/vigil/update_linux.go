@@ -53,6 +53,9 @@ func preparePlatformUpdate(cfgPath string) platformUpdateInfo {
 		}
 	}
 	if cfg, exists, err := app.LoadConfigOrDefault(resolved); err == nil && exists && cfg != nil {
+		// Hold briefly while the running daemon's fanotify worker inspects /proc/<pid>/exe
+		// BEFORE ReplaceExecutable renames over the binary path and turns exe into (deleted).
+		selfConfigReadExitGrace()
 		info.role = cfg.Role
 		if strings.TrimSpace(cfg.NodeName) != "" {
 			info.nodeID = strings.TrimSpace(cfg.NodeName)
@@ -130,8 +133,13 @@ func finalizePlatformUpdate(
 	doRestart := true
 	if info.role == core.RoleNode {
 		switch {
-		case opts.autoRestart || opts.yes:
-			st.info(stdout, "auto-restarting remote node")
+		case opts.autoRestart:
+			st.info(stdout, "auto-restarting remote node (--auto-restart)")
+		case opts.yes:
+			doRestart = false
+			stErr.warn(stderr, "non-interactive (-y) on node role: skipping vigil.service restart until re-pinned on the hub")
+			fmt.Fprintf(stderr, "  1) Run on the hub:    %s\n", repinCmd)
+			fmt.Fprintln(stderr, "  2) Run on this node:  sudo systemctl restart vigil")
 		case isStdinTerminal():
 			doRestart = promptYesNo(fmt.Sprintf("  Have you run %q on the hub? Restart vigil now? [Y/n]: ", repinCmd), true)
 		default:

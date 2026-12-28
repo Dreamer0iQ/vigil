@@ -48,16 +48,132 @@ func incidentFilterLabel(status string) string {
 // incidentIsResolvable reports whether an incident can be resolved/contained from the TUI:
 // any open incident with CanResolve == true OR a concrete automated RecommendedAction
 // (not empty/"none"/"manual"/"ignore"), enabling one-key containment or remediation.
+// Threat Hunt reports with no validated PlannedActions require manual operator execution
+// even if legacy rows carry recommended_action="resolve".
 func incidentIsResolvable(inc core.Incident) bool {
 	st := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Status, false)))
 	if st != core.IncidentStatusOpen {
 		return false
 	}
+	src := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(inc.Source, false)))
+	act := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.RecommendedAction), false)))
+	if src == "threat_hunt" && len(inc.PlannedActions) == 0 {
+		switch act {
+		case "", string(core.ActionResolve), string(core.ActionManual), string(core.ActionNone), "ignore":
+			return false
+		}
+	}
 	if inc.CanResolve {
 		return true
 	}
-	act := strings.ToLower(strings.TrimSpace(SanitizeTerminalText(string(inc.RecommendedAction), false)))
 	return act != "" && act != string(core.ActionNone) && act != string(core.ActionManual) && act != "ignore"
+}
+
+// humanizeIncidentTitle rewrites raw collector/legacy incident titles (such as raw
+// MAYDAY path/PID dumps or generic "Threat Hunt: <node>") into concise human-readable
+// headlines while preserving already-clear titles untouched.
+func humanizeIncidentTitle(inc core.Incident) string {
+	raw := strings.TrimSpace(SanitizeTerminalText(inc.Title, false))
+	if raw == "" {
+		if inc.Source != "" {
+			return SanitizeTerminalText(inc.Source, false) + " alert"
+		}
+		return "Security incident"
+	}
+	lower := strings.ToLower(raw)
+	src := strings.ToLower(strings.TrimSpace(inc.Source))
+
+	if strings.HasPrefix(lower, "mayday:") || strings.Contains(lower, " accessed (") {
+		targetLabel := "Protected file"
+		switch {
+		case strings.Contains(lower, "config.yaml") || strings.Contains(lower, "/etc/vigil"):
+			targetLabel = "Vigil config"
+		case strings.Contains(lower, "vigil.env") || strings.Contains(lower, ".env"):
+			targetLabel = "Env secrets file"
+		case strings.Contains(lower, "ephemeral_web_token"):
+			targetLabel = "Web session token"
+		case strings.Contains(lower, ".key") || strings.Contains(lower, ".pem") || strings.Contains(lower, "/keys/"):
+			targetLabel = "Private key"
+		case strings.Contains(lower, "canary"):
+			targetLabel = "Canary file"
+		}
+
+		verb := "accessed"
+		switch {
+		case strings.Contains(lower, "modified") || strings.Contains(lower, "written"):
+			verb = "modified"
+		case strings.Contains(lower, "deleted") || strings.Contains(lower, "removed"):
+			verb = "deleted"
+		case strings.TrimSpace(inc.Evidence) != "":
+			var evMap map[string]any
+			if err := json.Unmarshal([]byte(inc.Evidence), &evMap); err == nil {
+				if acc, ok := evMap["access"].(string); ok {
+					accLower := strings.ToLower(strings.TrimSpace(acc))
+					if accLower == "write" || accLower == "modify" {
+						verb = "modified"
+					} else if accLower == "delete" || accLower == "unlink" {
+						verb = "deleted"
+					}
+				}
+			}
+		}
+
+		proc := ""
+		if idx := strings.LastIndex(raw, " by PID "); idx >= 0 {
+			tail := raw[idx+len(" by PID "):]
+			if open := strings.IndexByte(tail, '('); open >= 0 {
+				if closeIdx := strings.IndexByte(tail[open+1:], ')'); closeIdx >= 0 {
+					cand := strings.TrimSpace(tail[open+1 : open+1+closeIdx])
+					if cand != "" && !strings.EqualFold(cand, "unknown") {
+						proc = cand
+					}
+				}
+			}
+		}
+		if proc != "" {
+			return fmt.Sprintf("%s %s by %s", targetLabel, verb, proc)
+		}
+		if strings.Contains(lower, "by pid") {
+			return fmt.Sprintf("%s %s", targetLabel, verb)
+		}
+	}
+
+	if src == "threat_hunt" && strings.HasPrefix(lower, "threat hunt:") {
+		node := strings.TrimSpace(raw[len("threat hunt:"):])
+		if node == "" {
+			node = strings.TrimSpace(inc.NodeID)
+		}
+		switch inc.Verdict {
+		case core.VerdictBenignNoise:
+			if node != "" {
+				return fmt.Sprintf("Host cleanliness check clean (%s)", node)
+			}
+			return "Host cleanliness check clean"
+		case core.VerdictCompromise, core.VerdictAttack:
+			if node != "" {
+				return fmt.Sprintf("Active threat hunt alert (%s)", node)
+			}
+			return "Active threat hunt alert"
+		case core.VerdictMisconfig:
+			if strings.Contains(strings.ToLower(inc.Summary), "hygiene") || strings.Contains(strings.ToLower(inc.Summary), "hardening") || strings.Contains(strings.ToLower(inc.Summary), "sshd") {
+				if node != "" {
+					return fmt.Sprintf("Host hardening findings (%s)", node)
+				}
+				return "Host hardening findings"
+			}
+			if node != "" {
+				return fmt.Sprintf("Security hygiene report (%s)", node)
+			}
+			return "Security hygiene report"
+		default:
+			if node != "" {
+				return fmt.Sprintf("Threat hunt report (%s)", node)
+			}
+			return "Threat hunt report"
+		}
+	}
+
+	return raw
 }
 
 func (m Model) filteredIncidents() []core.Incident {
@@ -484,7 +600,9 @@ func (m *Model) syncIncidentViewport(resetTop bool) {
 	var sections []string
 
 	// Title + unified blended priority / verdict / status badges (no clashing [HIGH] [RISK: LOW])
-	sections = append(sections, stTextBold.Render(wrapText(sel.Title, w)))
+	displayTitle := humanizeIncidentTitle(sel)
+	rawTitle := strings.TrimSpace(SanitizeTerminalText(sel.Title, false))
+	sections = append(sections, stTextBold.Render(wrapText(displayTitle, w)))
 	badges := []string{
 		priorityPill(sel),
 		verdictBadge(sel.Verdict),
@@ -512,6 +630,9 @@ func (m *Model) syncIncidentViewport(resetTop bool) {
 	)
 	metaLine := stDim.Render(wrapText(strings.Join(metaParts, " · "), w))
 	sections = append(sections, metaLine)
+	if rawTitle != "" && rawTitle != displayTitle {
+		sections = append(sections, stDim.Render(wrapText("Original: "+rawTitle, w)))
+	}
 
 	// Summary (Markdown-rendered under full-width hairline section divider)
 	if strings.TrimSpace(sel.Summary) != "" {
@@ -824,7 +945,7 @@ func (m Model) renderIncidentListPanel(outerW, outerH int) string {
 			titleMaxW = 8
 		}
 		l1 := joinLeftRight(
-			prefix+prio+" "+titleStyle.Render(truncateDisplay(inc.Title, titleMaxW)),
+			prefix+prio+" "+titleStyle.Render(truncateDisplay(humanizeIncidentTitle(inc), titleMaxW)),
 			stDim.Render(age),
 			contentW,
 		)

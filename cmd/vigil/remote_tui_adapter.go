@@ -390,6 +390,14 @@ func (b *remoteBackend) AcceptVuln(ctx context.Context, id string) error {
 	return b.client.AcceptVuln(ctx, id, 30, "accepted via vigil TUI")
 }
 
+func (b *remoteBackend) PlanVulnPatch(ctx context.Context, id string) (*core.VulnPatchPlan, error) {
+	return b.client.PlanVulnPatch(ctx, id)
+}
+
+func (b *remoteBackend) ApplyVulnPatch(ctx context.Context, id string) (*core.VulnPatchResult, error) {
+	return b.client.ApplyVulnPatch(ctx, id)
+}
+
 func (b *remoteBackend) FetchPorts(ctx context.Context, nodeID string) ([]core.PortExposure, error) {
 	return b.client.Ports(ctx, nodeID)
 }

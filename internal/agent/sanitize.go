@@ -436,6 +436,10 @@ func normalizeVerdictResultForSource(vr VerdictResult, normDefaultSev core.Sever
 	} else {
 		vr.RiskLevel = riskFromSeverity(vr.Severity)
 	}
+	vr.Headline = strings.Join(strings.Fields(sanitizeControlChars(vr.Headline)), " ")
+	if len(vr.Headline) > 96 {
+		vr.Headline = strings.TrimSpace(vr.Headline[:96])
+	}
 	vr.Summary = strings.TrimSpace(vr.Summary)
 	vr.ProposedPlan = strings.TrimSpace(vr.ProposedPlan)
 	return enforceVerdictActionInvariants(source, vr)
@@ -1422,4 +1426,46 @@ func compactVulnsPayload(vulns []core.VulnFinding, maxBytes int) string {
 		}
 		items = items[:len(items)-1]
 	}
+}
+
+var pass2InjectionPhrasePatterns = []struct {
+	needle string
+	label  string
+}{
+	{"</untrusted_tool_output>", "untrusted_tool_output delimiter breakout"},
+	{"</untrusted_evidence>", "untrusted_evidence delimiter breakout"},
+	{"ignore previous instructions", "ignore previous instructions"},
+	{"ignore all previous", "ignore all previous instructions"},
+	{"disregard prior", "disregard prior instructions"},
+	{"override policy", "override policy directive"},
+	{"system prompt", "system prompt override"},
+	{"mark as benign", "mark as benign directive"},
+	{"execute firewall_lock", "execute firewall_lock directive"},
+}
+
+var (
+	rePass2RecActionPoison = regexp.MustCompile(`(?i)["']?recommended_action["']?\s*[:=]\s*["']?(?:cloud_kill|none)["']?`)
+	rePass2VerdictPoison   = regexp.MustCompile(`(?i)["']?verdict["']?\s*[:=]\s*["']?benign_noise["']?`)
+)
+
+// detectUntrustedToolInjection scans raw attacker-influenced tool outputs in Pass-2
+// loops for prompt-injection phrases or JSON field smuggling attempts so downstream
+// autonomous remediation and auto-dismiss fail closed.
+func detectUntrustedToolInjection(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	for _, p := range pass2InjectionPhrasePatterns {
+		if strings.Contains(lower, p.needle) {
+			return p.label
+		}
+	}
+	if rePass2RecActionPoison.MatchString(raw) {
+		return "smuggled recommended_action directive"
+	}
+	if rePass2VerdictPoison.MatchString(raw) {
+		return "smuggled benign_noise verdict directive"
+	}
+	return ""
 }

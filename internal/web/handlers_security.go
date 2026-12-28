@@ -365,6 +365,85 @@ func (s *Server) handleAcceptVuln(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func vulnPatchErrorStatus(err error) int {
+	if errors.Is(err, core.ErrNotFound) {
+		return http.StatusNotFound
+	}
+	if errors.Is(err, policy.ErrAntiLockout) || errors.Is(err, policy.ErrDangerousAction) {
+		return http.StatusForbidden
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "invalid ") || strings.Contains(lower, "required") || strings.Contains(lower, "kernel package") {
+		return http.StatusBadRequest
+	}
+	if strings.Contains(lower, "policy denied") {
+		return http.StatusForbidden
+	}
+	return http.StatusInternalServerError
+}
+
+func (s *Server) handlePlanVulnPatch(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	if s.deps.PlanVulnPatchFn == nil {
+		writeError(w, http.StatusNotImplemented, "patch pre-flight planner not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability id is required")
+		return
+	}
+	plan, err := s.deps.PlanVulnPatchFn(r.Context(), id)
+	if err != nil {
+		writeError(w, vulnPatchErrorStatus(err), s.redact(netguard.SanitizeURLError(err).Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleApplyVulnPatch(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeError(w, http.StatusNotImplemented, "store not configured")
+		return
+	}
+	if s.deps.ApplyVulnPatchFn == nil {
+		writeError(w, http.StatusNotImplemented, "package patching not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "vulnerability id is required")
+		return
+	}
+	v, err := s.deps.Store.GetVuln(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "vulnerability not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+		return
+	}
+	lockKey := "vuln-patch:" + strings.ToLower(strings.TrimSpace(v.NodeID)) + ":" + strings.ToLower(strings.TrimSpace(v.Pkg))
+	unlockPatch := s.vulnLocks.lock(lockKey)
+	defer unlockPatch()
+
+	res, err := s.deps.ApplyVulnPatchFn(r.Context(), id)
+	if err != nil {
+		writeError(w, vulnPatchErrorStatus(err), s.redact(netguard.SanitizeURLError(err).Error()))
+		return
+	}
+	if res != nil && res.OK {
+		if updated, getErr := s.deps.Store.GetVuln(r.Context(), id); getErr == nil && updated != nil {
+			s.publish("vuln", updated.NodeID, "", updated)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) collectNodes(ctx context.Context) []core.NodeInfo {
 	byID := make(map[string]core.NodeInfo)
 	if s.deps.HubDispatcher != nil {
@@ -1421,46 +1500,40 @@ func effectivePresetBaseURL(preset, baseURL string) string {
 	return ""
 }
 
-func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Preset                   *string  `json:"preset"`
-		BaseURL                  *string  `json:"base_url"`
-		Model                    *string  `json:"model"`
-		AIMode                   *string  `json:"ai_mode"`
-		APIKey                   *string  `json:"api_key"`
-		ClearAPIKey              bool     `json:"clear_api_key"`
-		Tier2Enabled             *bool    `json:"tier2_enabled"`
-		Tier2BaseURL             *string  `json:"tier2_base_url"`
-		Tier2Model               *string  `json:"tier2_model"`
-		Tier2APIKey              *string  `json:"tier2_api_key"`
-		ClearTier2APIKey         bool     `json:"clear_tier2_api_key"`
-		Tier2InputCostPerM       *float64 `json:"tier2_input_cost_per_m"`
-		Tier2OutputCostPerM      *float64 `json:"tier2_output_cost_per_m"`
-		Tier2CachedInputCostPerM *float64 `json:"tier2_cached_input_cost_per_m"`
-		FallbackPreset           *string  `json:"fallback_preset"`
-		FallbackBaseURL          *string  `json:"fallback_base_url"`
-		FallbackModel            *string  `json:"fallback_model"`
-		FallbackAPIKey           *string  `json:"fallback_api_key"`
-		ClearFallbackAPIKey      bool     `json:"clear_fallback_api_key"`
-		DailyBudgetUSD           *float64 `json:"daily_budget_usd"`
-		InputCostPerM            *float64 `json:"input_cost_per_m"`
-		OutputCostPerM           *float64 `json:"output_cost_per_m"`
-		CachedInputCostPerM      *float64 `json:"cached_input_cost_per_m"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeDecodeError(w, err)
-		return
-	}
+type providerPutRequest struct {
+	Preset                   *string  `json:"preset"`
+	BaseURL                  *string  `json:"base_url"`
+	Model                    *string  `json:"model"`
+	AIMode                   *string  `json:"ai_mode"`
+	APIKey                   *string  `json:"api_key"`
+	ClearAPIKey              bool     `json:"clear_api_key"`
+	Tier2Enabled             *bool    `json:"tier2_enabled"`
+	Tier2BaseURL             *string  `json:"tier2_base_url"`
+	Tier2Model               *string  `json:"tier2_model"`
+	Tier2APIKey              *string  `json:"tier2_api_key"`
+	ClearTier2APIKey         bool     `json:"clear_tier2_api_key"`
+	Tier2InputCostPerM       *float64 `json:"tier2_input_cost_per_m"`
+	Tier2OutputCostPerM      *float64 `json:"tier2_output_cost_per_m"`
+	Tier2CachedInputCostPerM *float64 `json:"tier2_cached_input_cost_per_m"`
+	FallbackPreset           *string  `json:"fallback_preset"`
+	FallbackBaseURL          *string  `json:"fallback_base_url"`
+	FallbackModel            *string  `json:"fallback_model"`
+	FallbackAPIKey           *string  `json:"fallback_api_key"`
+	ClearFallbackAPIKey      bool     `json:"clear_fallback_api_key"`
+	DailyBudgetUSD           *float64 `json:"daily_budget_usd"`
+	InputCostPerM            *float64 `json:"input_cost_per_m"`
+	OutputCostPerM           *float64 `json:"output_cost_per_m"`
+	CachedInputCostPerM      *float64 `json:"cached_input_cost_per_m"`
+}
 
-	// Serialize the full read -> validate -> OnConfigUpdate -> commit cycle via
-	// cfgUpdateMu so concurrent provider saves never interleave or clobber one
-	// another, and never speculatively mutate *s.deps.Config before OnConfigUpdate
-	// succeeds (avoiding both rollback races and cfgMu lock inversion/deadlock
-	// when OnConfigUpdate itself updates a.cfg under a.cfgMu).
-	s.cfgUpdateMu.Lock()
-	s.cfgMu.RLock()
-	prev := *s.deps.Config
-	s.cfgMu.RUnlock()
+type providerValidationError struct {
+	status int
+	msg    string
+}
+
+func (e *providerValidationError) Error() string { return e.msg }
+
+func applyProviderUpdate(prev config.Config, req providerPutRequest) (config.Config, error) {
 	next := prev
 
 	if req.BaseURL != nil {
@@ -1468,9 +1541,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Preset != nil && strings.TrimSpace(*req.Preset) != "" {
 		if err := next.ApplyPreset(*req.Preset); err != nil {
-			s.cfgUpdateMu.Unlock()
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return prev, &providerValidationError{status: http.StatusBadRequest, msg: err.Error()}
 		}
 		if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
 			next.Provider.BaseURL = strings.TrimSpace(*req.BaseURL)
@@ -1482,9 +1553,10 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 	if req.AIMode != nil {
 		mode, ok := config.NormalizeAIMode(*req.AIMode)
 		if !ok {
-			s.cfgUpdateMu.Unlock()
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid ai_mode %q (expected eco, balanced, or deep)", *req.AIMode))
-			return
+			return prev, &providerValidationError{
+				status: http.StatusBadRequest,
+				msg:    fmt.Sprintf("invalid ai_mode %q (expected eco, balanced, or deep)", *req.AIMode),
+			}
 		}
 		next.Provider.AIMode = mode
 	}
@@ -1510,9 +1582,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		fp := strings.ToLower(strings.TrimSpace(*req.FallbackPreset))
 		if fp != "" {
 			if _, ok := config.Presets[fp]; !ok {
-				s.cfgUpdateMu.Unlock()
-				writeError(w, http.StatusBadRequest, "unknown fallback_preset")
-				return
+				return prev, &providerValidationError{status: http.StatusBadRequest, msg: "unknown fallback_preset"}
 			}
 		}
 		next.Provider.FallbackPreset = fp
@@ -1546,9 +1616,7 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		{"fallback_base_url", next.Provider.FallbackBaseURL},
 	} {
 		if err := validateProviderURL(check.field, check.raw); err != nil {
-			s.cfgUpdateMu.Unlock()
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return prev, &providerValidationError{status: http.StatusBadRequest, msg: err.Error()}
 		}
 	}
 
@@ -1611,26 +1679,79 @@ func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
 		next.Provider.FallbackAPIKey = ""
 	}
 
-	cfgCopy := next
-	if s.deps.OnConfigUpdate != nil {
-		if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
-			s.cfgUpdateMu.Unlock()
+	return next, nil
+}
+
+func (s *Server) handleUpdateProviders(w http.ResponseWriter, r *http.Request) {
+	var req providerPutRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+
+	var cfgCopy config.Config
+	var prevAIMode string
+
+	if s.deps.UpdateConfigFn != nil {
+		updated, err := s.deps.UpdateConfigFn(func(cur config.Config) (config.Config, error) {
+			prevAIMode = cur.Provider.EffectiveAIMode()
+			return applyProviderUpdate(cur, req)
+		})
+		if err != nil {
+			var vErr *providerValidationError
+			if errors.As(err, &vErr) {
+				writeError(w, vErr.status, vErr.msg)
+				return
+			}
 			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
 			return
 		}
-	}
+		cfgCopy = updated
+	} else {
+		// Serialize the full read -> validate -> OnConfigUpdate -> commit cycle via
+		// cfgUpdateMu so concurrent provider saves never interleave or clobber one
+		// another, and never speculatively mutate *s.deps.Config before OnConfigUpdate
+		// succeeds (avoiding both rollback races and cfgMu lock inversion/deadlock
+		// when OnConfigUpdate itself updates a.cfg under a.cfgMu).
+		s.cfgUpdateMu.Lock()
+		s.cfgMu.RLock()
+		prev := *s.deps.Config
+		s.cfgMu.RUnlock()
+		prevAIMode = prev.Provider.EffectiveAIMode()
 
-	s.cfgMu.Lock()
-	*s.deps.Config = cfgCopy
-	s.cfgMu.Unlock()
-	s.cfgUpdateMu.Unlock()
+		next, err := applyProviderUpdate(prev, req)
+		if err != nil {
+			s.cfgUpdateMu.Unlock()
+			var vErr *providerValidationError
+			if errors.As(err, &vErr) {
+				writeError(w, vErr.status, vErr.msg)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+			return
+		}
+
+		cfgCopy = next
+		if s.deps.OnConfigUpdate != nil {
+			if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+				s.cfgUpdateMu.Unlock()
+				writeError(w, http.StatusInternalServerError, s.redact(netguard.SanitizeURLError(err).Error()))
+				return
+			}
+		}
+
+		s.cfgMu.Lock()
+		*s.deps.Config = cfgCopy
+		s.cfgMu.Unlock()
+		s.cfgUpdateMu.Unlock()
+	}
 
 	s.publish("config_updated", cfgCopy.NodeName, "", map[string]any{
 		"preset":  cfgCopy.Provider.Preset,
 		"model":   cfgCopy.Provider.Model,
 		"ai_mode": cfgCopy.Provider.EffectiveAIMode(),
 	})
-	if cfgCopy.Provider.EffectiveAIMode() != prev.Provider.EffectiveAIMode() {
+	if cfgCopy.Provider.EffectiveAIMode() != prevAIMode {
 		s.publish("ai_mode_updated", cfgCopy.NodeName, "", map[string]any{
 			"ai_mode": cfgCopy.Provider.EffectiveAIMode(),
 		})

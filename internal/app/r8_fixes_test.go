@@ -128,7 +128,32 @@ func TestExecuteResolveBudgetExhaustedAndProviderErrorFallbackLocalAndRemote(t *
 		},
 	})
 
-	dispatcher := &r8StubRemoteDispatcher{}
+	dispatcher := &r8StubRemoteDispatcher{
+		respFn: func(_ string, req core.CommandRequest) (*core.CommandResponse, error) {
+			if req.Action == "run_tool" {
+				toolName, _ := req.Params["tool"].(string)
+				switch toolName {
+				case "list_services":
+					return &core.CommandResponse{
+						ID:     req.ID,
+						OK:     true,
+						Output: `{"services":[{"name":"caddy.service","active":true,"state":"active"}]}`,
+					}, nil
+				case "firewall_status":
+					return &core.CommandResponse{
+						ID:     req.ID,
+						OK:     true,
+						Output: "6379/tcp DENY IN Anywhere",
+					}, nil
+				}
+			}
+			return &core.CommandResponse{
+				ID:     req.ID,
+				OK:     true,
+				Output: `{"status":"applied"}`,
+			}, nil
+		},
+	}
 
 	// 1. Budget-exhausted LLM router (paid OpenRouter model with DailyBudgetUSD=1.0, spent=5.0).
 	budgetRouter := llm.NewRouter(config.ProviderConfig{
@@ -203,7 +228,9 @@ func TestExecuteResolveBudgetExhaustedAndProviderErrorFallbackLocalAndRemote(t *
 		t.Fatalf("remote budget-exhausted status = %q, want %q", resRemote.Status, core.IncidentStatusResolved)
 	}
 	dispatcher.mu.Lock()
-	if len(dispatcher.requests) != 1 || dispatcher.requests[0].Action != "systemd_action" || dispatcher.requests[0].Params["unit"] != "caddy.service" {
+	if len(dispatcher.requests) != 2 ||
+		dispatcher.requests[0].Action != "systemd_action" || dispatcher.requests[0].Params["unit"] != "caddy.service" ||
+		dispatcher.requests[1].Action != "run_tool" || dispatcher.requests[1].Params["tool"] != "list_services" {
 		t.Fatalf("unexpected remote budget fallback dispatch: %+v", dispatcher.requests)
 	}
 	dispatcher.mu.Unlock()
@@ -264,8 +291,10 @@ func TestExecuteResolveBudgetExhaustedAndProviderErrorFallbackLocalAndRemote(t *
 		t.Fatalf("remote 503 contain status = %q, want %q", resRemoteErr.Status, core.IncidentStatusContained)
 	}
 	dispatcher.mu.Lock()
-	if len(dispatcher.requests) != 2 || dispatcher.requests[1].Action != "firewall_action" ||
-		dispatcher.requests[1].Params["op"] != "close_port" || dispatcher.requests[1].Params["port"] != 6379 {
+	if len(dispatcher.requests) != 4 ||
+		dispatcher.requests[2].Action != "firewall_action" ||
+		dispatcher.requests[2].Params["op"] != "close_port" || dispatcher.requests[2].Params["port"] != 6379 ||
+		dispatcher.requests[3].Action != "run_tool" || dispatcher.requests[3].Params["tool"] != "firewall_status" {
 		t.Fatalf("unexpected remote 503 fallback dispatch: %+v", dispatcher.requests)
 	}
 	dispatcher.mu.Unlock()

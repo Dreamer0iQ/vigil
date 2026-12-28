@@ -513,10 +513,51 @@ func errorMentionsCacheControl(msg string) bool {
 		strings.Contains(m, "expected string")
 }
 
+func isQuotaExhaustedMessage(msg string) bool {
+	m := strings.ToLower(msg)
+	if m == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"insufficient_quota",
+		"insufficient balance",
+		"insufficient credits",
+		"insufficient credit",
+		"exceeded your current quota",
+		"quota exceeded",
+		"credit balance",
+		"balance is zero",
+		"out of credits",
+		"payment required",
+		"account balance",
+		"billing",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// isQuotaExhaustedError reports whether an upstream HTTP failure indicates an
+// exhausted account balance or quota rather than a brief transient slowdown.
+func isQuotaExhaustedError(statusCode int, rawMsg string) bool {
+	if statusCode == http.StatusPaymentRequired {
+		return true
+	}
+	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden {
+		return isQuotaExhaustedMessage(rawMsg)
+	}
+	return false
+}
+
 // isNonCapabilityBadRequest reports whether a 400/422 error message indicates a
 // non-capability failure (context overflow, auth/billing, unknown model, or policy)
 // where probing cache_control/thinking/response_format permutations is pointless.
 func isNonCapabilityBadRequest(msg string) bool {
+	if isQuotaExhaustedMessage(msg) {
+		return true
+	}
 	m := strings.ToLower(msg)
 	if m == "" {
 		return false
@@ -538,10 +579,6 @@ func isNonCapabilityBadRequest(msg string) bool {
 		"invalid_api_key",
 		"unauthorized",
 		"authentication",
-		"insufficient_quota",
-		"insufficient balance",
-		"credit balance",
-		"billing",
 		"permission",
 		"forbidden",
 		"model_not_found",
@@ -866,7 +903,7 @@ func (c *Client) doChat(ctx context.Context, model string, wireReq chatCompletio
 				RetryAfter: retryReset,
 			}
 			lastErr = statusErr
-			if isRetryableStatus(httpResp.StatusCode) && attempt+1 < maxAttempts {
+			if isRetryableStatus(httpResp.StatusCode) && !isQuotaExhaustedError(httpResp.StatusCode, rawMsg) && attempt+1 < maxAttempts {
 				if sleepErr := sleepWithContext(ctx, c.backoffDuration(attempt, retryAfterHeader)); sleepErr != nil {
 					return nil, sleepErr
 				}

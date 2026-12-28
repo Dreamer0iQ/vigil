@@ -391,6 +391,24 @@ func (m *MemoryStore) UpdateIncidentTGMessageID(_ context.Context, id string, ms
 	return nil
 }
 
+// UpdateActiveIncidentTitle updates only title for an active ('open' or 'resolving')
+// incident without touching closed/muted/ignored rows.
+func (m *MemoryStore) UpdateActiveIncidentTitle(_ context.Context, id, title string) error {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inc, ok := m.incidents[id]
+	if !ok || (inc.Status != core.IncidentStatusOpen && inc.Status != core.IncidentStatusResolving) {
+		return nil
+	}
+	inc.Title = trimmed
+	m.incidents[id] = inc
+	return nil
+}
+
 // ClaimIncidentForResolve atomically transitions an incident from 'open' to 'resolving'.
 func (m *MemoryStore) ClaimIncidentForResolve(_ context.Context, id string) (bool, error) {
 	m.mu.Lock()

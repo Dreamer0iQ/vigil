@@ -258,4 +258,28 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 			t.Fatalf("dev build should return empty hint, got %q", got)
 		}
 	})
+
+	t.Run("v052_env_require_signature_and_default_version_self_check", func(t *testing.T) {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "vigil")
+		_ = os.WriteFile(exe, []byte("OLD_VIGIL_BIN"), 0o755)
+		cachePath := filepath.Join(dir, "update_check.json")
+
+		// VIGIL_REQUIRE_SIGNATURE=1 fails closed even without --require-signature flag.
+		t.Setenv("VIGIL_REQUIRE_SIGNATURE", "1")
+		var outBuf, errBuf bytes.Buffer
+		if err := runUpdateWithDeps(context.Background(), nil, updateDeps{
+			currentVersion: "v0.5.0",
+			stdout:         &outBuf,
+			stderr:         &errBuf,
+			newClient:      newTestClient(false),
+			executablePath: func() (string, error) { return exe, nil },
+			cachePath:      cachePath,
+			goos:           goos,
+			goarch:         goarch,
+			selfCheckFn:    func(string) error { return nil },
+		}); err == nil {
+			t.Fatal("expected VIGIL_REQUIRE_SIGNATURE=1 without cosign/gh to fail closed")
+		}
+	})
 }

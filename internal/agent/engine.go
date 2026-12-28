@@ -130,6 +130,7 @@ type loopParams struct {
 	mutatingActionsSucceeded *atomic.Int32
 	readOnlyToolsExecuted    *atomic.Int32
 	usedUntrustedTool        *atomic.Bool
+	pass2InjectionDetected   *atomic.Bool
 	requireReadOnlyToolCall  bool
 	evidenceCollector        *collectorEvidenceAccumulator
 	escalate                 bool
@@ -172,6 +173,7 @@ type SanitizedEvidence struct {
 type VerdictResult struct {
 	Severity          core.Severity          `json:"severity"`
 	Verdict           core.VerdictType       `json:"verdict"`
+	Headline          string                 `json:"headline,omitempty"`
 	Summary           string                 `json:"summary"`
 	CanResolve        bool                   `json:"can_resolve"`
 	RecommendedAction core.RecommendedAction `json:"recommended_action"`
@@ -645,10 +647,32 @@ func (e *Engine) runLoop(
 			})
 			msgContent := out
 			if _, isPartial := partialUntrustedTools[call.Name]; isPartial {
+				if p.pass2InjectionDetected != nil {
+					if injReason := detectUntrustedToolInjection(rawOut); injReason != "" {
+						p.pass2InjectionDetected.Store(true)
+						slog.Warn("prompt injection signals detected in pass-2 tool output",
+							"incident_id", p.incidentID,
+							"node_id", p.nodeID,
+							"tool", call.Name,
+							"reason", injReason,
+						)
+					}
+				}
 				// Wrap telemetry tools carrying attacker-influenced strings in every phase (including PhaseResolve).
 				msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
 			} else if !excludeUntrusted {
 				if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
+					if p.pass2InjectionDetected != nil {
+						if injReason := detectUntrustedToolInjection(rawOut); injReason != "" {
+							p.pass2InjectionDetected.Store(true)
+							slog.Warn("prompt injection signals detected in pass-2 tool output",
+								"incident_id", p.incidentID,
+								"node_id", p.nodeID,
+								"tool", call.Name,
+								"reason", injReason,
+							)
+						}
+					}
 					// Wrap attacker-controlled tool outputs with breakout escaping in read-only phases.
 					msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
 				}

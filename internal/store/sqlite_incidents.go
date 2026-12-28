@@ -420,6 +420,21 @@ func (s *SQLiteStore) UpdateIncidentTGMessageID(ctx context.Context, id string, 
 	return nil
 }
 
+// UpdateActiveIncidentTitle updates only title for an active ('open' or 'resolving')
+// incident without clobbering closed rows or concurrent status/triage updates.
+func (s *SQLiteStore) UpdateActiveIncidentTitle(ctx context.Context, id, title string) error {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return nil
+	}
+	_, err := s.writeDB.ExecContext(ctx, `
+		UPDATE incidents
+		SET title = ?
+		WHERE id = ? AND status IN (?, ?)
+	`, trimmed, id, core.IncidentStatusOpen, core.IncidentStatusResolving)
+	return err
+}
+
 // ClaimIncidentForResolve atomically transitions an incident from 'open' to 'resolving'.
 func (s *SQLiteStore) ClaimIncidentForResolve(ctx context.Context, id string) (bool, error) {
 	res, err := s.writeDB.ExecContext(ctx, `

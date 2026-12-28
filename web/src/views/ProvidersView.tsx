@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -20,6 +20,7 @@ import {
 } from "@mantine/core";
 import { FloppyDisk, PlugsConnected } from "@phosphor-icons/react";
 import { AI_MODE_OPTIONS, AIMode, fmtNum, fmtUSD, normalizeAIMode } from "../api";
+import { providerConfigSignature } from "../utils/v052";
 
 const PRIMARY_PRESET_OPTIONS = [
   { label: "OpenRouter", value: "openrouter" },
@@ -49,7 +50,7 @@ interface ProvidersViewProps {
   loading?: boolean;
   aiMode?: AIMode;
   aiModeUpdating?: boolean;
-  onChangeAIMode?: (mode: AIMode) => Promise<void>;
+  onChangeAIMode?: (mode: AIMode) => Promise<boolean | void>;
   onSave: (payload: any) => Promise<boolean>;
   onTest: (draft: ProviderDraft) => Promise<void>;
   testing: boolean;
@@ -86,14 +87,57 @@ export function ProvidersView({
   const [selectedAIMode, setSelectedAIMode] = useState<AIMode>(normalizeAIMode(aiMode || provider?.ai_mode));
   const [saving, setSaving] = useState(false);
 
+  const isDirty = Boolean(
+    provider &&
+      (preset !== (provider.preset || "openrouter") ||
+        baseURL.trim() !== String(provider.base_url || "").trim() ||
+        model.trim() !== String(provider.model || "").trim() ||
+        apiKey.trim() !== "" ||
+        clearApiKey ||
+        tier2Enabled !== Boolean(provider.tier2_enabled) ||
+        tier2BaseURL.trim() !== String(provider.tier2_base_url || "").trim() ||
+        tier2Model.trim() !== String(provider.tier2_model || "").trim() ||
+        tier2APIKey.trim() !== "" ||
+        clearTier2ApiKey ||
+        Number(tier2InputCost) !== Number(provider.tier2_input_cost_per_m ?? 0) ||
+        Number(tier2OutputCost) !== Number(provider.tier2_output_cost_per_m ?? 0) ||
+        fallbackPreset !== (provider.fallback_preset || "") ||
+        fallbackBaseURL.trim() !== String(provider.fallback_base_url || "").trim() ||
+        fallbackModel.trim() !== String(provider.fallback_model || "").trim() ||
+        fallbackAPIKey.trim() !== "" ||
+        clearFallbackApiKey ||
+        Number(budget) !== Number(provider.daily_budget_usd ?? 2))
+  );
+
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = isDirty;
+  const initializedRef = useRef(false);
+  const lastConfigSigRef = useRef("");
+  const forceSyncNextProviderRef = useRef(false);
+  const prevAiModePropRef = useRef(aiMode);
+
   useEffect(() => {
-    if (aiMode) {
+    if (aiMode && aiMode !== prevAiModePropRef.current) {
       setSelectedAIMode(normalizeAIMode(aiMode));
     }
+    prevAiModePropRef.current = aiMode;
   }, [aiMode]);
 
   useEffect(() => {
     if (!provider) return;
+    const nextSig = providerConfigSignature(provider);
+    const shouldForce = forceSyncNextProviderRef.current;
+    if (
+      initializedRef.current &&
+      !shouldForce &&
+      (isDirtyRef.current || nextSig === lastConfigSigRef.current)
+    ) {
+      return;
+    }
+    initializedRef.current = true;
+    forceSyncNextProviderRef.current = false;
+    lastConfigSigRef.current = nextSig;
+
     setPreset(provider.preset || "openrouter");
     setBaseURL(provider.base_url || "");
     setModel(provider.model || "");
@@ -113,7 +157,7 @@ export function ProvidersView({
     setFallbackAPIKey("");
     setClearFallbackApiKey(false);
     setBudget(provider.daily_budget_usd ?? 2);
-  }, [provider]);
+  }, [provider, aiMode]);
 
   const spend = Number(provider?.today_spend_usd) || 0;
   const cap = Number(provider?.daily_budget_usd) || 0;
@@ -194,6 +238,8 @@ export function ProvidersView({
       }
       const ok = await onSave(payload);
       if (ok) {
+        forceSyncNextProviderRef.current = true;
+        isDirtyRef.current = false;
         setApiKey("");
         setTier2APIKey("");
         setFallbackAPIKey("");
@@ -241,29 +287,6 @@ export function ProvidersView({
     );
   }
 
-  const isDirty = Boolean(
-    provider &&
-      (preset !== (provider.preset || "openrouter") ||
-        baseURL.trim() !== String(provider.base_url || "").trim() ||
-        model.trim() !== String(provider.model || "").trim() ||
-        apiKey.trim() !== "" ||
-        clearApiKey ||
-        tier2Enabled !== Boolean(provider.tier2_enabled) ||
-        tier2BaseURL.trim() !== String(provider.tier2_base_url || "").trim() ||
-        tier2Model.trim() !== String(provider.tier2_model || "").trim() ||
-        tier2APIKey.trim() !== "" ||
-        clearTier2ApiKey ||
-        Number(tier2InputCost) !== Number(provider.tier2_input_cost_per_m ?? 0) ||
-        Number(tier2OutputCost) !== Number(provider.tier2_output_cost_per_m ?? 0) ||
-        fallbackPreset !== (provider.fallback_preset || "") ||
-        fallbackBaseURL.trim() !== String(provider.fallback_base_url || "").trim() ||
-        fallbackModel.trim() !== String(provider.fallback_model || "").trim() ||
-        fallbackAPIKey.trim() !== "" ||
-        clearFallbackApiKey ||
-        selectedAIMode !== normalizeAIMode(provider.ai_mode) ||
-        Number(budget) !== Number(provider.daily_budget_usd ?? 2))
-  );
-
   const activeModeInfo = AI_MODE_OPTIONS.find((m) => m.value === selectedAIMode) || AI_MODE_OPTIONS[1];
 
   return (
@@ -309,11 +332,20 @@ export function ProvidersView({
               size="xs"
               disabled={aiModeUpdating}
               value={selectedAIMode}
-              onChange={(val) => {
+              onChange={async (val) => {
                 const next = normalizeAIMode(val);
+                const prev = selectedAIMode;
+                if (next === prev) return;
                 setSelectedAIMode(next);
                 if (onChangeAIMode) {
-                  void onChangeAIMode(next);
+                  try {
+                    const ok = await onChangeAIMode(next);
+                    if (ok === false) {
+                      setSelectedAIMode(normalizeAIMode(aiMode || provider?.ai_mode || prev));
+                    }
+                  } catch {
+                    setSelectedAIMode(normalizeAIMode(aiMode || provider?.ai_mode || prev));
+                  }
                 }
               }}
               data={AI_MODE_OPTIONS.map((opt) => ({

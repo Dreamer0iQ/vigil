@@ -514,6 +514,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
 	ddosLogs := collector.NewDDOSLogsCollector(nodeID, safeDuration(cfg.Intervals.DDOSec, 15*time.Second), guard, watchLogs, DefaultAccessLogs())
+	ddosLogs.SeedOwnerIPsFromRecentLogs(context.Background())
 	cronCollector := collector.NewCronCollector(nodeID, 5*time.Minute)
 
 	registry := tools.NewRegistry(tools.Deps{
@@ -625,12 +626,18 @@ type App struct {
 
 	autonomyMu          sync.Mutex
 	autonomyGlobalExecs []time.Time
+	autonomyNodeExecs   map[string][]time.Time
 	autonomyFPExecs     map[string][]time.Time
 	autonomyNow         func() time.Time
 
 	latestVersionMu sync.RWMutex
 	latestVersion   string
 	tgTextFn        func(ctx context.Context, text string) error
+
+	llmLimitNotifiedMu sync.Mutex
+	llmLimitNotifiedAt map[string]time.Time
+
+	remoteDisp core.HubDispatcher
 }
 
 var (
@@ -682,6 +689,76 @@ func (a *App) sendTelegramText(ctx context.Context, text string) error {
 		return a.tgBot.NotifyText(ctx, text)
 	}
 	return errors.New("telegram notifier unavailable")
+}
+
+const llmLimitNotifyCooldown = 6 * time.Hour
+
+func (a *App) notifyLLMLimitFromRouter(ctx context.Context) {
+	if a == nil || a.router == nil || !a.hasLLMKey() {
+		return
+	}
+	if eng := a.activeEngine(); eng != nil && eng.IsPaused() {
+		return
+	}
+	st := a.router.Status(ctx)
+	if st.BudgetExceeded {
+		a.notifyLLMLimitOnce(ctx, "budget", fmt.Sprintf("spend $%.2f / $%.2f daily cap", st.TodaySpendUSD, st.DailyBudgetUSD))
+		return
+	}
+	if st.CircuitOpen {
+		reason := strings.TrimSpace(st.CircuitReason)
+		if reason == "" {
+			reason = "provider circuit open"
+		}
+		a.notifyLLMLimitOnce(ctx, "circuit", reason)
+	}
+}
+
+func (a *App) notifyLLMLimitOnce(ctx context.Context, kind, detail string) {
+	if a == nil || kind == "" {
+		return
+	}
+	now := time.Now()
+	if a.autonomyNow != nil {
+		now = a.autonomyNow()
+	}
+	a.llmLimitNotifiedMu.Lock()
+	if a.llmLimitNotifiedAt == nil {
+		a.llmLimitNotifiedAt = make(map[string]time.Time)
+	}
+	if prev, ok := a.llmLimitNotifiedAt[kind]; ok && now.Sub(prev) < llmLimitNotifyCooldown {
+		a.llmLimitNotifiedMu.Unlock()
+		return
+	}
+	a.llmLimitNotifiedAt[kind] = now
+	a.llmLimitNotifiedMu.Unlock()
+
+	node := a.localNodeName()
+	var text string
+	switch kind {
+	case "budget":
+		text = fmt.Sprintf("[vigil/%s] Daily LLM budget reached (%s). Switched automatically to deterministic Tier-0 triage; critical detection and containment remain active.", node, strings.TrimSpace(detail))
+	default:
+		text = fmt.Sprintf("[vigil/%s] LLM provider unavailable (%s). Switched temporarily to deterministic Tier-0 triage; critical detection and containment remain active.", node, strings.TrimSpace(detail))
+	}
+
+	if a.sub != nil && a.sub.Bus != nil {
+		a.sub.Bus.Publish(core.BusEvent{
+			Type:   "llm_limit_reached",
+			NodeID: node,
+			Payload: map[string]string{
+				"kind":    kind,
+				"detail":  detail,
+				"message": text,
+			},
+			TS: now.UTC(),
+		})
+	}
+	nCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := a.sendTelegramText(nCtx, text); err != nil {
+		slog.Debug("llm limit operator notification skipped", "kind", kind, "err", err)
+	}
 }
 
 func (a *App) updateCheckLoop(ctx context.Context) {
@@ -1217,6 +1294,11 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		lazyNotif:    &lazyNotifier{},
 		triage:       newTriagePoolWithNodeQueueCap(defaultTriageWorkers, defaultTriageBufSize, defaultTriageMaxQueuedPerNode),
 	}
+	router.SetUsageCallback(func(uCtx context.Context, u core.LLMUsage) {
+		if nid := llm.NodeIDFromContext(uCtx); nid != "" && a.isRemoteNode(nid) && a.triage != nil {
+			a.triage.recordRemoteNodeSpend(nid, u.CostUSD)
+		}
+	})
 	a.notifierFn = func(nCtx context.Context, inc *core.Incident) {
 		if a.alertWebhook != nil {
 			if err := a.alertWebhook.NotifyIncident(nCtx, inc); err != nil {

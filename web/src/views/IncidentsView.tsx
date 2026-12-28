@@ -34,7 +34,7 @@ import {
   WarningCircle,
   Wrench,
 } from "@phosphor-icons/react";
-import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, isIncidentResolutionDisabled, sevColor } from "../api";
+import { fmtAgo, fmtUSD, handleKeyboardActivate, humanizeActionLabel, humanizeIncidentTitle, isIncidentResolutionDisabled, isIncidentResolvable, sevColor } from "../api";
 import { GroupedIncident, groupIncidents } from "../utils/v050";
 
 interface IncidentsViewProps {
@@ -173,6 +173,7 @@ export function IncidentsView({
       if (!q) return true;
       return (
         String(inc.title || "").toLowerCase().includes(q) ||
+        humanizeIncidentTitle(inc).toLowerCase().includes(q) ||
         String(inc.source || "").toLowerCase().includes(q) ||
         String(inc.node_id || "").toLowerCase().includes(q) ||
         String(inc.id || "").toLowerCase().includes(q) ||
@@ -200,7 +201,7 @@ export function IncidentsView({
   const steps: any[] = activeDetail?.agent_steps || [];
   const artifacts: any[] = activeDetail?.evidence || [];
   const drawerResolveDisabled = inc
-    ? isIncidentResolutionDisabled(inc.status, inc.id, resolvingIds)
+    ? isIncidentResolutionDisabled(inc.status, inc.id, resolvingIds, inc)
     : true;
   const drawerInFlightAction = inc?.id ? resolvingActionById[String(inc.id)] : undefined;
   const drawerAnalyzing = Boolean(inc?.id && analyzingIds?.has(String(inc.id)));
@@ -300,7 +301,8 @@ export function IncidentsView({
               ) : (
                 pagedRows.map(({ key, latest: row, count, ids }) => {
                   const vColor = verdictTextColor(row.verdict);
-                  const rowResolveDisabled = isIncidentResolutionDisabled(row.status, row.id, resolvingIds);
+                  const rowResolveDisabled = isIncidentResolutionDisabled(row.status, row.id, resolvingIds, row);
+                  const rowTitle = humanizeIncidentTitle(row);
                   const rowResolving = Boolean(row.id && resolvingIds.has(String(row.id)));
                   const rowAnalyzing = Boolean(row.id && analyzingIds?.has(String(row.id)));
                   const rowAnalyzeDisabled =
@@ -345,8 +347,8 @@ export function IncidentsView({
 
                       <Table.Td>
                         <Group gap={8} wrap="nowrap">
-                          <Text size="sm" fw={500} truncate>
-                            {row.title}
+                          <Text size="sm" fw={500} title={rowTitle !== row.title ? row.title : undefined} truncate>
+                            {rowTitle}
                           </Text>
                           {count > 1 && (
                             <span
@@ -365,7 +367,13 @@ export function IncidentsView({
                           {row.source || "detector"}
                           {count > 1 && row.id ? ` · ${row.id}` : ""}
                           {row.recommended_action && row.recommended_action !== "none"
-                            ? ` · ${humanizeActionLabel(row.recommended_action)}`
+                            ? ` · ${
+                                String(row.source || "").trim().toLowerCase() === "threat_hunt" &&
+                                row.recommended_action === "resolve" &&
+                                !isIncidentResolvable(row)
+                                  ? "Manual review"
+                                  : humanizeActionLabel(row.recommended_action)
+                              }`
                             : ""}
                         </Text>
                       </Table.Td>
@@ -546,10 +554,15 @@ export function IncidentsView({
                   {inc.verdict || "pending"}
                 </Text>
               </Group>
-              <Text size="md" fw={600}>{inc.title}</Text>
+              <Text size="md" fw={600}>{humanizeIncidentTitle(inc)}</Text>
               <Text size="xs" c="dimmed" className="mono">
                 {inc.id} · {inc.node_id || "local"} · {inc.source || "—"}
               </Text>
+              {inc.title && humanizeIncidentTitle(inc) !== String(inc.title).trim() && (
+                <Text size="xs" c="dimmed" className="mono">
+                  Original: {inc.title}
+                </Text>
+              )}
             </Stack>
           ) : null
         }

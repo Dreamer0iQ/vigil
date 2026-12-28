@@ -89,6 +89,7 @@ type Deps struct {
 	Config              *config.Config
 	ConfigMu            *sync.RWMutex
 	OnConfigUpdate      func(cfg *config.Config) error
+	UpdateConfigFn      func(mut func(cur config.Config) (config.Config, error)) (config.Config, error)
 	Store               core.Store
 	EventBus            core.EventBus
 	AgentEngine         core.AgentEngine
@@ -107,6 +108,8 @@ type Deps struct {
 	ScanNodeFn          func(ctx context.Context, nodeID string) error
 	VulnScanFn          func(ctx context.Context) ([]core.VulnFinding, error)
 	VulnScanNodeFn      func(ctx context.Context, nodeID string) ([]core.VulnFinding, error)
+	PlanVulnPatchFn     func(ctx context.Context, vulnID string) (*core.VulnPatchPlan, error)
+	ApplyVulnPatchFn    func(ctx context.Context, vulnID string) (*core.VulnPatchResult, error)
 	UndoFn              func(ctx context.Context, actionID string) error
 	ConfirmFn           func(ctx context.Context, actionID string) error
 	DisableServiceFn    func(ctx context.Context, nodeID, service string) error
@@ -344,6 +347,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/vulns/{id}/quarantine", s.requireAuth(s.handleQuarantineVuln))
 	mux.HandleFunc("POST /api/vulns/{id}/restore", s.requireAuth(s.handleRestoreVuln))
 	mux.HandleFunc("POST /api/vulns/{id}/accept", s.requireAuth(s.handleAcceptVuln))
+	mux.HandleFunc("POST /api/vulns/{id}/patch-plan", s.requireAuth(s.handlePlanVulnPatch))
+	mux.HandleFunc("POST /api/vulns/{id}/patch", s.requireAuth(s.handleApplyVulnPatch))
 
 	mux.HandleFunc("GET /api/nodes", s.requireAuth(s.handleListNodes))
 	mux.HandleFunc("POST /api/nodes/token", s.requireAuth(s.handleCreateNodeToken))

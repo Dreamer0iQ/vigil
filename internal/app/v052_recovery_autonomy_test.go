@@ -445,20 +445,27 @@ func TestV052SupervisedVsAutonomousTriageAndSafeguards(t *testing.T) {
 			eng.resolves.Load(), cloudCtrl.lockCalls.Load(), cloudCtrl.powerOffCalls.Load())
 	}
 
-	// 2. Enable Autonomous Sentinel Mode via config: verify benign_noise auto-closes SeverityHigh / ssh_non_owner_login,
-	// while hard-protected paths (canary, binary_sha256, *.key/vigil.env/write, prompt injection) stay blocked.
+	// 2. Enable Autonomous Sentinel Mode via config: verify non-sensitive benign_noise closes cleanly,
+	//    while high-risk SeverityHigh signals (ssh_non_owner_login, persistence, cron, rootkit, suid)
+	//    AND hard-protected paths (canary, binary_sha256, *.key/vigil.env/write, prompt injection) stay blocked.
 	a.cfgMu.Lock()
 	a.cfg.Policy.AutonomousMode = true
 	a.cfgMu.Unlock()
 
-	autoSSH := saveOpen("inc-auto-benign-ssh", "ddos_logs", "ssh_non_owner_login:hub-v052:op:1.2.3.5:fp", "Non-owner SSH login", core.SeverityHigh, `{}`)
-	a.triageIncident(ctx, autoSSH)
-	gotAutoSSH, err := st.GetIncident(ctx, "inc-auto-benign-ssh")
-	if err != nil || gotAutoSSH.Status != core.IncidentStatusIgnored {
-		t.Fatalf("autonomous benign_noise ssh_non_owner_login should become ignored, got status=%q err=%v", gotAutoSSH.Status, err)
+	autoNoise := saveOpen("inc-auto-benign-noise", "ddos_logs", "path_traversal:hub-v052:198.51.100.77", "404 path probe", core.SeverityWarn, `{"ip":"198.51.100.77"}`)
+	a.triageIncident(ctx, autoNoise)
+	gotAutoNoise, err := st.GetIncident(ctx, "inc-auto-benign-noise")
+	if err != nil || gotAutoNoise.Status != core.IncidentStatusIgnored {
+		t.Fatalf("autonomous benign_noise routine probe should become ignored, got status=%q err=%v", gotAutoNoise.Status, err)
 	}
-	if !strings.Contains(gotAutoSSH.Summary, "[autonomous: closed benign_noise]") {
-		t.Fatalf("missing autonomous close summary tag: %q", gotAutoSSH.Summary)
+	if !strings.Contains(gotAutoNoise.Summary, "[autonomous: closed benign_noise]") {
+		t.Fatalf("missing autonomous close summary tag: %q", gotAutoNoise.Summary)
+	}
+
+	autoSSH := saveOpen("inc-auto-protected-ssh", "ddos_logs", "ssh_non_owner_login:hub-v052:op:1.2.3.5:fp", "Non-owner SSH login", core.SeverityHigh, `{}`)
+	a.triageIncident(ctx, autoSSH)
+	if gotSSH, gErr := st.GetIncident(ctx, "inc-auto-protected-ssh"); gErr != nil || gotSSH.Status != core.IncidentStatusOpen {
+		t.Fatalf("SeverityHigh ssh_non_owner_login MUST stay open even in Autonomous Mode, got status=%q err=%v", gotSSH.Status, gErr)
 	}
 
 	for _, tc := range []struct {
@@ -522,32 +529,18 @@ func TestV052SupervisedVsAutonomousTriageAndSafeguards(t *testing.T) {
 		t.Fatalf("expected resolved + [autonomous: resolved] tag, got status=%q summary=%q", got.Status, got.Summary)
 	}
 
-	// 4. MAYDAY ActionCloudKill triggers Layer-4 FirewallLock (NEVER PowerOff), saves ActionRecord, sets contained.
+	// 4. Local Hub ActionCloudKill MUST be refused to prevent irreversible self-isolation!
 	cloudInc := saveOpen("inc-auto-cloudkill", "intrusion", "mayday:hub-v052:intruder", "MAYDAY: compromised host", core.SeverityCritical, `{}`)
 	a.triageIncident(ctx, cloudInc)
 	gotCloud, err := st.GetIncident(ctx, "inc-auto-cloudkill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotCloud.Status != core.IncidentStatusContained {
-		t.Fatalf("cloudkill incident status = %q, want contained", gotCloud.Status)
+	if gotCloud.Status != core.IncidentStatusOpen {
+		t.Fatalf("local Hub cloudkill incident MUST stay open, got status = %q", gotCloud.Status)
 	}
-	if cloudCtrl.lockCalls.Load() != 1 || cloudCtrl.powerOffCalls.Load() != 0 {
-		t.Fatalf("expected 1 FirewallLock and 0 PowerOff calls, got locks=%d poweroff=%d", cloudCtrl.lockCalls.Load(), cloudCtrl.powerOffCalls.Load())
-	}
-	actions, err := st.ListActions(ctx, "", "", 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundLockRec := false
-	for _, act := range actions {
-		if act.ActionType == "autonomous_cloud_lock" && act.IncidentID == "inc-auto-cloudkill" && act.Status == core.ActionStatusApplied {
-			foundLockRec = true
-			break
-		}
-	}
-	if !foundLockRec {
-		t.Fatalf("expected autonomous_cloud_lock ActionRecord, got %+v", actions)
+	if cloudCtrl.lockCalls.Load() != 0 || cloudCtrl.powerOffCalls.Load() != 0 {
+		t.Fatalf("local Hub ActionCloudKill must never lock self, got locks=%d poweroff=%d", cloudCtrl.lockCalls.Load(), cloudCtrl.powerOffCalls.Load())
 	}
 
 	// 5. Kill-switch Pause blocks autonomous execution even when AutonomousMode is true.
@@ -610,24 +603,32 @@ func TestV052AutonomousCircuitBreakerAndSetMode(t *testing.T) {
 		t.Fatal("3rd execution for fp-same within 1h must be blocked by per-FP circuit breaker")
 	}
 
-	// Global limit: 6 in 10m allowed (already used 2 above -> 4 more succeed, 7th blocked).
-	for i := 0; i < 4; i++ {
-		fp := "fp-other-" + string(rune('a'+i))
-		if !a.allowAutonomousExecution("hub-cb", fp, fp) {
-			t.Fatalf("global execution %d/6 should succeed", i+3)
+	// Per-node limit: 3 in 10m allowed on hub-cb (2 from fp-same + 1 other), 4th on same node blocked!
+	if !a.allowAutonomousExecution("hub-cb", "fp-hub-3", "h3") {
+		t.Fatal("3rd execution on hub-cb should succeed")
+	}
+	if a.allowAutonomousExecution("hub-cb", "fp-hub-4", "h4") {
+		t.Fatal("4th execution on hub-cb within 10m must be blocked by per-node circuit breaker")
+	}
+
+	// Global limit: 6 in 10m across multiple nodes (3 on hub-cb + 3 on edge-cb-2 succeed, 7th on edge-cb-3 blocked).
+	for i := 0; i < 3; i++ {
+		fp := "fp-edge-" + string(rune('a'+i))
+		if !a.allowAutonomousExecution("edge-cb-2", fp, fp) {
+			t.Fatalf("global execution %d/6 on sibling node should succeed", i+4)
 		}
 	}
-	if a.allowAutonomousExecution("hub-cb", "fp-overflow", "overflow") {
+	if a.allowAutonomousExecution("edge-cb-3", "fp-overflow", "overflow") {
 		t.Fatal("7th global execution within 10m must be blocked by global circuit breaker")
 	}
 
-	// Advance 11m: global window resets, while fp-same (<1h) stays blocked!
+	// Advance 11m: global & per-node windows reset, while fp-same (<1h) stays blocked!
 	curTime = baseTime.Add(11 * time.Minute)
 	if a.allowAutonomousExecution("hub-cb", "fp-same", "4") {
 		t.Fatal("fp-same must still be blocked at 11m (<1h)")
 	}
 	if !a.allowAutonomousExecution("hub-cb", "fp-new-after-11m", "5") {
-		t.Fatal("new fingerprint should succeed after 10m global window slides")
+		t.Fatal("new fingerprint should succeed after 10m global/node windows slide")
 	}
 
 	// Advance 61m: per-FP window resets too.
