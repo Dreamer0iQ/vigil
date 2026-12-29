@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -216,19 +217,19 @@ func newClientWithTunnel(profile RemoteProfile, tunnel *SSHTunnel, token string,
 		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- explicitly opt-in for pinned SSH loopback HTTPS only
 	}
 
-	tr := &http.Transport{
-		DialContext:         tunnel.DialContext,
-		TLSClientConfig:     tlsCfg,
-		MaxIdleConns:        8,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
-
 	// SECURITY INVARIANT: Never follow HTTP 3xx redirects through the SSH tunnel,
 	// preventing a compromised Hub from pivoting into internal/metadata endpoints (SSRF).
-	noRedirects := func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	httpCli := netguard.NewClient(
+		netguard.WithDialContext(tunnel.DialContext),
+		netguard.WithTLSConfig(tlsCfg),
+		netguard.WithMaxIdleConns(8),
+		netguard.WithIdleConnTimeout(60*time.Second),
+		netguard.WithTLSHandshakeTimeout(10*time.Second),
+		netguard.WithTimeout(0),
+		netguard.WithResponseHeaderTimeout(0),
+		netguard.WithDisableRedirects(),
+	)
+	tr, _ := httpCli.Transport.(*http.Transport)
 
 	return &Client{
 		profile:   p,
@@ -236,8 +237,8 @@ func newClientWithTunnel(profile RemoteProfile, tunnel *SSHTunnel, token string,
 		tunnel:    tunnel,
 		ownsTun:   ownsTunnel,
 		transport: tr,
-		httpCli:   &http.Client{Transport: tr, CheckRedirect: noRedirects},
-		sseCli:    &http.Client{Transport: tr, CheckRedirect: noRedirects},
+		httpCli:   httpCli,
+		sseCli:    httpCli,
 		token:     strings.TrimSpace(token),
 	}, nil
 }
@@ -276,7 +277,9 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	if err := c.tunnel.Reconnect(ctx); err != nil {
 		return err
 	}
-	c.transport.CloseIdleConnections()
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 	if c.profile.TokenMode == TokenModeDynamic {
 		if _, err := c.refreshDynamicToken(ctx, ""); err != nil {
 			return err

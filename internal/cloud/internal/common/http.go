@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -65,34 +64,20 @@ func SafeEgressDialFunc(dialFn func(ctx context.Context, network, addr string) (
 	return netguard.WrapDialFunc(CloudNetguardOpts, dialFn)
 }
 
-func isDefaultTransportDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) bool {
-	if fn == nil {
-		return false
-	}
-	def, ok := http.DefaultTransport.(*http.Transport)
-	if !ok || def == nil || def.DialContext == nil {
-		return false
-	}
-	return reflect.ValueOf(fn).Pointer() == reflect.ValueOf(def.DialContext).Pointer()
-}
-
 // NoRedirect rejects all HTTP redirects to prevent SSRF redirect bypasses.
 func NoRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-// NewSafeHTTPTransport clones base (or http.DefaultTransport) with Proxy cleared,
-// hardened timeouts preserved/applied, and DialContext wrapped with netguard SSRF protection.
+// NewSafeHTTPTransport clones base (or builds a hardened default transport) with
+// Proxy cleared, hardened timeouts preserved/applied, and DialContext wrapped
+// with netguard SSRF protection.
 func NewSafeHTTPTransport(base *http.Transport) *http.Transport {
 	var tr *http.Transport
 	var baseDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	if base != nil {
 		tr = base.Clone()
-		if tr.DialContext != nil && !isDefaultTransportDialContext(tr.DialContext) {
-			baseDial = tr.DialContext
-		}
-	} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = def.Clone()
+		baseDial = tr.DialContext
 	} else {
 		tr = &http.Transport{
 			ForceAttemptHTTP2:     true,
