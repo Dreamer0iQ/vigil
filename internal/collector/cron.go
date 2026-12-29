@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 )
 
@@ -1026,7 +1027,10 @@ func runBoundedSystemctl(ctx context.Context, args ...string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, cronSystemctlTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "systemctl", args...)
+	cmd, err := execsafe.CommandContext(cmdCtx, []string{"systemctl"}, "systemctl", args...)
+	if err != nil {
+		return "", err
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out := &limitedWriter{max: cronMaxSystemctlOutput}
 	cmd.Stdout = out

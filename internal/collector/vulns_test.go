@@ -648,3 +648,60 @@ func TestCheckPackagePatchApkDoubleDash(t *testing.T) {
 		}
 	}
 }
+
+func TestNewSafeVulnsHTTPClientHardening(t *testing.T) {
+	c := newSafeVulnsHTTPClient(netguard.Options{AllowLoopback: true})
+	if c.Timeout != 20*time.Second {
+		t.Fatalf("Timeout = %v, want 20s", c.Timeout)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("expected Proxy == nil so ambient HTTP_PROXY cannot hijack vulns fetches")
+	}
+	if tr.MaxIdleConns != 16 {
+		t.Fatalf("MaxIdleConns = %d, want 16", tr.MaxIdleConns)
+	}
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0", tr.ResponseHeaderTimeout)
+	}
+	if tr.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
+	}
+
+	var proxyHits atomic.Int32
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer fakeProxy.Close()
+
+	t.Setenv("HTTP_PROXY", fakeProxy.URL)
+	t.Setenv("HTTPS_PROXY", fakeProxy.URL)
+	t.Setenv("http_proxy", fakeProxy.URL)
+	t.Setenv("https_proxy", fakeProxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	kevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"vulnerabilities":[{"cveID":"CVE-2026-4242"}]}`))
+	}))
+	defer kevSrv.Close()
+
+	vc := NewVulnsCollector("node-proxy-ignore", time.Hour, filepath.Join(t.TempDir(), "c.json"))
+	testAllowLoopbackVulnsClient(vc)
+	vc.SetEndpoints("", kevSrv.URL)
+
+	kev, err := vc.FetchCISAKEV(context.Background())
+	if err != nil {
+		t.Fatalf("FetchCISAKEV: %v", err)
+	}
+	if _, ok := kev["CVE-2026-4242"]; !ok {
+		t.Fatalf("expected CVE-2026-4242 in KEV set, got %+v", kev)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("SECURITY REGRESSION: vulns HTTP client routed %d request(s) through HTTP_PROXY", proxyHits.Load())
+	}
+}

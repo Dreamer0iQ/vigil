@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 const ddosSSHDLinePrefix = `^(?:(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+)?sshd(?:-session)?\[\d+\]:\s+`
@@ -170,7 +171,10 @@ func defaultJournaldSSHCommand(ctx context.Context) ([]byte, error) {
 	}
 	jctx, cancel := context.WithTimeout(ctx, ddosJournalTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(jctx, "journalctl", "-t", "sshd", "-t", "sshd-session", "--since", "-2m", "-n", "5000", "--no-pager", "-o", "short-iso")
+	cmd, err := execsafe.CommandContext(jctx, []string{"journalctl"}, "journalctl", "-t", "sshd", "-t", "sshd-session", "--since", "-2m", "-n", "5000", "--no-pager", "-o", "short-iso")
+	if err != nil {
+		return nil, err
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -554,7 +558,10 @@ func (c *DDOSLogsCollector) SeedOwnerIPsFromRecentLogs(ctx context.Context) {
 	jctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 	defer cancel()
 	// #nosec G204 -- fixed binary name and constant flags
-	cmd := exec.CommandContext(jctx, "journalctl", "-t", "sshd", "-t", "sshd-session", "--since", "-24h", "-n", "2000", "--no-pager", "-o", "short-iso")
+	cmd, err := execsafe.CommandContext(jctx, []string{"journalctl"}, "journalctl", "-t", "sshd", "-t", "sshd-session", "--since", "-24h", "-n", "2000", "--no-pager", "-o", "short-iso")
+	if err != nil {
+		return
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return

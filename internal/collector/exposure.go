@@ -3,7 +3,6 @@ package collector
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,6 +22,8 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -1190,7 +1191,8 @@ func isLikelyTLSTransportError(err error) bool {
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) {
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, netguard.ErrBlockedIP) {
 		return false
 	}
 	var netErr net.Error
@@ -1306,24 +1308,8 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 		}
 	}
 
-	tr := &http.Transport{
-		// Explicitly disable Proxy so HTTP_PROXY/HTTPS_PROXY env vars cannot hijack
-		// local exposure probes (ready for Wave 2 netguard transport swap).
-		Proxy:             nil,
-		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, // #nosec G402 -- read-only localhost exposure probe against local/self-signed TLS listeners
-		},
-	}
-	defer tr.CloseIdleConnections()
-
-	client := &http.Client{
-		Timeout:   1500 * time.Millisecond,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := netguard.NewLoopbackClient(1500*time.Millisecond, true)
+	defer client.CloseIdleConnections()
 
 	if isKnownTLSPort(port) {
 		findings, _, err := probeHTTPExposureWithScheme(ctx, client, "https", host, port)
@@ -1390,24 +1376,8 @@ func probeDockerUnauthWithScheme(ctx context.Context, client *http.Client, schem
 }
 
 func probeDockerUnauth(ctx context.Context, host string, port int) bool {
-	tr := &http.Transport{
-		// Explicitly disable Proxy so HTTP_PROXY/HTTPS_PROXY env vars cannot hijack
-		// local Docker daemon exposure probes (ready for Wave 2 netguard transport swap).
-		Proxy:             nil,
-		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, // #nosec G402 -- read-only local Docker daemon exposure probe against self-signed TLS listener
-		},
-	}
-	defer tr.CloseIdleConnections()
-
-	client := &http.Client{
-		Timeout:   500 * time.Millisecond,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := netguard.NewLoopbackClient(500*time.Millisecond, true)
+	defer client.CloseIdleConnections()
 
 	schemes := dockerProbeSchemes(port)
 	unauth, status, err := probeDockerUnauthWithScheme(ctx, client, schemes[0], host, port)
@@ -1904,18 +1874,18 @@ func summarizeIptablesRules(raw string) string {
 func GetFirewallStatus(ctx context.Context) string {
 	var sections []string
 	if _, err := exec.LookPath("ufw"); err == nil {
-		if out, err := exec.CommandContext(ctx, "ufw", "status", "verbose").CombinedOutput(); err == nil {
+		if out, err := execsafe.Run(ctx, []string{"ufw"}, "ufw", "status", "verbose"); err == nil {
 			sections = append(sections, "=== ufw ===\n"+strings.TrimSpace(string(out)))
 		}
 	}
 	if _, err := exec.LookPath("nft"); err == nil {
-		if out, err := exec.CommandContext(ctx, "nft", "list", "ruleset").CombinedOutput(); err == nil {
+		if out, err := execsafe.Run(ctx, []string{"nft"}, "nft", "list", "ruleset"); err == nil {
 			sections = append(sections, "=== nftables ===\n"+summarizeNftRuleset(string(out)))
 		}
 	}
 	if len(sections) == 0 {
 		if _, err := exec.LookPath("iptables"); err == nil {
-			if out, err := exec.CommandContext(ctx, "iptables", "-w", "5", "-S").CombinedOutput(); err == nil {
+			if out, err := execsafe.Run(ctx, []string{"iptables"}, "iptables", "-w", "5", "-S"); err == nil {
 				sections = append(sections, "=== iptables ===\n"+summarizeIptablesRules(string(out)))
 			}
 		}

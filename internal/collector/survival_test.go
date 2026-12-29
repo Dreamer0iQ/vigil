@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -558,4 +559,240 @@ func TestV051SurvivalListenDropsVsSYNFlood(t *testing.T) {
 			t.Fatalf("expected syncookies_sent_delta=60 in RawData, got %+v", sig.RawData)
 		}
 	})
+}
+
+func TestSurvivalMemAvailableZeroSnapshotRedactionROMountsAndNOHZ(t *testing.T) {
+	procRoot := t.TempDir()
+	// 1. MemAvailable: 0 kB with huge Shmem/Cached MUST stay 0 (never overwritten by MemFree+Buffers+Cached!).
+	meminfo := strings.Join([]string{
+		"MemTotal:        4194304 kB",
+		"MemFree:           40960 kB",
+		"MemAvailable:          0 kB",
+		"Buffers:           10240 kB",
+		"Cached:          3584000 kB",
+		"Shmem:           3481600 kB",
+	}, "\n") + "\n"
+	_ = os.WriteFile(filepath.Join(procRoot, "meminfo"), []byte(meminfo), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "vmstat"), []byte("pswpin 100\npswpout 200\noom_kill 5\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "stat"), []byte("cpu  100 0 50 800 50 0 0 10 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "loadavg"), []byte("0.10 0.10 0.10 1/50 100\n"), 0o644)
+
+	// Synthetic process with CLI secret + starttime.
+	pidDir := filepath.Join(procRoot, "12345")
+	_ = os.MkdirAll(pidDir, 0o755)
+	_ = os.WriteFile(filepath.Join(pidDir, "status"), []byte("Name:\tcurl\nVmRSS:\t20480 kB\nUid:\t0\t0\t0\t0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("curl\x00-H\x00Authorization: Bearer sk-super-secret-token-1234567890abcdef\x00https://example.com\x00"), 0o644)
+	// fields after ") ": state(0) .. utime(11)=500 stime(12)=100 .. starttime(19)=9000
+	_ = os.WriteFile(filepath.Join(pidDir, "stat"), []byte("12345 (curl) S 1 1 1 0 -1 0 0 0 0 0 500 100 0 0 20 0 1 0 9000 0 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pidDir, "io"), []byte("read_bytes: 1000\nwrite_bytes: 2000\n"), 0o644)
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	sc := NewSurvivalCollector("node-surv", 10*time.Second, nil)
+	sc.SetProcRoot(procRoot)
+	sc.SetNowFunc(func() time.Time { return now })
+	sc.SetDiskPaths([]string{"/"})
+	sc.SetStatDevFunc(func(string) (uint64, error) { return 1, nil })
+	sc.SetStatfsFunc(func(string) (StatfsResult, error) {
+		return StatfsResult{TotalBytes: 100 << 30, FreeBytes: 80 << 30, AvailBytes: 80 << 30, InodesTotal: 10000, InodesFree: 9000}, nil
+	})
+
+	// Pass 1: MemAvailable == 0 kB -> instant critical (bypasses hysteresis!) + redacted cmdline!
+	sigs1, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1 := sc.Latest()
+	if m1.MemAvailBytes != 0 {
+		t.Fatalf("CRITICAL BUG: MemAvailable: 0 kB was overwritten to %d bytes!", m1.MemAvailBytes)
+	}
+	if m1.Status != core.SurvivalCritical {
+		t.Fatalf("expected SurvivalCritical on MemAvailable=0 kB, got %s", m1.Status)
+	}
+	if len(sigs1) == 0 || sigs1[0].Fingerprint != "survival:node-surv:mem" {
+		t.Fatalf("expected instant critical survival:node-surv:mem signal bypassing hysteresis, got %+v", sigs1)
+	}
+	if len(m1.TopMem) == 0 || strings.Contains(m1.TopMem[0].Cmdline, "sk-super-secret-token") {
+		t.Fatalf("expected ProcessUsage.Cmdline redacted, got %+v", m1.TopMem)
+	}
+
+	// 2. Snapshot(ctx) MUST NOT swallow /proc/vmstat OOM kill deltas before the next Collect!
+	_ = os.WriteFile(filepath.Join(procRoot, "vmstat"), []byte("pswpin 100\npswpout 200\noom_kill 7\n"), 0o644)
+	now = now.Add(5 * time.Second)
+	snap, err := sc.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.OOMKillsRecent != 2 {
+		t.Fatalf("expected Snapshot to observe OOM delta=2, got %d", snap.OOMKillsRecent)
+	}
+	// Now Collect runs 5s later: it MUST STILL see OOM delta=2 and emit survival:node-surv:oom!
+	now = now.Add(5 * time.Second)
+	sigs2, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.Latest().OOMKillsRecent != 2 {
+		t.Fatalf("Snapshot swallowed OOM delta! Collect got OOMKillsRecent=%d, want 2", sc.Latest().OOMKillsRecent)
+	}
+	sawOOM := false
+	for _, s := range sigs2 {
+		if s.Fingerprint == "survival:node-surv:oom" && s.Severity == core.SeverityCritical && s.ForceImmediate {
+			sawOOM = true
+		}
+	}
+	if !sawOOM {
+		t.Fatalf("expected survival:node-surv:oom signal after Snapshot, got %+v", sigs2)
+	}
+
+	// 3. NO_HZ /proc/stat counter regression (iowait regresses by 5 while steal advances 5 + user 1):
+	// per-field delta clamping ensures dt = 1+5 = 6 (NOT 1), so StealPct <= 83.33% (NOT false 100%).
+	prevCPU := cpuTotals{
+		total: 1000, idle: 800, iowait: 50, steal: 10,
+		fields: [8]uint64{100, 0, 40, 800, 50, 0, 0, 10}, hasFields: true,
+	}
+	curCPU := cpuTotals{
+		total: 1001, idle: 800, iowait: 45, steal: 15, // iowait regressed -5, user +1, steal +5 -> raw total delta=1!
+		fields: [8]uint64{101, 0, 40, 800, 45, 0, 0, 15}, hasFields: true,
+	}
+	cpuPct, ioPct, stealPct, ok := computeCPUPercentages(prevCPU, curCPU)
+	if !ok || ioPct != 0 || stealPct >= 90 || cpuPct != 100 {
+		t.Fatalf("unexpected NO_HZ CPU percentages: ok=%v cpu=%.2f io=%.2f steal=%.2f", ok, cpuPct, ioPct, stealPct)
+	}
+
+	// 4. parseProcMounts skips "ro" mounts and non-directory file bind mounts.
+	roDir := t.TempDir()
+	fileBind := filepath.Join(roDir, "resolv.conf")
+	_ = os.WriteFile(fileBind, []byte("nameserver 1.1.1.1\n"), 0o644)
+	mountsFile := filepath.Join(roDir, "mounts")
+	mountsText := strings.Join([]string{
+		"/dev/vda1 / ext4 rw,relatime 0 0",
+		"/dev/loop1 /mnt/ro-img ext4 ro,relatime 0 0",
+		"/dev/vda1 " + fileBind + " ext4 rw,relatime 0 0",
+		"/dev/vdb1 /var/lib/postgresql xfs rw,noatime 0 0",
+	}, "\n") + "\n"
+	_ = os.WriteFile(mountsFile, []byte(mountsText), 0o644)
+	gotMounts := parseProcMounts(mountsFile)
+	if slices.Contains(gotMounts, "/mnt/ro-img") {
+		t.Fatalf("expected read-only mount /mnt/ro-img skipped, got %v", gotMounts)
+	}
+	if slices.Contains(gotMounts, fileBind) {
+		t.Fatalf("expected non-dir file bind mount %s skipped, got %v", fileBind, gotMounts)
+	}
+	if !slices.Contains(gotMounts, "/") || !slices.Contains(gotMounts, "/var/lib/postgresql") {
+		t.Fatalf("expected writable / and /var/lib/postgresql kept, got %v", gotMounts)
+	}
+
+	// 5. PID reuse with different starttime must not produce bogus delta from old PID sample.
+	_ = os.WriteFile(filepath.Join(pidDir, "stat"), []byte("12345 (curl) S 1 1 1 0 -1 0 0 0 0 0 90000 1000 0 0 20 0 1 0 99999 0 0\n"), 0o644)
+	now = now.Add(10 * time.Second)
+	_, _ = sc.Collect(context.Background())
+	for _, p := range sc.Latest().TopCPU {
+		if p.PID == 12345 && p.CPUPct != 0 {
+			t.Fatalf("expected 0 CPU delta on PID reuse with new starttime, got %.2f%%", p.CPUPct)
+		}
+	}
+}
+
+type fakeBus struct {
+	mu     sync.Mutex
+	events []core.BusEvent
+}
+
+func (b *fakeBus) Publish(ev core.BusEvent) {
+	b.mu.Lock()
+	b.events = append(b.events, ev)
+	b.mu.Unlock()
+}
+
+func (b *fakeBus) Subscribe(_ int) (<-chan core.BusEvent, func()) {
+	ch := make(chan core.BusEvent)
+	return ch, func() { close(ch) }
+}
+
+type panickingCollector struct{}
+
+func (p panickingCollector) Name() string            { return "panicker" }
+func (p panickingCollector) Interval() time.Duration { return time.Second }
+func (p panickingCollector) Collect(context.Context) ([]core.Signal, error) {
+	panic("boom-collector")
+}
+
+func TestManagerRedactionRecoveryClearFingerprintAndUrgentPrefixes(t *testing.T) {
+	bus := &fakeBus{}
+	mgr := NewManager(nil, bus, 10*time.Minute)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	mgr.nowFn = func() time.Time { return now }
+
+	// 1. Redact Title and RawData before publishing to EventBus (SSE).
+	sig := core.Signal{
+		Source:      "survival",
+		NodeID:      "n1",
+		Fingerprint: "survival:n1:mem",
+		Title:       "Alert token=sk-live-secret-1234567890abcdef1234567890",
+		Severity:    core.SeverityHigh,
+		RawData: map[string]any{
+			"detail": "postgres://admin:supersecretpw@10.0.0.5:5432/vigil",
+		},
+	}
+	if !mgr.Accept(context.Background(), sig) {
+		t.Fatal("expected signal accepted")
+	}
+	if len(bus.events) != 1 {
+		t.Fatalf("expected 1 bus event, got %d", len(bus.events))
+	}
+	pubSig := bus.events[0].Payload.(core.Signal)
+	if strings.Contains(pubSig.Title, "sk-live-secret") {
+		t.Fatalf("expected Title redacted before EventBus.Publish, got %q", pubSig.Title)
+	}
+	if strings.Contains(pubSig.RawData["detail"].(string), "supersecretpw") {
+		t.Fatalf("expected RawData redacted before EventBus.Publish, got %+v", pubSig.RawData)
+	}
+
+	// 2. ClearFingerprintPrefix clears cached entries.
+	mgr.ClearFingerprintPrefix("survival:n1:")
+	if !mgr.Accept(context.Background(), sig) {
+		t.Fatal("expected signal accepted after ClearFingerprintPrefix")
+	}
+
+	// 3. Urgent ForceImmediate prefixes include open_proxy:, unauth_redis:, unauth_docker:, persistence:, survival:...:oom.
+	for _, fp := range []string{
+		"open_proxy:n1:8080",
+		"unauth_redis:n1:6379",
+		"unauth_docker:n1:2375",
+		"persistence:n1:persistence_drift:/etc/crontab",
+		"survival:n1:oom",
+	} {
+		if !isUrgentForceImmediateSignal(core.Signal{Fingerprint: fp, ForceImmediate: true}) {
+			t.Errorf("expected isUrgentForceImmediateSignal(%q) = true", fp)
+		}
+	}
+
+	// 4. vuln: summary digest changes bypass 6h dedup!
+	v1 := core.Signal{
+		Source:      "vulns",
+		NodeID:      "n1",
+		Fingerprint: "vuln:n1:summary:critical",
+		Severity:    core.SeverityCritical,
+		RawData:     map[string]any{"count": 2, "digest": "aaaa1111bbbb2222"},
+	}
+	v2 := core.Signal{
+		Source:      "vulns",
+		NodeID:      "n1",
+		Fingerprint: "vuln:n1:summary:critical",
+		Severity:    core.SeverityCritical,
+		RawData:     map[string]any{"count": 3, "digest": "cccc3333dddd4444"},
+	}
+	if !mgr.Accept(context.Background(), v1) {
+		t.Fatal("expected initial vuln summary accepted")
+	}
+	if mgr.Accept(context.Background(), v1) {
+		t.Fatal("expected identical vuln summary suppressed")
+	}
+	if !mgr.Accept(context.Background(), v2) {
+		t.Fatal("expected changed vuln summary digest to bypass 6h dedup")
+	}
+
+	// 5. Collector panic recovery in CollectOnce.
+	mgr.Register(panickingCollector{})
+	_ = mgr.CollectOnce(context.Background())
 }

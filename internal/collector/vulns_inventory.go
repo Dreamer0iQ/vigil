@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 // detectDPKGEcosystem inspects an os-release file and returns "Ubuntu" or "Debian"
@@ -1200,7 +1201,11 @@ func pkgDefaultResolveExeOwners(ctx context.Context, exePath string) []string {
 	if _, err := exec.LookPath("dpkg"); err == nil {
 		for _, cand := range candidates {
 			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			out, err := exec.CommandContext(cmdCtx, "dpkg", "-S", "--", cand).Output()
+			cmd, err := execsafe.CommandContext(cmdCtx, []string{"dpkg"}, "dpkg", execsafe.WithEndOfOptions([]string{"-S"}, cand)...)
+			var out []byte
+			if err == nil {
+				out, err = cmd.Output()
+			}
 			cancel()
 			if err == nil {
 				if pkgs := pkgParseDPKGOwnerOutput(out); len(pkgs) > 0 {
@@ -1213,7 +1218,11 @@ func pkgDefaultResolveExeOwners(ctx context.Context, exePath string) []string {
 	if _, err := exec.LookPath("rpm"); err == nil {
 		for _, cand := range candidates {
 			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			out, err := exec.CommandContext(cmdCtx, "rpm", "-qf", "--qf", "%{NAME}\t%{SOURCERPM}\n", "--", cand).Output()
+			cmd, err := execsafe.CommandContext(cmdCtx, []string{"rpm"}, "rpm", execsafe.WithEndOfOptions([]string{"-qf", "--qf", "%{NAME}\t%{SOURCERPM}\n"}, cand)...)
+			var out []byte
+			if err == nil {
+				out, err = cmd.Output()
+			}
 			cancel()
 			if err == nil {
 				if pkgs := pkgParseRPMOwnerOutput(out); len(pkgs) > 0 {
@@ -1226,7 +1235,11 @@ func pkgDefaultResolveExeOwners(ctx context.Context, exePath string) []string {
 	if _, err := exec.LookPath("apk"); err == nil {
 		for _, cand := range candidates {
 			cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			out, err := exec.CommandContext(cmdCtx, "apk", "info", "--who-owns", "--", cand).Output()
+			cmd, err := execsafe.CommandContext(cmdCtx, []string{"apk"}, "apk", execsafe.WithEndOfOptions([]string{"info", "--who-owns"}, cand)...)
+			var out []byte
+			if err == nil {
+				out, err = cmd.Output()
+			}
 			cancel()
 			if err == nil {
 				if pkgs := pkgParseAPKOwnerOutput(out); len(pkgs) > 0 {
@@ -1404,7 +1417,11 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 			detectedEco = vulnPromoteUbuntuProEcosystem(detectedEco)
 		}
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n").Output()
+		cmd, err := execsafe.CommandContext(cmdCtx, []string{"dpkg-query"}, "dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n")
+		var out []byte
+		if err == nil {
+			out, err = cmd.Output()
+		}
 		cancel()
 		if err == nil {
 			dpkgParseQueryWithKernel(out, detectedEco, ports, exposedOwners, runningKernel, add)
@@ -1418,7 +1435,11 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 		apkParseInstalledDBWithKernel(apkData, alpineEco, ports, exposedOwners, runningKernel, add)
 	} else if _, err := exec.LookPath("apk"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "apk", "info", "-v").Output()
+		cmd, err := execsafe.CommandContext(cmdCtx, []string{"apk"}, "apk", "info", "-v")
+		var out []byte
+		if err == nil {
+			out, err = cmd.Output()
+		}
 		cancel()
 		if err == nil {
 			apkParseInfoWithKernel(out, alpineEco, ports, exposedOwners, runningKernel, add)
@@ -1429,7 +1450,11 @@ func (c *VulnsCollector) CollectInventory(ctx context.Context) []PackageRef {
 	if _, err := exec.LookPath("rpm"); err == nil {
 		rpmEco := detectRPMEcosystem(osReleasePath)
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n").Output()
+		cmd, err := execsafe.CommandContext(cmdCtx, []string{"rpm"}, "rpm", "-qa", "--qf", "%{EPOCH}\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n")
+		var out []byte
+		if err == nil {
+			out, err = cmd.Output()
+		}
 		cancel()
 		if err == nil {
 			rpmParseQueryWithKernel(out, rpmEco, ports, exposedOwners, runningKernel, add)
@@ -1750,7 +1775,7 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	}
 	if _, err := exec.LookPath("apt-cache"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "apt-cache", "policy", "--", pkgName).CombinedOutput()
+		out, err := execsafe.Run(cmdCtx, []string{"apt-cache"}, "apt-cache", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
 		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
@@ -1758,7 +1783,7 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	}
 	if _, err := exec.LookPath("apk"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "apk", "policy", "--", pkgName).CombinedOutput()
+		out, err := execsafe.Run(cmdCtx, []string{"apk"}, "apk", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
 		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
@@ -1767,7 +1792,7 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	for _, bin := range []string{"dnf", "yum"} {
 		if _, err := exec.LookPath(bin); err == nil {
 			cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-			out, _ := exec.CommandContext(cmdCtx, bin, "list", "--showduplicates", "--", pkgName).CombinedOutput()
+			out, _ := execsafe.Run(cmdCtx, []string{"dnf", "yum"}, bin, execsafe.WithEndOfOptions([]string{"list", "--showduplicates"}, pkgName)...)
 			cancel()
 			if len(out) > 0 {
 				return strings.TrimSpace(string(out)), nil

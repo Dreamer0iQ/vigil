@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 const (
@@ -527,9 +528,15 @@ func hasValidBzip2SiblingContinuity(path string, prevSize int64, prefixHash stri
 // the binary is not installed on PATH; when installed, fails closed on any decompression
 // error, non-zero exit status, or prefix hash mismatch (defeating magic+random-bytes decoys).
 func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int64, prefixHash string, prefixLen int64) (handled bool, valid bool) {
+	if bin != "zstd" && bin != "xz" {
+		return false, false
+	}
 	binPath, err := exec.LookPath(bin)
 	if err != nil {
 		return false, false
+	}
+	if filepath.Base(binPath) != bin {
+		return true, false
 	}
 	f, err := openRegularReadOnly(path)
 	if err != nil {
@@ -552,7 +559,10 @@ func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int6
 	ctx, cancel := context.WithTimeout(context.Background(), externalDecompressTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, binPath, "-dc") // #nosec G204 -- bin is hardcoded "zstd" or "xz" resolved via exec.LookPath; input passed via Stdin
+	cmd, err := execsafe.CommandContext(ctx, []string{binPath}, binPath, "-dc") // #nosec G204 -- bin is hardcoded "zstd" or "xz" resolved via exec.LookPath; input passed via Stdin
+	if err != nil {
+		return true, false
+	}
 	cmd.Stdin = f
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -715,6 +725,9 @@ func defaultJournaldActive(ctx context.Context) bool {
 	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err := exec.CommandContext(tctx, "systemctl", "is-active", "--quiet", "systemd-journald").Run()
-	return err == nil
+	cmd, err := execsafe.CommandContext(tctx, []string{"systemctl"}, "systemctl", "is-active", "--quiet", "systemd-journald")
+	if err != nil {
+		return false
+	}
+	return cmd.Run() == nil
 }

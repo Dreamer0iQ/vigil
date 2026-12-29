@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"regexp"
 	"sort"
@@ -102,30 +101,14 @@ var vulnsNetguardOpts = netguard.Options{
 }
 
 func newSafeVulnsHTTPClient(opts netguard.Options) *http.Client {
-	var tr *http.Transport
-	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-		tr = def.Clone()
-	} else {
-		tr = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          16,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-	}
-	tr.DialContext = netguard.DialContext(opts, &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	})
-	return &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return netguard.NewClient(
+		netguard.WithTimeout(20*time.Second),
+		netguard.WithDialTimeout(10*time.Second),
+		netguard.WithResponseHeaderTimeout(0),
+		netguard.WithEgressOptions(opts),
+		netguard.WithDisableRedirects(),
+		netguard.WithMaxIdleConns(16),
+	)
 }
 
 func (c *VulnsCollector) now() time.Time {

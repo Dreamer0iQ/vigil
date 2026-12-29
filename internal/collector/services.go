@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 const (
@@ -409,7 +410,11 @@ func defaultSystemdUnitFileState(ctx context.Context, unit string) string {
 	defer cancel()
 	// systemctl is-enabled returns exit code 1 for disabled/masked/static units while
 	// still writing the unit file state to stdout, so inspect output regardless of err.
-	out, _ := exec.CommandContext(checkCtx, "systemctl", "is-enabled", "--", unit).Output() // #nosec G204 -- unit validated by isValidUnitArg
+	cmd, err := execsafe.CommandContext(checkCtx, []string{"systemctl"}, "systemctl", execsafe.WithEndOfOptions([]string{"is-enabled"}, unit)...) // #nosec G204 -- unit validated by isValidUnitArg
+	if err != nil {
+		return ""
+	}
+	out, _ := cmd.Output()
 	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 	return strings.TrimSpace(line)
 }
@@ -420,7 +425,10 @@ func defaultListSystemd(ctx context.Context) ([]core.ServiceStatus, error) {
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain")
+	cmd, err := execsafe.CommandContext(cmdCtx, []string{"systemctl"}, "systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain")
+	if err != nil {
+		return nil, err
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -680,7 +688,11 @@ func defaultListDocker(ctx context.Context) ([]core.ServiceStatus, error) {
 		return nil, err
 	}
 	return svcListDockerWithRunner(ctx, func(cmdCtx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(cmdCtx, "docker", args...).Output()
+		cmd, err := execsafe.CommandContext(cmdCtx, []string{"docker"}, "docker", args...)
+		if err != nil {
+			return nil, err
+		}
+		return cmd.Output()
 	})
 }
 
@@ -697,7 +709,7 @@ func ListCrowdSecBans(ctx context.Context) (string, error) {
 	}
 	csCtx, cancel := context.WithTimeout(ctx, svcCommandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(csCtx, "cscli", "decisions", "list", "-o", "json").CombinedOutput()
+	out, err := execsafe.Run(csCtx, []string{"cscli"}, "cscli", "decisions", "list", "-o", "json")
 	if err != nil {
 		return "", fmt.Errorf("cscli decisions list: %w: %s", err, strings.TrimSpace(string(out)))
 	}
