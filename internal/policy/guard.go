@@ -492,6 +492,12 @@ func (g *Guard) CheckAction(action, target string, params map[string]any) error 
 	return nil
 }
 
+// IsValidPackageName reports whether pkg is a strict Linux package name
+// without trailing apt-get modifiers ('-' / '+') or shell/flag characters.
+func IsValidPackageName(pkg string) bool {
+	return reStrictPkgName.MatchString(pkg)
+}
+
 // IsKernelPackageName reports whether pkg refers to a host OS kernel image/headers
 // package whose upgrade requires a host reboot rather than a live service-safe patch.
 func IsKernelPackageName(pkg string) bool {
@@ -499,10 +505,12 @@ func IsKernelPackageName(pkg string) bool {
 	if p == "" {
 		return false
 	}
-	if p == "linux" || p == "kernel" {
+	switch p {
+	case "linux", "kernel", "pve-kernel", "proxmox-kernel", "proxmox-default-kernel":
 		return true
 	}
 	for _, prefix := range []string{
+		// Debian / Ubuntu core & flavor kernels
 		"linux-image",
 		"linux-headers",
 		"linux-generic",
@@ -512,10 +520,34 @@ func IsKernelPackageName(pkg string) bool {
 		"linux-base",
 		"linux-aws",
 		"linux-gcp",
+		"linux-gke",
 		"linux-azure",
 		"linux-hwe",
 		"linux-cloud-tools",
 		"linux-tools",
+		"linux-kvm",
+		"linux-lowlatency",
+		"linux-oem",
+		"linux-oracle",
+		"linux-raspi",
+		"linux-ibm",
+		"linux-intel",
+		"linux-nvidia",
+		"linux-realtime",
+		"linux-starfive",
+		// Alpine / Arch kernel flavors
+		"linux-lts",
+		"linux-virt",
+		"linux-edge",
+		"linux-rpi",
+		"linux-vanilla",
+		"linux-hardened",
+		"linux-zen",
+		// Proxmox VE kernels
+		"pve-kernel-",
+		"proxmox-kernel-",
+		"proxmox-default-kernel",
+		// RHEL / Rocky / Alma / Fedora / SUSE kernels
 		"kernel-",
 	} {
 		if strings.HasPrefix(p, prefix) {

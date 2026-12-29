@@ -881,37 +881,7 @@ func openRegularNoFollow(path string) (*os.File, error) {
 }
 
 func isDeniedEvidencePath(p string) bool {
-	clean := filepath.Clean(p)
-	lower := strings.ToLower(clean)
-
-	switch lower {
-	case "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/master.passwd", "/etc/vigil":
-		return true
-	}
-	if strings.HasPrefix(lower, "/etc/vigil/") {
-		return true
-	}
-	if strings.HasPrefix(lower, "/proc/") && strings.HasSuffix(lower, "/environ") {
-		return true
-	}
-
-	base := strings.ToLower(filepath.Base(clean))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || strings.Contains(base, ".env.") ||
-		base == "htpasswd" || base == ".htpasswd" || strings.Contains(base, "htpasswd") ||
-		base == ".netrc" || base == ".pgpass" {
-		return true
-	}
-	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
-		if strings.HasSuffix(base, ext) {
-			return true
-		}
-	}
-	for _, privKey := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
-		if base == privKey || (strings.HasPrefix(base, privKey+".") && !strings.HasSuffix(base, ".pub")) {
-			return true
-		}
-	}
-	return false
+	return policy.IsDeniedSecretPath(p)
 }
 
 func isOneOf(v string, allowed ...string) bool {

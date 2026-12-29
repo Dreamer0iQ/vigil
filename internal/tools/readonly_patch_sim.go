@@ -69,7 +69,7 @@ func registerSimulatePackagePatchTool(r *Registry, deps Deps) {
 
 func simulatePackagePatch(ctx context.Context, deps Deps, rawPkg, linkedService, targetVersion string) (*core.VulnPatchSimulation, error) {
 	pkg := strings.TrimSpace(rawPkg)
-	if !reValidAptPkg.MatchString(pkg) {
+	if !policy.IsValidPackageName(pkg) {
 		return nil, fmt.Errorf("invalid package name %q", rawPkg)
 	}
 	if deps.Guard != nil {
@@ -138,6 +138,15 @@ func simulatePackagePatch(ctx context.Context, deps Deps, rawPkg, linkedService,
 	return sim, nil
 }
 
+func markBootFileKernelBlock(sim *core.VulnPatchSimulation, pkg string) {
+	sim.IsKernel = true
+	sim.RequiresReboot = true
+	sim.CanPatch = false
+	sim.BlockReason = fmt.Sprintf("Package %q owns files under /boot/ and requires a planned maintenance upgrade & host reboot; vigil refuses blind live boot/kernel upgrades.", pkg)
+	sim.BreakingRisks = appendUniqueStr(sim.BreakingRisks,
+		"Packages modifying /boot/ (kernel images, initramfs, or bootloader files) require a planned maintenance window and host reboot.")
+}
+
 func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, targetVersion string) {
 	resolved, rErr := resolveAptTargets(ctx, pkg)
 	if rErr != nil || len(resolved) == 0 {
@@ -149,6 +158,22 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		return
 	}
 	sim.ResolvedPackages = resolved
+
+	for _, tgt := range resolved {
+		if IsKernelPackageName(tgt) {
+			sim.IsKernel = true
+			sim.RequiresReboot = true
+			sim.CanPatch = false
+			sim.BlockReason = fmt.Sprintf("Resolved kernel package %q installs a new kernel image and requires a planned host reboot; vigil refuses blind live kernel upgrades.", tgt)
+			sim.BreakingRisks = appendUniqueStr(sim.BreakingRisks,
+				"Kernel security fixes do not take effect until the host reboots into the new kernel image.")
+			return
+		}
+		if ownsBoot, bErr := policy.PackageOwnsBootFiles(ctx, "apt-get", tgt); bErr == nil && ownsBoot {
+			markBootFileKernelBlock(sim, tgt)
+			return
+		}
+	}
 
 	// Query local apt-cache policy for Installed / Candidate versions under C locale.
 	if hasBinary("apt-cache") {
@@ -247,6 +272,10 @@ func simulateApkPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		return
 	}
 	sim.ResolvedPackages = []string{pkg}
+	if ownsBoot, bErr := policy.PackageOwnsBootFiles(ctx, "apk", pkg); bErr == nil && ownsBoot {
+		markBootFileKernelBlock(sim, pkg)
+		return
+	}
 	out, err := runCmdFn(ctx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
@@ -289,15 +318,17 @@ func simulateDNFOrYumPatch(ctx context.Context, sim *core.VulnPatchSimulation, m
 		return
 	}
 	sim.ResolvedPackages = []string{pkg}
+	if ownsBoot, bErr := policy.PackageOwnsBootFiles(ctx, mgr, pkg); bErr == nil && ownsBoot {
+		markBootFileKernelBlock(sim, pkg)
+		return
+	}
 	out, err := runCmdFn(ctx, "env", "LC_ALL=C", mgr, "upgrade", "--assumeno", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 	lower := strings.ToLower(outStr)
-	hasRemove := strings.Contains(lower, "\nremoving:") || strings.HasPrefix(lower, "removing:")
-	hasError := strings.Contains(lower, "error:") || strings.Contains(lower, "problem:") || strings.Contains(lower, "conflicting requests")
-	if hasRemove || hasError || (err != nil && !strings.Contains(lower, "operation aborted")) {
+	if rpmSimulateHasRemovalOrError(outStr, err) {
 		sim.CanPatch = false
-		sim.BlockReason = fmt.Sprintf("%s upgrade --assumeno reported conflicts or removals.", mgr)
+		sim.BlockReason = fmt.Sprintf("%s upgrade --assumeno reported conflicts, removals, replacements, or downgrades.", mgr)
 		return
 	}
 	if strings.Contains(lower, "nothing to do") {

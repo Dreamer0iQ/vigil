@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/netguard"
 	"vigil/internal/policy"
 )
 
@@ -373,19 +375,23 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if !ok {
 				return "", fmt.Errorf("http_probe restricted to loopback targets")
 			}
+			if p.Port < 1 || p.Port > 65535 {
+				return "", fmt.Errorf("http_probe port must be in [1, 65535], got %d", p.Port)
+			}
 			p.Host = host
 			if p.Path != "" {
-				if !strings.HasPrefix(p.Path, "/") || strings.HasPrefix(p.Path, "//") {
-					return "", fmt.Errorf("http_probe path must start with a single '/'")
+				cleanPath, err := validateHTTPProbePath(p.Path)
+				if err != nil {
+					return "", err
 				}
-				client := &http.Client{
-					Timeout: 2 * time.Second,
-					CheckRedirect: func(req *http.Request, via []*http.Request) error {
-						return http.ErrUseLastResponse
-					},
+				client := netguard.NewLoopbackClient(2*time.Second, false)
+				hostPort := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
+				rawURL := "http://" + hostPort + cleanPath
+				parsedURL, err := url.ParseRequestURI(rawURL)
+				if err != nil || parsedURL.Host != hostPort || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+					return "", fmt.Errorf("http_probe rejected malformed target URL")
 				}
-				url := "http://" + net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) + p.Path
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 				if err != nil {
 					return "", err
 				}
@@ -856,6 +862,30 @@ func normalizeLoopbackProbeHost(raw string) (string, bool) {
 	return ip.String(), true
 }
 
+func validateHTTPProbePath(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.Contains(raw, "//") {
+		return "", fmt.Errorf("http_probe path must start with a single '/' and contain no '//'")
+	}
+	if strings.ContainsAny(raw, "\\?#@") {
+		return "", fmt.Errorf("http_probe path must not contain userinfo, query, fragment, or backslash characters")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("http_probe path must not contain control or whitespace characters")
+		}
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%0d") || strings.Contains(lower, "%0a") || strings.Contains(lower, "%00") || strings.Contains(lower, "%40") || strings.Contains(lower, "%3f") || strings.Contains(lower, "%23") {
+		return "", fmt.Errorf("http_probe path contains disallowed percent-encoded delimiter or control character")
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(raw, "/"), "/") {
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("http_probe path must not contain traversal segments")
+		}
+	}
+	return raw, nil
+}
+
 func normalizeCheckPatchArgs(single string, batch []string) ([]string, error) {
 	var raw []string
 	if s := strings.TrimSpace(single); s != "" {
@@ -872,7 +902,7 @@ func normalizeCheckPatchArgs(single string, batch []string) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
 	for _, pkg := range raw {
-		if !reValidAptPkg.MatchString(pkg) {
+		if !policy.IsValidPackageName(pkg) {
 			return nil, fmt.Errorf("invalid package name %q", pkg)
 		}
 		if _, dup := seen[pkg]; dup {
@@ -1236,23 +1266,7 @@ var defaultConfigSnippetRoots = configSnippetRoots{
 }
 
 func isDeniedConfigName(path string) bool {
-	if isDeniedEvidencePath(path) {
-		return true
-	}
-	lower := strings.ToLower(path)
-	for _, denied := range []string{
-		"shadow", "_key", ".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx",
-		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "htpasswd", ".htpasswd", ".netrc", ".pgpass",
-	} {
-		if strings.Contains(lower, denied) {
-			return true
-		}
-	}
-	base := strings.ToLower(filepath.Base(filepath.Clean(path)))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || strings.Contains(base, ".env.") {
-		return true
-	}
-	return false
+	return policy.IsDeniedSecretPath(path)
 }
 
 func matchAllowedConfigRoot(path string, roots configSnippetRoots) (rootDir, relPath string, ok bool) {
@@ -1396,6 +1410,63 @@ func readConfigSnippetInRoots(rawPath string, maxLines int, roots configSnippetR
 	return readConfigSnippetFromRoot(rootDir, relPath, maxLines)
 }
 
+func isSystemdUnitRoot(rootDir string) bool {
+	clean := filepath.ToSlash(filepath.Clean(rootDir))
+	return clean == "/etc/systemd/system" || strings.HasSuffix(clean, "/etc/systemd/system")
+}
+
+// scrubSystemdUnitSnippet redacts Environment= and EnvironmentFile= directives
+// (including backslash-continued multiline directives) in systemd unit files so
+// secrets embedded in /etc/systemd/system/ units never leak to the LLM.
+func scrubSystemdUnitSnippet(raw string) string {
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	inEnvContinuation := false
+
+	for idx, line := range lines {
+		// Preserve trailing empty element produced by Split on trailing newline.
+		if idx == len(lines)-1 && line == "" {
+			out = append(out, "")
+			continue
+		}
+		trimmedRightCR := strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimSpace(trimmedRightCR)
+
+		if inEnvContinuation {
+			// Systemd ignores #/; comment lines inside a line continuation without ending it.
+			if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+				continue
+			}
+			if !strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
+				inEnvContinuation = false
+			}
+			continue
+		}
+
+		if key, _, hasEq := strings.Cut(trimmed, "="); hasEq {
+			keyTrim := strings.TrimSpace(key)
+			leadingWS := trimmedRightCR[:len(trimmedRightCR)-len(strings.TrimLeft(trimmedRightCR, " \t"))]
+			if strings.EqualFold(keyTrim, "Environment") {
+				out = append(out, leadingWS+"Environment=[REDACTED:systemd_env]")
+				if strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
+					inEnvContinuation = true
+				}
+				continue
+			}
+			if strings.EqualFold(keyTrim, "EnvironmentFile") {
+				out = append(out, leadingWS+"EnvironmentFile=[REDACTED:systemd_env_file]")
+				if strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
+					inEnvContinuation = true
+				}
+				continue
+			}
+		}
+
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 func readConfigSnippetFromRoot(rootDir, relPath string, maxLines int) (string, error) {
 	if maxLines <= 0 || maxLines > 120 {
 		maxLines = 120
@@ -1414,5 +1485,9 @@ func readConfigSnippetFromRoot(rootDir, relPath string, maxLines int) (string, e
 	if err := scanner.Err(); err != nil {
 		return "", err
 	}
-	return b.String(), nil
+	content := b.String()
+	if isSystemdUnitRoot(rootDir) {
+		content = scrubSystemdUnitSnippet(content)
+	}
+	return content, nil
 }

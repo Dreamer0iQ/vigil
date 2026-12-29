@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"vigil/internal/policy"
 )
 
 const (
@@ -41,25 +43,7 @@ const (
 )
 
 var (
-	// Allowlisted package/build cache subdirectories under /root/.cache and /home/<user>/.cache.
-	// Runtime browser binaries (playwright, cypress) are intentionally excluded because deleting
-	// them permanently breaks installed Playwright/Cypress runtimes.
-	allowedCacheSubdirs = map[string]struct{}{
-		"pip":         {},
-		"uv":          {},
-		"npm":         {},
-		"yarn":        {},
-		"pnpm":        {},
-		"go-build":    {},
-		"huggingface": {},
-		"torch":       {},
-		"node-gyp":    {},
-	}
-
-	reValidLinuxUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	// Strict Debian/Ubuntu/Linux package name forbidding trailing '-' or '+' apt-get modifiers.
-	reValidAptPkg = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
-	reHumanSize   = regexp.MustCompile(`^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtTpP]?i?[bB]?)\s*$`)
+	reHumanSize = regexp.MustCompile(`^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtTpP]?i?[bB]?)\s*$`)
 
 	// Overridable in tests.
 	diskHygieneFSRoot        = ""
@@ -1108,17 +1092,13 @@ func discoverPkgCacheDirs(rootPrefix string) []string {
 	homeBase := filepath.Join(rootPrefix, "home")
 	if entries, err := os.ReadDir(homeBase); err == nil {
 		for _, e := range entries {
-			if e.IsDir() && reValidLinuxUser.MatchString(e.Name()) {
+			if e.IsDir() && policy.IsValidLinuxUsername(e.Name()) {
 				homes = append(homes, "/home/"+e.Name())
 			}
 		}
 	}
 	var out []string
-	names := make([]string, 0, len(allowedCacheSubdirs))
-	for k := range allowedCacheSubdirs {
-		names = append(names, k)
-	}
-	sort.Strings(names)
+	names := policy.AllowedCacheSubdirs()
 	for _, h := range homes {
 		for _, sub := range names {
 			out = append(out, filepath.Join(h, ".cache", sub))
@@ -1131,36 +1111,10 @@ func discoverPkgCacheDirs(rootPrefix string) []string {
 	return out
 }
 
-// isAllowedPkgCachePath strictly validates that raw refers to an allowlisted package/build
-// cache directory under /root or /home/<user> with no traversal or symlink escapes.
+// isAllowedPkgCachePath delegates to policy.IsAllowedPkgCachePath so all cache
+// allowlist checks share a single source of truth.
 func isAllowedPkgCachePath(raw string) (string, bool) {
-	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
-		return "", false
-	}
-	clean := filepath.Clean(raw)
-	if !filepath.IsAbs(clean) || clean != raw {
-		return "", false
-	}
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	allowed := false
-	switch {
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
-		_, allowed = allowedCacheSubdirs[parts[2]]
-	case len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".cache":
-		_, allowed = allowedCacheSubdirs[parts[3]]
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
-		allowed = true
-	case len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".npm" && parts[3] == "_cacache":
-		allowed = true
-	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
-		allowed = true
-	case len(parts) == 6 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
-		allowed = true
-	}
-	if !allowed {
-		return "", false
-	}
-	return clean, true
+	return policy.IsAllowedPkgCachePath(raw)
 }
 
 func scanStaleTmpBytes(ctx context.Context, fsRoot, logicalRoot string, cutoff time.Time, openSnap openFileSnapshot, maxEntries int) (int64, int) {

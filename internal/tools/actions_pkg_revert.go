@@ -266,7 +266,7 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 				return "", err
 			}
 			pkg := strings.TrimSpace(p.Package)
-			if !reValidAptPkg.MatchString(pkg) {
+			if !policy.IsValidPackageName(pkg) {
 				return "", fmt.Errorf("invalid package name %q", p.Package)
 			}
 			if policy.IsKernelPackageName(pkg) {
@@ -321,6 +321,14 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 				targets = []string{pkg}
 			default:
 				return "", fmt.Errorf("no supported package manager (apt-get/apk/dnf/yum) available")
+			}
+
+			for _, tgt := range targets {
+				if ownsBoot, bErr := policy.PackageOwnsBootFiles(cmdCtx, pkgMgr, tgt); bErr == nil && ownsBoot {
+					return "", fmt.Errorf("patch_package %s refused: package %q owns files under /boot/ and requires manual maintenance upgrade & host reboot", pkg, tgt)
+				} else if bErr != nil && cmdCtx.Err() != nil {
+					return "", fmt.Errorf("patch_package %s aborted during /boot/ ownership check: %w", pkg, cmdCtx.Err())
+				}
 			}
 
 			var rec *core.ActionRecord
@@ -462,9 +470,29 @@ func apkSimulateHasDeletion(outStr string) bool {
 
 func rpmSimulateHasRemovalOrError(outStr string, simErr error) bool {
 	lower := strings.ToLower(outStr)
-	hasRemove := strings.Contains(lower, "\nremoving:") || strings.HasPrefix(lower, "removing:")
-	hasError := strings.Contains(lower, "error:") || strings.Contains(lower, "problem:") || strings.Contains(lower, "conflicting requests")
-	return hasRemove || hasError || (simErr != nil && !strings.Contains(lower, "operation aborted"))
+	for _, rawLine := range strings.Split(lower, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		for _, badHeader := range []string{
+			"removing:",
+			"removing dependent packages:",
+			"removing unused dependencies:",
+			"replacing:",
+			"downgrading:",
+		} {
+			if strings.HasPrefix(line, badHeader) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(lower, "error:") ||
+		strings.Contains(lower, "problem:") ||
+		strings.Contains(lower, "conflicting requests") {
+		return true
+	}
+	return simErr != nil && !strings.Contains(lower, "operation aborted")
 }
 
 const (
@@ -486,7 +514,7 @@ func isInstalledDPKGStatus(status string) bool {
 // source package (NEVER falls back to raw []string{pkg}).
 func resolveAptTargets(ctx context.Context, pkg string) ([]string, error) {
 	pkg = strings.TrimSpace(pkg)
-	if !reValidAptPkg.MatchString(pkg) {
+	if !policy.IsValidPackageName(pkg) {
 		return nil, fmt.Errorf("invalid package name %q", pkg)
 	}
 	resolved, _, err := resolveAptTargetsBatchStrict(ctx, []string{pkg})
@@ -530,7 +558,7 @@ func resolveAptTargetsBatchStrict(ctx context.Context, pkgs []string) ([]string,
 			continue
 		}
 		binName := strings.TrimSpace(parts[1])
-		if binName == "" || !reValidAptPkg.MatchString(binName) {
+		if binName == "" || !policy.IsValidPackageName(binName) {
 			continue
 		}
 		byBin[binName] = struct{}{}

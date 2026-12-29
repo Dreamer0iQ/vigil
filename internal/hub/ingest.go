@@ -30,7 +30,35 @@ const (
 	maxCronFilePathBytes   = 512
 	maxCronNextRunBytes    = 64
 	maxCronRiskReasonBytes = 512
+
+	maxVulnCVEBytes          = 64
+	maxVulnPkgBytes          = 256
+	maxVulnVersionBytes      = 128
+	maxVulnPatchVersionBytes = 128
+	maxVulnEcosystemBytes    = 64
+	maxVulnServiceBytes      = 256
+	maxVulnSummaryBytes      = 2048
 )
+
+func sanitizeVulnSingleLine(s string, maxBytes int) string {
+	cleaned := strings.ReplaceAll(s, "\x00", "")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+	return trimValidUTF8Prefix(strings.TrimSpace(cleaned), maxBytes)
+}
+
+func sanitizeVulnFinding(nodeID string, v *core.VulnFinding) {
+	v.NodeID = nodeID
+	v.CVE = sanitizeVulnSingleLine(v.CVE, maxVulnCVEBytes)
+	v.Pkg = sanitizeVulnSingleLine(v.Pkg, maxVulnPkgBytes)
+	v.Version = sanitizeVulnSingleLine(v.Version, maxVulnVersionBytes)
+	v.PatchVersion = sanitizeVulnSingleLine(v.PatchVersion, maxVulnPatchVersionBytes)
+	v.Ecosystem = sanitizeVulnSingleLine(v.Ecosystem, maxVulnEcosystemBytes)
+	v.Service = sanitizeVulnSingleLine(v.Service, maxVulnServiceBytes)
+	v.Summary = trimValidUTF8Prefix(strings.ReplaceAll(v.Summary, "\x00", ""), maxVulnSummaryBytes)
+	v.ID = fmt.Sprintf("%s:%s:%s@%s", nodeID, v.CVE, v.Pkg, v.Version)
+	v.Status = core.VulnStatusOpen
+}
 
 type vulnReconciler interface {
 	ReconcileNodeVulns(ctx context.Context, nodeID string, activeIDs []string) (int64, error)
@@ -298,10 +326,14 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 			tp.Metrics.Timestamp = tp.TS.UTC()
 		}
 	}
+	vulnPayloadTruncated := false
+	if len(tp.Vulns) > maxVulnBatchIDs {
+		s.log.Warn("truncating oversized telemetry vuln payload", "node_id", sess.nodeID, "count", len(tp.Vulns), "cap", maxVulnBatchIDs)
+		tp.Vulns = tp.Vulns[:maxVulnBatchIDs]
+		vulnPayloadTruncated = true
+	}
 	for i := range tp.Vulns {
-		tp.Vulns[i].NodeID = sess.nodeID
-		tp.Vulns[i].ID = fmt.Sprintf("%s:%s:%s@%s", sess.nodeID, tp.Vulns[i].CVE, tp.Vulns[i].Pkg, tp.Vulns[i].Version)
-		tp.Vulns[i].Status = core.VulnStatusOpen
+		sanitizeVulnFinding(sess.nodeID, &tp.Vulns[i])
 	}
 
 	hasVulnPayload := len(tp.Vulns) > 0 || tp.VulnsComplete
@@ -327,9 +359,10 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 				s.mu.Lock()
 				delete(s.vulnChunkBatches, sess.nodeID)
 				s.mu.Unlock()
+				singleComplete := tp.VulnsComplete && !vulnPayloadTruncated
 				if hasSyncStore {
-					if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, tp.VulnsComplete); err != nil {
-						s.log.Warn("failed to sync remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "complete", tp.VulnsComplete, "err", err)
+					if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, singleComplete); err != nil {
+						s.log.Warn("failed to sync remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "complete", singleComplete, "err", err)
 					}
 				} else {
 					upsertOK := true
@@ -339,7 +372,7 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 							s.log.Warn("failed to batch-persist remote node vulns", "node_id", sess.nodeID, "count", len(tp.Vulns), "err", err)
 						}
 					}
-					if upsertOK && tp.VulnsComplete {
+					if upsertOK && singleComplete {
 						activeIDs := make([]string, 0, len(tp.Vulns))
 						seen := make(map[string]struct{}, len(tp.Vulns))
 						for _, v := range tp.Vulns {
@@ -362,14 +395,32 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 			} else {
 				// Multi-chunk vuln batch: persist non-final chunks immediately with complete=false,
 				// accumulate deduplicated IDs/findings up to maxVulnBatchIDs (5000), and expire stale batches >5m.
+				// Also enforce the maxVulnBatchIDs cap on chunks written to the store so a misbehaving
+				// node cannot persist unbounded findings across chunks.
+				chunkToPersist := tp.Vulns
+				chunkBudgetOverflow := vulnPayloadTruncated
+				s.mu.Lock()
+				existingBatch := s.vulnChunkBatches[sess.nodeID]
+				if tp.VulnChunkIndex > 0 && existingBatch != nil && existingBatch.expected == tp.VulnChunkCount {
+					rem := maxVulnBatchIDs - len(existingBatch.idSet)
+					if rem < 0 {
+						rem = 0
+					}
+					if len(chunkToPersist) > rem {
+						chunkToPersist = chunkToPersist[:rem]
+						chunkBudgetOverflow = true
+					}
+				}
+				s.mu.Unlock()
+
 				upsertOK := true
-				if len(tp.Vulns) > 0 && !isFinalVulnChunk {
+				if len(chunkToPersist) > 0 && !isFinalVulnChunk {
 					if hasSyncStore {
-						if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, false); err != nil {
+						if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, chunkToPersist, false); err != nil {
 							upsertOK = false
 							s.log.Warn("failed to sync remote node vuln chunk", "node_id", sess.nodeID, "chunk", tp.VulnChunkIndex, "err", err)
 						}
-					} else if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+					} else if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, chunkToPersist); err != nil {
 						upsertOK = false
 						s.log.Warn("failed to batch-persist remote node vuln chunk", "node_id", sess.nodeID, "chunk", tp.VulnChunkIndex, "err", err)
 					}
@@ -407,9 +458,12 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 					s.vulnChunkBatches[sess.nodeID] = batch
 				}
 				batch.updatedAt = now
+				if chunkBudgetOverflow {
+					batch.failed = true
+				}
 				if upsertOK {
 					batch.received[tp.VulnChunkIndex] = struct{}{}
-					for _, v := range tp.Vulns {
+					for _, v := range chunkToPersist {
 						if v.ID == "" {
 							continue
 						}
@@ -443,15 +497,15 @@ func (s *Server) handleNodeTelemetry(ctx context.Context, sess *nodeSession, env
 							if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, fullFindings, true); err != nil {
 								s.log.Warn("failed to sync & reconcile multi-chunk remote node vulns", "node_id", sess.nodeID, "err", err)
 							}
-						} else if len(tp.Vulns) > 0 {
-							if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, tp.Vulns, false); err != nil {
+						} else if len(chunkToPersist) > 0 {
+							if _, err := syncStore.SyncNodeVulns(dbCtx, sess.nodeID, chunkToPersist, false); err != nil {
 								s.log.Warn("failed to sync final partial remote node vuln chunk", "node_id", sess.nodeID, "err", err)
 							}
 						}
 					} else {
 						finalUpsertOK := true
-						if len(tp.Vulns) > 0 {
-							if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, tp.Vulns); err != nil {
+						if len(chunkToPersist) > 0 {
+							if err := s.cfg.Store.UpsertVulnsBatch(dbCtx, chunkToPersist); err != nil {
 								finalUpsertOK = false
 								s.log.Warn("failed to batch-persist final remote node vuln chunk", "node_id", sess.nodeID, "err", err)
 							}

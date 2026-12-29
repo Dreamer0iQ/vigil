@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -1155,5 +1156,49 @@ func TestRegistryPreTruncationCmdlineScrub(t *testing.T) {
 	}
 	if strings.Contains(resBroken.Content, unterminatedEvil) {
 		t.Fatalf("unterminated cmdline leaked past regex fallback: %s", resBroken.Content)
+	}
+}
+
+func TestRegistryExecuteTruncatesAtUTF8RuneBoundary(t *testing.T) {
+	reg := NewEmptyRegistry(policy.NewGuard(config.DefaultConfig()), policy.NewRedactor())
+
+	// Build a payload > 16384 bytes where a 3-byte UTF-8 rune ("Ж"/"€" = 3 bytes)
+	// and a 4-byte emoji ("🔒" = 4 bytes) straddle byte offset 16384.
+	prefix := strings.Repeat("a", 16382)
+	payload := prefix + "€🔒trailing-data"
+	if !utf8.ValidString(payload) {
+		t.Fatal("test setup payload must be valid UTF-8")
+	}
+
+	reg.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "utf8_big",
+			Description:    "returns large utf8 string",
+			Mode:           core.ToolModeReadOnly,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		fn: func(_ context.Context, _ json.RawMessage) (string, error) {
+			return payload, nil
+		},
+	})
+
+	res := reg.Execute(context.Background(), core.ToolCall{
+		ID:        "tc-utf8",
+		Name:      "utf8_big",
+		Arguments: `{}`,
+	}, false)
+	if res.IsError {
+		t.Fatalf("unexpected tool error: %s", res.Content)
+	}
+	const suffix = "\n...[truncated]"
+	if !strings.HasSuffix(res.Content, suffix) {
+		t.Fatalf("expected truncated suffix, got tail: %q", res.Content[len(res.Content)-30:])
+	}
+	if !utf8.ValidString(res.Content) {
+		t.Fatal("truncated tool output contains invalid split UTF-8 rune")
+	}
+	body := strings.TrimSuffix(res.Content, suffix)
+	if len(body) != 16382 {
+		t.Fatalf("expected truncation at rune boundary 16382 (before 3-byte €), got %d", len(body))
 	}
 }
