@@ -258,7 +258,7 @@ file_sha256() {
 STAGED_BIN=""
 WORK_DIR="$(mktemp -d)"
 cleanup() {
-  if [ -n "${STAGED_BIN}" ] && [ -e "${STAGED_BIN}" ]; then
+  if [ -n "${STAGED_BIN}" ] && { path_exists "${STAGED_BIN}" || [ -L "${STAGED_BIN}" ]; }; then
     run_install_cmd rm -f "${STAGED_BIN}" 2>/dev/null || true
   fi
   if [ -n "${WORK_DIR}" ] && [ -d "${WORK_DIR}" ]; then
@@ -288,6 +288,9 @@ is_valid_sha256() {
 
 is_valid_release_tag() {
   _tag="$1"
+  case "${_tag}" in
+    ""|*[!0-9A-Za-z.-]*) return 1 ;;
+  esac
   printf '%s\n' "${_tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
 }
 
@@ -363,6 +366,10 @@ if [ "${FROM_SOURCE}" -eq 1 ]; then
   fi
   if ! command -v git >/dev/null 2>&1; then
     printf '✕ git is required for --from-source builds\n' >&2
+    exit 1
+  fi
+  if [ -n "${VIGIL_VERSION}" ] && ! is_valid_release_tag "${VIGIL_VERSION}"; then
+    printf '✕ invalid VIGIL_VERSION %s (expected semver release tag like v0.5.3)\n' "${VIGIL_VERSION}" >&2
     exit 1
   fi
   if [ -n "${VIGIL_COMMIT_SHA}" ]; then
@@ -588,8 +595,13 @@ rollback_binary() {
 # Stage inside ${INSTALL_DIR} (never execute from /tmp, which may be mounted noexec)
 # and self-test before atomically moving into place.
 run_install_cmd mkdir -p "${INSTALL_DIR}"
-STAGED_BIN="${INSTALL_DIR}/.vigil.new.$$"
-run_install_cmd install -m 0755 "${WORK_DIR}/vigil" "${STAGED_BIN}"
+STAGED_BIN="$(run_install_cmd mktemp "${INSTALL_DIR}/.vigil.new.XXXXXX")"
+if [ -z "${STAGED_BIN}" ] || run_install_cmd test -L "${STAGED_BIN}" || ! run_install_cmd test -f "${STAGED_BIN}"; then
+  printf '✕ failed to create staging binary in %s\n' "${INSTALL_DIR}" >&2
+  exit 1
+fi
+run_install_cmd cp "${WORK_DIR}/vigil" "${STAGED_BIN}"
+run_install_cmd chmod 0755 "${STAGED_BIN}"
 
 if ! VERSION_CHECK="$("${STAGED_BIN}" version 2>/dev/null)"; then
   printf '✕ staged binary failed self-check (vigil version); aborting install\n' >&2

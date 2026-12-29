@@ -123,6 +123,19 @@ test("v0.5.0 Supply-Chain hardening: install.sh, release.yml, docker-compose.yml
   assert.match(installSh, /VIGIL_EXPECTED_SHA256/);
   assert.match(installSh, /--expected-sha256/);
   assert.match(installSh, /▲ WARNING: cryptographic signature verification was skipped/);
+  assert.equal(installSh.includes(".vigil.new.$$"), false, "install.sh must not use predictable PID-based staging filename");
+  assert.match(installSh, /STAGED_BIN="\$\(run_install_cmd mktemp "\$\{INSTALL_DIR\}\/\.vigil\.new\.XXXXXX"\)"/);
+  assert.match(installSh, /run_install_cmd chmod 0755 "\$\{STAGED_BIN\}"/);
+
+  const fromSourceMatch = installSh.match(/if \[ "\$\{FROM_SOURCE\}" -eq 1 \]; then([\s\S]*?)\nelse\n/);
+  assert.ok(fromSourceMatch, "install.sh missing --from-source branch");
+  const fromSourceBlock = fromSourceMatch[1];
+  const valIdx = fromSourceBlock.indexOf('is_valid_release_tag "${VIGIL_VERSION}"');
+  const shaIdx = fromSourceBlock.indexOf('if [ -n "${VIGIL_COMMIT_SHA}" ]');
+  const branchCloneIdx = fromSourceBlock.indexOf('git clone --depth 1 --branch "${VIGIL_VERSION}"');
+  assert.ok(valIdx !== -1, "install.sh --from-source must validate VIGIL_VERSION with is_valid_release_tag");
+  assert.ok(shaIdx !== -1 && valIdx < shaIdx, "install.sh --from-source must validate VIGIL_VERSION before VIGIL_COMMIT_SHA branch");
+  assert.ok(branchCloneIdx !== -1 && valIdx < branchCloneIdx, "install.sh --from-source must validate VIGIL_VERSION before git clone --branch");
 
   // release.yml: every actions/checkout has persist-credentials: false
   const checkoutBlocks = releaseYml.match(/uses: actions\/checkout@[^\n]+\n(?:\s+with:\n\s+persist-credentials: false)?/g) || [];

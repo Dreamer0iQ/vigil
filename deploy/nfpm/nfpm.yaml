@@ -1,0 +1,81 @@
+name: vigil
+arch: "${GOARCH}"
+platform: linux
+version: "${VERSION}"
+section: admin
+priority: optional
+maintainer: "vigil maintainers <security@github.com/Dreamer0iQ/vigil>"
+description: |
+  Autonomous Linux survival, intrusion witness, and SecOps suite.
+  Includes the unified vigil binary alongside privilege-separated
+  vigil-execd, vigil-agent, vigil-hub, and vigil-cli binaries.
+vendor: Dreamer0iQ
+homepage: "https://github.com/Dreamer0iQ/vigil"
+license: MIT
+
+conflicts:
+  - vigil-agent
+  - vigil-hub
+replaces:
+  - vigil-agent
+  - vigil-hub
+
+contents:
+  - src: "dist/linux-${GOARCH}/vigil"
+    dst: /usr/bin/vigil
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "dist/linux-${GOARCH}/vigil-execd"
+    dst: /usr/bin/vigil-execd
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "dist/linux-${GOARCH}/vigil-agent"
+    dst: /usr/bin/vigil-agent
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "dist/linux-${GOARCH}/vigil-hub"
+    dst: /usr/bin/vigil-hub
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "dist/linux-${GOARCH}/vigil-cli"
+    dst: /usr/bin/vigil-cli
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-execd.service
+    dst: /usr/lib/systemd/system/vigil-execd.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-agent.service
+    dst: /usr/lib/systemd/system/vigil-agent.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-hub.service
+    dst: /usr/lib/systemd/system/vigil-hub.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+scripts:
+  postinstall: deploy/nfpm/scripts/postinstall.sh
+  preremove: deploy/nfpm/scripts/preremove.sh
+  postremove: deploy/nfpm/scripts/postremove.sh

@@ -1,0 +1,38 @@
+name: vigil-hub
+arch: "${GOARCH}"
+platform: linux
+version: "${VERSION}"
+section: admin
+priority: optional
+maintainer: "vigil maintainers <security@github.com/Dreamer0iQ/vigil>"
+description: |
+  Unprivileged central witness Hub control plane for vigil.
+  Includes Web UI, Telegram bot, LLM triage engine, and append-only event_chain ledger.
+vendor: Dreamer0iQ
+homepage: "https://github.com/Dreamer0iQ/vigil"
+license: MIT
+
+conflicts:
+  - vigil
+replaces:
+  - vigil
+
+contents:
+  - src: "dist/linux-${GOARCH}/vigil-hub"
+    dst: /usr/bin/vigil-hub
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-hub.service
+    dst: /usr/lib/systemd/system/vigil-hub.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+scripts:
+  postinstall: deploy/nfpm/scripts/postinstall.sh
+  preremove: deploy/nfpm/scripts/preremove-hub.sh
+  postremove: deploy/nfpm/scripts/postremove.sh

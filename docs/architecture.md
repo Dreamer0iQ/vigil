@@ -1,6 +1,17 @@
 # Architecture
 
-**vigil** is a single static pure-Go binary (`CGO_ENABLED=0`) that operates in one of three roles — `solo`, `hub`, or `node` — across four independent defense layers.
+**vigil** is a pure-Go (`CGO_ENABLED=0`) security, survival, and intrusion witness platform running across four independent defense layers — available both as privilege-separated binaries (`vigil-execd`, `vigil-agent`, `vigil-hub`, `vigil-cli`) and as a backward-compatible single binary (`vigil`) in `solo`, `hub`, or `node` mode. See [SECURITY.md](../SECURITY.md) for the complete Threat Model, trust boundaries, and non-goals.
+
+## Privilege Separation Overview
+
+Native Linux `.deb`/`.rpm` deployments (`deploy/nfpm/`, `deploy/systemd/`) isolate privileged kernel/firewall actions from network-facing control planes and collectors:
+
+| Binary | Role & Privileges | Boundary & Allowed Imports |
+| :--- | :--- | :--- |
+| `vigil-execd` (`cmd/vigil-execd/`, `internal/execd/`) | Minimal privileged action & optional `fanotify` helper (`CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_KILL`, `IPAddressDeny=any`, `AF_UNIX`/`AF_NETLINK` only) | Listens on `/run/vigil/execd.sock` (`0660`), verifies peer UID via Linux `SO_PEERCRED`, enforces `PolicyGuard` + `DecodeStrictLowerArgs` on every RPC; zero Web/Telegram/LLM/Cloud/Hub/Store/`net/http` imports |
+| `vigil-agent` (`cmd/vigil-agent/`) | Unprivileged Linux node sensor (`User=vigil`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, empty `CapabilityBoundingSet`) | Runs zero-token collectors, local spool, and outbound Hub WebSocket client; delegates privileged mutations to `vigil-execd` over `--execd-socket`; zero Web/Telegram/LLM/Cloud/TUI imports |
+| `vigil-hub` (`cmd/vigil-hub/`) | Unprivileged Hub control plane (`User=vigil`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, empty `CapabilityBoundingSet`, `ReadWritePaths=/var/lib/vigil /etc/vigil`) | Hosts Web UI, Telegram bot, dual-pass LLM triage, Hub WebSocket server, `event_chain` store, and Cloud Kill-Switch without root privileges |
+| `vigil-cli` (`cmd/vigil-cli/`) | Cross-platform (`linux`, `darwin`, `windows`) SSH key-only TUI & CLI | Remote operator client only; zero collector/store/hub-server/web/telegram/agent/cloud/`execd` imports |
 
 ## 4-Layer Defense Model
 
@@ -63,12 +74,14 @@ Nodes dial outbound over WebSocket (`/ws`, default hub listener `:8443`; health 
 4. **Database immutability**: On `solo` (pure-Go SQLite `modernc.org/sqlite` WAL default, opt-in `--db-driver postgres`) and `hub` (PostgreSQL 16 default, opt-in `--db-driver sqlite` for small homelabs `<= ~10` nodes), `event_chain` is protected by append-only database triggers — PostgreSQL `trg_event_chain_append_only` (`BEFORE UPDATE OR DELETE`) + `trg_event_chain_no_truncate` (`BEFORE TRUNCATE`), and SQLite `trg_event_chain_no_update` + `trg_event_chain_no_delete` — raising an error if any process attempts to rewrite, delete, or truncate witness history.
 5. **Verification, archival & witness alerts**: Verify a node's full Ed25519 hash chain with `vigil chain verify <node-id>`, export immutable cold-storage slices with `vigil archive-chain <node-id> --through-seq <N> --out <file>`, and authorize planned fleet binary upgrades with `vigil nodes re-pin <node-id> --sha256 <hex>` or bulk `vigil nodes re-pin --all --sha256 <hex>`. Unexpected key drift, `binary_sha256` changes, sequence gaps, or missed heartbeats beyond `hub.heartbeat_timeout_sec` (default `60s`) generate critical incidents on the hub.
 
+> **Trust Boundary (`SelfBinarySHA256`)**: `SelfBinarySHA256` (`internal/hub/crypto.go`, hashing `/proc/self/exe`) is **self-attestation** for detecting accidental binary drift and unprivileged tampering — not TPM/measured-boot/IMA hardware attestation. A host `root` adversary with access to `/var/lib/vigil/keys/node.key` can spoof a previously pinned SHA-256 hash; survival against full `root` compromise relies on remote Hub witness timeouts/triggers, out-of-band Cloud Kill-Switch containment, and off-host immutable log archival. See [SECURITY.md — Explicit Physical Trust Boundaries & Non-Goals](../SECURITY.md#explicit-physical-trust-boundaries--non-goals).
+
 ## Dual-Pass AI Engine & Typed Tools
 
-When deterministic rules escalate an event (or an operator runs `/hunt` / `/ask`), `internal/agent/` runs a two-pass loop:
+When deterministic rules escalate an event (or an operator runs `/hunt` / `/ask`), `internal/agent/` runs a two-pass loop with mandatory `LoopResult` taint propagation:
 
 1. **Pass 1 (`PhaseSanitize`)**: Secrets are redacted first (`internal/policy/`), closing XML-style delimiters are escaped, and raw evidence is wrapped in `<untrusted_evidence>`. The LLM call runs with `Tools: nil` and emits structured `SanitizedEvidence` JSON.
-2. **Pass 2 (Investigation & Guarded Remediation)**: Operates strictly on typed `SanitizedEvidence` JSON with access to **16 read-only tools** and **10 guarded action tools** (**26 typed tools total**, zero arbitrary shell execution) in `internal/tools/`. Remediation actions require explicit approval (unless opt-in `auto_freeze_enabled` applies to a non-protected, non-interactive process) and record reversible journal entries with Dead-Man's Switch rollback.
+2. **Pass 2 (Investigation & Guarded Remediation)**: Operates strictly on typed `SanitizedEvidence` JSON with access to **17 read-only tools** and **10 guarded action tools** (**27 typed tools total**, zero arbitrary shell execution) in `internal/tools/`. In Autonomous Sentinel Mode (`internal/app/`), execution is bounded strictly to deterministic collector-fact actions; LLM output never directly authorizes arbitrary actions or unverified targets, and tainted `LoopResult` runs fail closed. Remediation actions record reversible journal entries with 24h Undo and Dead-Man's Switch rollback.
 
 ## Cloud Kill-Switch
 

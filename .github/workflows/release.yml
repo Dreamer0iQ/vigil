@@ -68,10 +68,10 @@ jobs:
             exit 1
           fi
 
-      - name: Check install script syntax and lint (sh -n + shellcheck)
+      - name: Check install script and packaging scripts syntax and lint (sh -n + shellcheck)
         run: |
-          sh -n scripts/install.sh
-          shellcheck -s sh scripts/install.sh
+          sh -n scripts/install.sh deploy/nfpm/scripts/*.sh
+          shellcheck -s sh scripts/install.sh deploy/nfpm/scripts/*.sh
 
       - name: Verify zero-CGO SQLite policy (forbid mattn/go-sqlite3)
         run: |
@@ -157,7 +157,7 @@ jobs:
             --output dist/vigil-sbom.cdx.json \
             .
 
-      - name: Build static release archives, verify linkage, and generate checksums
+      - name: Build static release archives, Linux packages (.deb/.rpm), verify linkage, and generate checksums
         env:
           VERSION: ${{ github.ref_name }}
         run: |
@@ -165,22 +165,44 @@ jobs:
           COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD)}"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}"
+          PKG_VERSION="${VERSION#v}"
+          if ! printf '%s\n' "${PKG_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            PKG_VERSION="0.0.0-dev"
+          fi
+
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.0
+          GOBIN_DIR="$(go env GOBIN)"
+          [ -n "${GOBIN_DIR}" ] || GOBIN_DIR="$(go env GOPATH)/bin"
+          NFPM_BIN="${GOBIN_DIR}/nfpm"
 
           for arch in amd64 arm64; do
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
-              go build -trimpath -ldflags "${LDFLAGS}" -o dist/vigil ./cmd/vigil
-            readelf -h dist/vigil >/dev/null
-            if readelf -d dist/vigil | grep -q '(NEEDED)'; then
-              echo "ERROR: linux/${arch} binary is dynamically linked (unexpected NEEDED entries):"
-              readelf -d dist/vigil | grep '(NEEDED)'
-              exit 1
-            fi
-            echo "Verified: linux/${arch} binary is statically linked (zero NEEDED entries)"
+            OUT_DIR="dist/linux-${arch}"
+            mkdir -p "${OUT_DIR}"
+            for pkg in vigil vigil-execd vigil-agent vigil-hub vigil-cli; do
+              GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/${pkg}" "./cmd/${pkg}"
+              readelf -h "${OUT_DIR}/${pkg}" >/dev/null
+              if readelf -d "${OUT_DIR}/${pkg}" | grep -q '(NEEDED)'; then
+                echo "ERROR: linux/${arch} ${pkg} binary is dynamically linked (unexpected NEEDED entries):"
+                readelf -d "${OUT_DIR}/${pkg}" | grep '(NEEDED)'
+                exit 1
+              fi
+              echo "Verified: linux/${arch} ${pkg} binary is statically linked (zero NEEDED entries)"
+            done
             if [ "${arch}" = "amd64" ]; then
-              ./dist/vigil version
+              "${OUT_DIR}/vigil" version
+              "${OUT_DIR}/vigil-cli" version
             fi
-            tar -czf "dist/vigil-linux-${arch}.tar.gz" -C dist vigil
-            rm -f dist/vigil
+            tar -czf "dist/vigil-linux-${arch}.tar.gz" -C "${OUT_DIR}" vigil
+          done
+
+          for arch in amd64 arm64; do
+            for cfg in deploy/nfpm/nfpm.yaml deploy/nfpm/nfpm-agent.yaml deploy/nfpm/nfpm-hub.yaml; do
+              for pkg_fmt in deb rpm; do
+                GOARCH="${arch}" VERSION="${PKG_VERSION}" "${NFPM_BIN}" pkg -f "${cfg}" -p "${pkg_fmt}" -t dist/
+              done
+            done
+            rm -rf "dist/linux-${arch}"
           done
 
           for arch in arm64 amd64; do
@@ -201,6 +223,8 @@ jobs:
             vigil-darwin-arm64.tar.gz \
             vigil-darwin-amd64.tar.gz \
             vigil-windows-amd64.zip \
+            *.deb \
+            *.rpm \
             vigil-sbom.cdx.json > checksums.txt)
 
       - name: Sign and verify checksums.txt with Sigstore Cosign (keyless OIDC)
@@ -224,6 +248,8 @@ jobs:
             dist/vigil-darwin-arm64.tar.gz
             dist/vigil-darwin-amd64.tar.gz
             dist/vigil-windows-amd64.zip
+            dist/*.deb
+            dist/*.rpm
             dist/checksums.txt
             dist/checksums.txt.bundle
             dist/vigil-sbom.cdx.json
@@ -239,6 +265,8 @@ jobs:
             dist/vigil-darwin-arm64.tar.gz
             dist/vigil-darwin-amd64.tar.gz
             dist/vigil-windows-amd64.zip
+            dist/*.deb
+            dist/*.rpm
             dist/checksums.txt
             dist/checksums.txt.bundle
             dist/vigil-sbom.cdx.json

@@ -1,57 +1,66 @@
 # Security Policy
 
-## Threat Model (4-Layer Defense)
-
-**vigil** assumes individual components — including a monitored host OS, an LLM provider, or log inputs — can fail or turn hostile. Four independent layers contain blast radius:
-
-1. **Perimeter (`UFW` / `nftables` + CrowdSec)** — Stops opportunistic scans and known bad sources before they reach application sockets.
-2. **Outbound Sensor (`vigil-node`)** — Holds zero database credentials, zero LLM API keys, and zero Telegram tokens. Initiates outbound-only WebSocket connections and signs append-only hash-chained events with Ed25519. Watches canary paths, `/etc/vigil`, and `/etc/vigil/vigil.env` with Linux `fanotify` (kernel PID attribution, graceful `inotify` fallback).
-3. **Witness Hub (`vigil-hub`)** — Verifies node key identity, binary SHA256 drift, sequence monotonicity, and heartbeat liveness on a separate host backed by PostgreSQL 16 (default for `hub`; pure-Go SQLite WAL is the default for `solo` and opt-in for small homelabs `<= ~10` nodes).
-4. **Cloud Kill-Switch (Hetzner / Proxmox / Webhook)** — Out-of-band containment (Firewall Lock, Snapshot, Power Off) that remains effective even after full `root` compromise on a monitored node.
-
-### Out of Scope
-
-An attacker who already owns `root` on a monitored host can kill or tamper with local processes and rewrite local files. `vigil-node` cannot prevent a root adversary locally — instead, it denies them hub/LLM/Telegram secrets, emits `mayday` tamper events while able, and triggers missed-heartbeat / key-drift / seq-gap alerts on the separate witness hub so the operator can invoke Layer 4.
-
-## Cryptographic Integrity & Tamper Resistance
-
-- **Ed25519 Key Pinning** (`internal/hub/`): Hub and node identities use Ed25519 keypairs. During enrollment, nodes pin the hub fingerprint (`hub.pinned_hub_fp`) and prove key possession over a single-use random challenge nonce alongside a one-time join token. Hub commands (`MsgCommand`) are signed by the hub before dispatch.
-- **Append-Only Witness Chain** (`internal/store/`): Every node event links to the prior event hash with monotonic `seq`. Immutability is enforced at the database layer via append-only triggers on both PostgreSQL 16 (`trg_event_chain_append_only` `BEFORE UPDATE OR DELETE` + `trg_event_chain_no_truncate` `BEFORE TRUNCATE`) and pure-Go SQLite WAL (`trg_event_chain_no_update` + `trg_event_chain_no_delete`). Operators can cryptographically verify chains via `vigil chain verify <node-id>` and export immutable slices via `vigil archive-chain <node-id> --through-seq <N> --out <file>`.
-- **Binary & Boot Drift Detection**: Nodes include `boot_id`, `uptime_sec`, and the running executable's `binary_sha256` on handshake and heartbeats. Unexpected drift raises critical witness alerts; planned upgrades are authorized ahead of restart with `vigil nodes re-pin <node-id> --sha256 <hex>` or bulk `vigil nodes re-pin --all --sha256 <hex>`.
-
-## AI & Tool Safety
-
-- **No Arbitrary Shell Tool** (`internal/tools/`): The AI engine can only invoke **16 typed read-only inspection tools** and **10 guarded, reversible action tools** (**26 typed tools total**). No shell/bash/exec passthrough tool exists.
-- **Dual-Pass Prompt-Injection Guard** (`internal/agent/`):
-  - **Pass 1 (`PhaseSanitize`)** receives redacted evidence wrapped inside `<untrusted_evidence>` tags (with closing-tag escaping) and runs **strictly tool-free** (`Tools: nil`). It produces structured `SanitizedEvidence` JSON.
-  - **Pass 2** operates exclusively on typed `SanitizedEvidence` JSON and read-only tools — malformed Pass 1 output never leaks raw untrusted text into Pass 2.
-- **Secret Redaction Barrier** (`internal/policy/`): API keys, bearer tokens, JWTs, PEM private key blocks, database DSN passwords, and high-entropy tokens are scrubbed to `[REDACTED:<class>:<hash8>]` before leaving the host, entering LLM prompts, persisting logs, or exporting incidents.
-
-## Anti-Lockout & Human-in-the-Loop Controls
-
-- **PolicyGuard** (`internal/policy/`): Blocks destructive actions against loopback, active SSH client IPs, Tailscale (`100.64.0.0/10`), link-local / active WireGuard management networks, PID 1, `systemd`, `sshd`, `vigil`, `tailscaled`, and the active SSH port (parsed via `sshd -T`, fallback `/etc/ssh/sshd_config`, default `22`).
-- **Owner SSH Key Fingerprint Whitelist**: `vigil setup` records SHA256 fingerprints from `~/.ssh/authorized_keys` and `/root/.ssh/authorized_keys` so legitimate owner logins are separated from suspicious logins.
-- **Interactive Auto-Freeze Protection**: Opt-in `security.auto_freeze_enabled` (default `false`) never freezes protected system processes or interactive owner SSH sessions (`pts/*` with `sshd` lineage).
-- **Dead-Man's Switch & Undo Journal** (`internal/policy/`): Network and firewall mutations persist `0600` rollback snapshots, expose a 24-hour undo window (`vigil undo <id>` / Telegram `/undo <id>`), and automatically revert after `security.deadman_minutes` (default `5`) unless confirmed.
-- **Fail-Closed Control Planes**:
-  - Telegram (`internal/telegram/`): Empty `telegram.allowed_chat_ids` denies all chats.
-  - Web UI (`internal/web/`): If `web.auth_token` / `VIGIL_WEB_TOKEN` is unset, a random ephemeral token is generated on startup; all API routes except `/api/health`, `/api/login`, and `/api/logout` require authentication.
-  - Config, Secrets & Keys: Saved atomically with `0600` permissions inside `0700` directories; store runtime secrets in `/etc/vigil/vigil.env` (`0600`, loaded via systemd `EnvironmentFile=-/etc/vigil/vigil.env` and watched by `fanotify`/`inotify` tamper traps).
-
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x` | Yes |
-| `0.2.x` | Security fixes |
-| `< 0.2.0` | No (upgrade to latest) |
+| `0.5.x` | Yes |
+| `0.4.x` | Security fixes |
+| `< 0.4.0` | No (upgrade to latest) |
 
 ## Reporting a Vulnerability
 
 Do **not** open public GitHub issues for security vulnerabilities.
 
 1. Use **GitHub Private Vulnerability Reporting** (`Security` tab → `Report a vulnerability`) on `Dreamer0iQ/vigil`.
-2. Include the affected component/package, reproduction steps, `vigil version` output, and expected vs actual behavior.
-3. Redact all hostnames, public IPs, SSH fingerprints, tokens, and DSNs before submitting.
+2. Include the affected binary/package, reproduction steps, `vigil version` (or `vigil-cli version`) output, and expected vs actual behavior.
+3. Redact all hostnames, public IPs, SSH fingerprints, API keys, tokens, and DSNs before submitting.
 
 Maintainers aim to acknowledge valid reports within **72 hours** and coordinate disclosure after a fix is released.
+
+---
+
+## Threat Model — What Vigil Protects Against
+
+**vigil** assumes individual inputs, monitored host user accounts, and LLM responses can fail or turn hostile. Defense is organized into four independent layers (`Perimeter` → `Host Sensor` → `Witness Hub` → `Out-of-Band Cloud Kill-Switch`) protecting against:
+
+- **External network attacks & brute-force**: Automated scanners, SSH brute-force, L7 HTTP floods, and L4 SYN floods detected deterministically (`internal/collector/`) and contained via `UFW` / `nftables` + CrowdSec; fail-closed authentication on Web UI (`VIGIL_WEB_TOKEN` / ephemeral startup token, rate-limited login) and Telegram (`allowed_chat_ids` + optional `allowed_user_ids` fail-closed allowlists); hardened outbound HTTP clients (`internal/netguard/`) blocking proxy env hijacking and credential-leaking redirects.
+- **Unprivileged & service-account compromise**: Least-privilege split daemons (`User=vigil`, read-only root filesystem, empty capabilities), `fanotify` kernel PID traps (with `inotify` fallback) on canary paths, `/etc/vigil`, and `/etc/vigil/vigil.env`, plus the `internal/policy/` secret redaction barrier (`[REDACTED:<class>:<hash8>]`) preventing API keys, tokens, PEM private keys, and DSN passwords from leaking into prompts, logs, or exports.
+- **Prompt injection via untrusted telemetry, logs, HTTP bodies & advisories**: Dual-pass AI triage (`internal/agent/`) isolates untrusted inputs inside `<untrusted_evidence>` delimiters (with closing-tag escaping) in a **tool-free** Pass 1 (`PhaseSanitize`, `Tools: nil`), propagates mandatory `LoopResult` taint tracking across every untrusted-content tool call (stripping attacker-controlled `cmdline` values prior to truncation), and restricts Pass 2 to **27 typed Go tools** (**17 read-only + 10 guarded action**, zero arbitrary shell execution).
+- **Accidental config & binary drift**: Nodes report `boot_id`, `uptime_sec`, and `SelfBinarySHA256` (`/proc/self/exe`) during Ed25519 handshakes and heartbeats so unexpected binary or identity changes raise witness alerts (while planned upgrades are authorized via `vigil nodes re-pin`), config/key files are written atomically as `0600` in `0700` directories, and releases are verified via SHA-256, Sigstore Cosign, and GitHub build provenance attestations.
+- **Operator lockout**: Single-source `PolicyGuard` (`internal/policy/`) blocks destructive actions against loopback, active SSH client IPs, recorded owner SSH key fingerprints, Tailscale (`100.64.0.0/10`), active WireGuard / link-local management networks, Hub/Telegram/LLM/Cloud infra targets, PID 1, `systemd`, `sshd`, `vigil`, and the active SSH port; reversible network/service mutations record `0600` rollback snapshots with a **24-hour Undo window** (`vigil undo` / Telegram `/undo`) and a **Dead-Man's Switch** (`security.deadman_minutes`, default `5`) that auto-reverts unconfirmed changes.
+
+---
+
+## Privilege Separation Architecture
+
+Vigil separates privileged host mutation from network-facing control planes and deterministic monitoring:
+
+- **`vigil-execd` (`cmd/vigil-execd/`, `internal/execd/`)**: Minimal privileged helper daemon running with narrow Linux capabilities (`CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_KILL`), `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, and `IPAddressDeny=any`. Listens exclusively on a `0660` Unix domain socket (`/run/vigil/execd.sock`, `RuntimeDirectory=vigil`, `RuntimeDirectoryMode=0750`) using length-prefixed JSON frames (`<= 256 KiB`), authenticates every request via Linux `SO_PEERCRED` (`getsockopt` peer UID check), enforces `policy.DecodeStrictLowerArgs` + a single `PolicyGuard.CheckAction` gate on entry before dispatching strictly allowlisted typed actions, and can host privileged `fanotify` watchers. Contains zero HTTP, Web, Telegram, LLM, Cloud, or Hub-server imports.
+- **`vigil-agent` (`cmd/vigil-agent/`)**: Lean unprivileged Linux node sensor running as `User=vigil`, `Group=vigil` under `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, empty `CapabilityBoundingSet=` / `AmbientCapabilities=`, and `ReadWritePaths=/var/lib/vigil`. Runs zero-token deterministic collectors, local spooling, and outbound-only WebSocket telemetry, delegating privileged actions to `vigil-execd` over `--execd-socket`. Holds zero DB, LLM, Telegram, Web, or Cloud credentials.
+- **`vigil-hub` (`cmd/vigil-hub/`)**: Unprivileged central witness Hub control plane (`User=vigil`, `Group=vigil`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, empty `CapabilityBoundingSet=`, `ReadWritePaths=/var/lib/vigil /etc/vigil`). Hosts the Web UI, Telegram bot, dual-pass LLM triage engine, Hub WebSocket witness server, append-only `event_chain` ledger (PostgreSQL 16 or SQLite WAL), and Cloud Kill-Switch without requiring `root` privileges.
+- **`vigil-cli` (`cmd/vigil-cli/`)**: Cross-platform (`linux`, `darwin`, `windows`) SSH key-only CLI and Sentinel TUI client with zero collector, store, hub-server, web, telegram, agent, cloud, or `execd` imports. (The unified `cmd/vigil` binary remains supported for backward-compatible `solo` and existing deployments.)
+
+Hardened systemd unit templates live in `deploy/systemd/` and are packaged alongside `.deb` and `.rpm` artifacts (`deploy/nfpm/`).
+
+---
+
+## Explicit Physical Trust Boundaries & Non-Goals
+
+Vigil makes explicit, honest guarantees about what software-only host defense can and cannot enforce:
+
+1. **Root compromise without hardware root-of-trust (TPM / measured boot / IMA)**:
+   - `SelfBinarySHA256` (`internal/hub/crypto.go`, hashing `/proc/self/exe`) is **self-attestation** designed to catch accidental binary drift, unprivileged replacement, and naive tampering — **not** hardware-rooted remote attestation.
+   - An attacker who already controls host `root` on a machine without TPM/measured-boot/IMA sealing can read `/var/lib/vigil/keys/node.key` (and `vigil` binaries/memory), kill or replace local processes, and sign valid `hello` / `heartbeat` frames spoofing a previously pinned `binary_sha256` hash.
+   - Defense after host `root` compromise relies on **external layers** rather than local self-attestation:
+     - **Credential isolation**: Compromised `node` sensors contain zero Hub DB, LLM, Telegram, or Cloud credentials.
+     - **Remote Witness Hub**: Separate witness host enforcing Ed25519 node identity pinning, monotonic `seq` gap checks, `hub.heartbeat_timeout_sec` Dead-Man heartbeat timeouts, and database-layer append-only `event_chain` triggers (`trg_event_chain_append_only` + `trg_event_chain_no_truncate` on PostgreSQL; `trg_event_chain_no_update` + `trg_event_chain_no_delete` on SQLite).
+     - **Out-of-Band Cloud Kill-Switch (`internal/cloud/`)**: Hub-only operator bindings (`vigil nodes set-cloud` — node-self-reported cloud IDs are ignored) capable of Firewall Lock, Snapshot, and Power Off via Hetzner, Proxmox, or signed Webhook independent of the compromised OS.
+     - **External immutable log shipping**: Operators requiring forensic survival across `root` compromise should ship logs off-host and export `event_chain` slices (`vigil archive-chain <node-id> --through-seq <N> --out <file>`) to external append-only / WORM storage.
+
+2. **Autonomous mode boundary**:
+   - Opt-in Autonomous Sentinel Mode (`internal/app/`) is gated strictly to **deterministic collector-fact actions** (such as collector-confirmed SSH brute-force IP bans, crashed service restarts, allowlisted cache cleanups, collector-confirmed tamper/MAYDAY cloud locks, or non-protected intrusion freezes).
+   - LLM output supplies human-readable triage explanations and taint checks (`LoopResult`), and **never** directly authorizes arbitrary actions, LLM-invented targets, LLM-escalated severities, or non-deterministic findings (`threat_hunt`, `vuln_scan`, `persistence`, `cron`, `rootkit`). Any tainted `LoopResult` run or non-deterministic finding stays `open` for explicit operator approval.
+
+3. **Out of scope**:
+   - Kernel rootkits, hypervisor/BMC/hardware compromise, and un-shipped local logs destroyed after a `root` compromise on systems lacking hardware root-of-trust.

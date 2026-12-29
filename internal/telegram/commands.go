@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -12,6 +13,17 @@ import (
 	"vigil/internal/config"
 	"vigil/internal/core"
 )
+
+var reValidSemverTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`)
+
+func installScriptURLForVersion(ver string) string {
+	ref := "main"
+	trimmed := strings.TrimSpace(ver)
+	if trimmed != "" && trimmed != "dev" && reValidSemverTag.MatchString(trimmed) {
+		ref = trimmed
+	}
+	return fmt.Sprintf(installScriptBaseURL, ref)
+}
 
 func (b *Bot) handleMessage(ctx context.Context, msg *Message) {
 	if !b.isMessageAuthorized(msg, false) {
@@ -363,7 +375,7 @@ func (b *Bot) cmdAddNode(ctx context.Context, chatID int64, name string) {
 		return
 	}
 	cmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- --join %s --token %s --node-name %s",
-		installScriptURL,
+		installScriptURLForVersion(b.buildVersion),
 		shellSafeArg(b.hubURL),
 		shellSafeArg(tok),
 		shellSafeArg(name),

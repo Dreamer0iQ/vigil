@@ -39,7 +39,7 @@ const (
 	maxCloudConfirmEntries     = 512
 	telegramOffsetBaselineKey  = "telegram:last_update_id"
 	shortIDBaselinePrefix      = "telegram:short_id:"
-	installScriptURL           = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/main/scripts/install.sh"
+	installScriptBaseURL       = "https://raw.githubusercontent.com/Dreamer0iQ/vigil/%s/scripts/install.sh"
 )
 
 // BudgetStatusProvider provides live LLM provider status (e.g. *llm.Router) so
@@ -89,6 +89,7 @@ type Options struct {
 	HubTLSFingerprint string
 	HubTLSCertPath    string
 	NodeID            string
+	BuildVersion      string
 	DailyBudget       float64
 	Logger            *slog.Logger
 	Now               func() time.Time
@@ -123,6 +124,7 @@ type Bot struct {
 	hubTLSFP       string
 	hubTLSCertPath string
 	nodeID         string
+	buildVersion   string
 	dailyBudget    float64
 	logger         *slog.Logger
 	now            func() time.Time
@@ -198,6 +200,7 @@ func New(opts Options) *Bot {
 		hubTLSFP:       strings.TrimSpace(opts.HubTLSFingerprint),
 		hubTLSCertPath: strings.TrimSpace(opts.HubTLSCertPath),
 		nodeID:         nodeID,
+		buildVersion:   strings.TrimSpace(opts.BuildVersion),
 		dailyBudget:    opts.DailyBudget,
 		logger:         logger,
 		now:            nowFn,

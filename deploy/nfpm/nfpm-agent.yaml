@@ -1,0 +1,52 @@
+name: vigil-agent
+arch: "${GOARCH}"
+platform: linux
+version: "${VERSION}"
+section: admin
+priority: optional
+maintainer: "vigil maintainers <security@github.com/Dreamer0iQ/vigil>"
+description: |
+  Privilege-separated Linux host sensor and privileged execution daemon for vigil.
+  Runs unprivileged vigil-agent (User=vigil) paired with minimal vigil-execd
+  over an SO_PEERCRED-authenticated Unix domain socket.
+vendor: Dreamer0iQ
+homepage: "https://github.com/Dreamer0iQ/vigil"
+license: MIT
+
+conflicts:
+  - vigil
+replaces:
+  - vigil
+
+contents:
+  - src: "dist/linux-${GOARCH}/vigil-execd"
+    dst: /usr/bin/vigil-execd
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "dist/linux-${GOARCH}/vigil-agent"
+    dst: /usr/bin/vigil-agent
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-execd.service
+    dst: /usr/lib/systemd/system/vigil-execd.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: deploy/systemd/vigil-agent.service
+    dst: /usr/lib/systemd/system/vigil-agent.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+scripts:
+  postinstall: deploy/nfpm/scripts/postinstall.sh
+  preremove: deploy/nfpm/scripts/preremove-agent.sh
+  postremove: deploy/nfpm/scripts/postremove.sh
