@@ -77,13 +77,6 @@ func (a *App) tryAutonomousRemediate(ctx context.Context, inc *core.Incident, us
 	return a.autonomy().TryRemediate(ctx, inc, usedLLM)
 }
 
-func (a *App) executeAutonomousCloudLock(ctx context.Context, inc *core.Incident) bool {
-	if a == nil {
-		return false
-	}
-	return a.autonomy().ExecuteCloudLock(ctx, inc)
-}
-
 func hasInjectionWarning(inc *core.Incident) bool {
 	if inc == nil {
 		return true
@@ -611,7 +604,7 @@ func plannedActionsMatchCollectorIntrusionTargets(inc *core.Incident) bool {
 				return false
 			}
 		case "docker_action":
-			if collectorCtr == "" || strings.ToLower(strings.TrimSpace(target)) != strings.ToLower(strings.TrimSpace(collectorCtr)) {
+			if collectorCtr == "" || !strings.EqualFold(strings.TrimSpace(target), strings.TrimSpace(collectorCtr)) {
 				return false
 			}
 		default:

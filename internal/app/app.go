@@ -320,13 +320,6 @@ func (a *App) autonomy() *AutonomyService {
 	return a.autonomySvc
 }
 
-func (a *App) lockNodePatch(nodeID string) func() {
-	if a == nil {
-		return func() {}
-	}
-	return a.patches().LockNode(nodeID)
-}
-
 var (
 	buildVersionMu sync.RWMutex
 	buildVersion   = "dev"

@@ -188,20 +188,6 @@ func benignDismissKey(nodeID, fp string) string {
 	return strings.TrimSpace(nodeID) + "\x00" + fp
 }
 
-func (a *App) recordBenignDismiss(nodeID, fp string, sev core.Severity, now time.Time) {
-	if a == nil {
-		return
-	}
-	a.incidents().RecordBenignDismiss(nodeID, fp, sev, now)
-}
-
-func (a *App) isBenignDismissSuppressed(nodeID, fp string, sev core.Severity, now time.Time) bool {
-	if a == nil {
-		return false
-	}
-	return a.incidents().IsBenignDismissSuppressed(nodeID, fp, sev, now)
-}
-
 // tryAutoDismissBenignNoise delegates to IncidentService.TryAutoDismissBenignNoise.
 func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident) bool {
 	if a == nil {

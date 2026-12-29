@@ -29,14 +29,6 @@ func (a *App) getDeployPhase() (core.DeployPhase, time.Time) {
 	return a.nodes().GetDeployPhase()
 }
 
-func (a *App) deployPhaseForNode(nodeID string) core.DeployPhase {
-	return a.nodes().DeployPhaseForNode(nodeID)
-}
-
-func (a *App) remoteWorkPhase(nodeID string) core.DeployPhase {
-	return a.nodes().RemoteWorkPhase(nodeID)
-}
-
 const (
 	maxWorkWindowDuration       = 24 * time.Hour
 	maxConcurrentExternalProbes = 8
@@ -66,10 +58,6 @@ func (a *App) clearWorkWindow() {
 
 func (a *App) clearNodeWorkWindow(nodeID string) {
 	a.nodes().ClearNodeWorkWindow(nodeID)
-}
-
-func (a *App) broadcastWorkCommand(mode string, dur time.Duration, targetNode string) {
-	a.nodes().BroadcastWorkCommand(mode, dur, targetNode)
 }
 
 func cleanAutoTLSHosts(hosts []string) []string {
