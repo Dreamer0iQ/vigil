@@ -473,7 +473,10 @@ func (a *App) recordCloudActionAudit(ctx context.Context, node core.NodeInfo, pr
 func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 	return telegram.Callbacks{
 		OnScan: func(sCtx context.Context) (string, error) {
-			sigs := a.sub.Manager.CollectOnce(sCtx)
+			var sigs []core.Signal
+			if a.sub != nil && a.sub.Manager != nil {
+				sigs = a.sub.Manager.CollectOnce(sCtx)
+			}
 			if a.isTelegramRussian() {
 				return fmt.Sprintf("Сканирование завершено: собрано сигналов — %d.", len(sigs)), nil
 			}
@@ -519,13 +522,22 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return a.incidents().TrustIncident(tCtx, inc, days, fmt.Sprintf("Trusted via Telegram for %dd", days))
 		},
 		OnGetSurvival: func(_ context.Context) (*core.SurvivalMetrics, error) {
+			if a.sub == nil || a.sub.Survival == nil {
+				return &core.SurvivalMetrics{}, nil
+			}
 			m := a.sub.Survival.Latest()
 			return &m, nil
 		},
 		OnGetPorts: func(_ context.Context) ([]core.PortExposure, error) {
+			if a.sub == nil || a.sub.Exposure == nil {
+				return nil, nil
+			}
 			return a.sub.Exposure.LatestPorts(), nil
 		},
 		OnGetServices: func(_ context.Context) ([]core.ServiceStatus, error) {
+			if a.sub == nil || a.sub.Services == nil {
+				return nil, nil
+			}
 			return a.sub.Services.LatestServices(), nil
 		},
 		// NOTE: OnDisableService is intentionally omitted so Telegram's Disable button
@@ -619,6 +631,7 @@ func (a *App) initTelegramWithClient(ctx context.Context, tgClient *telegram.Cli
 		Bus:               evBus,
 		HubURL:            a.cfg.Hub.URL,
 		NodeID:            a.cfg.NodeName,
+		BuildVersion:      BuildVersion(),
 		DailyBudget:       a.cfg.Provider.DailyBudgetUSD,
 		Logger:            slog.Default(),
 		Callbacks:         a.buildTelegramCallbacks(),
@@ -722,13 +735,20 @@ func (a *App) buildWebDeps() web.Deps {
 	if a.hubSrv != nil {
 		hubDisp = a.hubSrv
 	}
+	var st core.Store
+	var evBus core.EventBus
+	if a.sub != nil {
+		st = a.sub.Store
+		evBus = a.sub.Bus
+	}
 	return web.Deps{
 		Config:          a.cfg,
 		ConfigMu:        &a.cfgMu,
+		BuildVersion:    BuildVersion(),
 		OnConfigUpdate:  a.handleConfigUpdate,
 		UpdateConfigFn:  a.updateConfig,
-		Store:           a.sub.Store,
-		EventBus:        a.sub.Bus,
+		Store:           st,
+		EventBus:        evBus,
 		AgentEngine:     a.routedEngine,
 		HubDispatcher:   hubDisp,
 		CloudController: a.cloudCtrl,
@@ -743,12 +763,21 @@ func (a *App) buildWebDeps() web.Deps {
 			return a.router.TestConnection(lCtx)
 		},
 		SurvivalFn: func(_ context.Context) core.SurvivalMetrics {
+			if a.sub == nil || a.sub.Survival == nil {
+				return core.SurvivalMetrics{}
+			}
 			return a.sub.Survival.Latest()
 		},
 		PortsFn: func(_ context.Context) []core.PortExposure {
+			if a.sub == nil || a.sub.Exposure == nil {
+				return nil
+			}
 			return a.sub.Exposure.LatestPorts()
 		},
 		ServicesFn: func(_ context.Context) []core.ServiceStatus {
+			if a.sub == nil || a.sub.Services == nil {
+				return nil
+			}
 			return a.sub.Services.LatestServices()
 		},
 		CronFn: func(cCtx context.Context) []core.CronJob {
@@ -758,7 +787,9 @@ func (a *App) buildWebDeps() web.Deps {
 			return a.sub.Cron.Snapshot(cCtx)
 		},
 		ScanFn: func(sCtx context.Context) error {
-			a.sub.Manager.CollectOnce(sCtx)
+			if a.sub != nil && a.sub.Manager != nil {
+				a.sub.Manager.CollectOnce(sCtx)
+			}
 			return nil
 		},
 		ScanNodeFn: a.nodes().ScanNode,

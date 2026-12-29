@@ -385,6 +385,7 @@ type Subsystems struct {
 	Guard          *policy.Guard
 	Redactor       *policy.Redactor
 	Journal        *policy.Journal
+	Modules        *collector.ModuleRegistry
 	Survival       *collector.SurvivalCollector
 	Exposure       *collector.ExposureCollector
 	Services       *collector.ServicesCollector
@@ -460,15 +461,6 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	}
 
 	watchLogs := DefaultWatchLogs(cfg)
-	survival := collector.NewSurvivalCollector(nodeID, safeDuration(cfg.Intervals.SurvivalSec, 10*time.Second), guard)
-	exposure := collector.NewExposureCollector(nodeID, safeDuration(cfg.Intervals.ExposureSec, 30*time.Second))
-	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
-	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
-	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
-	intrusion.SetDataDir(cfg.DataDir)
-	if strings.TrimSpace(cfgPath) != "" {
-		intrusion.SetConfigDir(filepath.Dir(cfgPath))
-	}
 	keyPaths := []string{
 		filepath.Join(cfg.DataDir, "keys"),
 		filepath.Join(cfg.DataDir, "tls"),
@@ -486,21 +478,70 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 			keyPaths = append(keyPaths, kpDir)
 		}
 	}
-	intrusion.AddKeyPaths(keyPaths...)
+
+	var baselineStore core.BaselineStore
 	if st != nil {
-		intrusion.SetBaselineStore(st)
-	} else if cfg.Role == core.RoleNode {
+		baselineStore = st
+	}
+
+	modules := collector.NewDefaultModuleRegistry()
+	if err := modules.InitEnabled(ctx, *cfg, collector.ModuleDeps{
+		NodeID:         nodeID,
+		ConfigPath:     cfgPath,
+		DataDir:        cfg.DataDir,
+		Guard:          guard,
+		BaselineStore:  baselineStore,
+		WatchLogPaths:  watchLogs,
+		AccessLogPaths: DefaultAccessLogs(),
+		KeyPaths:       keyPaths,
+		CronInterval:   5 * time.Minute,
+		StartWatchers:  false,
+		SeedOwnerIPs:   true,
+	}); err != nil {
+		journal.Close()
+		if st != nil {
+			_ = st.Close()
+		}
+		return nil, fmt.Errorf("init collector modules: %w", err)
+	}
+
+	var (
+		survival      *collector.SurvivalCollector
+		exposure      *collector.ExposureCollector
+		intrusion     *collector.IntrusionCollector
+		vulns         *collector.VulnsCollector
+		ddosLogs      *collector.DDOSLogsCollector
+		cronCollector *collector.CronCollector
+	)
+	for _, mod := range modules.ActiveModules() {
+		switch m := mod.(type) {
+		case *collector.SurvivalModule:
+			survival = m.Collector()
+		case *collector.ExposureModule:
+			exposure = m.Collector()
+		case *collector.IntrusionModule:
+			intrusion = m.Collector()
+		case *collector.VulnsModule:
+			vulns = m.Collector()
+		case *collector.DDOSModule:
+			ddosLogs = m.Collector()
+		case *collector.CronModule:
+			cronCollector = m.Collector()
+		}
+	}
+
+	if intrusion != nil && st == nil && cfg.Role == core.RoleNode {
 		fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
 		fbs.SetOnSelfWrite(func(p string) {
 			intrusion.SuppressSelfWrite(p, 3*time.Second)
 		})
 		intrusion.SetBaselineStore(fbs)
 	}
-	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
-	vulns.SetPortsProvider(exposure.LatestPorts)
-	ddosLogs := collector.NewDDOSLogsCollector(nodeID, safeDuration(cfg.Intervals.DDOSec, 15*time.Second), guard, watchLogs, DefaultAccessLogs())
-	ddosLogs.SeedOwnerIPsFromRecentLogs(context.Background())
-	cronCollector := collector.NewCronCollector(nodeID, 5*time.Minute)
+
+	var services *collector.ServicesCollector
+	if cfg.Intervals.ServicesSec > 0 {
+		services = collector.NewServicesCollector(nodeID, time.Duration(cfg.Intervals.ServicesSec)*time.Second)
+	}
 
 	registry := tools.NewRegistry(tools.Deps{
 		NodeID:    nodeID,
@@ -517,13 +558,27 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	})
 
 	manager := collector.NewManager(st, eventBus, 10*time.Minute)
-	manager.Register(survival)
-	manager.Register(exposure)
-	manager.Register(services)
-	manager.Register(intrusion)
-	manager.Register(vulns)
-	manager.Register(ddosLogs)
-	manager.Register(cronCollector)
+	if survival != nil {
+		manager.Register(survival)
+	}
+	if exposure != nil {
+		manager.Register(exposure)
+	}
+	if services != nil {
+		manager.Register(services)
+	}
+	if intrusion != nil {
+		manager.Register(intrusion)
+	}
+	if vulns != nil {
+		manager.Register(vulns)
+	}
+	if ddosLogs != nil {
+		manager.Register(ddosLogs)
+	}
+	if cronCollector != nil {
+		manager.Register(cronCollector)
+	}
 
 	return &Subsystems{
 		Config:         cfg,
@@ -533,6 +588,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		Guard:          guard,
 		Redactor:       redactor,
 		Journal:        journal,
+		Modules:        modules,
 		Survival:       survival,
 		Exposure:       exposure,
 		Services:       services,
@@ -545,8 +601,14 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	}, nil
 }
 
-// Close releases journal timers and closes the backing store if open.
+// Close releases active collector modules, journal timers, and closes the backing store if open.
 func (s *Subsystems) Close() {
+	if s == nil {
+		return
+	}
+	if s.Modules != nil {
+		_ = s.Modules.CloseAll()
+	}
 	if s.Journal != nil {
 		s.Journal.Close()
 	}

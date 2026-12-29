@@ -57,26 +57,15 @@ func newSafeWebhookHTTPClient() *http.Client {
 }
 
 func newSafeWebhookHTTPClientWithOpts(opts netguard.Options) *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext:           netguard.DialContext(opts, dialer),
-	}
-	return &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return netguard.NewClient(
+		netguard.WithTimeout(10*time.Second),
+		netguard.WithDialTimeout(5*time.Second),
+		netguard.WithTLSHandshakeTimeout(5*time.Second),
+		netguard.WithResponseHeaderTimeout(0),
+		netguard.WithMaxIdleConns(16),
+		netguard.WithEgressOptions(opts),
+		netguard.WithDisableRedirects(),
+	)
 }
 
 func safeWebhookDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {

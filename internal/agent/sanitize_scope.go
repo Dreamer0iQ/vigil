@@ -243,36 +243,8 @@ func isSafeForensicPath(rawPath string) bool {
 	return !isDeniedForensicPath(clean)
 }
 
-// TODO(wave2): delegate to policy.IsDeniedSecretPath
 func isDeniedForensicPath(clean string) bool {
-	lower := strings.ToLower(clean)
-	switch lower {
-	case "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/master.passwd", "/etc/vigil":
-		return true
-	}
-	if strings.HasPrefix(lower, "/etc/vigil/") {
-		return true
-	}
-	if strings.HasPrefix(lower, "/proc/") && strings.HasSuffix(lower, "/environ") {
-		return true
-	}
-	base := strings.ToLower(filepath.Base(clean))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") ||
-		base == "htpasswd" || base == ".htpasswd" || strings.Contains(base, "htpasswd") ||
-		base == ".netrc" || base == ".pgpass" {
-		return true
-	}
-	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
-		if strings.HasSuffix(base, ext) {
-			return true
-		}
-	}
-	for _, privKey := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
-		if base == privKey || (strings.HasPrefix(base, privKey+".") && !strings.HasSuffix(base, ".pub")) {
-			return true
-		}
-	}
-	return false
+	return policy.IsDeniedSecretPath(clean)
 }
 
 func (s *actionTargetScope) verifyActionOp(toolName, op string) error {
@@ -920,39 +892,9 @@ func renderPlannedActionsPlan(actions []core.PlannedAction, origPlan string) str
 	return rendered + "\n\n" + origPlan
 }
 
-// TODO(wave2): delegate to policy.IsAllowedPkgCachePath
 func isAllowedAgentCachePath(raw string) bool {
-	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
-		return false
-	}
-	clean := filepath.Clean(raw)
-	if !filepath.IsAbs(clean) || clean != raw {
-		return false
-	}
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	allowedSub := func(s string) bool {
-		switch s {
-		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "huggingface", "torch", "node-gyp":
-			return true
-		default:
-			return false
-		}
-	}
-	switch {
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
-		return allowedSub(parts[2])
-	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".cache":
-		return isValidCollectorTargetIdent(parts[1]) && allowedSub(parts[3])
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
-		return true
-	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".npm" && parts[3] == "_cacache":
-		return isValidCollectorTargetIdent(parts[1])
-	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
-		return true
-	case len(parts) == 6 && parts[0] == "home" && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
-		return isValidCollectorTargetIdent(parts[1])
-	}
-	return false
+	_, ok := policy.IsAllowedPkgCachePath(raw)
+	return ok
 }
 
 type lockedResolveContext struct {

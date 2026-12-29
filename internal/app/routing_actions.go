@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -279,54 +278,11 @@ func closePortParams(port int, proto, incidentID string) map[string]any {
 	return params
 }
 
-var (
-	reValidLinuxUsername = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	reValidPackageName   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
+var reValidPackageName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
 
-	allowedCleanCacheSubdirs = map[string]struct{}{
-		"pip":         {},
-		"uv":          {},
-		"npm":         {},
-		"yarn":        {},
-		"pnpm":        {},
-		"go-build":    {},
-		"huggingface": {},
-		"torch":       {},
-		"node-gyp":    {},
-	}
-)
-
-// TODO(wave2): delegate to policy.IsAllowedPkgCachePath
 func isValidSafePkgCacheTarget(target string) bool {
-	if target == "" || strings.Contains(target, "..") || strings.ContainsAny(target, "\x00\r\n") {
-		return false
-	}
-	clean := filepath.Clean(target)
-	if !filepath.IsAbs(clean) || clean != target {
-		return false
-	}
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	switch {
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
-		_, ok := allowedCleanCacheSubdirs[parts[2]]
-		return ok
-	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".cache":
-		if !reValidLinuxUsername.MatchString(parts[1]) {
-			return false
-		}
-		_, ok := allowedCleanCacheSubdirs[parts[3]]
-		return ok
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
-		return true
-	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".npm" && parts[3] == "_cacache":
-		return reValidLinuxUsername.MatchString(parts[1])
-	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
-		return true
-	case len(parts) == 6 && parts[0] == "home" && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
-		return reValidLinuxUsername.MatchString(parts[1])
-	default:
-		return false
-	}
+	_, ok := policy.IsAllowedPkgCachePath(target)
+	return ok
 }
 
 func validateCleanCacheOpTarget(op, target string) (string, string, bool) {

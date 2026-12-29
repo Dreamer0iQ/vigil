@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2831,4 +2832,206 @@ func TestBuildWebHTTPServerSetsReadTimeout(t *testing.T) {
 	if srv.ReadTimeout != 30*time.Second {
 		t.Fatalf("ReadTimeout = %v, want 30s", srv.ReadTimeout)
 	}
+}
+
+func TestBuildWebDepsAndTelegramWireBuildVersion(t *testing.T) {
+	origVer := BuildVersion()
+	t.Cleanup(func() { SetBuildVersion(origVer) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var sentMu sync.Mutex
+	var sentTexts []string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Text != "" {
+			sentMu.Lock()
+			sentTexts = append(sentTexts, req.Text)
+			sentMu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":7,"chat":{"id":1001},"text":"ok"}}`))
+	}))
+	defer tgSrv.Close()
+
+	dir := t.TempDir()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-ver"
+	cfg.DataDir = dir
+	cfg.Hub.Listen = "127.0.0.1:0"
+	cfg.Hub.URL = "wss://hub.example.test:8443/ws"
+	cfg.Hub.AutoTLS = true
+	cfg.Telegram.BotToken = "12345:test-ver-token"
+	cfg.Telegram.AllowedChatIDs = []int64{1001}
+
+	a := &App{
+		cfg:       cfg,
+		sub:       &Subsystems{Config: cfg, Store: st, Bus: bus.New()},
+		lazyNotif: &lazyNotifier{},
+	}
+	if err := a.initHub(ctx); err != nil {
+		t.Fatalf("initHub: %v", err)
+	}
+	defer func() { _ = a.hubSrv.Close() }()
+
+	SetBuildVersion("v0.5.4")
+
+	webDeps := a.buildWebDeps()
+	if webDeps.BuildVersion != "v0.5.4" {
+		t.Fatalf("webDeps.BuildVersion = %q, want v0.5.4", webDeps.BuildVersion)
+	}
+
+	tgClient := telegram.NewClient(cfg.Telegram.BotToken, telegram.WithBaseURL(tgSrv.URL))
+	bot := a.initTelegramWithClient(ctx, tgClient)
+	if bot == nil {
+		t.Fatal("initTelegramWithClient returned nil bot")
+	}
+	bot.HandleUpdate(ctx, telegram.Update{
+		UpdateID: 1,
+		Message: &telegram.Message{
+			MessageID: 10,
+			Chat:      telegram.Chat{ID: 1001, Type: "private"},
+			Text:      "/addnode edge-pinned",
+		},
+	})
+
+	sentMu.Lock()
+	joined := strings.Join(sentTexts, "\n")
+	sentMu.Unlock()
+	wantURL := "https://raw.githubusercontent.com/Dreamer0iQ/vigil/v0.5.4/scripts/install.sh"
+	if !strings.Contains(joined, wantURL) {
+		t.Fatalf("Telegram /addnode did not emit pinned BuildVersion URL %q:\n%s", wantURL, joined)
+	}
+
+	SetBuildVersion("dev")
+	if got := a.buildWebDeps().BuildVersion; got != "dev" {
+		t.Fatalf("webDeps.BuildVersion after reset = %q, want dev", got)
+	}
+}
+
+func TestBuildSubsystemsSkipsDisabledCollectorModules(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("partial_disable_skips_intrusion_vulns_ddos", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := config.DefaultConfig()
+		cfg.Role = core.RoleNode
+		cfg.NodeName = "edge-partial"
+		cfg.DataDir = dir
+		cfg.Intervals.IntrusionSec = 0
+		cfg.Intervals.VulnsHours = 0
+		cfg.Intervals.DDOSec = 0
+
+		sub, err := BuildSubsystems(ctx, cfg, filepath.Join(dir, "config.yaml"), false)
+		if err != nil {
+			t.Fatalf("BuildSubsystems: %v", err)
+		}
+		defer sub.Close()
+
+		if sub.Intrusion != nil {
+			t.Fatal("expected sub.Intrusion == nil when Intervals.IntrusionSec == 0")
+		}
+		if sub.Vulns != nil {
+			t.Fatal("expected sub.Vulns == nil when Intervals.VulnsHours == 0")
+		}
+		if sub.DDOSLogs != nil {
+			t.Fatal("expected sub.DDOSLogs == nil when Intervals.DDOSec == 0")
+		}
+		if sub.Survival == nil || sub.Exposure == nil || sub.Services == nil || sub.Cron == nil {
+			t.Fatalf("expected enabled collectors non-nil: survival=%v exposure=%v services=%v cron=%v",
+				sub.Survival != nil, sub.Exposure != nil, sub.Services != nil, sub.Cron != nil)
+		}
+		if sub.Modules == nil {
+			t.Fatal("expected sub.Modules registry to be populated")
+		}
+		wantMods := []string{"survival", "exposure", "cron"}
+		if got := sub.Modules.ActiveNames(); !reflect.DeepEqual(got, wantMods) {
+			t.Fatalf("sub.Modules.ActiveNames() = %v, want %v", got, wantMods)
+		}
+		var colNames []string
+		for _, c := range sub.Manager.Collectors() {
+			if c == nil {
+				t.Fatal("Manager.Collectors() must not contain nil entries")
+			}
+			colNames = append(colNames, c.Name())
+		}
+		wantCols := []string{"survival", "exposure", "services", "cron"}
+		if !reflect.DeepEqual(colNames, wantCols) {
+			t.Fatalf("Manager.Collectors() = %v, want %v", colNames, wantCols)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "baselines.json")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("disabled intrusion must not create baselines.json, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("all_disabled_nil_safe_wiring", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := config.DefaultConfig()
+		cfg.Role = core.RoleSolo
+		cfg.NodeName = "solo-minimal"
+		cfg.DataDir = dir
+		cfg.Intervals = config.IntervalsConfig{}
+
+		sub, err := BuildSubsystems(ctx, cfg, filepath.Join(dir, "config.yaml"), false)
+		if err != nil {
+			t.Fatalf("BuildSubsystems(all disabled): %v", err)
+		}
+		defer sub.Close()
+
+		if sub.Survival != nil || sub.Exposure != nil || sub.Services != nil ||
+			sub.Intrusion != nil || sub.Vulns != nil || sub.DDOSLogs != nil || sub.Cron != nil {
+			t.Fatalf("expected all collector pointers nil when all intervals are 0")
+		}
+		if got := sub.Modules.ActiveNames(); len(got) != 0 {
+			t.Fatalf("expected 0 active modules, got %v", got)
+		}
+		if got := sub.Manager.Collectors(); len(got) != 0 {
+			t.Fatalf("expected 0 registered collectors, got %d", len(got))
+		}
+		if sigs := sub.Manager.CollectOnce(ctx); len(sigs) != 0 {
+			t.Fatalf("CollectOnce with all collectors disabled = %d signals, want 0", len(sigs))
+		}
+
+		// Verify web deps, Telegram callbacks, and snapshot assembly remain nil-safe.
+		a := &App{cfg: cfg, sub: sub}
+		wdeps := a.buildWebDeps()
+		_ = wdeps.SurvivalFn(ctx)
+		if ports := wdeps.PortsFn(ctx); ports != nil {
+			t.Fatalf("PortsFn with disabled exposure = %v, want nil", ports)
+		}
+		if svcs := wdeps.ServicesFn(ctx); svcs != nil {
+			t.Fatalf("ServicesFn with disabled services = %v, want nil", svcs)
+		}
+		if cron := wdeps.CronFn(ctx); cron != nil {
+			t.Fatalf("CronFn with disabled cron = %v, want nil", cron)
+		}
+		if err := wdeps.ScanFn(ctx); err != nil {
+			t.Fatalf("ScanFn with all disabled: %v", err)
+		}
+
+		cbs := a.buildTelegramCallbacks()
+		if _, err := cbs.OnScan(ctx); err != nil {
+			t.Fatalf("OnScan with all disabled: %v", err)
+		}
+		if m, err := cbs.OnGetSurvival(ctx); err != nil || m == nil {
+			t.Fatalf("OnGetSurvival with disabled survival = (%v, %v)", m, err)
+		}
+		if ports, err := cbs.OnGetPorts(ctx); err != nil || ports != nil {
+			t.Fatalf("OnGetPorts with disabled exposure = (%v, %v)", ports, err)
+		}
+		if svcs, err := cbs.OnGetServices(ctx); err != nil || svcs != nil {
+			t.Fatalf("OnGetServices with disabled services = (%v, %v)", svcs, err)
+		}
+		snap := collectNodeSnapshot(ctx, cfg.NodeName, sub)
+		if snap == nil || snap.Services != nil || snap.Ports != nil || snap.CronJobs != nil {
+			t.Fatalf("collectNodeSnapshot with all disabled = %+v", snap)
+		}
+	})
 }

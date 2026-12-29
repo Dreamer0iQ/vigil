@@ -1,8 +1,11 @@
 package config
 
 import (
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"vigil/internal/core"
@@ -1450,5 +1453,423 @@ func TestOpenCodePresetRealisticPricingAndSaveDirPerms(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm != 0o700 {
 		t.Fatalf("expected Save() to tighten dir perms to 0700, got %o", perm)
+	}
+}
+
+func TestHigh10ConfigValidateProviderAlertBudgetCloudIDAndSSLPassword(t *testing.T) {
+	// 1. Loopback proxy without preset (including :8080 and :4000) MUST load as Preset="custom"
+	//    (NEVER auto-rewritten to "local") and clear OpenRouter flash prices so llm.Router maps
+	//    custom+{0,0,0} to non-zero defaultPricingForModel(cfg.Model).
+	dir := t.TempDir()
+	for name, rawURL := range map[string]string{
+		"litellm-proxy-4000.yaml": "http://127.0.0.1:4000/v1",
+		"litellm-proxy-8080.yaml": "http://127.0.0.1:8080/v1",
+	} {
+		proxyPath := filepath.Join(dir, name)
+		if err := os.WriteFile(proxyPath, []byte("provider:\n  base_url: "+rawURL+"\n  model: claude-3.7-sonnet\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		loadedProxy, err := Load(proxyPath)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", name, err)
+		}
+		if loadedProxy.Provider.Preset != "custom" {
+			t.Fatalf("%s preset = %q, want custom (never local)", name, loadedProxy.Provider.Preset)
+		}
+		if loadedProxy.Provider.InputCostPerM != 0 || loadedProxy.Provider.OutputCostPerM != 0 || loadedProxy.Provider.CachedInputCostPerM != 0 {
+			t.Fatalf("%s should clear OpenRouter flash defaults so router applies model-aware pricing: %+v", name, loadedProxy.Provider)
+		}
+	}
+
+	// Custom preset on loopback proxy also clears OpenRouter flash defaults so router resolves model pricing.
+	customProxyPath := filepath.Join(dir, "custom-litellm.yaml")
+	if err := os.WriteFile(customProxyPath, []byte("provider:\n  preset: custom\n  base_url: http://127.0.0.1:4000/v1\n  model: gpt-4o\n"), 0o600); err != nil {
+		t.Fatalf("write custom-litellm.yaml: %v", err)
+	}
+	loadedCustomProxy, err := Load(customProxyPath)
+	if err != nil {
+		t.Fatalf("Load(custom-litellm): %v", err)
+	}
+	if loadedCustomProxy.Provider.Preset != "custom" {
+		t.Fatalf("custom-litellm preset = %q, want custom", loadedCustomProxy.Provider.Preset)
+	}
+	if loadedCustomProxy.Provider.InputCostPerM != 0 || loadedCustomProxy.Provider.OutputCostPerM != 0 || loadedCustomProxy.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("custom preset without explicit costs should clear OpenRouter defaults so router resolves model pricing: %+v", loadedCustomProxy.Provider)
+	}
+
+	// 2. Validate() rejects invalid Provider URLs, AlertWebhookURL, NaN/Inf/negative budgets & costs, and invalid solo Cloud.InstanceID.
+	badCases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"provider_http_non_loopback", func(c *Config) { c.Provider.BaseURL = "http://llm.example.com/v1" }},
+		{"provider_userinfo", func(c *Config) { c.Provider.BaseURL = "https://user:pass@openrouter.ai/api/v1" }},
+		{"provider_bad_scheme", func(c *Config) { c.Provider.BaseURL = "ftp://openrouter.ai/api/v1" }},
+		{"tier2_http_non_loopback", func(c *Config) { c.Provider.Tier2BaseURL = "http://192.168.1.50:8000/v1" }},
+		{"tier2_userinfo", func(c *Config) { c.Provider.Tier2BaseURL = "https://u:p@api.deepseek.com/v1" }},
+		{"fallback_http_non_loopback", func(c *Config) { c.Provider.FallbackBaseURL = "http://api.deepseek.com/v1" }},
+		{"fallback_userinfo", func(c *Config) { c.Provider.FallbackBaseURL = "https://u:p@api.deepseek.com/v1" }},
+		{"alert_webhook_http_non_loopback", func(c *Config) { c.Alerting.AlertWebhookURL = "http://hooks.example.com/alert" }},
+		{"alert_webhook_userinfo", func(c *Config) { c.Alerting.AlertWebhookURL = "https://user:pass@hooks.example.com/alert" }},
+		{"budget_negative", func(c *Config) { c.Provider.DailyBudgetUSD = -1.0 }},
+		{"budget_nan", func(c *Config) { c.Provider.DailyBudgetUSD = math.NaN() }},
+		{"budget_inf", func(c *Config) { c.Provider.DailyBudgetUSD = math.Inf(1) }},
+		{"input_cost_negative", func(c *Config) { c.Provider.InputCostPerM = -0.1 }},
+		{"output_cost_nan", func(c *Config) { c.Provider.OutputCostPerM = math.NaN() }},
+		{"cached_cost_inf", func(c *Config) { c.Provider.CachedInputCostPerM = math.Inf(-1) }},
+		{"tier2_input_negative", func(c *Config) { c.Provider.Tier2InputCostPerM = -1 }},
+		{"tier2_output_nan", func(c *Config) { c.Provider.Tier2OutputCostPerM = math.NaN() }},
+		{"tier2_cached_inf", func(c *Config) { c.Provider.Tier2CachedInputCostPerM = math.Inf(1) }},
+		{"solo_bad_hetzner_instance_id", func(c *Config) {
+			c.Cloud.Provider = "hetzner"
+			c.Cloud.InstanceID = "not-numeric"
+		}},
+		{"solo_bad_proxmox_instance_id", func(c *Config) {
+			c.Cloud.Provider = "proxmox"
+			c.Cloud.InstanceID = "../evil/qemu/100"
+		}},
+		{"solo_bad_webhook_instance_id", func(c *Config) {
+			c.Cloud.Provider = "webhook"
+			c.Cloud.InstanceID = "bad/../id"
+		}},
+	}
+	for _, tc := range badCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			tc.mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Valid solo Hetzner numeric ID & empty solo InstanceID (for Hub) must pass Validate().
+	validHetzner := DefaultConfig()
+	validHetzner.Cloud.Provider = "hetzner"
+	validHetzner.Cloud.InstanceID = "123456"
+	if err := validHetzner.Validate(); err != nil {
+		t.Fatalf("valid solo hetzner failed Validate(): %v", err)
+	}
+	validHubEmptyID := DefaultConfig()
+	validHubEmptyID.Cloud.Provider = "hetzner"
+	validHubEmptyID.Cloud.InstanceID = ""
+	if err := validHubEmptyID.Validate(); err != nil {
+		t.Fatalf("hetzner with empty solo instance_id failed Validate(): %v", err)
+	}
+
+	// 3. sslpassword redaction & detection in URI, malformed URI, and libpq DSNs.
+	sslDSNs := []struct {
+		name   string
+		dsn    string
+		secret string
+	}{
+		{"uri_query", "postgres://vigil@db.example:5432/vigil?sslmode=require&sslpassword=key-secret-1", "key-secret-1"},
+		{"uri_query_upper", "postgres://vigil@db.example:5432/vigil?SSLPASSWORD=KeySecret2&sslmode=verify-full", "KeySecret2"},
+		{"uri_malformed_percent", "postgres://vigil@db.example:5432/vigil?sslpassword=bad%2pass&sslmode=require", "bad%2pass"},
+		{"libpq_quoted", "host=db.example user=vigil sslpassword='my key pass' dbname=vigil", "my key pass"},
+		{"libpq_unquoted", "host=db.example user=vigil sslpassword=plainsslpass dbname=vigil", "plainsslpass"},
+	}
+	for _, tc := range sslDSNs {
+		t.Run("sslpassword_"+tc.name, func(t *testing.T) {
+			redacted := (DatabaseConfig{DSN: tc.dsn}).RedactedDSN()
+			if strings.Contains(redacted, tc.secret) {
+				t.Fatalf("RedactedDSN leaked sslpassword %q in %q", tc.secret, redacted)
+			}
+			if !strings.Contains(redacted, "***") {
+				t.Fatalf("RedactedDSN missing *** mask in %q", redacted)
+			}
+			if !dsnHasPassword(tc.dsn) {
+				t.Fatalf("dsnHasPassword(%q) = false, want true", tc.dsn)
+			}
+			cfg := &Config{Database: DatabaseConfig{DSN: tc.dsn}}
+			if !cfg.HasPlaintextSecrets() {
+				t.Fatalf("HasPlaintextSecrets() = false for sslpassword DSN %q, want true", tc.dsn)
+			}
+		})
+	}
+}
+
+func TestV050High10LoopbackBaseURLNeverAutoRewritesToLocal(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Paid proxy on 127.0.0.1:8080/v1 without preset MUST load as Preset="custom" (NOT "local"),
+	//    with omitted costs zeroed only so OpenRouter flash pricing isn't inherited (router maps
+	//    custom+{0,0,0} to defaultPricingForModel(cfg.Model)).
+	proxyPath := filepath.Join(dir, "litellm-8080.yaml")
+	if err := os.WriteFile(proxyPath, []byte("provider:\n  base_url: http://127.0.0.1:8080/v1\n  model: anthropic/claude-3.7-sonnet\n"), 0o600); err != nil {
+		t.Fatalf("write litellm-8080.yaml: %v", err)
+	}
+	cfgProxy, err := Load(proxyPath)
+	if err != nil {
+		t.Fatalf("Load(litellm-8080): %v", err)
+	}
+	if cfgProxy.Provider.Preset != "custom" {
+		t.Fatalf("base_url http://127.0.0.1:8080/v1 without preset loaded Preset=%q, want \"custom\"", cfgProxy.Provider.Preset)
+	}
+	if cfgProxy.Provider.InputCostPerM != 0 || cfgProxy.Provider.OutputCostPerM != 0 || cfgProxy.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("custom loopback without explicit costs should clear OpenRouter flash rates, got %+v", cfgProxy.Provider)
+	}
+
+	// 2. Explicit keyless local preset (ollama) with 127.0.0.1:11434/v1 stays Preset="ollama" and $0 cost.
+	ollamaPath := filepath.Join(dir, "ollama.yaml")
+	if err := os.WriteFile(ollamaPath, []byte("provider:\n  preset: ollama\n  base_url: http://127.0.0.1:11434/v1\n"), 0o600); err != nil {
+		t.Fatalf("write ollama.yaml: %v", err)
+	}
+	cfgOllama, err := Load(ollamaPath)
+	if err != nil {
+		t.Fatalf("Load(ollama): %v", err)
+	}
+	if cfgOllama.Provider.Preset != "ollama" {
+		t.Fatalf("explicit ollama Preset=%q, want \"ollama\"", cfgOllama.Provider.Preset)
+	}
+	if cfgOllama.Provider.BaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("explicit ollama BaseURL=%q, want http://127.0.0.1:11434/v1", cfgOllama.Provider.BaseURL)
+	}
+	if cfgOllama.Provider.InputCostPerM != 0 || cfgOllama.Provider.OutputCostPerM != 0 || cfgOllama.Provider.CachedInputCostPerM != 0 {
+		t.Fatalf("explicit ollama should have $0 cost, got %+v", cfgOllama.Provider)
+	}
+}
+
+func TestV050Medium33StrictYAMLKnownFieldsRejectsTypos(t *testing.T) {
+	dir := t.TempDir()
+
+	// Empty and comment-only YAML must still load cleanly (io.EOF tolerated).
+	for name, body := range map[string]string{
+		"empty.yaml":        "",
+		"comment_only.yaml": "# only comments\n\n",
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if _, err := Load(p); err != nil {
+			t.Fatalf("Load(%s) unexpected error: %v", name, err)
+		}
+	}
+
+	// Unknown top-level and nested YAML keys (typos) MUST fail Load().
+	typoCases := []struct {
+		name string
+		yaml string
+	}{
+		{"top_level_typo", "rol: solo\nnode_name: box-1\n"},
+		{"top_level_unknown", "unknown_section:\n  foo: bar\n"},
+		{"provider_typo", "provider:\n  preset: openrouter\n  modle: gpt-4o\n"},
+		{"security_typo", "security:\n  auto_freze_enabled: true\n"},
+		{"policy_typo", "policy:\n  auto_ban_ssh_brut: false\n"},
+		{"database_typo", "database:\n  hostt: 127.0.0.1\n"},
+	}
+	for _, tc := range typoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write %s: %v", tc.name, err)
+			}
+			_, err := Load(p)
+			if err == nil {
+				t.Fatalf("expected Load() error for unknown YAML field in %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), "not found in type") {
+				t.Fatalf("expected yaml KnownFields error for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestV050Medium25DatabaseHostEnvComponentEncodingAndSanitizedSave(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "vigil.yaml")
+	if err := os.WriteFile(cfgPath, []byte("role: solo\nnode_name: compose-node\n"), 0o600); err != nil {
+		t.Fatalf("write vigil.yaml: %v", err)
+	}
+
+	// Ensure URL env vars are unset so VIGIL_DATABASE_HOST branch runs.
+	t.Setenv("VIGIL_DATABASE_URL", "")
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("VIGIL_DATABASE_HOST", "postgres")
+	t.Setenv("VIGIL_DATABASE_PORT", "")
+	t.Setenv("VIGIL_DATABASE_USER", "")
+	t.Setenv("VIGIL_DATABASE_PASSWORD", "p@ss:w/ord#1%2?")
+	t.Setenv("VIGIL_DATABASE_NAME", "")
+	t.Setenv("VIGIL_DATABASE_SSLMODE", "")
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with VIGIL_DATABASE_HOST: %v", err)
+	}
+	if cfg.Database.Driver != "postgres" || cfg.EffectiveDBDriver() != "postgres" {
+		t.Fatalf("Driver=%q EffectiveDBDriver=%q, want postgres", cfg.Database.Driver, cfg.EffectiveDBDriver())
+	}
+	wantDSN := "postgres://vigil:p%40ss%3Aw%2Ford%231%252%3F@postgres:5432/vigil?sslmode=prefer"
+	if cfg.Database.DSN != wantDSN {
+		t.Fatalf("Database.DSN = %q, want %q", cfg.Database.DSN, wantDSN)
+	}
+	parsed, err := url.Parse(cfg.Database.DSN)
+	if err != nil {
+		t.Fatalf("url.Parse(DSN): %v", err)
+	}
+	gotPass, hasPass := parsed.User.Password()
+	if !hasPass || gotPass != "p@ss:w/ord#1%2?" {
+		t.Fatalf("parsed password = (%q, %v), want (%q, true)", gotPass, hasPass, "p@ss:w/ord#1%2?")
+	}
+	if redacted := cfg.Database.RedactedDSN(); strings.Contains(redacted, "p@ss") || strings.Contains(redacted, "p%40ss") {
+		t.Fatalf("RedactedDSN leaked password: %q", redacted)
+	}
+
+	// Save() MUST NOT leak the env-constructed DSN, password, or driver into config.yaml.
+	cfg.NodeName = "compose-node-saved"
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	savedRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile saved: %v", err)
+	}
+	savedStr := string(savedRaw)
+	for _, forbidden := range []string{"p@ss", "p%40ss", "postgres://vigil:", "driver: postgres"} {
+		if strings.Contains(savedStr, forbidden) {
+			t.Fatalf("Save leaked env-constructed DB value %q into config.yaml:\n%s", forbidden, savedStr)
+		}
+	}
+
+	// Explicit port/user/name/sslmode overrides + IPv6 host.
+	t.Setenv("VIGIL_DATABASE_HOST", "::1")
+	t.Setenv("VIGIL_DATABASE_PORT", "5433")
+	t.Setenv("VIGIL_DATABASE_USER", "custom_user")
+	t.Setenv("VIGIL_DATABASE_NAME", "vigil_prod")
+	t.Setenv("VIGIL_DATABASE_SSLMODE", "disable")
+	cfgCustom, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load custom components: %v", err)
+	}
+	wantCustomDSN := "postgres://custom_user:p%40ss%3Aw%2Ford%231%252%3F@[::1]:5433/vigil_prod?sslmode=disable"
+	if cfgCustom.Database.DSN != wantCustomDSN {
+		t.Fatalf("custom Database.DSN = %q, want %q", cfgCustom.Database.DSN, wantCustomDSN)
+	}
+
+	// Precedence: DATABASE_URL and VIGIL_DATABASE_URL override VIGIL_DATABASE_HOST.
+	t.Setenv("DATABASE_URL", "postgres://fromurl:pw@db.example:5432/urldb?sslmode=require")
+	cfgURL, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with DATABASE_URL precedence: %v", err)
+	}
+	if cfgURL.Database.DSN != "postgres://fromurl:pw@db.example:5432/urldb?sslmode=require" {
+		t.Fatalf("DATABASE_URL should take precedence over VIGIL_DATABASE_HOST, got %q", cfgURL.Database.DSN)
+	}
+}
+
+func TestPolicyAutoBanSSHBruteDefaultAndYAMLOptOut(t *testing.T) {
+	// 1. DefaultConfig and zero-value PolicyConfig default AutoBanSSHBruteEnabled() to true.
+	if !(PolicyConfig{}).AutoBanSSHBruteEnabled() {
+		t.Fatal("zero-value PolicyConfig.AutoBanSSHBruteEnabled() = false, want true")
+	}
+	def := DefaultConfig()
+	if def.Policy.AutoBanSSHBrute != nil {
+		t.Fatalf("DefaultConfig().Policy.AutoBanSSHBrute = %v, want nil", *def.Policy.AutoBanSSHBrute)
+	}
+	if !def.Policy.AutoBanSSHBruteEnabled() {
+		t.Fatal("DefaultConfig().Policy.AutoBanSSHBruteEnabled() = false, want true")
+	}
+
+	dir := t.TempDir()
+
+	// 2. Existing YAML config without policy section gets safe auto-ban enabled out-of-the-box.
+	legacyPath := filepath.Join(dir, "legacy.yaml")
+	if err := os.WriteFile(legacyPath, []byte("role: solo\nnode_name: vps-1\n"), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	legacyCfg, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy config: %v", err)
+	}
+	if !legacyCfg.Policy.AutoBanSSHBruteEnabled() {
+		t.Fatal("legacy config without policy block should enable auto_ban_ssh_brute by default")
+	}
+
+	// 3. Explicit policy.auto_ban_ssh_brute: false opts out cleanly and round-trips via Save/Load.
+	optOutPath := filepath.Join(dir, "optout.yaml")
+	if err := os.WriteFile(optOutPath, []byte("role: solo\nnode_name: vps-2\npolicy:\n  auto_ban_ssh_brute: false\n"), 0o600); err != nil {
+		t.Fatalf("write optout config: %v", err)
+	}
+	optOutCfg, err := Load(optOutPath)
+	if err != nil {
+		t.Fatalf("Load optout config: %v", err)
+	}
+	if optOutCfg.Policy.AutoBanSSHBrute == nil || *optOutCfg.Policy.AutoBanSSHBrute {
+		t.Fatalf("expected Policy.AutoBanSSHBrute = false, got %+v", optOutCfg.Policy.AutoBanSSHBrute)
+	}
+	if optOutCfg.Policy.AutoBanSSHBruteEnabled() {
+		t.Fatal("expected AutoBanSSHBruteEnabled() == false when opted out")
+	}
+
+	savedPath := filepath.Join(dir, "saved.yaml")
+	if err := optOutCfg.Save(savedPath); err != nil {
+		t.Fatalf("Save optout config: %v", err)
+	}
+	reloaded, err := Load(savedPath)
+	if err != nil {
+		t.Fatalf("Load saved optout config: %v", err)
+	}
+	if reloaded.Policy.AutoBanSSHBruteEnabled() {
+		t.Fatal("expected reloaded config to preserve auto_ban_ssh_brute: false")
+	}
+
+	// 4. Explicit policy.auto_ban_ssh_brute: true round-trips as enabled.
+	optInPath := filepath.Join(dir, "optin.yaml")
+	if err := os.WriteFile(optInPath, []byte("role: solo\nnode_name: vps-3\npolicy:\n  auto_ban_ssh_brute: true\n"), 0o600); err != nil {
+		t.Fatalf("write optin config: %v", err)
+	}
+	optInCfg, err := Load(optInPath)
+	if err != nil {
+		t.Fatalf("Load optin config: %v", err)
+	}
+	if optInCfg.Policy.AutoBanSSHBrute == nil || !*optInCfg.Policy.AutoBanSSHBrute || !optInCfg.Policy.AutoBanSSHBruteEnabled() {
+		t.Fatalf("expected explicit auto_ban_ssh_brute: true, got %+v", optInCfg.Policy.AutoBanSSHBrute)
+	}
+}
+
+func TestV052AIModeDefaultsNormalizationAndValidation(t *testing.T) {
+	def := DefaultConfig()
+	if def.Provider.AIMode != core.AIModeBalanced {
+		t.Fatalf("DefaultConfig().Provider.AIMode = %q, want %q", def.Provider.AIMode, core.AIModeBalanced)
+	}
+	if got := def.Provider.EffectiveAIMode(); got != core.AIModeBalanced {
+		t.Fatalf("EffectiveAIMode() = %q, want %q", got, core.AIModeBalanced)
+	}
+
+	for _, tc := range []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{"eco", core.AIModeEco, true},
+		{" BALANCED ", core.AIModeBalanced, true},
+		{"Deep", core.AIModeDeep, true},
+		{"", "", false},
+		{"turbo", "", false},
+	} {
+		got, ok := NormalizeAIMode(tc.in)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("NormalizeAIMode(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+
+	var empty ProviderConfig
+	if got := empty.EffectiveAIMode(); got != core.AIModeBalanced {
+		t.Fatalf("empty EffectiveAIMode() = %q, want %q", got, core.AIModeBalanced)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Provider.AIMode = "  ECO "
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate valid ai_mode: %v", err)
+	}
+	if cfg.Provider.AIMode != core.AIModeEco {
+		t.Fatalf("Validate should normalize ai_mode in place, got %q", cfg.Provider.AIMode)
+	}
+
+	cfg.Provider.AIMode = "invalid-mode"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate must reject unsupported provider.ai_mode")
 	}
 }

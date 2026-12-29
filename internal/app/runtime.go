@@ -191,6 +191,9 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 			return len(sigs), nil
 		},
 		func(vCtx context.Context) ([]core.VulnFinding, bool, error) {
+			if sub.Vulns == nil {
+				return nil, false, errors.New("vulnerability collector disabled")
+			}
 			if _, err := sub.Vulns.Collect(vCtx); err != nil {
 				return nil, false, err
 			}
@@ -233,18 +236,20 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		})
 	}
 
-	sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
-		payload := map[string]any{
-			"signal": sig,
-			"pid":    pid,
-			"froze":  froze,
-		}
-		mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := client.SendMayday(mCtx, "mayday:"+sig.Source, payload); err != nil {
-			slog.Warn("mayday send failed", "err", err)
-		}
-	})
+	if sub.Intrusion != nil {
+		sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
+			payload := map[string]any{
+				"signal": sig,
+				"pid":    pid,
+				"froze":  froze,
+			}
+			mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := client.SendMayday(mCtx, "mayday:"+sig.Source, payload); err != nil {
+				slog.Warn("mayday send failed", "err", err)
+			}
+		})
+	}
 
 	sub.Manager.SetSignalHandlerWithResult(makeNodeSignalHandler(sub.Services, client))
 
@@ -263,13 +268,15 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 			sub.Guard.AddProtectedInfraHostURLs(rCtx, urls...)
 		}()
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			slog.Warn("canary watcher exited", "err", err)
-		}
-	}()
+	if sub.Intrusion != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sub.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("canary watcher exited", "err", err)
+			}
+		}()
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -471,16 +478,18 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		return a.ingestSignal(sCtx, sig, true)
 	})
 
-	sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
-		sig.ForceImmediate = true
-		sig.Severity = core.SeverityCritical
-		if sig.RawData == nil {
-			sig.RawData = map[string]any{}
-		}
-		sig.RawData["pid"] = pid
-		sig.RawData["froze"] = froze
-		sub.Manager.Accept(runCtx, sig)
-	})
+	if sub.Intrusion != nil {
+		sub.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
+			sig.ForceImmediate = true
+			sig.Severity = core.SeverityCritical
+			if sig.RawData == nil {
+				sig.RawData = map[string]any{}
+			}
+			sig.RawData["pid"] = pid
+			sig.RawData["froze"] = froze
+			sub.Manager.Accept(runCtx, sig)
+		})
+	}
 
 	webSrv := web.New(a.buildWebDeps())
 	webHTTP, webScheme, err := buildWebHTTPServer(cfg, webSrv.Handler())
@@ -566,13 +575,15 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		}()
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := sub.Intrusion.StartCanaryWatcher(runCtx); err != nil && !errors.Is(err, context.Canceled) {
-			slog.Warn("canary watcher exited", "err", err)
-		}
-	}()
+	if sub.Intrusion != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sub.Intrusion.StartCanaryWatcher(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("canary watcher exited", "err", err)
+			}
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
