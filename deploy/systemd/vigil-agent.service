@@ -1,0 +1,45 @@
+[Unit]
+Description=Vigil Unprivileged Linux Node Security Agent
+Documentation=https://github.com/Dreamer0iQ/vigil
+After=network-online.target vigil-execd.service
+Wants=network-online.target vigil-execd.service
+
+[Service]
+Type=simple
+User=vigil
+Group=vigil
+EnvironmentFile=-/etc/vigil/vigil.env
+ExecStart=/usr/bin/vigil-agent --config /etc/vigil/config.yaml --execd-socket /run/vigil/execd.sock
+Restart=always
+RestartSec=5
+
+# Fully unprivileged execution — all privileged actions delegate to vigil-execd
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/vigil
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Resource ceiling
+MemoryMax=256M
+Environment=GOMEMLIMIT=128MiB
+CPUQuota=15%
+OOMScoreAdjust=-300
+LimitNOFILE=32768
+
+[Install]
+WantedBy=multi-user.target

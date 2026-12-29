@@ -1,0 +1,45 @@
+[Unit]
+Description=Vigil Unprivileged Hub Control-Plane Daemon
+Documentation=https://github.com/Dreamer0iQ/vigil
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vigil
+Group=vigil
+EnvironmentFile=-/etc/vigil/vigil.env
+ExecStart=/usr/bin/vigil-hub --config /etc/vigil/config.yaml
+Restart=always
+RestartSec=5
+
+# Unprivileged control plane — requires zero root privileges or fanotify
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vigil /etc/vigil
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Resource ceiling
+MemoryMax=512M
+Environment=GOMEMLIMIT=384MiB
+CPUQuota=30%
+OOMScoreAdjust=-300
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

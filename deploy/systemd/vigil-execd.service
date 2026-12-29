@@ -1,0 +1,46 @@
+[Unit]
+Description=Vigil Privileged Execution & Fanotify Helper Daemon
+Documentation=https://github.com/Dreamer0iQ/vigil
+After=local-fs.target
+Before=vigil-agent.service
+
+[Service]
+Type=simple
+User=root
+Group=vigil
+EnvironmentFile=-/etc/vigil/vigil.env
+ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigil/config.yaml --allow-user vigil --socket-group vigil
+Restart=on-failure
+RestartSec=3
+
+# Runtime socket directory (/run/vigil owned by root:vigil, mode 0750)
+RuntimeDirectory=vigil
+RuntimeDirectoryMode=0750
+UMask=0027
+
+# Strict network & capability containment (zero TCP/UDP sockets, zero HTTP)
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Resource ceiling
+MemoryMax=128M
+Environment=GOMEMLIMIT=64MiB
+OOMScoreAdjust=-500
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target
