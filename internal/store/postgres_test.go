@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1298,4 +1299,93 @@ func runConcurrentUpsertSignalIncidentStress(t *testing.T, st core.Store) {
 	if len(incs) != fingerprints {
 		t.Fatalf("expected exactly %d deduplicated open incidents, got %d", fingerprints, len(incs))
 	}
+}
+
+func TestPostgresStoreAuditV042Fixes(t *testing.T) {
+	dsn := testPostgresDSN()
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL v0.4.2 audit tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("Open postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE event_chain DISABLE TRIGGER trg_event_chain_no_truncate`); err != nil {
+		t.Fatalf("disable truncate trigger: %v", err)
+	}
+	_, err = st.pool.Exec(ctx, `
+		TRUNCATE TABLE
+			incidents, agent_steps, audit_actions, trust_rules,
+			baselines, vulns, nodes, node_snapshots, event_chain, llm_usage,
+			evidence, metrics_history
+		RESTART IDENTITY
+	`)
+	_, enableErr := st.pool.Exec(ctx, `ALTER TABLE event_chain ENABLE TRIGGER trg_event_chain_no_truncate`)
+	if enableErr != nil {
+		t.Fatalf("re-enable truncate trigger: %v", enableErr)
+	}
+	if err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	runAuditV042StoreTests(t, st)
+}
+
+func TestPostgresListMetricsSQLHasIDDescTieBreaker(t *testing.T) {
+	src, err := os.ReadFile("pg_fleet.go")
+	if err != nil {
+		t.Fatalf("read pg_fleet.go: %v", err)
+	}
+	fnIdx := strings.Index(string(src), "func (s *PostgresStore) ListMetrics(")
+	if fnIdx < 0 {
+		t.Fatal("PostgresStore.ListMetrics not found")
+	}
+	endIdx := strings.Index(string(src)[fnIdx:], "\n}\n")
+	if endIdx < 0 {
+		t.Fatal("end of PostgresStore.ListMetrics not found")
+	}
+	body := string(src)[fnIdx : fnIdx+endIdx]
+	if !strings.Contains(body, "ORDER BY ts DESC, id DESC") {
+		t.Fatalf("PostgresStore.ListMetrics must include ', id DESC' tie-breaker:\n%s", body)
+	}
+}
+
+func TestPostgresStoreR12AndHardeningContract(t *testing.T) {
+	dsn := testPostgresDSN()
+	if dsn == "" {
+		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL R12/hardening contract tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("Open postgres: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE event_chain DISABLE TRIGGER trg_event_chain_no_truncate`); err != nil {
+		t.Fatalf("disable truncate trigger: %v", err)
+	}
+	_, err = st.pool.Exec(ctx, `
+		TRUNCATE TABLE
+			incidents, agent_steps, audit_actions, trust_rules,
+			baselines, vulns, nodes, node_snapshots, event_chain, llm_usage,
+			evidence, metrics_history
+		RESTART IDENTITY
+	`)
+	_, enableErr := st.pool.Exec(ctx, `ALTER TABLE event_chain ENABLE TRIGGER trg_event_chain_no_truncate`)
+	if enableErr != nil {
+		t.Fatalf("re-enable truncate trigger: %v", enableErr)
+	}
+	if err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	runR12AndHardeningContractTests(t, st)
 }

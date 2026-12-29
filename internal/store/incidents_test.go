@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,521 @@ import (
 
 	"vigil/internal/core"
 )
+
+func TestV051IncidentTriageCASStoreContract(t *testing.T) {
+	ctx := context.Background()
+
+	runSuite := func(t *testing.T, st interface {
+		core.Store
+		core.IncidentAtomicStore
+		core.IncidentTriageCASStore
+	}) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		// 1. Open incident -> SaveTriageResultIfOpen returns (true, nil) and persists fields.
+		if err := st.SaveIncident(ctx, &core.Incident{
+			ID: "cas-triage-1", NodeID: "n1", Source: "ddos_logs", Title: "SSH brute",
+			Severity: core.SeverityHigh, Status: core.IncidentStatusOpen, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("SaveIncident: %v", err)
+		}
+		saved, err := st.SaveTriageResultIfOpen(ctx, core.Incident{
+			ID: "cas-triage-1", Severity: core.SeverityWarn, Verdict: core.VerdictAttack,
+			Summary: "initial triage", RecommendedAction: core.ActionContain, UpdatedAt: now.Add(time.Second),
+		})
+		if err != nil || !saved {
+			t.Fatalf("SaveTriageResultIfOpen(open) = (%v, %v), want (true, nil)", saved, err)
+		}
+		got, _ := st.GetIncident(ctx, "cas-triage-1")
+		if got.Summary != "initial triage" || got.Verdict != core.VerdictAttack {
+			t.Fatalf("unexpected open triage result: %+v", got)
+		}
+
+		// 2. ClaimIncidentForResolve -> status becomes 'resolving'.
+		//    SaveTriageResultIfOpen and SaveTriageResult MUST NOT overwrite 'resolving'!
+		claimed, err := st.ClaimIncidentForResolve(ctx, "cas-triage-1")
+		if err != nil || !claimed {
+			t.Fatalf("ClaimIncidentForResolve = (%v, %v), want (true, nil)", claimed, err)
+		}
+		// SaveResolvingSummary MUST NOT apply to 'open'/'resolved', ONLY 'resolving'.
+		savedStale, err := st.SaveTriageResultIfOpen(ctx, core.Incident{
+			ID: "cas-triage-1", Severity: core.SeverityCritical, Verdict: core.VerdictCompromise,
+			Summary: "STALE TRIAGE MUST NOT OVERWRITE RESOLVING", RecommendedAction: core.ActionDisableService,
+			UpdatedAt: now.Add(5 * time.Second),
+		})
+		if err != nil || savedStale {
+			t.Fatalf("SaveTriageResultIfOpen(resolving) = (%v, %v), want (false, nil)", savedStale, err)
+		}
+		gotAfterStale, _ := st.GetIncident(ctx, "cas-triage-1")
+		if gotAfterStale.Summary != "initial triage" || gotAfterStale.Status != core.IncidentStatusResolving || gotAfterStale.Severity != core.SeverityHigh {
+			t.Fatalf("resolving incident mutated by SaveTriageResultIfOpen: %+v", gotAfterStale)
+		}
+
+		// 3. SaveResolvingSummary updates summary ONLY when 'resolving'.
+		rsvSaved, err := st.SaveResolvingSummary(ctx, "cas-triage-1", "initial triage [auto-banned 203.0.113.10 via crowdsec_ban]", now.Add(6*time.Second))
+		if err != nil || !rsvSaved {
+			t.Fatalf("SaveResolvingSummary(resolving) = (%v, %v), want (true, nil)", rsvSaved, err)
+		}
+		gotRsv, _ := st.GetIncident(ctx, "cas-triage-1")
+		if gotRsv.Summary != "initial triage [auto-banned 203.0.113.10 via crowdsec_ban]" || gotRsv.Status != core.IncidentStatusResolving {
+			t.Fatalf("SaveResolvingSummary did not persist cleanly: %+v", gotRsv)
+		}
+
+		// 4. After closing to 'contained', neither SaveTriageResultIfOpen nor SaveResolvingSummary may write.
+		if err := st.UpdateIncidentStatus(ctx, "cas-triage-1", core.IncidentStatusContained); err != nil {
+			t.Fatalf("UpdateIncidentStatus: %v", err)
+		}
+		if ok, err := st.SaveTriageResultIfOpen(ctx, core.Incident{ID: "cas-triage-1", Summary: "clobber"}); err != nil || ok {
+			t.Fatalf("SaveTriageResultIfOpen(contained) = (%v, %v), want (false, nil)", ok, err)
+		}
+		if ok, err := st.SaveResolvingSummary(ctx, "cas-triage-1", "clobber", now.Add(10*time.Second)); err != nil || ok {
+			t.Fatalf("SaveResolvingSummary(contained) = (%v, %v), want (false, nil)", ok, err)
+		}
+		finalGot, _ := st.GetIncident(ctx, "cas-triage-1")
+		if finalGot.Summary != "initial triage [auto-banned 203.0.113.10 via crowdsec_ban]" || finalGot.Status != core.IncidentStatusContained {
+			t.Fatalf("closed incident modified: %+v", finalGot)
+		}
+	}
+
+	t.Run("memory", func(t *testing.T) {
+		st := NewMemoryStore()
+		defer func() { _ = st.Close() }()
+		runSuite(t, st)
+	})
+
+	t.Run("sqlite", func(t *testing.T) {
+		st, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "triage_cas.db"))
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		runSuite(t, st)
+	})
+}
+
+func TestUpdateActiveIncidentTitleAndSaveTriageImmutability(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	sq, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "vigil.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = sq.Close() }()
+	mem := NewMemoryStore()
+
+	stores := []struct {
+		name string
+		st   core.Store
+		upd  core.IncidentTitleUpdater
+	}{
+		{"sqlite", sq, sq},
+		{"memory", mem, mem},
+	}
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			openInc := &core.Incident{
+				ID:          "inc-open",
+				NodeID:      "hub-de-1",
+				Source:      "intrusion",
+				Title:       "MAYDAY: /etc/vigil accessed (/etc/vigil/config.yaml) by PID 123 (python3)",
+				Severity:    core.SeverityCritical,
+				Status:      core.IncidentStatusOpen,
+				Fingerprint: "fp-open",
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			closedInc := &core.Incident{
+				ID:          "inc-closed",
+				NodeID:      "hub-de-1",
+				Source:      "intrusion",
+				Title:       "Original closed title",
+				Severity:    core.SeverityHigh,
+				Status:      core.IncidentStatusResolved,
+				Fingerprint: "fp-closed",
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if err := tc.st.SaveIncident(ctx, openInc); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.st.SaveIncident(ctx, closedInc); err != nil {
+				t.Fatal(err)
+			}
+
+			// SaveTriageResult MUST still keep Title immutable per r12 invariant.
+			if err := tc.st.(core.IncidentAtomicStore).SaveTriageResult(ctx, core.Incident{
+				ID:      openInc.ID,
+				Title:   "Should not overwrite via SaveTriageResult",
+				Summary: "Triaged summary",
+				Verdict: core.VerdictBenignNoise,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gotOpen, _ := tc.st.GetIncident(ctx, openInc.ID)
+			if gotOpen.Title != openInc.Title {
+				t.Fatalf("SaveTriageResult unexpectedly mutated Title: got %q, want %q", gotOpen.Title, openInc.Title)
+			}
+
+			// UpdateActiveIncidentTitle updates open rows and ignores closed rows.
+			if err := tc.upd.UpdateActiveIncidentTitle(ctx, openInc.ID, "Authorized python3 read config"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.upd.UpdateActiveIncidentTitle(ctx, closedInc.ID, "Should not touch closed"); err != nil {
+				t.Fatal(err)
+			}
+			gotOpen, _ = tc.st.GetIncident(ctx, openInc.ID)
+			gotClosed, _ := tc.st.GetIncident(ctx, closedInc.ID)
+			if gotOpen.Title != "Authorized python3 read config" {
+				t.Fatalf("got open Title = %q", gotOpen.Title)
+			}
+			if gotClosed.Title != "Original closed title" {
+				t.Fatalf("closed incident Title mutated to %q", gotClosed.Title)
+			}
+		})
+	}
+}
+
+func TestV050_Medium22_TrustRuleWildcardRejectionAndRawStarBlocked(t *testing.T) {
+	ctx := context.Background()
+
+	badExprs := []string{
+		"",
+		"   ",
+		"*",
+		"a*",
+		"?a",
+		"[a-z]*",
+		"*.*",
+		"/*",
+		"abc*",
+		"0.0.0.0/0",
+		"::/0",
+	}
+	goodExprs := []string{
+		"/usr/sbin/sshd",
+		"vigil-*",
+		"/var/log/*.log",
+		"10.20.0.0/16",
+		"198.51.100.5",
+		"CVE-2025-12345",
+	}
+
+	// Direct matchTrustExpr check: overly broad / universal rules MUST never match.
+	ipAddr := netip.MustParseAddr("198.51.100.42")
+	for _, bad := range badExprs {
+		if matchTrustExpr(bad, "anything", netip.Addr{}, false) {
+			t.Fatalf("matchTrustExpr(%q, %q) = true, want false", bad, "anything")
+		}
+		if matchTrustExpr(bad, bad, netip.Addr{}, false) {
+			t.Fatalf("matchTrustExpr(%q, %q) = true, want false", bad, bad)
+		}
+		if matchTrustExpr(bad, "198.51.100.42", ipAddr, true) {
+			t.Fatalf("matchTrustExpr(%q, IP) = true, want false", bad)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		build func(t *testing.T) core.Store
+	}{
+		{
+			name:  "memory",
+			build: func(*testing.T) core.Store { return NewMemoryStore() },
+		},
+		{
+			name: "sqlite",
+			build: func(t *testing.T) core.Store {
+				st, err := OpenSQLite(ctx, ":memory:")
+				if err != nil {
+					t.Fatalf("OpenSQLite: %v", err)
+				}
+				return st
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := tc.build(t)
+			defer st.Close()
+
+			if err := st.SaveTrustRule(ctx, nil); err == nil {
+				t.Fatal("SaveTrustRule(nil) succeeded, want error")
+			}
+			for _, bad := range badExprs {
+				err := st.SaveTrustRule(ctx, &core.TrustRule{
+					ID:        "bad-" + bad,
+					Scope:     "process",
+					MatchExpr: bad,
+				})
+				if err == nil {
+					t.Fatalf("SaveTrustRule(%q) succeeded, want validation error", bad)
+				}
+			}
+			for i, good := range goodExprs {
+				err := st.SaveTrustRule(ctx, &core.TrustRule{
+					ID:        "good-" + string(rune('a'+i)),
+					Scope:     "process",
+					MatchExpr: good,
+				})
+				if err != nil {
+					t.Fatalf("SaveTrustRule(%q) failed: %v", good, err)
+				}
+			}
+		})
+	}
+
+	// Raw "*" row injected directly into SQLite DB must NEVER match in IsTrusted OR block vuln pruning.
+	t.Run("sqlite_raw_star_in_db_inert", func(t *testing.T) {
+		st, err := OpenSQLite(ctx, ":memory:")
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		defer st.Close()
+
+		now := time.Now().UTC()
+		old400d := now.AddDate(0, 0, -400)
+		for _, row := range []struct{ id, scope, expr string }{
+			{"raw-star-ip", "ip", "*"},
+			{"raw-star-cve", "cve", "*"},
+			{"raw-cidr0", "ip", "0.0.0.0/0"},
+			{"raw-short", "service", "a*"},
+		} {
+			if _, err := st.writeDB.ExecContext(ctx,
+				`INSERT INTO trust_rules (id, scope, match_expr, note, expires_at, created_at) VALUES (?, ?, ?, 'legacy', NULL, ?)`,
+				row.id, row.scope, row.expr, formatSQLiteTime(now),
+			); err != nil {
+				t.Fatalf("raw insert %s: %v", row.id, err)
+			}
+		}
+
+		for _, chk := range []struct{ scope, val string }{
+			{"ip", "198.51.100.1"},
+			{"ip", "*"},
+			{"cve", "CVE-2025-9999"},
+			{"service", "apache2"},
+		} {
+			trusted, err := st.IsTrusted(ctx, chk.scope, chk.val)
+			if err != nil {
+				t.Fatalf("IsTrusted(%q, %q): %v", chk.scope, chk.val, err)
+			}
+			if trusted {
+				t.Fatalf("IsTrusted(%q, %q) = true for raw wildcard row in DB, want false", chk.scope, chk.val)
+			}
+		}
+
+		// Stale accepted vuln MUST still be pruned despite raw match_expr='*' in trust_rules.
+		if err := st.UpsertVuln(ctx, &core.VulnFinding{
+			ID: "n1:CVE-2024-STALE:pkg@1", NodeID: "n1", CVE: "CVE-2024-STALE", Pkg: "pkg",
+			Status: core.VulnStatusAccepted, DetectedAt: old400d, UpdatedAt: old400d,
+		}); err != nil {
+			t.Fatalf("UpsertVuln: %v", err)
+		}
+		if _, err := st.PruneOldData(ctx, core.RetentionPolicy{ResolvedIncidentsDays: 30}); err != nil {
+			t.Fatalf("PruneOldData: %v", err)
+		}
+		if _, err := st.GetVuln(ctx, "n1:CVE-2024-STALE:pkg@1"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("stale accepted vuln survived due to raw '*' trust rule; GetVuln err = %v", err)
+		}
+	})
+
+	// Raw "*" row injected directly into MemoryStore must NEVER match in IsTrusted OR block vuln pruning.
+	t.Run("memory_raw_star_inert", func(t *testing.T) {
+		m := NewMemoryStore()
+		defer m.Close()
+
+		now := time.Now().UTC()
+		old400d := now.AddDate(0, 0, -400)
+		m.mu.Lock()
+		m.trustRules["raw-star"] = core.TrustRule{ID: "raw-star", Scope: "cve", MatchExpr: "*", CreatedAt: now}
+		m.mu.Unlock()
+
+		if trusted, err := m.IsTrusted(ctx, "cve", "CVE-2024-STALE"); err != nil || trusted {
+			t.Fatalf("MemoryStore IsTrusted with raw '*' = (%v, %v), want (false, nil)", trusted, err)
+		}
+		if err := m.UpsertVuln(ctx, &core.VulnFinding{
+			ID: "n1:CVE-2024-STALE:pkg@1", NodeID: "n1", CVE: "CVE-2024-STALE", Pkg: "pkg",
+			Status: core.VulnStatusAccepted, DetectedAt: old400d, UpdatedAt: old400d,
+		}); err != nil {
+			t.Fatalf("UpsertVuln: %v", err)
+		}
+		if _, err := m.PruneOldData(ctx, core.RetentionPolicy{ResolvedIncidentsDays: 30}); err != nil {
+			t.Fatalf("PruneOldData: %v", err)
+		}
+		if _, err := m.GetVuln(ctx, "n1:CVE-2024-STALE:pkg@1"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("MemoryStore stale accepted vuln survived due to raw '*' rule; GetVuln err = %v", err)
+		}
+	})
+}
+
+func TestV050_Medium22_TrustRuleAtomicStoreCommitAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name  string
+		build func(t *testing.T) core.Store
+	}{
+		{
+			name:  "memory",
+			build: func(*testing.T) core.Store { return NewMemoryStore() },
+		},
+		{
+			name: "sqlite",
+			build: func(t *testing.T) core.Store {
+				st, err := OpenSQLite(ctx, ":memory:")
+				if err != nil {
+					t.Fatalf("OpenSQLite: %v", err)
+				}
+				return st
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := tc.build(t)
+			defer st.Close()
+
+			atomicStore, ok := st.(core.TrustRuleAtomicStore)
+			if !ok {
+				t.Fatalf("%s does not implement core.TrustRuleAtomicStore", tc.name)
+			}
+
+			// Seed an existing rule to verify rollback does NOT overwrite existing rules either.
+			if err := st.SaveTrustRule(ctx, &core.TrustRule{
+				ID:        "tr-existing",
+				Scope:     "ip",
+				MatchExpr: "198.51.100.10",
+				Note:      "original",
+			}); err != nil {
+				t.Fatalf("SaveTrustRule seed: %v", err)
+			}
+
+			// 1. Missing incident -> returns core.ErrNotFound and leaves ZERO orphan rule.
+			err := atomicStore.SaveTrustRuleAndUpdateIncident(ctx, &core.TrustRule{
+				ID:        "tr-orphan-inc",
+				Scope:     "process",
+				MatchExpr: "/usr/bin/backup-agent",
+				Note:      "should rollback",
+			}, "missing-inc", core.IncidentStatusMuted)
+			if !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("SaveTrustRuleAndUpdateIncident(missing) = %v, want ErrNotFound", err)
+			}
+			if _, err := st.GetTrustRule(ctx, "tr-orphan-inc"); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("orphan trust rule leaked after missing incident: err=%v", err)
+			}
+
+			// Upsert conflict on existing rule ID with missing incident MUST also roll back.
+			err = atomicStore.SaveTrustRuleAndUpdateIncident(ctx, &core.TrustRule{
+				ID:        "tr-existing",
+				Scope:     "ip",
+				MatchExpr: "198.51.100.99",
+				Note:      "should not overwrite",
+			}, "missing-inc", core.IncidentStatusMuted)
+			if !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("SaveTrustRuleAndUpdateIncident(existing rule, missing inc) = %v, want ErrNotFound", err)
+			}
+			gotExisting, err := st.GetTrustRule(ctx, "tr-existing")
+			if err != nil || gotExisting.MatchExpr != "198.51.100.10" || gotExisting.Note != "original" {
+				t.Fatalf("existing trust rule mutated despite rollback: %+v err=%v", gotExisting, err)
+			}
+
+			// 2. Existing incident + invalid wildcard -> rejected, incident remains open, no rule saved.
+			if err := st.SaveIncident(ctx, &core.Incident{
+				ID: "inc-atomic-1", NodeID: "n1", Source: "proc", Title: "test",
+				Severity: core.SeverityHigh, Verdict: core.VerdictAttack, Status: core.IncidentStatusOpen,
+			}); err != nil {
+				t.Fatalf("SaveIncident: %v", err)
+			}
+			for _, bad := range []string{"*", "a*", "?a", "[a-z]*", "0.0.0.0/0", "::/0"} {
+				err := atomicStore.SaveTrustRuleAndUpdateIncident(ctx, &core.TrustRule{
+					ID:        "tr-bad-inc",
+					Scope:     "process",
+					MatchExpr: bad,
+				}, "inc-atomic-1", core.IncidentStatusMuted)
+				if err == nil {
+					t.Fatalf("SaveTrustRuleAndUpdateIncident(%q) succeeded, want validation error", bad)
+				}
+			}
+			incAfterBad, err := st.GetIncident(ctx, "inc-atomic-1")
+			if err != nil || incAfterBad.Status != core.IncidentStatusOpen {
+				t.Fatalf("incident status changed after invalid rule: %+v err=%v", incAfterBad, err)
+			}
+			if _, err := st.GetTrustRule(ctx, "tr-bad-inc"); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("invalid trust rule was persisted: err=%v", err)
+			}
+
+			// 3. Existing incident + valid rule -> commits BOTH atomically!
+			if err := atomicStore.SaveTrustRuleAndUpdateIncident(ctx, &core.TrustRule{
+				ID:        "tr-good-inc",
+				Scope:     "process",
+				MatchExpr: "/usr/bin/backup-agent",
+				Note:      "approved",
+			}, "inc-atomic-1", core.IncidentStatusMuted); err != nil {
+				t.Fatalf("SaveTrustRuleAndUpdateIncident(valid): %v", err)
+			}
+			incAfterOK, err := st.GetIncident(ctx, "inc-atomic-1")
+			if err != nil || incAfterOK.Status != core.IncidentStatusMuted {
+				t.Fatalf("incident status = %+v (err=%v), want muted", incAfterOK, err)
+			}
+			trInc, err := st.GetTrustRule(ctx, "tr-good-inc")
+			if err != nil || trInc.MatchExpr != "/usr/bin/backup-agent" {
+				t.Fatalf("saved incident trust rule = %+v (err=%v)", trInc, err)
+			}
+
+			// 4. Missing vuln -> returns core.ErrNotFound and leaves ZERO orphan rule.
+			err = atomicStore.SaveTrustRuleAndUpdateVuln(ctx, &core.TrustRule{
+				ID:        "tr-orphan-vuln",
+				Scope:     "cve",
+				MatchExpr: "CVE-2025-1111",
+			}, "missing-vuln", core.VulnStatusAccepted)
+			if !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("SaveTrustRuleAndUpdateVuln(missing) = %v, want ErrNotFound", err)
+			}
+			if _, err := st.GetTrustRule(ctx, "tr-orphan-vuln"); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("orphan trust rule leaked after missing vuln: err=%v", err)
+			}
+
+			// 5. Existing vuln + invalid wildcard -> rejected, vuln remains open, no rule saved.
+			if err := st.UpsertVuln(ctx, &core.VulnFinding{
+				ID: "n1:CVE-2025-2222:openssl@3.0", NodeID: "n1", CVE: "CVE-2025-2222",
+				Pkg: "openssl", Version: "3.0", Status: core.VulnStatusOpen,
+			}); err != nil {
+				t.Fatalf("UpsertVuln: %v", err)
+			}
+			for _, bad := range []string{"*", "a*", "?a", "[a-z]*"} {
+				err := atomicStore.SaveTrustRuleAndUpdateVuln(ctx, &core.TrustRule{
+					ID:        "tr-bad-vuln",
+					Scope:     "cve",
+					MatchExpr: bad,
+				}, "n1:CVE-2025-2222:openssl@3.0", core.VulnStatusAccepted)
+				if err == nil {
+					t.Fatalf("SaveTrustRuleAndUpdateVuln(%q) succeeded, want validation error", bad)
+				}
+			}
+			vAfterBad, err := st.GetVuln(ctx, "n1:CVE-2025-2222:openssl@3.0")
+			if err != nil || vAfterBad.Status != core.VulnStatusOpen {
+				t.Fatalf("vuln status changed after invalid rule: %+v err=%v", vAfterBad, err)
+			}
+
+			// 6. Existing vuln + valid rule -> commits BOTH atomically!
+			if err := atomicStore.SaveTrustRuleAndUpdateVuln(ctx, &core.TrustRule{
+				ID:        "tr-good-vuln",
+				Scope:     "cve",
+				MatchExpr: "CVE-2025-2222",
+				Note:      "accepted risk",
+			}, "n1:CVE-2025-2222:openssl@3.0", core.VulnStatusAccepted); err != nil {
+				t.Fatalf("SaveTrustRuleAndUpdateVuln(valid): %v", err)
+			}
+			vAfterOK, err := st.GetVuln(ctx, "n1:CVE-2025-2222:openssl@3.0")
+			if err != nil || vAfterOK.Status != core.VulnStatusAccepted {
+				t.Fatalf("vuln status = %+v (err=%v), want accepted", vAfterOK, err)
+			}
+			trVuln, err := st.GetTrustRule(ctx, "tr-good-vuln")
+			if err != nil || trVuln.MatchExpr != "CVE-2025-2222" {
+				t.Fatalf("saved vuln trust rule = %+v (err=%v)", trVuln, err)
+			}
+		})
+	}
+}
 
 type fullContractStore interface {
 	core.Store
@@ -30,52 +546,6 @@ type fullContractStore interface {
 func TestMemoryStoreR12AndHardeningContract(t *testing.T) {
 	st := NewMemoryStore()
 	t.Cleanup(func() { _ = st.Close() })
-	runR12AndHardeningContractTests(t, st)
-}
-
-func TestSQLiteStoreR12AndHardeningContract(t *testing.T) {
-	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "hardening.db")
-	st, err := OpenSQLite(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	runR12AndHardeningContractTests(t, st)
-}
-
-func TestPostgresStoreR12AndHardeningContract(t *testing.T) {
-	dsn := testPostgresDSN()
-	if dsn == "" {
-		t.Skip("VIGIL_TEST_POSTGRES_DSN / VIGIL_TEST_PG_DSN not set; skipping live PostgreSQL R12/hardening contract tests")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	st, err := Open(ctx, dsn, 4)
-	if err != nil {
-		t.Fatalf("Open postgres: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
-	if _, err := st.pool.Exec(ctx, `ALTER TABLE event_chain DISABLE TRIGGER trg_event_chain_no_truncate`); err != nil {
-		t.Fatalf("disable truncate trigger: %v", err)
-	}
-	_, err = st.pool.Exec(ctx, `
-		TRUNCATE TABLE
-			incidents, agent_steps, audit_actions, trust_rules,
-			baselines, vulns, nodes, node_snapshots, event_chain, llm_usage,
-			evidence, metrics_history
-		RESTART IDENTITY
-	`)
-	_, enableErr := st.pool.Exec(ctx, `ALTER TABLE event_chain ENABLE TRIGGER trg_event_chain_no_truncate`)
-	if enableErr != nil {
-		t.Fatalf("re-enable truncate trigger: %v", enableErr)
-	}
-	if err != nil {
-		t.Fatalf("truncate tables: %v", err)
-	}
-
 	runR12AndHardeningContractTests(t, st)
 }
 

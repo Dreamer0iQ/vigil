@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -227,5 +229,153 @@ func TestProbeAndPairDynamicManualAndNotInstalled(t *testing.T) {
 	})
 	if !errors.Is(err, ErrVigilNotInstalled) {
 		t.Fatalf("expected ErrVigilNotInstalled, got %v", err)
+	}
+}
+
+func TestParseVigilTokenOutputRejectsNonLoopbackAndDirtyURLs(t *testing.T) {
+	badOutputs := []struct {
+		name string
+		out  string
+	}{
+		{"metadata SSRF", "Web UI URL: http://169.254.169.254\nAccess Token: tok1\n"},
+		{"private LAN SSRF", "Web UI URL: http://10.0.0.5:9090\nAccess Token: tok1\n"},
+		{"external domain SSRF", "Web UI URL: https://evil.example:9090\nAccess Token: tok1\n"},
+		{"userinfo smuggling", "Web UI URL: http://admin:pw@127.0.0.1:9090\nAccess Token: tok1\n"},
+		{"path smuggling", "Web UI URL: http://127.0.0.1:9090/latest/meta-data\nAccess Token: tok1\n"},
+		{"query smuggling", "Web UI URL: http://127.0.0.1:9090?foo=bar\nAccess Token: tok1\n"},
+		{"fragment smuggling", "Web UI URL: http://127.0.0.1:9090#frag\nAccess Token: tok1\n"},
+		{"non-http scheme", "Web UI URL: gopher://127.0.0.1:9090\nAccess Token: tok1\n"},
+		{"whitespace in token", "Web UI URL: http://127.0.0.1:9090\nAccess Token: tok bad\n"},
+	}
+
+	for _, tc := range badOutputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if u, tok, ok := ParseVigilTokenOutput(tc.out); ok {
+				t.Fatalf("expected ParseVigilTokenOutput to reject %s, got url=%q tok=%q", tc.name, u, tok)
+			}
+		})
+	}
+
+	// OSC 52 / BiDi in token output is cleanly stripped for valid loopback URL.
+	cleanOut := "\x1b]52;c;ZXZpbA==\x07Web UI URL: http://127.0.0.1:9090\nAccess Token: safe-tok\u202e\n"
+	u, tok, ok := ParseVigilTokenOutput(cleanOut)
+	if !ok || u != "http://127.0.0.1:9090" || tok != "safe-tok" {
+		t.Fatalf("expected sanitized valid output, got (%q, %q, %v)", u, tok, ok)
+	}
+}
+
+func TestProbeAndPairSanitizesVersionPrefersSSHAliasAndPreventsOverwrite(t *testing.T) {
+	keyPath, _, pub := generateTestEd25519Key(t, "")
+	const hubToken = "pair-token"
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+hubToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// Malicious remote Hub claims node_name="prod" trying to overwrite operator's prod profile!
+		_ = json.NewEncoder(w).Encode(Overview{
+			NodeName: "prod",
+			Role:     core.RoleHub,
+			Status:   core.SurvivalOK,
+		})
+	}))
+	defer hubSrv.Close()
+
+	sshSrv := startTestSSHServer(t, testSSHServerConfig{
+		AllowedPubKeys:   []ssh.PublicKey{pub},
+		AllowDirectTCPIP: true,
+		ExecHandler: func(cmd string) (string, uint32) {
+			if strings.Contains(cmd, "vigil version") {
+				return "◎ vigil v0.3.2\x1b]52;c;ZXZpbA==\x07\u202e (abc)\n", 0
+			}
+			if strings.Contains(cmd, "vigil token") {
+				return fmt.Sprintf("Web UI URL: %s\nAccess Token: %s\n", hubSrv.URL, hubToken), 0
+			}
+			return "", 1
+		},
+	})
+
+	// Configure ~/.ssh/config with alias "staging-eu".
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	cfgTxt := fmt.Sprintf("Host staging-eu\n    HostName %s\n    Port %d\n    User ops\n    IdentityFile %s\n",
+		sshSrv.Host, sshSrv.Port, keyPath)
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(cfgTxt), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+	khPath := writeKnownHostsForTest(t, sshSrv.Addr, sshSrv.HostKey)
+
+	existingCfg := &RemotesConfig{
+		Active: "prod",
+		Remotes: map[string]RemoteProfile{
+			"prod": {
+				Name:      "prod",
+				SSHHost:   "203.0.113.99",
+				SSHPort:   22,
+				HostKeyFP: "SHA256:legitimate-prod-fp",
+			},
+		},
+	}
+
+	// 1. Pairing via SSH config alias MUST prefer SSHAlias ("staging-eu") over remote node_name ("prod"),
+	// AND sanitize LastHubVersion!
+	profAlias, _, err := ProbeAndPair(context.Background(), PairOptions{
+		Target:             "staging-eu",
+		KnownHostsPath:     khPath,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		ExistingConfig:     existingCfg,
+	})
+	if err != nil {
+		t.Fatalf("ProbeAndPair via alias: %v", err)
+	}
+	if profAlias.Name != "staging-eu" {
+		t.Fatalf("expected SSHAlias 'staging-eu' over remote node_name 'prod', got %q", profAlias.Name)
+	}
+	if profAlias.LastHubVersion != "v0.3.2" {
+		t.Fatalf("expected sanitized LastHubVersion 'v0.3.2', got %q", profAlias.LastHubVersion)
+	}
+
+	// 2. Pairing raw IP with auto-detected remote node_name="prod" MUST NOT overwrite existing "prod"
+	// (different host/FP); it must disambiguate to "prod-2"!
+	profRaw, _, err := ProbeAndPair(context.Background(), PairOptions{
+		Target:             fmt.Sprintf("ops@%s", sshSrv.Addr),
+		IdentityFile:       keyPath,
+		KnownHostsPath:     khPath,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		ExistingConfig:     existingCfg,
+	})
+	if err != nil {
+		t.Fatalf("ProbeAndPair raw IP: %v", err)
+	}
+	if profRaw.Name != "prod-2" {
+		t.Fatalf("expected disambiguated name 'prod-2' to prevent profile hijack, got %q", profRaw.Name)
+	}
+
+	// 3. EnsureUniqueProfileName reuses existing name when re-pairing the SAME (host, port, fp),
+	// and CheckProfileConflict rejects a different host with ErrProfileNameConflict!
+	if got := EnsureUniqueProfileName(existingCfg, "prod", "203.0.113.99", 22, "SHA256:legitimate-prod-fp"); got != "prod" {
+		t.Fatalf("re-pair same endpoint got %q, want prod", got)
+	}
+	if got := EnsureUniqueProfileName(existingCfg, "prod", "203.0.113.99", 22, "SHA256:different-fp"); got != "prod-2" {
+		t.Fatalf("different host key FP got %q, want prod-2", got)
+	}
+	if err := CheckProfileConflict(existingCfg, "prod", "198.51.100.5", 22, "SHA256:evil"); !errors.Is(err, ErrProfileNameConflict) {
+		t.Fatalf("expected ErrProfileNameConflict, got %v", err)
+	}
+
+	// 4. Invalid explicit Name rejected immediately.
+	if _, _, err := ProbeAndPair(context.Background(), PairOptions{
+		Target: fmt.Sprintf("ops@%s", sshSrv.Addr),
+		Name:   "../evil",
+	}); err == nil {
+		t.Fatal("expected ProbeAndPair to reject invalid explicit Name")
 	}
 }

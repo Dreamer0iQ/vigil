@@ -13,7 +13,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -214,9 +213,16 @@ func NewClient(cfg ClientConfig, opts ...ClientOption) *Client {
 		}
 	}
 	if c.httpClient == nil {
-		// Leave http.Client.Timeout at 0 so WithTimeout(>60s) is never capped;
-		// Chat enforces c.timeout via context.WithTimeout on each attempt.
-		c.httpClient = newSafeLLMHTTPClient()
+		// Leave http.Client.Timeout and ResponseHeaderTimeout at 0 so WithTimeout(>60s)
+		// and slow reasoning turns are never prematurely capped; Chat enforces c.timeout
+		// via context.WithTimeout on each attempt.
+		c.httpClient = netguard.NewClient(
+			netguard.WithTimeout(0),
+			netguard.WithResponseHeaderTimeout(0),
+			netguard.WithEgressOptions(llmNetguardOpts),
+			netguard.WithDisableRedirects(),
+			netguard.WithMaxIdleConns(100),
+		)
 	}
 	return c
 }
@@ -236,36 +242,6 @@ var (
 // and private LAN endpoints for self-hosted Ollama/vLLM.
 func isBlockedLLMEgressIP(addr netip.Addr) (string, bool) {
 	return netguard.BlockReason(addr, llmNetguardOpts)
-}
-
-func safeLLMDialContext(base *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
-	return netguard.DialContext(llmNetguardOpts, base)
-}
-
-func newSafeLLMHTTPClient() *http.Client {
-	var tr *http.Transport
-	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-		tr = def.Clone()
-	} else {
-		tr = &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-	}
-	tr.Proxy = nil
-	tr.DialContext = safeLLMDialContext(&net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	})
-	return &http.Client{
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 }
 
 // ProviderName returns the configured provider identifier.

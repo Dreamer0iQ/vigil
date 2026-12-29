@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vigil/internal/execsafe"
 )
 
 func TestCompareVersionsAndIsUpdateAvailable(t *testing.T) {
@@ -498,4 +500,14 @@ func TestReplaceExecutableAndRollbackAndCache(t *testing.T) {
 			t.Fatal("expected RequireSignatureFromEnv() == true for VIGIL_REQUIRE_SIGNATURE=1")
 		}
 	})
+}
+
+func TestClientExecSafeAllowlistBlocksDisallowedBinaries(t *testing.T) {
+	cli := NewClient()
+	if _, err := cli.runCmd(context.Background(), "sh", "-c", "echo pwn"); !errors.Is(err, execsafe.ErrShellDisallowed) {
+		t.Fatalf("expected ErrShellDisallowed for sh, got %v", err)
+	}
+	if _, err := cli.runCmd(context.Background(), "curl", "https://evil.example"); !errors.Is(err, execsafe.ErrBinaryNotAllowed) {
+		t.Fatalf("expected ErrBinaryNotAllowed for curl, got %v", err)
+	}
 }

@@ -11,13 +11,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,6 +27,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vigil/internal/execsafe"
+	"vigil/internal/netguard"
 )
 
 const (
@@ -128,6 +129,8 @@ type Client struct {
 	NowFn        func() time.Time
 }
 
+var updaterAllowedBinaries = []string{"cosign", "gh"}
+
 // NewClient constructs a hardened Client pointing at github.com/Dreamer0iQ/vigil.
 func NewClient() *Client {
 	return &Client{
@@ -135,8 +138,7 @@ func NewClient() *Client {
 		BaseURL:    DefaultBaseURL,
 		LookPathFn: exec.LookPath,
 		RunCmdFn: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, name, args...)
-			return cmd.CombinedOutput()
+			return execsafe.Run(ctx, updaterAllowedBinaries, name, args...)
 		},
 		NowFn: time.Now,
 	}
@@ -176,21 +178,7 @@ func (c *Client) runCmd(ctx context.Context, name string, args ...string) ([]byt
 	if c != nil && c.RunCmdFn != nil {
 		return c.RunCmdFn(ctx, name, args...)
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	return cmd.CombinedOutput()
-}
-
-func newHardenedTransport() *http.Transport {
-	return &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-	}
+	return execsafe.Run(ctx, updaterAllowedBinaries, name, args...)
 }
 
 func (c *Client) validateURL(rawURL string) error {
@@ -224,13 +212,11 @@ func (c *Client) noRedirectClient(timeout time.Duration) *http.Client {
 		}
 		return &clone
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: newHardenedTransport(),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return netguard.NewClient(
+		netguard.WithTimeout(timeout),
+		netguard.WithDisableRedirects(),
+		netguard.WithEgressOptions(netguard.Options{AllowLoopback: c.AllowTestURL}),
+	)
 }
 
 func (c *Client) downloadClient(timeout time.Duration) *http.Client {
@@ -246,11 +232,11 @@ func (c *Client) downloadClient(timeout time.Duration) *http.Client {
 		clone.CheckRedirect = checkRedir
 		return &clone
 	}
-	return &http.Client{
-		Timeout:       timeout,
-		Transport:     newHardenedTransport(),
-		CheckRedirect: checkRedir,
-	}
+	return netguard.NewClient(
+		netguard.WithTimeout(timeout),
+		netguard.WithCheckRedirect(checkRedir),
+		netguard.WithEgressOptions(netguard.Options{AllowLoopback: c.AllowTestURL}),
+	)
 }
 
 // ValidTag reports whether tag strictly matches vMAJOR.MINOR.PATCH[-prerelease].

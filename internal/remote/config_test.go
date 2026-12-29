@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -171,5 +172,84 @@ func TestRemoteProfileValidationAndFormatting(t *testing.T) {
 	badURL.RemoteURL = "ftp://127.0.0.1:9090"
 	if err := badURL.Validate(); err == nil {
 		t.Fatal("expected error for invalid remote_url scheme")
+	}
+}
+
+func TestRemoteProfileJSONRedactsAuthTokenAndValidatesName(t *testing.T) {
+	cfg := &RemotesConfig{Remotes: map[string]RemoteProfile{}}
+	if err := cfg.AddOrUpdate(RemoteProfile{
+		Name:           "cached-hub",
+		SSHHost:        "10.0.0.10",
+		SSHUser:        "ops",
+		TokenMode:      TokenModeCached,
+		AuthToken:      "super-secret-cached-bearer",
+		LastHubVersion: "v0.3.2\x1b]52;c;ZXZpbA==\x07",
+	}); err != nil {
+		t.Fatalf("AddOrUpdate cached-hub: %v", err)
+	}
+
+	// JSON marshaling of single profile and list must NEVER expose auth_token,
+	// while exposing has_cached_token=true.
+	singleJSON, err := json.Marshal(cfg.Remotes["cached-hub"])
+	if err != nil {
+		t.Fatalf("json.Marshal profile: %v", err)
+	}
+	listJSON, err := json.Marshal(cfg.List())
+	if err != nil {
+		t.Fatalf("json.Marshal list: %v", err)
+	}
+	for _, raw := range []string{string(singleJSON), string(listJSON)} {
+		if strings.Contains(raw, "super-secret-cached-bearer") || strings.Contains(raw, `"auth_token"`) {
+			t.Fatalf("SECURITY VIOLATION: AuthToken leaked into JSON:\n%s", raw)
+		}
+		if !strings.Contains(raw, `"has_cached_token":true`) {
+			t.Fatalf("expected has_cached_token:true in JSON, got:\n%s", raw)
+		}
+		if strings.Contains(raw, "ZXZpbA==") || strings.Contains(raw, "\x1b") {
+			t.Fatalf("expected LastHubVersion sanitized, got:\n%s", raw)
+		}
+	}
+
+	// YAML persistence to 0600 file still stores and reloads AuthToken for cached mode.
+	path := filepath.Join(t.TempDir(), "remotes.yaml")
+	if err := SaveRemotes(path, cfg); err != nil {
+		t.Fatalf("SaveRemotes: %v", err)
+	}
+	reloaded, err := LoadRemotes(path)
+	if err != nil {
+		t.Fatalf("LoadRemotes: %v", err)
+	}
+	if reloaded.Remotes["cached-hub"].AuthToken != "super-secret-cached-bearer" {
+		t.Fatalf("expected YAML reload to retain cached AuthToken")
+	}
+
+	// Strict profile name validation.
+	invalidNames := []string{
+		"",
+		"bad name",
+		"../evil",
+		"hub/prod",
+		"hub\x1b[31m",
+		strings.Repeat("a", 65),
+	}
+	for _, name := range invalidNames {
+		p := RemoteProfile{Name: name, SSHHost: "10.0.0.1"}
+		if err := p.Validate(); err == nil {
+			t.Errorf("expected Validate() to reject invalid profile name %q", name)
+		}
+	}
+
+	// Dirty RemoteURLs rejected.
+	dirtyURLs := []string{
+		"http://user:pass@127.0.0.1:9090",
+		"http://127.0.0.1:9090/extra",
+		"http://127.0.0.1:9090?foo=bar",
+		"http://127.0.0.1:9090#frag",
+	}
+	for _, u := range dirtyURLs {
+		p := RemoteProfile{Name: "valid", SSHHost: "10.0.0.1", RemoteURL: u}
+		if err := p.Validate(); err == nil {
+			t.Errorf("expected Validate() to reject dirty remote_url %q", u)
+		}
 	}
 }

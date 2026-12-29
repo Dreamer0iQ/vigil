@@ -348,7 +348,6 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 		opts.AllowLoopback = true
 	}
 	s.mu.RUnlock()
-	dialFn := netguard.DialContext(opts, &net.Dialer{Timeout: s.cfg.ProbeTimeout})
 
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
 		res.Scheme = "http"
@@ -361,23 +360,13 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 			res.Latency = time.Since(start)
 			return res, err
 		}
-		var tr *http.Transport
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr = base.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
-		tr.Proxy = nil
-		tr.DialContext = dialFn
-		defer tr.CloseIdleConnections()
-
-		client := &http.Client{
-			Timeout:   s.cfg.ProbeTimeout,
-			Transport: tr,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client := netguard.NewClient(
+			netguard.WithTimeout(s.cfg.ProbeTimeout),
+			netguard.WithDialTimeout(s.cfg.ProbeTimeout),
+			netguard.WithDisableRedirects(),
+			netguard.WithEgressOptions(opts),
+		)
+		defer client.CloseIdleConnections()
 		resp, err := client.Do(req)
 		res.Latency = time.Since(start)
 		if err != nil {
@@ -393,6 +382,8 @@ func (s *Server) ProbeNodeExternal(ctx context.Context, targetURL string) (Probe
 		}
 		return res, nil
 	}
+
+	dialFn := netguard.DialContext(opts, &net.Dialer{Timeout: s.cfg.ProbeTimeout})
 
 	addr := target
 	res.Scheme = "tcp"

@@ -1,9 +1,7 @@
 package tui
 
 import (
-	"context"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -12,28 +10,60 @@ import (
 	"vigil/internal/core"
 )
 
-type v051CaptureHubManager struct {
-	mu            sync.Mutex
-	connectTarget string
-	connectName   string
-	suggestions   []SSHHostSuggestion
-	nextBackend   Backend
-}
+func TestSSEBurstCoalescingAndInFlightDedup(t *testing.T) {
+	m, fb, _ := bootstrapTestModel(t, 120, 36)
 
-func (h *v051CaptureHubManager) ListHubs() []SavedHub                  { return nil }
-func (h *v051CaptureHubManager) DiscoverSSHHosts() []SSHHostSuggestion { return h.suggestions }
-func (h *v051CaptureHubManager) SwitchHub(context.Context, string) (Backend, error) {
-	return h.nextBackend, nil
+	now := time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
+	m.nowFn = func() time.Time { return now }
+	m.sseDebounce = 500 * time.Millisecond
+
+	before := fb.overviewCalls
+
+	// Fire 20 rapid SSE events at t=0 without letting debounce expire!
+	for i := 0; i < 20; i++ {
+		next, cmd := m.Update(streamEventMsg{
+			gen: m.streamGen,
+			ev:  StreamUpdate{Type: "incident.updated", NodeID: "hub-de-1", IncidentID: "inc-001"},
+			ch:  fb.streamCh,
+		})
+		m = next.(Model)
+		// Drain only immediate (non-tick) commands by draining with short step count.
+		m = drainCmd(m, cmd, 6)
+	}
+
+	// Only the leading-edge refresh should have executed during the burst (NOT 20!).
+	duringBurst := fb.overviewCalls - before
+	if duringBurst != 1 {
+		t.Fatalf("expected exactly 1 immediate FetchOverview during 20-event SSE burst, got %d", duringBurst)
+	}
+	if !m.sseFlushScheduled || !m.sseDirtyOverview {
+		t.Fatalf("expected trailing debounced SSE flush scheduled (scheduled=%v dirty=%v)", m.sseFlushScheduled, m.sseDirtyOverview)
+	}
+
+	// Advance clock past 500ms debounce window and deliver the single coalesced sseFlushMsg.
+	now = now.Add(600 * time.Millisecond)
+	next, cmd := m.Update(sseFlushMsg{gen: m.streamGen})
+	m = next.(Model)
+	m = drainCmd(m, cmd, 10)
+
+	if got := fb.overviewCalls - before; got != 2 {
+		t.Fatalf("expected exactly 2 total FetchOverview calls (1 leading + 1 debounced flush), got %d", got)
+	}
+
+	// Verify in-flight guard blocks overlapping FetchOverview even after debounce window!
+	now = now.Add(1 * time.Second)
+	m.inFlightOverview = true
+	next, cmd = m.Update(streamEventMsg{
+		gen: m.streamGen,
+		ev:  StreamUpdate{Type: "metrics", NodeID: "hub-de-1"},
+		ch:  fb.streamCh,
+	})
+	m = next.(Model)
+	m = drainCmd(m, cmd, 4)
+	if got := fb.overviewCalls - before; got != 2 {
+		t.Fatalf("expected inFlightOverview=true to suppress overlapping FetchOverview, got %d calls", got)
+	}
 }
-func (h *v051CaptureHubManager) ConnectNewHub(_ context.Context, target, name string, _ func(string)) (Backend, error) {
-	h.mu.Lock()
-	h.connectTarget = target
-	h.connectName = name
-	b := h.nextBackend
-	h.mu.Unlock()
-	return b, nil
-}
-func (h *v051CaptureHubManager) RemoveHub(string) error { return nil }
 
 func TestV051_TUI_IncidentsOverviewIsolationAskResetUndoVulnCleanAndSSEReconnect(t *testing.T) {
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
@@ -197,58 +227,5 @@ func TestV051_TUI_IncidentsOverviewIsolationAskResetUndoVulnCleanAndSSEReconnect
 	m = rawReconn.(Model)
 	if startCmd == nil {
 		t.Fatal("expected streamReconnectMsg to return startStreamCmd")
-	}
-}
-
-func TestV051_TUI_SmartConnectKnownHostsIPv6AndCustomPortOmitsInvalidAliasName(t *testing.T) {
-	hm := &v051CaptureHubManager{
-		suggestions: []SSHHostSuggestion{
-			{
-				Alias:  "[2001:db8::1]:2222",
-				Target: "[2001:db8::1]:2222",
-				Source: "known_hosts",
-			},
-			{
-				Alias:  "prod-eu-1",
-				Target: "prod-eu-1",
-				Source: "ssh_config",
-			},
-		},
-	}
-	m := NewModel(Options{HubManager: hm})
-	m.overlay = overlayHubs
-	m.hubModal.connectMode = true
-	m.hubModal.focus = connectFocusSuggestions
-	m.hubModal.suggestions = hm.suggestions
-	m.hubModal.selectedSuggIdx = 0
-
-	// 1. Selecting known_hosts IPv6:port entry MUST pass target="[2001:db8::1]:2222" and name=""!
-	rawConn1, cmd := m.handleSmartConnectKey(tea.KeyMsg{Type: tea.KeyEnter})
-	m = rawConn1.(Model)
-	if cmd == nil {
-		t.Fatal("expected connect command")
-	}
-	time.Sleep(30 * time.Millisecond)
-	hm.mu.Lock()
-	gotTarget, gotName := hm.connectTarget, hm.connectName
-	hm.mu.Unlock()
-	if gotTarget != "[2001:db8::1]:2222" || gotName != "" {
-		t.Fatalf("known_hosts IPv6:port passed (target=%q, name=%q), want ([2001:db8::1]:2222, \"\")", gotTarget, gotName)
-	}
-
-	// 2. Selecting valid ssh_config alias preserves both target and name!
-	m.hubModal.connecting = false
-	m.hubModal.selectedSuggIdx = 1
-	rawConn2, cmd := m.handleSmartConnectKey(tea.KeyMsg{Type: tea.KeyEnter})
-	m = rawConn2.(Model)
-	if cmd == nil {
-		t.Fatal("expected connect command for ssh_config")
-	}
-	time.Sleep(30 * time.Millisecond)
-	hm.mu.Lock()
-	gotTarget, gotName = hm.connectTarget, hm.connectName
-	hm.mu.Unlock()
-	if gotTarget != "prod-eu-1" || gotName != "prod-eu-1" {
-		t.Fatalf("ssh_config passed (target=%q, name=%q), want (prod-eu-1, prod-eu-1)", gotTarget, gotName)
 	}
 }

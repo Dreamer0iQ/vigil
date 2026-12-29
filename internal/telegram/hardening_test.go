@@ -21,6 +21,7 @@ import (
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/llm"
+	"vigil/internal/netguard"
 	"vigil/internal/store"
 )
 
@@ -1332,5 +1333,45 @@ func TestSanitizeErrTextAndTelegramErrorRepliesRedactSecretsAndURLs(t *testing.T
 				t.Fatalf("Telegram sendMessage[%d] leaked %q: %q", i, leak, text)
 			}
 		}
+	}
+}
+
+func TestTelegramClientDefaultNetguardBlocksSSRFAndIgnoresProxy(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+
+	// Default NewClient (api.telegram.org) blocks SSRF targets and ignores ambient proxy env vars.
+	defClient := NewClient("123456:SECRET_TOK")
+	for _, blockedURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:1/",
+		"http://10.0.0.1:80/",
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, blockedURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = defClient.httpClient.Do(req)
+		if !errors.Is(err, netguard.ErrBlockedIP) {
+			t.Fatalf("default Telegram client request to %s = %v, want netguard.ErrBlockedIP", blockedURL, err)
+		}
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("Telegram default HTTP client honored HTTP_PROXY (%d hits)", proxyHits.Load())
+	}
+
+	// Non-loopback WithBaseURL still refuses private/metadata IPs.
+	imdsClient := NewClient("123456:SECRET_TOK", WithBaseURL("http://169.254.169.254"))
+	if _, err := imdsClient.GetMe(context.Background()); err == nil || !strings.Contains(err.Error(), netguard.ErrBlockedIP.Error()) {
+		t.Fatalf("WithBaseURL(IMDS) = %v, want %q", err, netguard.ErrBlockedIP.Error())
 	}
 }

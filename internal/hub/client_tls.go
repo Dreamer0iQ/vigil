@@ -7,14 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"vigil/internal/netguard"
 )
 
 const (
@@ -23,27 +23,23 @@ const (
 )
 
 func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observedPinFP *string, observedLeafFP *string) (*websocket.DialOptions, func(), error) {
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
-	tr.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
-	tr.DialContext = (&net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
+	egressOpts := netguard.Options{AllowLoopback: true, AllowPrivate: true}
 
 	if !strings.HasPrefix(c.wsURL, "wss://") {
 		if !c.cfg.AllowInsecureWS {
 			return nil, nil, errors.New("refusing insecure plaintext ws:// hub URL; use wss:// or explicitly set hub.allow_insecure_ws: true")
 		}
+		httpCli := netguard.NewClient(
+			netguard.WithTimeout(0),
+			netguard.WithResponseHeaderTimeout(defaultResponseHeaderTimeout),
+			netguard.WithTLSHandshakeTimeout(defaultTLSHandshakeTimeout),
+			netguard.WithDialTimeout(15*time.Second),
+			netguard.WithEgressOptions(egressOpts),
+		)
 		opts := &websocket.DialOptions{
-			HTTPClient: &http.Client{Transport: tr},
+			HTTPClient: httpCli,
 		}
-		return opts, tr.CloseIdleConnections, nil
+		return opts, httpCli.CloseIdleConnections, nil
 	}
 
 	tlsCfg := &tls.Config{
@@ -154,11 +150,18 @@ func (c *NodeClient) buildDialOptions(pinnedTLSFP string, allowTOFU bool, observ
 		}
 	}
 
-	tr.TLSClientConfig = tlsCfg
+	httpCli := netguard.NewClient(
+		netguard.WithTimeout(0),
+		netguard.WithTLSConfig(tlsCfg),
+		netguard.WithResponseHeaderTimeout(defaultResponseHeaderTimeout),
+		netguard.WithTLSHandshakeTimeout(defaultTLSHandshakeTimeout),
+		netguard.WithDialTimeout(15*time.Second),
+		netguard.WithEgressOptions(egressOpts),
+	)
 	opts := &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: tr},
+		HTTPClient: httpCli,
 	}
-	return opts, tr.CloseIdleConnections, nil
+	return opts, httpCli.CloseIdleConnections, nil
 }
 
 // verifyPresentedChainCA checks whether peer certs contain a valid chain where

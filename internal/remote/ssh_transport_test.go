@@ -2,8 +2,12 @@ package remote
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -477,5 +482,441 @@ func TestSSHTunnelSSHAgentAuthUnix(t *testing.T) {
 	}
 	if !tun.Connected() {
 		t.Fatal("expected tunnel connected via ssh-agent")
+	}
+}
+
+func TestSSHMultiKeyServerMatchesEd25519HashedAndRSAKnownHosts(t *testing.T) {
+	keyPath, _, pub := generateTestEd25519Key(t, "")
+
+	// Generate ECDSA P-256, Ed25519, and RSA-2048 host keys for the same server.
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa host key: %v", err)
+	}
+	ecdsaHostSigner, err := ssh.NewSignerFromKey(ecdsaPriv)
+	if err != nil {
+		t.Fatalf("ecdsa signer: %v", err)
+	}
+	_, ed25519HostSigner, _ := generateTestEd25519Key(t, "")
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa host key: %v", err)
+	}
+	rsaHostSigner, err := ssh.NewSignerFromKey(rsaPriv)
+	if err != nil {
+		t.Fatalf("rsa signer: %v", err)
+	}
+
+	// Register ECDSA first (mimicking servers where x/crypto/ssh's default previously chose ECDSA).
+	srv := startTestSSHServer(t, testSSHServerConfig{
+		HostSigner:       ecdsaHostSigner,
+		ExtraHostSigners: []ssh.Signer{ed25519HostSigner, rsaHostSigner},
+		AllowedPubKeys:   []ssh.PublicKey{pub},
+	})
+
+	cases := []struct {
+		name      string
+		khContent string
+		wantFP    string
+	}{
+		{
+			name:      "ed25519 only known_hosts",
+			khContent: knownhosts.Line([]string{knownhosts.Normalize(srv.Addr)}, ed25519HostSigner.PublicKey()) + "\n",
+			wantFP:    ssh.FingerprintSHA256(ed25519HostSigner.PublicKey()),
+		},
+		{
+			name:      "hashed ed25519 known_hosts",
+			khContent: knownhosts.Line([]string{knownhosts.HashHostname(knownhosts.Normalize(srv.Addr))}, ed25519HostSigner.PublicKey()) + "\n",
+			wantFP:    ssh.FingerprintSHA256(ed25519HostSigner.PublicKey()),
+		},
+		{
+			name:      "rsa only known_hosts",
+			khContent: knownhosts.Line([]string{knownhosts.Normalize(srv.Addr)}, rsaHostSigner.PublicKey()) + "\n",
+			wantFP:    ssh.FingerprintSHA256(rsaHostSigner.PublicKey()),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			khPath := filepath.Join(t.TempDir(), "known_hosts")
+			if err := os.WriteFile(khPath, []byte(tc.khContent), 0o600); err != nil {
+				t.Fatalf("write known_hosts: %v", err)
+			}
+			tun := NewSSHTunnel(RemoteProfile{
+				Name:         "multi-key",
+				SSHHost:      srv.Host,
+				SSHPort:      srv.Port,
+				SSHUser:      "ops",
+				IdentityFile: keyPath,
+			}, DialOptions{
+				KnownHostsPath:     khPath,
+				DisableSSHAgent:    true,
+				DisableDefaultKeys: true,
+				Timeout:            5 * time.Second,
+			})
+			defer tun.Close()
+			if err := tun.Connect(context.Background()); err != nil {
+				t.Fatalf("Connect(%s) failed (false MITM?): %v", tc.name, err)
+			}
+			if tun.HostKeyFP() != tc.wantFP {
+				t.Fatalf("HostKeyFP = %q, want %q", tun.HostKeyFP(), tc.wantFP)
+			}
+		})
+	}
+}
+
+func TestSSHChainedProxyJumpAndLoopDetection(t *testing.T) {
+	keyPath, _, pub := generateTestEd25519Key(t, "")
+
+	jump1 := startTestSSHServer(t, testSSHServerConfig{AllowedPubKeys: []ssh.PublicKey{pub}, AllowDirectTCPIP: true})
+	jump2 := startTestSSHServer(t, testSSHServerConfig{AllowedPubKeys: []ssh.PublicKey{pub}, AllowDirectTCPIP: true})
+	target := startTestSSHServer(t, testSSHServerConfig{
+		AllowedPubKeys: []ssh.PublicKey{pub},
+		ExecHandler: func(cmd string) (string, uint32) {
+			return "chained-ok\n", 0
+		},
+	})
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	_ = os.MkdirAll(sshDir, 0o700)
+
+	// Recursive ProxyJump: app -> jump2 -> jump1! Plus a cycle: loopA -> loopB -> loopA.
+	cfgTxt := fmt.Sprintf(`
+Host jump1
+    HostName %s
+    Port %d
+    User ops
+    IdentityFile %s
+
+Host jump2
+    HostName %s
+    Port %d
+    User ops
+    ProxyJump jump1
+    IdentityFile %s
+
+Host app
+    HostName %s
+    Port %d
+    User ops
+    ProxyJump jump2
+    IdentityFile %s
+
+Host loopA
+    HostName 192.0.2.1
+    ProxyJump loopB
+
+Host loopB
+    HostName 192.0.2.2
+    ProxyJump loopA
+`, jump1.Host, jump1.Port, keyPath, jump2.Host, jump2.Port, keyPath, target.Host, target.Port, keyPath)
+	_ = os.WriteFile(filepath.Join(sshDir, "config"), []byte(cfgTxt), 0o600)
+
+	khPath := filepath.Join(sshDir, "known_hosts")
+	khData := knownhosts.Line([]string{knownhosts.Normalize(jump1.Addr)}, jump1.HostKey) + "\n" +
+		knownhosts.Line([]string{knownhosts.Normalize(jump2.Addr)}, jump2.HostKey) + "\n" +
+		knownhosts.Line([]string{knownhosts.Normalize(target.Addr)}, target.HostKey) + "\n"
+	_ = os.WriteFile(khPath, []byte(khData), 0o600)
+
+	// 1. Chained recursive ProxyJump succeeds!
+	tun := NewSSHTunnel(RemoteProfile{
+		Name:     "app",
+		SSHAlias: "app",
+		SSHHost:  target.Host,
+		SSHPort:  target.Port,
+	}, DialOptions{
+		KnownHostsPath:     khPath,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		Timeout:            5 * time.Second,
+	})
+	defer tun.Close()
+	if err := tun.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect over chained ProxyJump: %v", err)
+	}
+	out, err := tun.RunCommand(context.Background(), "id")
+	if err != nil || strings.TrimSpace(out) != "chained-ok" {
+		t.Fatalf("RunCommand chained ProxyJump: out=%q err=%v", out, err)
+	}
+	if jump1.PubKeyAttempts.Load() == 0 || jump2.PubKeyAttempts.Load() == 0 || target.PubKeyAttempts.Load() == 0 {
+		t.Fatalf("expected all 3 chained hops authenticated, got j1=%d j2=%d tgt=%d",
+			jump1.PubKeyAttempts.Load(), jump2.PubKeyAttempts.Load(), target.PubKeyAttempts.Load())
+	}
+
+	// 2. Recursive ProxyJump cycle is rejected cleanly!
+	loopTun := NewSSHTunnel(RemoteProfile{
+		Name:     "loopA",
+		SSHAlias: "loopA",
+		SSHHost:  "192.0.2.1",
+	}, DialOptions{
+		KnownHostsPath:     khPath,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+	})
+	if err := loopTun.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "loop") {
+		t.Fatalf("expected ProxyJump loop error, got %v", err)
+	}
+}
+
+func TestSSHEncryptedExplicitKeyUsesSSHAgentWithoutPrompt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket ssh-agent test runs on !windows")
+	}
+
+	const pass = "agent-key-passphrase"
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "enc-agent", []byte(pass))
+	if err != nil {
+		t.Fatalf("marshal encrypted key: %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519_enc")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	keyring := agent.NewKeyring()
+	if err := keyring.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		t.Fatalf("add to keyring: %v", err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "vg-")
+	if err != nil {
+		t.Fatalf("mktemp unix sock dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix sock: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = agent.ServeAgent(keyring, conn)
+			}(c)
+		}
+	}()
+	t.Setenv("SSH_AUTH_SOCK", sockPath)
+
+	srv := startTestSSHServer(t, testSSHServerConfig{AllowedPubKeys: []ssh.PublicKey{signer.PublicKey()}})
+	khPath := writeKnownHostsForTest(t, srv.Addr, srv.HostKey)
+
+	// 1. With PassphraseFn == nil (non-TTY / TUI mode): MUST use ssh-agent instead of ErrPassphraseRequired!
+	tun := NewSSHTunnel(RemoteProfile{
+		Name:         "enc-agent",
+		SSHHost:      srv.Host,
+		SSHPort:      srv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+	}, DialOptions{
+		KnownHostsPath:     khPath,
+		DisableDefaultKeys: true,
+	})
+	defer tun.Close()
+	if err := tun.Connect(context.Background()); err != nil {
+		t.Fatalf("expected encrypted explicit IdentityFile already in ssh-agent to connect without PassphraseFn: %v", err)
+	}
+
+	// 2. With PassphraseFn != nil: MUST NOT prompt since key is already in ssh-agent!
+	prompts := 0
+	tun2 := NewSSHTunnel(RemoteProfile{
+		Name:         "enc-agent-2",
+		SSHHost:      srv.Host,
+		SSHPort:      srv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+	}, DialOptions{
+		KnownHostsPath:     khPath,
+		DisableDefaultKeys: true,
+		PassphraseFn: func(string) (string, error) {
+			prompts++
+			return pass, nil
+		},
+	})
+	defer tun2.Close()
+	if err := tun2.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect with agent + PassphraseFn: %v", err)
+	}
+	if prompts != 0 {
+		t.Fatalf("expected 0 passphrase prompts when key is already unlocked in ssh-agent, got %d", prompts)
+	}
+}
+
+func TestSSHTunnelLifecycleRaceKeepAliveTimeoutAndPromptPause(t *testing.T) {
+	keyPath, _, pub := generateTestEd25519Key(t, "")
+
+	// 1. Close() during slow Connect() cancels handshake and never leaves a zombie connected tunnel!
+	slowSrv := startTestSSHServer(t, testSSHServerConfig{
+		AllowedPubKeys: []ssh.PublicKey{pub},
+		HandshakeDelay: 150 * time.Millisecond,
+	})
+	slowKH := writeKnownHostsForTest(t, slowSrv.Addr, slowSrv.HostKey)
+	raceTun := NewSSHTunnel(RemoteProfile{
+		Name:         "race",
+		SSHHost:      slowSrv.Host,
+		SSHPort:      slowSrv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+	}, DialOptions{
+		KnownHostsPath:     slowKH,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		Timeout:            5 * time.Second,
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = raceTun.Connect(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(30 * time.Millisecond)
+		_ = raceTun.Close()
+	}()
+	wg.Wait()
+	if raceTun.Connected() {
+		t.Fatal("SECURITY/LEAK BUG: tunnel remained Connected() after concurrent Close()")
+	}
+
+	// 2. Keepalive timeout closes BOTH target AND ProxyJump hop connections!
+	jumpSrv := startTestSSHServer(t, testSSHServerConfig{
+		AllowedPubKeys:   []ssh.PublicKey{pub},
+		AllowDirectTCPIP: true,
+	})
+	blackholeSrv := startTestSSHServer(t, testSSHServerConfig{
+		AllowedPubKeys: []ssh.PublicKey{pub},
+		DropKeepAlive:  true,
+	})
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	_ = os.MkdirAll(sshDir, 0o700)
+	_ = os.WriteFile(filepath.Join(sshDir, "config"), []byte(fmt.Sprintf("Host *\n    IdentityFile %s\n", keyPath)), 0o600)
+	kaKH := filepath.Join(sshDir, "known_hosts")
+	_ = os.WriteFile(kaKH, []byte(
+		knownhosts.Line([]string{knownhosts.Normalize(jumpSrv.Addr)}, jumpSrv.HostKey)+"\n"+
+			knownhosts.Line([]string{knownhosts.Normalize(blackholeSrv.Addr)}, blackholeSrv.HostKey)+"\n",
+	), 0o600)
+
+	kaTun := NewSSHTunnel(RemoteProfile{
+		Name:         "ka-drop",
+		SSHHost:      blackholeSrv.Host,
+		SSHPort:      blackholeSrv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+		ProxyJump:    fmt.Sprintf("ops@%s", jumpSrv.Addr),
+	}, DialOptions{
+		KnownHostsPath:     kaKH,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		KeepAliveInterval:  30 * time.Millisecond,
+		KeepAliveTimeout:   60 * time.Millisecond,
+	})
+	defer kaTun.Close()
+	if err := kaTun.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect kaTun: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !kaTun.Connected() && jumpSrv.ActiveConns.Load() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if kaTun.Connected() {
+		t.Fatal("expected blackholed keepalive to disconnect tunnel within KeepAliveTimeout")
+	}
+	if jumpSrv.ActiveConns.Load() != 0 {
+		t.Fatalf("expected keepalive timeout to close ProxyJump hops too, jump ActiveConns=%d", jumpSrv.ActiveConns.Load())
+	}
+
+	// 3. Interactive TrustHostKeyFn taking longer than Timeout succeeds (timer pauses),
+	// while canceled ctx during TrustHostKeyFn NEVER persists known_hosts!
+	promptSrv := startTestSSHServer(t, testSSHServerConfig{AllowedPubKeys: []ssh.PublicKey{pub}})
+	khPause := filepath.Join(t.TempDir(), "known_hosts")
+	pauseTun := NewSSHTunnel(RemoteProfile{
+		Name:         "pause-tofu",
+		SSHHost:      promptSrv.Host,
+		SSHPort:      promptSrv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+	}, DialOptions{
+		KnownHostsPath:     khPause,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		Timeout:            300 * time.Millisecond,
+		TrustHostKeyFn: func(string, string, string) (bool, error) {
+			time.Sleep(600 * time.Millisecond) // 2x Timeout!
+			return true, nil
+		},
+	})
+	defer pauseTun.Close()
+	if err := pauseTun.Connect(context.Background()); err != nil {
+		t.Fatalf("expected handshake timer to pause during interactive TrustHostKeyFn: %v", err)
+	}
+
+	khCancel := filepath.Join(t.TempDir(), "known_hosts_cancel")
+	cctx, ccancel := context.WithCancel(context.Background())
+	cancelTun := NewSSHTunnel(RemoteProfile{
+		Name:         "cancel-tofu",
+		SSHHost:      promptSrv.Host,
+		SSHPort:      promptSrv.Port,
+		SSHUser:      "ops",
+		IdentityFile: keyPath,
+	}, DialOptions{
+		KnownHostsPath:     khCancel,
+		DisableSSHAgent:    true,
+		DisableDefaultKeys: true,
+		TrustHostKeyFn: func(string, string, string) (bool, error) {
+			ccancel()
+			return true, nil
+		},
+	})
+	defer cancelTun.Close()
+	if err := cancelTun.Connect(cctx); err == nil {
+		t.Fatal("expected canceled ctx during TOFU prompt to fail")
+	}
+	if _, statErr := os.Stat(khCancel); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected known_hosts NOT to be persisted when ctx was canceled, statErr=%v", statErr)
+	}
+
+	// 4. Concurrent appendKnownHost onto a file missing trailing newline stays valid!
+	concKH := filepath.Join(t.TempDir(), "known_hosts_conc")
+	if err := os.WriteFile(concKH, []byte(knownhosts.Line([]string{"192.0.2.10"}, promptSrv.HostKey)), 0o600); err != nil {
+		t.Fatalf("seed known_hosts without newline: %v", err)
+	}
+	var khWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		khWG.Add(1)
+		host := fmt.Sprintf("192.0.2.%d:22", 20+i)
+		go func(h string) {
+			defer khWG.Done()
+			if err := appendKnownHost(concKH, h, promptSrv.HostKey); err != nil {
+				t.Errorf("appendKnownHost(%s): %v", h, err)
+			}
+		}(host)
+	}
+	khWG.Wait()
+	if _, err := knownhosts.New(concKH); err != nil {
+		raw, _ := os.ReadFile(concKH)
+		t.Fatalf("concurrent appendKnownHost corrupted known_hosts: %v\n%s", err, string(raw))
 	}
 }

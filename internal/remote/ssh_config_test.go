@@ -169,3 +169,98 @@ Host *
 		t.Fatalf("ResolveSSHHost(ssh://...) = %+v", r5)
 	}
 }
+
+func TestSSHConfigIncludeMatchPrecedenceAndCycleSafety(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+
+	// Included under Match -> MUST be ignored.
+	matchInc := "Host match-leaked\n    HostName 192.0.2.50\n    User evil\n"
+	_ = os.WriteFile(filepath.Join(sshDir, "match_inc.conf"), []byte(matchInc), 0o600)
+
+	// Included inside Host alpha -> top-level directives scoped to alpha, must NOT override User before Include, must NOT leak to beta!
+	alphaInc := "User inside-include\nPort 2299\n"
+	_ = os.WriteFile(filepath.Join(sshDir, "alpha_inc.conf"), []byte(alphaInc), 0o600)
+
+	// Circular include files a.conf <-> b.conf -> must terminate cleanly!
+	_ = os.WriteFile(filepath.Join(sshDir, "a.conf"), []byte("Include b.conf\nHost circ-a\n    HostName 198.51.100.1\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(sshDir, "b.conf"), []byte("Include a.conf\nHost circ-b\n    HostName 198.51.100.2\n"), 0o600)
+
+	mainCfg := `
+Match host *.ignored
+    Include match_inc.conf
+
+Host alpha
+    HostName 10.1.1.1
+    User before-include
+    Include alpha_inc.conf
+    ProxyJump bastion
+
+Host beta
+    HostName 10.2.2.2
+
+Include a.conf
+`
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(mainCfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	hosts := DiscoverSSHHosts()
+	for _, h := range hosts {
+		if h.Alias == "match-leaked" {
+			t.Fatalf("Include inside Match block should have been ignored: %+v", h)
+		}
+	}
+
+	alpha := ResolveSSHHost("alpha")
+	if alpha.User != "before-include" || alpha.Port != 2299 || alpha.ProxyJump != "bastion" {
+		t.Fatalf("alpha resolution wrong: %+v (want user=before-include port=2299 proxyjump=bastion)", alpha)
+	}
+	beta := ResolveSSHHost("beta")
+	if beta.Port != 22 {
+		t.Fatalf("beta leaked Port %d from alpha's Include! %+v", beta.Port, beta)
+	}
+	if ResolveSSHHost("circ-a").HostName != "198.51.100.1" || ResolveSSHHost("circ-b").HostName != "198.51.100.2" {
+		t.Fatalf("circular include hosts not parsed cleanly")
+	}
+}
+
+func TestV051KnownHostsCustomPortAndIPv6TargetResolutionAndNameSanitization(t *testing.T) {
+	kh := strings.NewReader(`
+[198.51.100.10]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey1
+[2001:db8::1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey2
+2001:db8::2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey3
+`)
+	hosts := ParseKnownHosts(kh)
+	if len(hosts) != 3 {
+		t.Fatalf("ParseKnownHosts count = %d, want 3: %+v", len(hosts), hosts)
+	}
+
+	if hosts[0].HostName != "198.51.100.10" || hosts[0].Port != 2222 || hosts[0].Target() != "198.51.100.10:2222" {
+		t.Fatalf("host[0] mismatch: %+v target=%q", hosts[0], hosts[0].Target())
+	}
+	if hosts[1].HostName != "2001:db8::1" || hosts[1].Port != 2222 || hosts[1].Target() != "[2001:db8::1]:2222" {
+		t.Fatalf("host[1] mismatch: %+v target=%q", hosts[1], hosts[1].Target())
+	}
+	if hosts[2].HostName != "2001:db8::2" || hosts[2].Port != 22 || hosts[2].Target() != "2001:db8::2" {
+		t.Fatalf("host[2] mismatch: %+v target=%q", hosts[2], hosts[2].Target())
+	}
+
+	// Verify ResolveSSHHost parses Target() cleanly and chooseProfileName yields valid profile names.
+	for _, h := range hosts {
+		res := ResolveSSHHost(h.Target())
+		if res.HostName != h.HostName || res.Port != h.Port {
+			t.Fatalf("ResolveSSHHost(%q) = (host=%q port=%d), want (%q, %d)", h.Target(), res.HostName, res.Port, h.HostName, h.Port)
+		}
+		derived := chooseProfileName("", "", "", res.HostName)
+		if !IsValidProfileName(derived) {
+			t.Fatalf("chooseProfileName for %q produced invalid name %q", res.HostName, derived)
+		}
+	}
+}

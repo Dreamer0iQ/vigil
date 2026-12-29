@@ -474,3 +474,74 @@ func TestOpenStoreAndOpenTargetDispatch(t *testing.T) {
 		t.Fatal("isSQLiteBusyErr classification failed")
 	}
 }
+
+func TestSQLiteStoreAuditV042Fixes(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "audit_v042.db")
+	st, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	runAuditV042StoreTests(t, st)
+}
+
+func TestSQLiteWALAndSHMPermissions0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod permissions not applicable on Windows")
+	}
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "perms.db")
+
+	// First open creates db + -wal + -shm.
+	st1, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+	if err := st1.SaveIncident(ctx, &core.Incident{
+		ID: "perm-inc", NodeID: "local", Source: "s", Title: "t", Severity: core.SeverityInfo,
+	}); err != nil {
+		t.Fatalf("SaveIncident: %v", err)
+	}
+
+	// Simulate an upgraded DB where db, -wal, and -shm had loose 0644 permissions.
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if _, err := os.Stat(p); err == nil {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("chmod 0644 %s: %v", p, err)
+			}
+		}
+	}
+
+	// Re-open while -wal/-shm exist -> OpenSQLite MUST lock down db, -wal, and -shm to 0600!
+	st2, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		_ = st1.Close()
+		t.Fatalf("OpenSQLite reopen: %v", err)
+	}
+	defer func() {
+		_ = st2.Close()
+		_ = st1.Close()
+	}()
+
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", p, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s perm = %04o, want 0600", p, perm)
+		}
+	}
+}
+
+func TestSQLiteStoreR12AndHardeningContract(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "hardening.db")
+	st, err := OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	runR12AndHardeningContractTests(t, st)
+}

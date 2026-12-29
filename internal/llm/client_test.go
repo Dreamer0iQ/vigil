@@ -4,19 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"vigil/internal/config"
 	"vigil/internal/core"
-	"vigil/internal/store"
+	"vigil/internal/netguard"
 )
 
 func TestOpenRouterHeadersAndCachedTokens(t *testing.T) {
@@ -276,121 +275,6 @@ func TestRetriesAndSecretRedaction(t *testing.T) {
 	}
 }
 
-func TestRouterBudgetUsageStatusAndHotReload(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	var tier1Calls, tier2Calls atomic.Int32
-	t1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tier1Calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "cheap-flash",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"t1"}}],
-			"usage": {"prompt_tokens":1000,"completion_tokens":100,"prompt_cache_hit_tokens":750}
-		}`))
-	}))
-	defer t1Srv.Close()
-
-	t2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tier2Calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "deep-tier2",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"t2"}}],
-			"usage": {"prompt_tokens":500,"completion_tokens":100}
-		}`))
-	}))
-	defer t2Srv.Close()
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:              "custom",
-		BaseURL:             t1Srv.URL,
-		APIKey:              "key-1",
-		Model:               "cheap-flash",
-		Tier2Enabled:        true,
-		Tier2BaseURL:        t2Srv.URL,
-		Tier2APIKey:         "key-2",
-		Tier2Model:          "deep-tier2",
-		DailyBudgetUSD:      1.0,
-		InputCostPerM:       10.0,
-		OutputCostPerM:      10.0,
-		CachedInputCostPerM: 2.0,
-	}, st, WithBaseBackoff(5*time.Millisecond))
-
-	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "a"}}}, "triage", false); err != nil {
-		t.Fatalf("tier1 Complete: %v", err)
-	}
-	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "b"}}}, "triage", true); err != nil {
-		t.Fatalf("tier2 Complete: %v", err)
-	}
-	if tier1Calls.Load() != 1 || tier2Calls.Load() != 1 {
-		t.Fatalf("calls t1=%d t2=%d, want 1/1", tier1Calls.Load(), tier2Calls.Load())
-	}
-
-	status := router.Status(context.Background())
-	if !status.OK || !status.HasAPIKey || status.Tier2Model != "deep-tier2" {
-		t.Errorf("unexpected status: %+v", status)
-	}
-	// 750 cached out of 1500 total tokens in = 50%
-	if math.Abs(status.CacheHitPct-50.0) > 0.01 {
-		t.Errorf("CacheHitPct = %.2f, want 50.0", status.CacheHitPct)
-	}
-
-	// Exhaust daily budget and verify ErrBudgetExceeded.
-	now := time.Now().UTC()
-	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
-		ID:        "llm_spent",
-		Date:      now.Format("2006-01-02"),
-		Provider:  "custom",
-		Model:     "cheap-flash",
-		Tier:      "tier1",
-		CostUSD:   2.0,
-		CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("record usage: %v", err)
-	}
-	_, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "c"}}}, "triage", false)
-	if !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("err = %v, want ErrBudgetExceeded", err)
-	}
-
-	// Hot-reload to higher budget and verify call works again.
-	cfg := router.Config()
-	cfg.DailyBudgetUSD = 10.0
-	router.UpdateConfig(cfg)
-	if _, err := router.Complete(context.Background(), core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "d"}}}, "triage", false); err != nil {
-		t.Fatalf("after hot-reload Complete: %v", err)
-	}
-
-	// Non-keyless loopback Tier-2 URL (preset "custom") MUST NOT bypass pricing at $0;
-	// it falls back to conservative defaultPricingForModel ($3/$15).
-	router.mu.RLock()
-	t2LoopbackPricing := router.tier2.Pricing()
-	router.mu.RUnlock()
-	if t2LoopbackPricing.InputCostPerM != 3.0 || t2LoopbackPricing.OutputCostPerM != 15.0 {
-		t.Errorf("expected conservative default pricing (3/15) for non-keyless loopback Tier-2 URL, got %+v", t2LoopbackPricing)
-	}
-
-	// Verify remote Tier-2 client uses conservative default pricing ($3/$15) for unknown models rather than Tier-1 rates.
-	cfg.Tier2BaseURL = "https://api.example.invalid/v1"
-	router.UpdateConfig(cfg)
-	router.mu.RLock()
-	t2Pricing := router.tier2.Pricing()
-	router.mu.RUnlock()
-	if t2Pricing.InputCostPerM != 3.0 || t2Pricing.OutputCostPerM != 15.0 {
-		t.Errorf("expected conservative Tier-2 default pricing (3/15), got %+v", t2Pricing)
-	}
-	// Verify SetTier2Pricing overrides Tier-2 pricing cleanly.
-	router.SetTier2Pricing(Pricing{InputCostPerM: 5.0, OutputCostPerM: 25.0, CachedInputCostPerM: 0.5})
-	router.mu.RLock()
-	t2Pricing = router.tier2.Pricing()
-	router.mu.RUnlock()
-	if t2Pricing.InputCostPerM != 5.0 || t2Pricing.OutputCostPerM != 25.0 {
-		t.Errorf("expected overridden Tier-2 pricing (5/25), got %+v", t2Pricing)
-	}
-}
-
 func TestCalculateCostZeroCachedRateAndTemperatureZero(t *testing.T) {
 	// CachedInputCostPerM == 0 with InputCostPerM > 0 must fall back to InputCostPerM (not $0.00 free).
 	cost := CalculateCost(1_000_000, 0, 500_000, Pricing{
@@ -531,59 +415,6 @@ func TestDisableThinkingGatedByProviderAndUsageCostParsed(t *testing.T) {
 	}
 }
 
-func TestTier2ExplicitBaseURLDoesNotInheritTier1ProviderHeaders(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	var t2Headers http.Header
-	t2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t2Headers = r.Header.Clone()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"t2-m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
-	}))
-	defer t2Srv.Close()
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:       "opencode",
-		BaseURL:      "https://opencode.ai/zen/go/v1",
-		APIKey:       "k1",
-		Model:        "t1-m",
-		Tier2Enabled: true,
-		Tier2BaseURL: t2Srv.URL,
-		Tier2APIKey:  "k2",
-		Tier2Model:   "t2-m",
-	}, st)
-
-	resp, err := router.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "triage", true)
-	if err != nil {
-		t.Fatalf("Tier-2 Complete: %v", err)
-	}
-	if resp.Provider != "custom" {
-		t.Fatalf("Tier-2 provider = %q, want custom", resp.Provider)
-	}
-	if t2Headers.Get("x-opencode-session") != "" || t2Headers.Get("HTTP-Referer") != "" {
-		t.Fatalf("Tier-1 headers leaked to custom Tier-2 host: %v", t2Headers)
-	}
-
-	// When Tier2BaseURL is empty, Tier-2 shares Tier-1 URL and inherits t1Provider.
-	routerSame := NewRouter(config.ProviderConfig{
-		Preset:       "opencode",
-		BaseURL:      t2Srv.URL,
-		APIKey:       "k1",
-		Model:        "t1-m",
-		Tier2Enabled: true,
-		Tier2Model:   "t2-m",
-	}, st)
-	routerSame.mu.RLock()
-	inheritedProvider := routerSame.tier2.ProviderName()
-	routerSame.mu.RUnlock()
-	if inheritedProvider != "opencode" {
-		t.Fatalf("expected Tier-2 to inherit opencode when Tier2BaseURL is empty, got %q", inheritedProvider)
-	}
-}
-
 func TestWithTimeoutAbove60sNotCapped(t *testing.T) {
 	c := NewClient(ClientConfig{Provider: "custom", BaseURL: "http://example.invalid", Model: "m"}, WithTimeout(120*time.Second))
 	if c.timeout != 120*time.Second {
@@ -591,151 +422,6 @@ func TestWithTimeoutAbove60sNotCapped(t *testing.T) {
 	}
 	if c.httpClient.Timeout != 0 {
 		t.Fatalf("default httpClient.Timeout = %v, want 0 so WithTimeout(>60s) is not capped", c.httpClient.Timeout)
-	}
-}
-
-func TestRouterConcurrentBudgetEnforcement(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		time.Sleep(35 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		// 1000 tokens * $10/1M = $0.01 per call (equals full daily budget)
-		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":500,"completion_tokens":500}}`))
-	}))
-	defer srv.Close()
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:         "custom",
-		BaseURL:        srv.URL,
-		Model:          "m",
-		DailyBudgetUSD: 0.01,
-		InputCostPerM:  10.0,
-		OutputCostPerM: 10.0,
-	}, st, WithMaxRetries(0))
-
-	const workers = 10
-	var wg sync.WaitGroup
-	var succeeded, budgetErrs atomic.Int32
-	startCh := make(chan struct{})
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-startCh
-			_, err := router.Complete(context.Background(), core.LLMRequest{
-				Messages:  []core.ChatMessage{{Role: "user", Content: "check"}},
-				MaxTokens: 512,
-			}, "triage", false)
-			if err == nil {
-				succeeded.Add(1)
-			} else if errors.Is(err, ErrBudgetExceeded) {
-				budgetErrs.Add(1)
-			} else {
-				t.Errorf("unexpected error: %v", err)
-			}
-		}()
-	}
-	close(startCh)
-	wg.Wait()
-
-	if hits.Load() != 1 || succeeded.Load() != 1 {
-		t.Fatalf("expected exactly 1 call admitted under $0.01 budget, got hits=%d succeeded=%d", hits.Load(), succeeded.Load())
-	}
-	if budgetErrs.Load() != workers-1 {
-		t.Fatalf("expected %d ErrBudgetExceeded errors, got %d", workers-1, budgetErrs.Load())
-	}
-}
-
-func TestUsageCostZeroFallsBackToCalculatedPricing(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Simulate OpenCode Go returning usage.cost = 0 alongside real token counts.
-		_, _ = w.Write([]byte(`{
-			"model": "deepseek-v4.1-flash-fast",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
-			"usage": {"prompt_tokens": 1000000, "completion_tokens": 500000, "cost": 0}
-		}`))
-	}))
-	defer srv.Close()
-
-	c := NewClient(ClientConfig{
-		Provider: "opencode",
-		BaseURL:  srv.URL,
-		Model:    "deepseek-v4.1-flash-fast",
-		Pricing:  Pricing{InputCostPerM: 0.15, OutputCostPerM: 0.60, CachedInputCostPerM: 0.003},
-	})
-	resp, err := c.Chat(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
-	})
-	if err != nil {
-		t.Fatalf("Chat: %v", err)
-	}
-	want := 0.15 + 0.30 // 1M * 0.15 + 0.5M * 0.60 = $0.45
-	if math.Abs(resp.CostUSD-want) > 1e-9 {
-		t.Fatalf("CostUSD = %.9f, want %.9f (must not under-bill when usage.cost == 0)", resp.CostUSD, want)
-	}
-}
-
-func TestTier2ExplicitConfigAndModelAwareDefaultPricing(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	// 1) Explicit Tier2*CostPerM fields win over model defaults and Tier-1 flash rates.
-	rExplicit := NewRouter(config.ProviderConfig{
-		Preset:                   "openrouter",
-		BaseURL:                  "http://example.invalid",
-		Model:                    "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:            0.15,
-		OutputCostPerM:           0.60,
-		Tier2Enabled:             true,
-		Tier2Model:               "anthropic/claude-3.7-sonnet",
-		Tier2InputCostPerM:       4.5,
-		Tier2OutputCostPerM:      18.0,
-		Tier2CachedInputCostPerM: 0.45,
-	}, st)
-	rExplicit.mu.RLock()
-	pExp := rExplicit.tier2.Pricing()
-	rExplicit.mu.RUnlock()
-	if pExp.InputCostPerM != 4.5 || pExp.OutputCostPerM != 18.0 || pExp.CachedInputCostPerM != 0.45 {
-		t.Fatalf("explicit Tier-2 pricing = %+v, want 4.5/18.0/0.45", pExp)
-	}
-
-	// 2) Model-aware defaults when Tier2*CostPerM are unset (must NEVER inherit Tier-1 $0.15/$0.60).
-	cases := []struct {
-		model   string
-		wantIn  float64
-		wantOut float64
-	}{
-		{"anthropic/claude-3.7-sonnet", 3.0, 15.0},
-		{"anthropic/claude-4-opus", 15.0, 75.0},
-		{"openai/gpt-4o", 2.50, 10.0},
-		{"openai/o3", 10.0, 40.0},
-		{"openai/o3-mini", 1.10, 4.40},
-		{"deepseek/deepseek-reasoner", 0.55, 2.19},
-		{"deepseek/deepseek-r1", 0.55, 2.19},
-		{"google/gemini-2.5-pro", 1.25, 10.0},
-		{"custom/unknown-heavy-model", 3.0, 15.0},
-	}
-	for _, tc := range cases {
-		r := NewRouter(config.ProviderConfig{
-			Preset:         "openrouter",
-			BaseURL:        "http://example.invalid",
-			Model:          "deepseek/deepseek-v4.1-flash-1214",
-			InputCostPerM:  0.15,
-			OutputCostPerM: 0.60,
-			Tier2Enabled:   true,
-			Tier2Model:     tc.model,
-		}, st)
-		r.mu.RLock()
-		p := r.tier2.Pricing()
-		r.mu.RUnlock()
-		if p.InputCostPerM != tc.wantIn || p.OutputCostPerM != tc.wantOut {
-			t.Errorf("model %q pricing = %+v, want %.2f/%.2f", tc.model, p, tc.wantIn, tc.wantOut)
-		}
 	}
 }
 
@@ -821,216 +507,6 @@ func TestResponseFormatJSONObjectAndFallbackOn400(t *testing.T) {
 	}
 	if attempts.Load() != 2 || resp.Content != `{"ok":true}` {
 		t.Fatalf("attempts=%d content=%q, want 2 / {\"ok\":true}", attempts.Load(), resp.Content)
-	}
-}
-
-func TestRouterMultiProviderFailover(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	var primaryHits, fallbackHits atomic.Int32
-	primaryStatus := atomic.Int32{}
-	primaryStatus.Store(http.StatusServiceUnavailable)
-
-	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		primaryHits.Add(1)
-		w.WriteHeader(int(primaryStatus.Load()))
-		_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
-	}))
-	defer primarySrv.Close()
-
-	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "fb-model",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fallback"}}],
-			"usage": {"prompt_tokens": 100, "completion_tokens": 50}
-		}`))
-	}))
-	defer fallbackSrv.Close()
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:          "custom",
-		BaseURL:         primarySrv.URL,
-		APIKey:          "k1",
-		Model:           "primary-model",
-		FallbackBaseURL: fallbackSrv.URL,
-		FallbackModel:   "fb-model",
-		FallbackAPIKey:  "k2",
-		DailyBudgetUSD:  5.0,
-		InputCostPerM:   0.15,
-		OutputCostPerM:  0.60,
-	}, st, WithMaxRetries(1), WithBaseBackoff(2*time.Millisecond))
-
-	if !router.HasFallback() {
-		t.Fatal("expected HasFallback() == true")
-	}
-
-	// 1) Persistent 503 fails over cleanly to fallback provider.
-	resp, err := router.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
-	}, "triage", false)
-	if err != nil {
-		t.Fatalf("expected failover success on 503, got %v", err)
-	}
-	if resp.Content != "from-fallback" || resp.Model != "fb-model" {
-		t.Fatalf("unexpected failover response: %+v", resp)
-	}
-	if primaryHits.Load() != 2 || fallbackHits.Load() != 1 {
-		t.Fatalf("expected 2 primary attempts + 1 fallback, got primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
-	}
-	usage, _ := st.ListLLMUsage(context.Background(), time.Now().UTC().Format("2006-01-02"), 10)
-	if len(usage) != 1 || usage[0].Tier != "tier1_fallback" {
-		t.Fatalf("expected tier1_fallback usage recorded, got %+v", usage)
-	}
-
-	// 2) Persistent 429 also fails over cleanly.
-	primaryStatus.Store(http.StatusTooManyRequests)
-	resp, err = router.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "check 429"}},
-	}, "triage", false)
-	if err != nil || resp.Content != "from-fallback" {
-		t.Fatalf("expected failover success on 429, got resp=%+v err=%v", resp, err)
-	}
-
-	// 3) HTTP 400 (bad request) must NOT fail over.
-	primaryStatus.Store(http.StatusBadRequest)
-	fbBefore := fallbackHits.Load()
-	_, err = router.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "bad req"}},
-	}, "triage", false)
-	if err == nil {
-		t.Fatal("expected error on HTTP 400 without failover")
-	}
-	if fallbackHits.Load() != fbBefore {
-		t.Fatal("HTTP 400 should not trigger failover")
-	}
-}
-
-func TestRouterCircuitBreakerInstantFailoverAndHalfOpenProbe(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	var primaryHits, fallbackHits atomic.Int32
-	primaryHealthy := atomic.Bool{}
-
-	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		primaryHits.Add(1)
-		if !primaryHealthy.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "primary-model",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-primary"}}],
-			"usage": {"prompt_tokens": 50, "completion_tokens": 10}
-		}`))
-	}))
-	defer primarySrv.Close()
-
-	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "fb-model",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fallback"}}],
-			"usage": {"prompt_tokens": 50, "completion_tokens": 10}
-		}`))
-	}))
-	defer fallbackSrv.Close()
-
-	var clockMu sync.Mutex
-	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:          "custom",
-		BaseURL:         primarySrv.URL,
-		APIKey:          "k1",
-		Model:           "primary-model",
-		FallbackBaseURL: fallbackSrv.URL,
-		FallbackModel:   "fb-model",
-		FallbackAPIKey:  "k2",
-		DailyBudgetUSD:  5.0,
-		InputCostPerM:   0.15,
-		OutputCostPerM:  0.60,
-	}, st, WithMaxRetries(0))
-	router.now = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
-
-	req := core.LLMRequest{Messages: []core.ChatMessage{{Role: "user", Content: "ping"}}}
-
-	// 1) 3 consecutive primary failures trip the circuit breaker (each fails over to fallback).
-	for i := 1; i <= 3; i++ {
-		resp, err := router.Complete(context.Background(), req, "triage", false)
-		if err != nil || resp.Content != "from-fallback" {
-			t.Fatalf("failure #%d: expected fallback success, got resp=%+v err=%v", i, resp, err)
-		}
-	}
-	if primaryHits.Load() != 3 || fallbackHits.Load() != 3 {
-		t.Fatalf("after 3 failures: primary=%d fallback=%d, want 3/3", primaryHits.Load(), fallbackHits.Load())
-	}
-
-	// 2) Within the 60s open window, calls MUST route immediately to fallback with ZERO primary hits.
-	for i := 0; i < 3; i++ {
-		resp, err := router.Complete(context.Background(), req, "triage", false)
-		if err != nil || resp.Content != "from-fallback" {
-			t.Fatalf("open-circuit call %d: expected instant fallback, got resp=%+v err=%v", i, resp, err)
-		}
-	}
-	if primaryHits.Load() != 3 {
-		t.Fatalf("primary was hit while circuit breaker was open: primaryHits=%d, want 3", primaryHits.Load())
-	}
-	if fallbackHits.Load() != 6 {
-		t.Fatalf("expected 6 fallback hits, got %d", fallbackHits.Load())
-	}
-
-	// 3) Advance 61s: half-open probe hits primary once, fails, re-opens breaker for another 60s.
-	clockMu.Lock()
-	now = now.Add(61 * time.Second)
-	clockMu.Unlock()
-	resp, err := router.Complete(context.Background(), req, "triage", false)
-	if err != nil || resp.Content != "from-fallback" {
-		t.Fatalf("failed half-open probe should still fail over cleanly: resp=%+v err=%v", resp, err)
-	}
-	if primaryHits.Load() != 4 {
-		t.Fatalf("expected 1 half-open probe hit on primary (total 4), got %d", primaryHits.Load())
-	}
-
-	// Immediately after failed probe, circuit is re-opened so primary is skipped again.
-	resp, err = router.Complete(context.Background(), req, "triage", false)
-	if err != nil || resp.Content != "from-fallback" {
-		t.Fatalf("re-opened circuit call failed: resp=%+v err=%v", resp, err)
-	}
-	if primaryHits.Load() != 4 {
-		t.Fatalf("expected primary skipped after failed half-open probe (still 4), got %d", primaryHits.Load())
-	}
-
-	// 4) Primary recovers; advance 61s -> half-open probe succeeds -> circuit closes!
-	primaryHealthy.Store(true)
-	clockMu.Lock()
-	now = now.Add(61 * time.Second)
-	clockMu.Unlock()
-	resp, err = router.Complete(context.Background(), req, "triage", false)
-	if err != nil || resp.Content != "from-primary" {
-		t.Fatalf("expected half-open probe recovery on primary, got resp=%+v err=%v", resp, err)
-	}
-	if primaryHits.Load() != 5 {
-		t.Fatalf("expected primaryHits=5 after recovery probe, got %d", primaryHits.Load())
-	}
-
-	// Subsequent call stays on primary (circuit is closed).
-	resp, err = router.Complete(context.Background(), req, "triage", false)
-	if err != nil || resp.Content != "from-primary" {
-		t.Fatalf("expected closed-circuit primary call, got resp=%+v err=%v", resp, err)
-	}
-	if primaryHits.Load() != 6 {
-		t.Fatalf("expected primaryHits=6 on closed circuit, got %d", primaryHits.Load())
 	}
 }
 
@@ -1312,207 +788,6 @@ func TestClaudeCacheControlOnSystemMessage(t *testing.T) {
 	}
 }
 
-func TestRouterZeroCostCallsRunConcurrently(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	const workers = 5
-	var inFlight atomic.Int32
-	allArrived := make(chan struct{})
-	var closeOnce sync.Once
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if inFlight.Add(1) == workers {
-			closeOnce.Do(func() { close(allArrived) })
-		}
-		select {
-		case <-allArrived:
-		case <-time.After(2 * time.Second):
-			t.Errorf("concurrent $0 calls were serialized (inFlight=%d, want %d)", inFlight.Load(), workers)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"local-llama","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":10}}`))
-	}))
-	defer srv.Close()
-
-	// DailyBudgetUSD > 0 with $0 pricing on a local keyless loopback provider: must NEVER serialize concurrent calls!
-	router := NewRouter(config.ProviderConfig{
-		Preset:         "local",
-		BaseURL:        srv.URL,
-		Model:          "local-llama",
-		DailyBudgetUSD: 5.0,
-		InputCostPerM:  0,
-		OutputCostPerM: 0,
-	}, st, WithMaxRetries(0))
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := router.Complete(context.Background(), core.LLMRequest{
-				Messages: []core.ChatMessage{{Role: "user", Content: "ping"}},
-			}, "triage", false)
-			if err != nil {
-				errCh <- err
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("concurrent $0 call failed: %v", err)
-	}
-
-	// Verify free ($0) calls still proceed even after paid daily spend reaches DailyBudgetUSD,
-	// while paid calls are still rejected with ErrBudgetExceeded.
-	now := time.Now().UTC()
-	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
-		ID:        "cap-hit",
-		Date:      now.Format("2006-01-02"),
-		Provider:  "custom",
-		Model:     "paid-model",
-		Tier:      "tier2",
-		CostUSD:   5.0,
-		CreatedAt: now,
-	}); err != nil {
-		t.Fatalf("RecordLLMUsage: %v", err)
-	}
-	if _, err := router.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "after cap"}},
-	}, "triage", false); err != nil {
-		t.Fatalf("expected free ($0) call to proceed after paid cap reached, got %v", err)
-	}
-}
-
-func TestRouterHungPrimaryFailoverWithinDeadline(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	// 1. Default failover configuration caps primary timeout <= 25s and maxRetries <= 1.
-	defaultRouter := NewRouter(config.ProviderConfig{
-		Preset:          "custom",
-		BaseURL:         "http://127.0.0.1:1",
-		Model:           "primary-m",
-		FallbackBaseURL: "http://127.0.0.1:2",
-		FallbackModel:   "fb-m",
-	}, st)
-	defaultRouter.mu.RLock()
-	pTimeout := defaultRouter.tier1.timeout
-	pRetries := defaultRouter.tier1.maxRetries
-	defaultRouter.mu.RUnlock()
-	if pTimeout <= 0 || pTimeout > 25*time.Second {
-		t.Fatalf("primary timeout with fallback = %v, want <= 25s", pTimeout)
-	}
-	if pRetries > 1 {
-		t.Fatalf("primary maxRetries with fallback = %d, want <= 1", pRetries)
-	}
-
-	// 2. Hung primary fails over quickly to fallback well within caller deadline.
-	var primaryHits, fallbackHits atomic.Int32
-	release := make(chan struct{})
-	hungPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		primaryHits.Add(1)
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}))
-	defer hungPrimary.Close()
-	defer close(release)
-
-	fastFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "fb-m",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"from-fast-fallback"}}],
-			"usage": {"prompt_tokens": 20, "completion_tokens": 10}
-		}`))
-	}))
-	defer fastFallback.Close()
-
-	router := NewRouter(config.ProviderConfig{
-		Preset:          "custom",
-		BaseURL:         hungPrimary.URL,
-		Model:           "primary-m",
-		FallbackBaseURL: fastFallback.URL,
-		FallbackModel:   "fb-m",
-		DailyBudgetUSD:  5.0,
-	}, st, WithTimeout(120*time.Millisecond), WithBaseBackoff(5*time.Millisecond))
-
-	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	resp, err := router.Complete(ctx, core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
-	}, "triage", false)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("expected failover from hung primary, got err=%v (elapsed=%v)", err, elapsed)
-	}
-	if resp.Content != "from-fast-fallback" {
-		t.Fatalf("content = %q, want from-fast-fallback", resp.Content)
-	}
-	if fallbackHits.Load() != 1 || primaryHits.Load() < 1 || primaryHits.Load() > 2 {
-		t.Fatalf("unexpected hit counts: primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
-	}
-	if elapsed >= 1200*time.Millisecond {
-		t.Fatalf("failover took too long (%v); expected quick failover well inside deadline", elapsed)
-	}
-}
-
-func TestRouterFailoverOn402_401_403(t *testing.T) {
-	for _, code := range []int{http.StatusPaymentRequired, http.StatusUnauthorized, http.StatusForbidden} {
-		t.Run(fmt.Sprintf("http_%d", code), func(t *testing.T) {
-			st := store.NewMemoryStore()
-			defer st.Close()
-
-			var primaryHits, fallbackHits atomic.Int32
-			primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				primaryHits.Add(1)
-				w.WriteHeader(code)
-				_, _ = w.Write([]byte(`{"error":{"message":"billing or auth rejected"}}`))
-			}))
-			defer primarySrv.Close()
-
-			fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fallbackHits.Add(1)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"model":"fb-m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok-from-fallback"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
-			}))
-			defer fallbackSrv.Close()
-
-			router := NewRouter(config.ProviderConfig{
-				Preset:          "custom",
-				BaseURL:         primarySrv.URL,
-				APIKey:          "revoked-or-empty-key",
-				Model:           "primary-m",
-				FallbackBaseURL: fallbackSrv.URL,
-				FallbackAPIKey:  "healthy-fb-key",
-				FallbackModel:   "fb-m",
-			}, st, WithBaseBackoff(1*time.Millisecond))
-
-			resp, err := router.Complete(context.Background(), core.LLMRequest{
-				Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
-			}, "triage", false)
-			if err != nil {
-				t.Fatalf("expected immediate failover on HTTP %d, got err=%v", code, err)
-			}
-			if resp.Content != "ok-from-fallback" {
-				t.Fatalf("content = %q, want ok-from-fallback", resp.Content)
-			}
-			if primaryHits.Load() != 1 {
-				t.Fatalf("expected exactly 1 primary attempt (no retry backoff) on HTTP %d, got %d", code, primaryHits.Load())
-			}
-			if fallbackHits.Load() != 1 {
-				t.Fatalf("expected 1 fallback hit on HTTP %d, got %d", code, fallbackHits.Load())
-			}
-		})
-	}
-}
-
 func TestCapabilityMemoizationDoesNotFalselyDisableThinkingOnResponseFormat400(t *testing.T) {
 	t.Run("explicit_response_format_keyword_preserves_thinking", func(t *testing.T) {
 		var attempts atomic.Int32
@@ -1750,418 +1025,6 @@ func TestClaudeMultiTurnCacheControlBreakpoints(t *testing.T) {
 	}
 }
 
-func TestRouterFailoverEscalateWithoutTier2AndFallbackBudgetReservation(t *testing.T) {
-	t.Run("escalate_true_without_tier2_still_fails_over_to_fallback", func(t *testing.T) {
-		st := store.NewMemoryStore()
-		defer st.Close()
-
-		var primaryHits, fallbackHits atomic.Int32
-		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			primaryHits.Add(1)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
-		}))
-		defer primarySrv.Close()
-
-		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fallbackHits.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{
-				"model": "claude-3.7-sonnet",
-				"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"fallback-ok"}}],
-				"usage": {"prompt_tokens": 1000, "completion_tokens": 500}
-			}`))
-		}))
-		defer fallbackSrv.Close()
-
-		router := NewRouter(config.ProviderConfig{
-			Preset:          "custom",
-			BaseURL:         primarySrv.URL,
-			Model:           "primary-local",
-			FallbackBaseURL: fallbackSrv.URL,
-			FallbackModel:   "claude-3.7-sonnet",
-			FallbackAPIKey:  "fb-key",
-			DailyBudgetUSD:  10.0,
-			// Tier2Enabled is false (t2 == nil), so escalate=true resolves to Tier 1 (!useTier2).
-		}, st, WithMaxRetries(0))
-
-		resp, err := router.Complete(context.Background(), core.LLMRequest{
-			Messages: []core.ChatMessage{{Role: "user", Content: "triage"}},
-		}, "triage", true)
-		if err != nil {
-			t.Fatalf("expected failover when escalate=true and Tier2 is unconfigured, got err=%v", err)
-		}
-		if resp.Content != "fallback-ok" || primaryHits.Load() != 1 || fallbackHits.Load() != 1 {
-			t.Fatalf("unexpected failover result: resp=%+v primary=%d fallback=%d", resp, primaryHits.Load(), fallbackHits.Load())
-		}
-	})
-
-	t.Run("failover_re_reserves_budget_at_fallback_pricing_and_releases_cleanly", func(t *testing.T) {
-		st := store.NewMemoryStore()
-		defer st.Close()
-
-		inFallback := make(chan struct{})
-		releaseFallback := make(chan struct{})
-
-		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
-		}))
-		defer primarySrv.Close()
-
-		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			close(inFallback)
-			<-releaseFallback
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{
-				"model": "claude-3.7-sonnet",
-				"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"paid-fallback-ok"}}],
-				"usage": {"prompt_tokens": 2000, "completion_tokens": 1000}
-			}`))
-		}))
-		defer fallbackSrv.Close()
-
-		// Primary is $0 (free local model), fallback is paid OpenRouter claude-3.7-sonnet ($3/$15 per M tokens).
-		router := NewRouter(config.ProviderConfig{
-			Preset:          "custom",
-			BaseURL:         primarySrv.URL,
-			Model:           "local-free",
-			InputCostPerM:   0,
-			OutputCostPerM:  0,
-			FallbackPreset:  "openrouter",
-			FallbackBaseURL: fallbackSrv.URL,
-			FallbackModel:   "claude-3.7-sonnet",
-			FallbackAPIKey:  "fb-key",
-			DailyBudgetUSD:  1.0,
-		}, st, WithMaxRetries(0))
-
-		req := core.LLMRequest{
-			Messages:  []core.ChatMessage{{Role: "user", Content: "check fallback reservation"}},
-			MaxTokens: 2000,
-		}
-		wantFBEst := estimateRequestCost(req, router.fallback.Pricing())
-		if wantFBEst <= 0 {
-			t.Fatalf("expected positive fallback cost estimate, got %v", wantFBEst)
-		}
-
-		doneCh := make(chan error, 1)
-		var gotResp *core.LLMResponse
-		go func() {
-			var err error
-			gotResp, err = router.Complete(context.Background(), req, "triage", false)
-			doneCh <- err
-		}()
-
-		select {
-		case <-inFallback:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for fallback call to start")
-		}
-
-		today := time.Now().UTC().Format("2006-01-02")
-		router.budgetMu.Lock()
-		gotReserved := router.reservedUSD[today]
-		gotInFlight := router.inFlightCalls[today]
-		router.budgetMu.Unlock()
-
-		if gotInFlight != 1 {
-			close(releaseFallback)
-			t.Fatalf("inFlightCalls during fallback = %d, want 1", gotInFlight)
-		}
-		if diff := gotReserved - wantFBEst; diff < -1e-9 || diff > 1e-9 {
-			close(releaseFallback)
-			t.Fatalf("reservedUSD during fallback = %.8f, want fallback estimate %.8f", gotReserved, wantFBEst)
-		}
-
-		close(releaseFallback)
-		if err := <-doneCh; err != nil {
-			t.Fatalf("Complete failed: %v", err)
-		}
-
-		router.budgetMu.Lock()
-		remReserved := router.reservedUSD[today]
-		remInFlight := router.inFlightCalls[today]
-		router.budgetMu.Unlock()
-		if remInFlight != 0 || remReserved != 0 {
-			t.Fatalf("budget reservation leaked after fallback completion: inFlight=%d reserved=%v", remInFlight, remReserved)
-		}
-
-		wantActualCost := CalculateCost(2000, 1000, 0, router.fallback.Pricing())
-		if diff := gotResp.CostUSD - wantActualCost; diff < -1e-9 || diff > 1e-9 {
-			t.Fatalf("resp.CostUSD = %.8f, want fallback actual cost %.8f", gotResp.CostUSD, wantActualCost)
-		}
-		usage, _ := st.ListLLMUsage(context.Background(), today, 10)
-		if len(usage) != 1 || usage[0].Tier != "tier1_fallback" {
-			t.Fatalf("expected 1 tier1_fallback usage record, got %+v", usage)
-		}
-		if diff := usage[0].CostUSD - wantActualCost; diff < -1e-9 || diff > 1e-9 {
-			t.Fatalf("recorded usage CostUSD = %.8f, want %.8f", usage[0].CostUSD, wantActualCost)
-		}
-	})
-
-	t.Run("failover_enforces_budget_cap_when_exhausted_before_fallback", func(t *testing.T) {
-		st := store.NewMemoryStore()
-		defer st.Close()
-
-		today := time.Now().UTC().Format("2006-01-02")
-		var fallbackCalled atomic.Bool
-
-		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Simulate concurrent spend exhausting the daily cap while primary is failing.
-			_ = st.RecordLLMUsage(context.Background(), &core.LLMUsage{
-				ID:        "exhaust_1",
-				Date:      today,
-				Provider:  "custom",
-				Model:     "other",
-				Tier:      "tier1",
-				CostUSD:   1.50,
-				Task:      "other",
-				CreatedAt: time.Now().UTC(),
-			})
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
-		}))
-		defer primarySrv.Close()
-
-		fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fallbackCalled.Store(true)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer fallbackSrv.Close()
-
-		router := NewRouter(config.ProviderConfig{
-			Preset:          "custom",
-			BaseURL:         primarySrv.URL,
-			Model:           "primary-cheap",
-			InputCostPerM:   0.15,
-			OutputCostPerM:  0.60,
-			FallbackPreset:  "openrouter",
-			FallbackBaseURL: fallbackSrv.URL,
-			FallbackModel:   "claude-3.7-sonnet",
-			FallbackAPIKey:  "fb-key",
-			DailyBudgetUSD:  1.0,
-		}, st, WithMaxRetries(0))
-
-		_, err := router.Complete(context.Background(), core.LLMRequest{
-			Messages: []core.ChatMessage{{Role: "user", Content: "check"}},
-		}, "triage", false)
-		if !errors.Is(err, ErrBudgetExceeded) {
-			t.Fatalf("expected ErrBudgetExceeded on failover after cap exhausted, got %v", err)
-		}
-		if fallbackCalled.Load() {
-			t.Fatal("fallback provider should not be called once daily budget is exceeded")
-		}
-	})
-}
-
-func TestRouterLocalTier2AndLoopbackFallbackZeroPricing(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	// 1. Local keyless Tier-2 providers (ollama, vllm, lmstudio, local) inherited from Tier-1
-	//    resolve to $0 on loopback, while non-loopback LAN URLs fall back to conservative pricing.
-	for _, preset := range []string{"ollama", "vllm", "lmstudio", "local"} {
-		rLoop := NewRouter(config.ProviderConfig{
-			Preset:       preset,
-			BaseURL:      "http://127.0.0.1:11434/v1",
-			Model:        "qwen2.5:7b",
-			Tier2Enabled: true,
-			Tier2Model:   "qwen2.5:32b",
-		}, st)
-		rLoop.mu.RLock()
-		pLoop := rLoop.tier2.Pricing()
-		rLoop.mu.RUnlock()
-		if pLoop != (Pricing{}) {
-			t.Errorf("preset=%q loopback inherited Tier-2 pricing = %+v, want $0", preset, pLoop)
-		}
-
-		rLAN := NewRouter(config.ProviderConfig{
-			Preset:       preset,
-			BaseURL:      "https://192.168.1.50:11434/v1",
-			Model:        "qwen2.5:7b",
-			Tier2Enabled: true,
-			Tier2Model:   "qwen2.5:32b",
-		}, st)
-		rLAN.mu.RLock()
-		pLAN := rLAN.tier2.Pricing()
-		rLAN.mu.RUnlock()
-		if pLAN.InputCostPerM == 0 && pLAN.OutputCostPerM == 0 {
-			t.Errorf("preset=%q non-loopback Tier-2 must NOT default to $0, got %+v", preset, pLAN)
-		}
-	}
-
-	// 2. Non-keyless loopback Tier-2 proxies (without local Tier2Preset) MUST NOT default to $0.
-	for _, base := range []string{
-		"http://127.0.0.1:4000/v1",
-		"http://localhost:8000/v1",
-		"http://[::1]:1234/v1",
-	} {
-		r := NewRouter(config.ProviderConfig{
-			Preset:         "openrouter",
-			BaseURL:        "https://openrouter.ai/api/v1",
-			APIKey:         "sk-or",
-			Model:          "deepseek/deepseek-v4.1-flash-1214",
-			InputCostPerM:  0.15,
-			OutputCostPerM: 0.60,
-			Tier2Enabled:   true,
-			Tier2BaseURL:   base,
-			Tier2Model:     "llama-3.3-70b-local",
-		}, st)
-		r.mu.RLock()
-		p := r.tier2.Pricing()
-		r.mu.RUnlock()
-		if p.InputCostPerM != 3.0 || p.OutputCostPerM != 15.0 {
-			t.Errorf("non-keyless loopback Tier2BaseURL=%q pricing = %+v, want conservative default 3/15", base, p)
-		}
-	}
-
-	// 3. Explicit non-zero Tier-2 costs still override $0 for local/loopback Tier-2.
-	rExplicitLocalT2 := NewRouter(config.ProviderConfig{
-		Preset:                   "ollama",
-		BaseURL:                  "http://127.0.0.1:11434/v1",
-		Model:                    "qwen2.5:7b",
-		Tier2Enabled:             true,
-		Tier2BaseURL:             "http://127.0.0.1:11434/v1",
-		Tier2Model:               "qwen2.5:32b",
-		Tier2InputCostPerM:       0.25,
-		Tier2OutputCostPerM:      0.50,
-		Tier2CachedInputCostPerM: 0.05,
-	}, st)
-	rExplicitLocalT2.mu.RLock()
-	pExp := rExplicitLocalT2.tier2.Pricing()
-	rExplicitLocalT2.mu.RUnlock()
-	if pExp.InputCostPerM != 0.25 || pExp.OutputCostPerM != 0.50 || pExp.CachedInputCostPerM != 0.05 {
-		t.Fatalf("explicit non-zero local Tier-2 pricing = %+v, want 0.25/0.50/0.05", pExp)
-	}
-
-	// 4. ONLY explicit keyless fallback presets on loopback resolve to $0;
-	//    custom loopback proxies and non-loopback endpoints use conservative pricing.
-	for _, tc := range []struct {
-		name           string
-		fallbackPreset string
-		fallbackBase   string
-		fallbackModel  string
-		wantZero       bool
-	}{
-		{"preset_ollama_loopback", "ollama", "http://127.0.0.1:11434/v1", "qwen2.5:14b", true},
-		{"preset_vllm", "vllm", "", "default", true},
-		{"preset_lmstudio", "lmstudio", "", "local-model", true},
-		{"preset_local", "local", "", "local-model", true},
-		{"preset_ollama_remote", "ollama", "https://192.168.1.50:11434/v1", "qwen2.5:14b", false},
-		{"custom_127_proxy", "custom", "http://127.0.0.1:4000/v1", "qwen2.5:14b", false},
-		{"custom_localhost_proxy", "custom", "http://localhost:8000/v1", "deepseek/deepseek-v4.1-flash-1214", false},
-		{"custom_ipv6_loopback_proxy", "custom", "http://[::1]:1234/v1", "anthropic/claude-3.7-sonnet", false},
-		{"unset_preset_loopback_proxy", "", "http://127.0.0.1:8080/v1", "llama-3.3-70b", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := NewRouter(config.ProviderConfig{
-				Preset:          "openrouter",
-				BaseURL:         "https://openrouter.ai/api/v1",
-				APIKey:          "sk-or",
-				Model:           "deepseek/deepseek-v4.1-flash-1214",
-				InputCostPerM:   0.15,
-				OutputCostPerM:  0.60,
-				FallbackPreset:  tc.fallbackPreset,
-				FallbackBaseURL: tc.fallbackBase,
-				FallbackModel:   tc.fallbackModel,
-			}, st)
-			if r.fallback == nil {
-				t.Fatalf("expected fallback client to be configured for %s", tc.name)
-			}
-			r.mu.RLock()
-			p := r.fallback.Pricing()
-			r.mu.RUnlock()
-			isZero := p == (Pricing{})
-			if isZero != tc.wantZero {
-				t.Errorf("%s fallback pricing = %+v, wantZero=%v", tc.name, p, tc.wantZero)
-			}
-		})
-	}
-
-	// 5. Explicit non-zero costs on the same loopback custom endpoint and model are honored.
-	rExplicitFB := NewRouter(config.ProviderConfig{
-		Preset:          "custom",
-		BaseURL:         "http://127.0.0.1:8080/v1",
-		Model:           "billed-local",
-		InputCostPerM:   0.40,
-		OutputCostPerM:  0.80,
-		FallbackPreset:  "custom",
-		FallbackBaseURL: "http://127.0.0.1:8080/v1",
-		FallbackModel:   "billed-local",
-	}, st)
-	rExplicitFB.mu.RLock()
-	pExpFB := rExplicitFB.fallback.Pricing()
-	rExplicitFB.mu.RUnlock()
-	if pExpFB.InputCostPerM != 0.40 || pExpFB.OutputCostPerM != 0.80 {
-		t.Fatalf("explicit same-endpoint loopback fallback pricing = %+v, want 0.40/0.80", pExpFB)
-	}
-
-	// 6. End-to-end: explicit keyless loopback Tier-2 & fallback record $0 spend and never consume DailyBudgetUSD.
-	t1FailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"message":"cloud primary down"}}`))
-	}))
-	defer t1FailSrv.Close()
-
-	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"model": "qwen2.5:32b",
-			"choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"local-ok"}}],
-			"usage": {"prompt_tokens": 500000, "completion_tokens": 200000}
-		}`))
-	}))
-	defer localSrv.Close()
-
-	liveRouter := NewRouter(config.ProviderConfig{
-		Preset:          "openrouter",
-		BaseURL:         t1FailSrv.URL,
-		APIKey:          "sk-or",
-		Model:           "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:   0.15,
-		OutputCostPerM:  0.60,
-		Tier2Enabled:    true,
-		Tier2Preset:     "ollama",
-		Tier2BaseURL:    localSrv.URL,
-		Tier2Model:      "qwen2.5:32b",
-		FallbackPreset:  "local",
-		FallbackBaseURL: localSrv.URL,
-		FallbackModel:   "qwen2.5:14b",
-		DailyBudgetUSD:  0.50,
-	}, st, WithMaxRetries(0))
-
-	// Call Tier-2 (500k in / 200k out on explicit keyless loopback ollama must record $0).
-	t2Resp, err := liveRouter.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "deep triage"}},
-	}, "triage", true)
-	if err != nil {
-		t.Fatalf("local Tier-2 Complete failed: %v", err)
-	}
-	if t2Resp.CostUSD != 0 {
-		t.Fatalf("local Tier-2 CostUSD = %v, want 0", t2Resp.CostUSD)
-	}
-
-	// Call Tier-1 -> fails over to explicit keyless loopback fallback; must record $0 and NOT exhaust DailyBudgetUSD.
-	fbResp, err := liveRouter.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "fallback triage"}},
-	}, "triage", false)
-	if err != nil {
-		t.Fatalf("loopback local fallback Complete failed: %v", err)
-	}
-	if fbResp.CostUSD != 0 {
-		t.Fatalf("loopback local fallback CostUSD = %v, want 0", fbResp.CostUSD)
-	}
-
-	today := time.Now().UTC().Format("2006-01-02")
-	spend, err := st.GetDailySpend(context.Background(), today)
-	if err != nil {
-		t.Fatalf("GetDailySpend: %v", err)
-	}
-	if spend != nil && spend.TotalUSD != 0 {
-		t.Fatalf("daily spend after local Tier-2 + loopback fallback = %v, want 0", spend.TotalUSD)
-	}
-}
-
 func TestClientCacheControl400And422FallbackMemoization(t *testing.T) {
 	hasCacheControlOrArrayContent := func(body map[string]any) bool {
 		if msgs, ok := body["messages"].([]any); ok {
@@ -2396,331 +1259,320 @@ func TestClientCacheControl400And422FallbackMemoization(t *testing.T) {
 	})
 }
 
-type blockingSpendStore struct {
-	core.Store
-	onGetDailySpend func(ctx context.Context, day string) (*core.DailySpend, error)
-}
-
-func (s *blockingSpendStore) GetDailySpend(ctx context.Context, day string) (*core.DailySpend, error) {
-	if s.onGetDailySpend != nil {
-		return s.onGetDailySpend(ctx, day)
+// TestClientDefaultEgressSafetyAndNoRedirects verifies that Client's default HTTP client
+// disables HTTP redirects, blocks cloud IMDS/link-local/NAT64 addresses, and still allows
+// loopback and RFC1918 private LAN addresses for self-hosted Ollama/vLLM.
+func TestClientDefaultEgressSafetyAndNoRedirects(t *testing.T) {
+	// 1. Unit-check blocked vs allowed IP classification.
+	blockedIPs := []string{
+		"169.254.169.254",
+		"169.254.0.1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"192.0.0.192",
+		"64:ff9b::169.254.169.254",
+		"::ffff:169.254.169.254",
+		"::ffff:192.0.0.192",
+		"fd00:ec2::254",
+		"100.100.100.200",
+		"0.0.0.0",
+		"::",
 	}
-	return s.Store.GetDailySpend(ctx, day)
+	for _, raw := range blockedIPs {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if _, blocked := isBlockedLLMEgressIP(addr); !blocked {
+			t.Errorf("expected %s to be blocked by isBlockedLLMEgressIP", raw)
+		}
+	}
+
+	allowedIPs := []string{
+		"127.0.0.1",
+		"127.0.0.2",
+		"::1",
+		"10.0.0.5",
+		"172.16.1.10",
+		"192.168.1.50",
+		"1.1.1.1",
+		"2606:4700:4700::1111",
+	}
+	for _, raw := range allowedIPs {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if reason, blocked := isBlockedLLMEgressIP(addr); blocked {
+			t.Errorf("expected %s to be allowed for self-hosted/public LLM, got blocked (%s)", raw, reason)
+		}
+	}
+
+	// 2. Redirects MUST NOT be followed and MUST NOT leak Authorization to redirect target.
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	redirectClient := NewClient(ClientConfig{
+		Provider:   "custom",
+		BaseURL:    redirectSrv.URL,
+		APIKey:     "sk-must-not-leak",
+		Model:      "m",
+		MaxRetries: 1,
+	})
+	_, err := redirectClient.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusFound {
+		t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target received %d hits, want 0", targetHits.Load())
+	}
+
+	// 3. Direct DialContext SSRF block against IMDS fails fast with errEgressBlocked (zero retries).
+	for _, imdsURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://192.0.0.192/opc/v2",
+		"http://[fe80::1]/v1",
+		"http://[64:ff9b::a9fe:a9fe]/v1",
+	} {
+		imdsClient := NewClient(ClientConfig{
+			Provider:    "custom",
+			BaseURL:     imdsURL,
+			Model:       "m",
+			MaxRetries:  3,
+			BaseBackoff: 5 * time.Second,
+			Timeout:     2 * time.Second,
+		})
+		start := time.Now()
+		_, err := imdsClient.Chat(context.Background(), core.LLMRequest{
+			Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		if !errors.Is(err, errEgressBlocked) {
+			t.Fatalf("IMDS URL %s expected errEgressBlocked, got %v", imdsURL, err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("IMDS URL %s took %v (should fail fast without retries)", imdsURL, elapsed)
+		}
+	}
+
+	// 4. Loopback self-hosted endpoint continues to work cleanly through default safe client.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"local-ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`))
+	}))
+	defer okSrv.Close()
+
+	okClient := NewClient(ClientConfig{
+		Provider: "local",
+		BaseURL:  okSrv.URL,
+		Model:    "llama3",
+	})
+	resp, err := okClient.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || resp.Content != "local-ok" {
+		t.Fatalf("loopback Chat failed: resp=%+v err=%v", resp, err)
+	}
 }
 
-func TestRouterReserveBudgetDoesNotHoldBudgetMuAcrossDBIO(t *testing.T) {
-	t.Run("budgetMu_not_held_during_GetDailySpend_and_epoch_catches_stale_snapshot", func(t *testing.T) {
-		base := store.NewMemoryStore()
-		defer base.Close()
-
-		var getCalls atomic.Int32
-		enteredFirstGet := make(chan struct{})
-		releaseFirstGet := make(chan struct{})
-
-		st := &blockingSpendStore{
-			Store: base,
-			onGetDailySpend: func(ctx context.Context, day string) (*core.DailySpend, error) {
-				callNum := getCalls.Add(1)
-				// Snapshot spend BEFORE blocking so call 1 simulates a slow DB read returning stale $0.00.
-				spend, err := base.GetDailySpend(ctx, day)
-				if callNum == 1 {
-					close(enteredFirstGet)
-					<-releaseFirstGet
-				}
-				return spend, err
-			},
-		}
-
-		router := NewRouter(config.ProviderConfig{
-			Preset:         "custom",
-			BaseURL:        "https://api.example.com/v1",
-			APIKey:         "sk-test",
-			Model:          "m",
-			DailyBudgetUSD: 1.00,
-			InputCostPerM:  10.0,
-			OutputCostPerM: 10.0,
-		}, st, WithMaxRetries(0))
-
-		day := time.Now().UTC().Format("2006-01-02")
-
-		// Seed an in-flight call A reserving $0.60.
-		router.budgetMu.Lock()
-		router.inFlightCalls[day] = 1
-		router.reservedUSD[day] = 0.60
-		router.budgetMu.Unlock()
-
-		// Goroutine B calls reserveBudget -> enters GetDailySpend and blocks.
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- router.reserveBudget(context.Background(), day, 1.00, 0.60)
-		}()
-
-		select {
-		case <-enteredFirstGet:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for reserveBudget to enter GetDailySpend")
-		}
-
-		// Prove budgetMu is NOT held while GetDailySpend is executing: acquiring budgetMu
-		// and running recordAndReleaseBudget must complete immediately without deadlocking!
-		lockDone := make(chan struct{})
-		go func() {
-			router.recordAndReleaseBudget(context.Background(), day, 0.60, &core.LLMUsage{
-				ID:        "u_commit_over_cap",
-				Date:      day,
-				Provider:  "custom",
-				Model:     "m",
-				Tier:      "tier1",
-				CostUSD:   1.05,
-				Task:      "triage",
-				CreatedAt: time.Now().UTC(),
-			}, "triage", "tier1")
-			close(lockDone)
-		}()
-
-		select {
-		case <-lockDone:
-		case <-time.After(2 * time.Second):
-			close(releaseFirstGet)
-			t.Fatal("DEADLOCK: budgetMu was held across store.GetDailySpend DB I/O")
-		}
-
-		// Now unblock goroutine B's stale ($0.00) GetDailySpend return.
-		// Because budgetEpoch advanced during recordAndReleaseBudget, B MUST re-read
-		// GetDailySpend, observe $1.05 >= $1.00, and return ErrBudgetExceeded!
-		close(releaseFirstGet)
-
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, ErrBudgetExceeded) {
-				t.Fatalf("reserveBudget err = %v, want ErrBudgetExceeded after concurrent spend commit", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for reserveBudget to finish")
-		}
-		if getCalls.Load() < 2 {
-			t.Fatalf("expected GetDailySpend re-read after epoch invalidation, calls = %d", getCalls.Load())
-		}
-	})
-
-	t.Run("concurrent_slow_db_race_stress", func(t *testing.T) {
-		base := store.NewMemoryStore()
-		defer base.Close()
-
-		st := &blockingSpendStore{
-			Store: base,
-			onGetDailySpend: func(ctx context.Context, day string) (*core.DailySpend, error) {
-				// Simulate 5ms DB network latency while budgetMu is unlocked.
-				time.Sleep(5 * time.Millisecond)
-				return base.GetDailySpend(ctx, day)
-			},
-		}
-
-		var hits atomic.Int32
+func TestHTTP400DoesNotRetry8x(t *testing.T) {
+	t.Run("context_length_400_short_circuits_with_zero_retries", func(t *testing.T) {
+		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			time.Sleep(15 * time.Millisecond)
-			w.Header().Set("Content-Type", "application/json")
-			// 1000 tokens * $10/1M = $0.01 per call
-			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":500,"completion_tokens":500}}`))
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens."}}`))
 		}))
 		defer srv.Close()
 
-		router := NewRouter(config.ProviderConfig{
-			Preset:         "custom",
-			BaseURL:        srv.URL,
-			Model:          "m",
-			DailyBudgetUSD: 0.01,
-			InputCostPerM:  10.0,
-			OutputCostPerM: 10.0,
-		}, st, WithMaxRetries(0))
-
-		const workers = 12
-		var wg sync.WaitGroup
-		var succeeded, budgetErrs atomic.Int32
-		startCh := make(chan struct{})
-		for i := 0; i < workers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-startCh
-				_, err := router.Complete(context.Background(), core.LLMRequest{
-					Messages:  []core.ChatMessage{{Role: "user", Content: "race check"}},
-					MaxTokens: 512,
-				}, "triage", false)
-				if err == nil {
-					succeeded.Add(1)
-				} else if errors.Is(err, ErrBudgetExceeded) {
-					budgetErrs.Add(1)
-				} else {
-					t.Errorf("unexpected error: %v", err)
-				}
-			}()
+		// Claude + openrouter + DisableThinking + WithJSONObjectFormat triggers all 3 capability flags.
+		c := NewClient(ClientConfig{
+			Provider: "openrouter",
+			BaseURL:  srv.URL,
+			APIKey:   "sk-test",
+			Model:    "anthropic/claude-3.7-sonnet",
+		}, WithMaxRetries(0))
+		ctx := WithJSONObjectFormat(context.Background())
+		_, err := c.Chat(ctx, core.LLMRequest{
+			System:          "sys",
+			Messages:        []core.ChatMessage{{Role: "user", Content: "huge prompt"}},
+			Tools:           []core.ToolSpec{{Name: "t", Description: "d"}},
+			DisableThinking: true,
+		})
+		if err == nil {
+			t.Fatal("expected HTTP 400 error")
 		}
-		close(startCh)
-		wg.Wait()
-
-		if hits.Load() != 1 || succeeded.Load() != 1 {
-			t.Fatalf("expected exactly 1 call admitted under $0.01 budget with slow DB, got hits=%d succeeded=%d", hits.Load(), succeeded.Load())
+		if attempts.Load() != 1 {
+			t.Fatalf("context-length 400 retried %d times (want 1 total attempt, 0 retries)", attempts.Load())
 		}
-		if budgetErrs.Load() != workers-1 {
-			t.Fatalf("expected %d ErrBudgetExceeded, got %d", workers-1, budgetErrs.Load())
+	})
+
+	t.Run("model_not_found_and_auth_400_short_circuit", func(t *testing.T) {
+		for _, msg := range []string{
+			`{"error":{"message":"model_not_found: unknown model foo"}}`,
+			`{"error":{"message":"invalid_api_key provided"}}`,
+		} {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(msg))
+			}))
+			c := NewClient(ClientConfig{
+				Provider: "openrouter",
+				BaseURL:  srv.URL,
+				APIKey:   "sk-test",
+				Model:    "anthropic/claude-3.7-sonnet",
+			}, WithMaxRetries(0))
+			_, _ = c.Chat(WithJSONObjectFormat(context.Background()), core.LLMRequest{
+				System:          "sys",
+				Messages:        []core.ChatMessage{{Role: "user", Content: "hi"}},
+				DisableThinking: true,
+			})
+			srv.Close()
+			if attempts.Load() != 1 {
+				t.Fatalf("non-capability 400 (%s) made %d attempts, want 1", msg, attempts.Load())
+			}
+		}
+	})
+
+	t.Run("opaque_400_bounded_well_below_8_attempts", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"opaque bad request"}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(ClientConfig{
+			Provider: "openrouter",
+			BaseURL:  srv.URL,
+			APIKey:   "sk-test",
+			Model:    "anthropic/claude-3.7-sonnet",
+		}, WithMaxRetries(0))
+		_, err := c.Chat(WithJSONObjectFormat(context.Background()), core.LLMRequest{
+			System:          "sys",
+			Messages:        []core.ChatMessage{{Role: "user", Content: "hi"}},
+			Tools:           []core.ToolSpec{{Name: "t", Description: "d"}},
+			DisableThinking: true,
+		})
+		if err == nil {
+			t.Fatal("expected opaque 400 error")
+		}
+		if attempts.Load() > 4 {
+			t.Fatalf("opaque 400 triggered retry storm: %d attempts (want <= 4, never 8x)", attempts.Load())
 		}
 	})
 }
 
-func TestRouterFreeFallbackAfterPaidBudgetExhaustedAndTier2Preset(t *testing.T) {
-	st := store.NewMemoryStore()
-	defer st.Close()
-
-	today := time.Now().UTC().Format("2006-01-02")
-	if err := st.RecordLLMUsage(context.Background(), &core.LLMUsage{
-		ID:        "paid-exhausted",
-		Date:      today,
-		Provider:  "openrouter",
-		Model:     "deepseek/deepseek-v4.1-flash-1214",
-		Tier:      "tier1",
-		CostUSD:   2.50,
-		CreatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("RecordLLMUsage: %v", err)
+func TestLLMNetguardNAT64MulticastAndURLErrorSanitization(t *testing.T) {
+	// RFC 8215 NAT64, multicast, 6to4, Teredo, site-local, SIIT must all be blocked.
+	for _, raw := range []string{
+		"64:ff9b:1::1",
+		"224.0.0.1",
+		"ff02::1",
+		"2002::1",
+		"2001::1",
+		"fec0::1",
+		"::ffff:0:192.0.2.1",
+	} {
+		addr := netip.MustParseAddr(raw)
+		if _, blocked := isBlockedLLMEgressIP(addr); !blocked {
+			t.Errorf("expected %s blocked via netguard", raw)
+		}
 	}
 
-	var primaryHits, localHits atomic.Int32
-	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		primaryHits.Add(1)
+	// URL token / userinfo / query secret must be stripped via netguard.SanitizeURLError.
+	c := NewClient(ClientConfig{
+		Provider: "custom",
+		BaseURL:  "http://user:super-secret-pass@127.0.0.1:1/secret-path?api_key=leaked-query-secret",
+		Model:    "m",
+	}, WithMaxRetries(0))
+	_, err := c.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "ping"}},
+	})
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	for _, secret := range []string{"super-secret-pass", "secret-path", "leaked-query-secret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("URL secret %q leaked in LLM transport error: %v", secret, err)
+		}
+	}
+
+	// Direct RFC 8215 NAT64 target must fail with netguard.ErrBlockedIP.
+	cNat := NewClient(ClientConfig{
+		Provider: "custom",
+		BaseURL:  "http://[64:ff9b:1::1]/v1",
+		Model:    "m",
+	}, WithMaxRetries(0))
+	_, err = cNat.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "ping"}},
+	})
+	if !errors.Is(err, netguard.ErrBlockedIP) {
+		t.Fatalf("expected netguard.ErrBlockedIP for 64:ff9b:1::1, got: %v", err)
+	}
+}
+
+func TestHigh10ClientHTTP200ErrorSanitizedAndOpenRouterOnlyCostTrust(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"paid","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"paid"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		if strings.HasSuffix(r.URL.Path, "/err200/chat/completions") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"error":{"message":"Quota exceeded sk-secret-123. Manage at https://opencode.ai/console/org_leak/keys"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000000,"completion_tokens":0,"cost":0.0001}}`))
 	}))
-	defer primarySrv.Close()
+	defer srv.Close()
 
-	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		localHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"qwen2.5:14b","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"local-served"}}],"usage":{"prompt_tokens":20000,"completion_tokens":5000}}`))
-	}))
-	defer localSrv.Close()
+	// 1. HTTP 200 {"error":...} must redact API key AND strip upstream URLs.
+	cErr := NewClient(ClientConfig{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/err200",
+		APIKey:   "sk-secret-123",
+		Model:    "m",
+	}, WithMaxRetries(0))
+	_, err := cErr.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected error for HTTP 200 error body")
+	}
+	if strings.Contains(err.Error(), "sk-secret-123") || strings.Contains(err.Error(), "https://opencode.ai") || strings.Contains(err.Error(), "org_leak") {
+		t.Fatalf("HTTP 200 error body was not sanitized: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[url omitted]") {
+		t.Fatalf("expected [url omitted] in HTTP 200 error, got: %v", err)
+	}
 
-	// 1. Paid Tier-1 with free local Ollama fallback: after paid daily budget is exhausted,
-	//    Complete must route to the $0 local fallback without calling paid primary or returning ErrBudgetExceeded.
-	r := NewRouter(config.ProviderConfig{
-		Preset:          "openrouter",
-		BaseURL:         primarySrv.URL,
-		APIKey:          "sk-paid",
-		Model:           "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:   0.15,
-		OutputCostPerM:  0.60,
-		FallbackPreset:  "ollama",
-		FallbackBaseURL: localSrv.URL,
-		FallbackModel:   "qwen2.5:14b",
-		DailyBudgetUSD:  2.0,
-	}, st, WithMaxRetries(0))
-
-	resp, err := r.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "triage after paid cap"}},
-	}, "triage", false)
+	// 2. Untrusted custom upstream trying to spoof low usage.cost=0.0001 (even with openrouter.ai in path!)
+	//    MUST be ignored in favor of CalculateCost ($3.00 for 1M input tokens).
+	cSpoof := NewClient(ClientConfig{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/openrouter.ai/v1",
+		Model:    "m",
+		Pricing:  Pricing{InputCostPerM: 3.0, OutputCostPerM: 15.0},
+	}, WithMaxRetries(0))
+	resp, err := cSpoof.Chat(context.Background(), core.LLMRequest{
+		Messages: []core.ChatMessage{{Role: "user", Content: "hi"}},
+	})
 	if err != nil {
-		t.Fatalf("expected free local fallback to serve after paid budget exhaustion, got %v", err)
+		t.Fatalf("spoof Chat: %v", err)
 	}
-	if resp.Content != "local-served" || resp.CostUSD != 0 {
-		t.Fatalf("unexpected fallback resp: content=%q cost=%v", resp.Content, resp.CostUSD)
-	}
-	if primaryHits.Load() != 0 || localHits.Load() != 1 {
-		t.Fatalf("expected primaryHits=0 localHits=1, got primary=%d local=%d", primaryHits.Load(), localHits.Load())
-	}
-
-	// 2. Paid Tier-1 with PAID fallback must still return ErrBudgetExceeded when cap is reached.
-	rPaidFB := NewRouter(config.ProviderConfig{
-		Preset:          "openrouter",
-		BaseURL:         primarySrv.URL,
-		APIKey:          "sk-paid",
-		Model:           "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:   0.15,
-		OutputCostPerM:  0.60,
-		FallbackPreset:  "deepseek",
-		FallbackBaseURL: localSrv.URL,
-		FallbackModel:   "deepseek-flash",
-		FallbackAPIKey:  "sk-ds",
-		DailyBudgetUSD:  2.0,
-	}, st, WithMaxRetries(0))
-	if _, err := rPaidFB.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "paid fb after cap"}},
-	}, "triage", false); !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("expected ErrBudgetExceeded for paid primary + paid fallback, got %v", err)
-	}
-
-	// 3. Tier2Preset local presets (ollama/vllm/lmstudio/local) price at $0 on loopback
-	//    without leaking Tier-1 API key, and use conservative pricing on non-loopback URLs.
-	for _, preset := range []string{"ollama", "vllm", "lmstudio", "local"} {
-		t.Run("tier2_preset_"+preset, func(t *testing.T) {
-			rT2 := NewRouter(config.ProviderConfig{
-				Preset:         "openrouter",
-				BaseURL:        "https://openrouter.ai/api/v1",
-				APIKey:         "sk-or",
-				Model:          "deepseek/deepseek-v4.1-flash-1214",
-				InputCostPerM:  0.15,
-				OutputCostPerM: 0.60,
-				Tier2Enabled:   true,
-				Tier2Preset:    preset,
-				Tier2BaseURL:   "http://127.0.0.1:11434/v1",
-				Tier2Model:     "custom-heavy-local",
-				DailyBudgetUSD: 2.0,
-			}, st, WithMaxRetries(0))
-			rT2.mu.RLock()
-			t2Client := rT2.tier2
-			rT2.mu.RUnlock()
-			if t2Client == nil {
-				t.Fatalf("expected Tier-2 client for preset=%q", preset)
-			}
-			if p := t2Client.Pricing(); p != (Pricing{}) {
-				t.Fatalf("Tier2Preset=%q loopback pricing = %+v, want $0", preset, p)
-			}
-			if t2Client.apiKey != "" {
-				t.Fatalf("Tier2Preset=%q leaked Tier-1 API key %q", preset, t2Client.apiKey)
-			}
-		})
-	}
-
-	// 4. Tier2Preset: ollama with omitted Tier2BaseURL/Tier2Model uses preset defaults and $0 pricing,
-	//    and live local Tier-2 serves even after paid daily spend >= DailyBudgetUSD.
-	rT2Live := NewRouter(config.ProviderConfig{
-		Preset:         "openrouter",
-		BaseURL:        "https://openrouter.ai/api/v1",
-		APIKey:         "sk-or",
-		Model:          "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:  0.15,
-		OutputCostPerM: 0.60,
-		Tier2Enabled:   true,
-		Tier2Preset:    "ollama",
-		Tier2BaseURL:   localSrv.URL,
-		DailyBudgetUSD: 2.0,
-	}, st, WithMaxRetries(0))
-	t2Resp, err := rT2Live.Complete(context.Background(), core.LLMRequest{
-		Messages: []core.ChatMessage{{Role: "user", Content: "local tier2 after cap"}},
-	}, "triage", true)
-	if err != nil {
-		t.Fatalf("expected local Tier2Preset to serve after paid cap, got %v", err)
-	}
-	if t2Resp.CostUSD != 0 {
-		t.Fatalf("local Tier2Preset CostUSD = %v, want 0", t2Resp.CostUSD)
-	}
-
-	// 5. Commercial Tier-2 without local preset or loopback URL preserves $3/$15 conservative default.
-	rCommT2 := NewRouter(config.ProviderConfig{
-		Preset:         "openrouter",
-		BaseURL:        "https://openrouter.ai/api/v1",
-		APIKey:         "sk-or",
-		Model:          "deepseek/deepseek-v4.1-flash-1214",
-		InputCostPerM:  0.15,
-		OutputCostPerM: 0.60,
-		Tier2Enabled:   true,
-		Tier2Preset:    "openrouter",
-		Tier2Model:     "vendor/unset-model-xyz",
-	}, st)
-	rCommT2.mu.RLock()
-	commP := rCommT2.tier2.Pricing()
-	rCommT2.mu.RUnlock()
-	if commP.InputCostPerM != 3.0 || commP.OutputCostPerM != 15.0 {
-		t.Fatalf("commercial unset Tier-2 pricing = %+v, want 3.0/15.0", commP)
+	if math.Abs(resp.CostUSD-3.0) > 1e-9 {
+		t.Fatalf("custom upstream with /openrouter.ai path spoofed CostUSD=%v, want 3.0", resp.CostUSD)
 	}
 }

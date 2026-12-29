@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -242,14 +243,8 @@ type Client struct {
 // NewClient creates a new Telegram Bot API client for the given bot token.
 func NewClient(token string, opts ...ClientOption) *Client {
 	c := &Client{
-		baseURL: DefaultAPIBaseURL,
-		token:   strings.TrimSpace(token),
-		httpClient: &http.Client{
-			Timeout: 45 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		baseURL:             DefaultAPIBaseURL,
+		token:               strings.TrimSpace(token),
 		maxRateLimitRetries: defaultMaxRateLimitRetries,
 		maxRetryAfter:       defaultMaxRetryAfter,
 		sleepFn:             sleepWithContext,
@@ -260,7 +255,27 @@ func NewClient(token string, opts ...ClientOption) *Client {
 			opt(c)
 		}
 	}
+	if c.httpClient == nil {
+		clientOpts := []netguard.ClientOption{
+			netguard.WithTimeout(45 * time.Second),
+			netguard.WithDisableRedirects(),
+		}
+		if isLoopbackBaseURL(c.baseURL) {
+			clientOpts = append(clientOpts, netguard.WithEgressOptions(netguard.Options{AllowLoopback: true}))
+		}
+		c.httpClient = netguard.NewClient(clientOpts...)
+	}
 	return c
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.Trim(u.Hostname(), "[]")
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 func (c *Client) nowTime() time.Time {
