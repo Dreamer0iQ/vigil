@@ -20,6 +20,7 @@ import (
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 )
 
@@ -32,14 +33,43 @@ var (
 	errPIDVerificationFailed = errors.New("pid verification failed")
 	errPIDReused             = errors.New("pid reused")
 
+	toolsCmdAllowlist = []string{
+		"ufw",
+		"nft",
+		"iptables",
+		"ip6tables",
+		"cscli",
+		"systemctl",
+		"systemd-run",
+		"docker",
+		"journalctl",
+		"apt-get",
+		"apt-cache",
+		"dpkg-query",
+		"dpkg",
+		"dnf",
+		"yum",
+		"rpm",
+		"apk",
+		"env",
+		"stat",
+	}
+
 	lookPathFn = exec.LookPath
 	runCmdFn   = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, defaultActionCmdTimeout)
 			defer cancel()
 		}
-		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		cmd, err := execsafe.CommandContext(ctx, toolsCmdAllowlist, name, args...)
+		if err != nil {
+			return nil, err
+		}
+		return cmd.CombinedOutput()
 	}
 	killFn            = syscall.Kill
 	selfContainerIDFn = defaultReadSelfContainerID

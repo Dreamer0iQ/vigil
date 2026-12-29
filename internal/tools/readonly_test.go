@@ -19,6 +19,7 @@ import (
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 	"vigil/internal/store"
 )
@@ -1311,5 +1312,11 @@ func TestReadConfigSnippetSystemdEnvRedaction(t *testing.T) {
 	gotNginx, err := readConfigSnippetInRoots(nginxPath, 10, roots)
 	if err != nil || !strings.Contains(gotNginx, "listen 80;") {
 		t.Fatalf("readConfigSnippetInRoots(nginx): out=%q err=%v", gotNginx, err)
+	}
+}
+
+func TestRunJournalctlFnExecsafeEnforcement(t *testing.T) {
+	if _, err := runJournalctlFn(context.Background(), "-u", "nginx\x00.service"); !errors.Is(err, execsafe.ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for NUL byte in journalctl args, got %v", err)
 	}
 }

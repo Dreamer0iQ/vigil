@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 )
 
@@ -29,10 +30,25 @@ const (
 )
 
 var (
-	reSystemdUnit    = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+$`)
-	reDockerTarget   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	rePackageName    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9+.-]{0,126}[a-z0-9])?$`)
-	reValidLinuxUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	reSystemdUnit  = regexp.MustCompile(`^[A-Za-z0-9@_.:-]+$`)
+	reDockerTarget = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+	privilegedCmdAllowlist = []string{
+		"ufw",
+		"nft",
+		"iptables",
+		"ip6tables",
+		"cscli",
+		"systemctl",
+		"docker",
+		"journalctl",
+		"apt-get",
+		"dnf",
+		"yum",
+		"apk",
+		"dpkg-query",
+		"rpm",
+	}
 )
 
 // PrivilegedDeps bundles dependencies for the minimal zero-HTTP privileged action registry
@@ -134,15 +150,18 @@ func NewPrivilegedRegistry(deps PrivilegedDeps) *PrivilegedRegistry {
 }
 
 func defaultRunCmd(ctx context.Context, extraEnv []string, name string, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultCmdTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	env := append(os.Environ(), "LC_ALL=C")
-	env = append(env, extraEnv...)
-	cmd.Env = env
+	cmd, err := execsafe.CommandContextWithEnv(ctx, privilegedCmdAllowlist, extraEnv, name, args...)
+	if err != nil {
+		return nil, err
+	}
 	return cmd.CombinedOutput()
 }
 
@@ -974,41 +993,8 @@ func (r *PrivilegedRegistry) cleanConfinedCacheDir(cleanPath string) (int, error
 	return removed, nil
 }
 
-// TODO(wave2): delegate to policy.IsAllowedPkgCachePath once Wave 1 merges.
 func validateAllowedCacheDir(raw string) (string, bool) {
-	if strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
-		return "", false
-	}
-	clean := filepath.Clean(strings.TrimSpace(raw))
-	if !filepath.IsAbs(clean) {
-		return "", false
-	}
-	allowedSubdirs := map[string]struct{}{
-		"pip": {}, "uv": {}, "npm": {}, "yarn": {}, "pnpm": {},
-		"go-build": {}, "huggingface": {}, "torch": {}, "node-gyp": {},
-	}
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	if len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache" {
-		if _, ok := allowedSubdirs[parts[2]]; ok {
-			return clean, true
-		}
-	}
-	if len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".cache" {
-		if _, ok := allowedSubdirs[parts[3]]; ok {
-			return clean, true
-		}
-	}
-	if clean == "/root/.npm/_cacache" || clean == "/root/go/pkg/mod/cache" {
-		return clean, true
-	}
-	if len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".npm" && parts[3] == "_cacache" {
-		return clean, true
-	}
-	if len(parts) == 6 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) &&
-		parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache" {
-		return clean, true
-	}
-	return "", false
+	return policy.IsAllowedPkgCachePath(raw)
 }
 
 func (r *PrivilegedRegistry) execPatchPackage(ctx context.Context, args json.RawMessage) (string, error) {
@@ -1019,27 +1005,45 @@ func (r *PrivilegedRegistry) execPatchPackage(ctx context.Context, args json.Raw
 		return "", err
 	}
 	pkg := strings.TrimSpace(p.Package)
-	if !rePackageName.MatchString(pkg) {
+	if !policy.IsValidPackageName(pkg) {
 		return "", fmt.Errorf("invalid package name %q", pkg)
 	}
 	if policy.IsKernelPackageName(pkg) {
 		return "", fmt.Errorf("kernel package %q cannot be patched automatically", pkg)
 	}
 
+	var mgr string
 	switch {
 	case r.hasBin("apt-get"):
+		mgr = "apt-get"
+	case r.hasBin("dnf"):
+		mgr = "dnf"
+	case r.hasBin("apk"):
+		mgr = "apk"
+	default:
+		return "", errors.New("no supported package manager (apt-get/dnf/apk) found")
+	}
+
+	if ownsBoot, bErr := policy.PackageOwnsBootFiles(ctx, mgr, pkg); bErr == nil && ownsBoot {
+		return "", fmt.Errorf("patch_package %s refused: package %q owns files under /boot/ and requires manual maintenance upgrade & host reboot", pkg, pkg)
+	} else if bErr != nil && ctx != nil && ctx.Err() != nil {
+		return "", fmt.Errorf("patch_package %s aborted during /boot/ ownership check: %w", pkg, ctx.Err())
+	}
+
+	switch mgr {
+	case "apt-get":
 		out, err := r.runCmd(ctx, []string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "install", "-y", "--only-upgrade", "--no-remove", "--", pkg)
 		if err != nil {
 			return string(out), err
 		}
 		return marshalCompact(map[string]any{"status": "patched", "manager": "apt", "package": pkg, "output": strings.TrimSpace(string(out))}), nil
-	case r.hasBin("dnf"):
+	case "dnf":
 		out, err := r.runCmd(ctx, nil, "dnf", "upgrade", "-y", "--", pkg)
 		if err != nil {
 			return string(out), err
 		}
 		return marshalCompact(map[string]any{"status": "patched", "manager": "dnf", "package": pkg, "output": strings.TrimSpace(string(out))}), nil
-	case r.hasBin("apk"):
+	case "apk":
 		out, err := r.runCmd(ctx, nil, "apk", "upgrade", "--", pkg)
 		if err != nil {
 			return string(out), err
@@ -1228,35 +1232,12 @@ func (r *PrivilegedRegistry) execSaveEvidence(_ context.Context, args json.RawMe
 	}), nil
 }
 
-// TODO(wave2): delegate to policy.IsDeniedSecretPath once Wave 1 merges.
 func isDeniedEvidenceSecretPath(clean string) bool {
-	lower := strings.ToLower(clean)
-	base := filepath.Base(lower)
-	switch lower {
-	case "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/master.passwd", "/etc/vigil":
+	if policy.IsDeniedSecretPath(clean) {
 		return true
 	}
-	if strings.HasPrefix(lower, "/etc/vigil/") {
-		return true
-	}
-	if strings.HasPrefix(lower, "/proc/") && strings.HasSuffix(lower, "/environ") {
-		return true
-	}
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") ||
-		strings.Contains(base, "htpasswd") || base == ".netrc" || base == ".pgpass" {
-		return true
-	}
-	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
-		if strings.HasSuffix(base, ext) {
-			return true
-		}
-	}
-	for _, sshKey := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
-		if base == sshKey {
-			return true
-		}
-	}
-	return false
+	normalized := strings.ToLower(filepath.ToSlash(filepath.Clean(clean)))
+	return normalized == "/var/lib/vigil" || strings.HasPrefix(normalized, "/var/lib/vigil/")
 }
 
 func (r *PrivilegedRegistry) execUndoAction(ctx context.Context, args json.RawMessage) (string, error) {

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -20,6 +19,7 @@ import (
 
 	"vigil/internal/collector"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/netguard"
 	"vigil/internal/policy"
 )
@@ -72,13 +72,19 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 
 // runJournalctlFn is overridable in tests for read_logs timeout and output-cap verification.
 var runJournalctlFn = func(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, readLogsCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "journalctl", args...)
+	cmd, err := execsafe.CommandContext(cmdCtx, []string{"journalctl"}, "journalctl", args...)
+	if err != nil {
+		return nil, err
+	}
 	lw := &limitedWriter{max: maxReadLogsOutputBytes}
 	cmd.Stdout = lw
 	cmd.Stderr = lw
-	err := cmd.Run()
+	err = cmd.Run()
 	return lw.buf.Bytes(), err
 }
 

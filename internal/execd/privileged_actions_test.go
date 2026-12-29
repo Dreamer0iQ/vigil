@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 )
 
@@ -359,6 +361,190 @@ func TestCleanCacheParentAndLeafSymlinkRejection(t *testing.T) {
 	for _, keep := range []string{preciousParent, preciousAncestor, preciousLeaf} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("protected file %q was deleted or missing: %v", keep, err)
+		}
+	}
+}
+
+func TestExecPatchPackageRejectsBootFileOwners(t *testing.T) {
+	guard := policy.NewGuard(config.DefaultConfig())
+	cases := []struct {
+		mgr        string
+		bootOutput string
+		safeOutput string
+	}{
+		{
+			mgr:        "apt-get",
+			bootOutput: "/.\n/boot/vmlinuz-custom-6.8\n",
+			safeOutput: "/.\n/usr/bin/custom-vendor-pkg\n",
+		},
+		{
+			mgr:        "dnf",
+			bootOutput: "/boot/initramfs-custom.img\n",
+			safeOutput: "/usr/bin/custom-vendor-pkg\n",
+		},
+		{
+			mgr:        "apk",
+			bootOutput: "custom-vendor-pkg-1.0-r0 contains:\nboot/vmlinuz-custom\n",
+			safeOutput: "custom-vendor-pkg-1.0-r0 contains:\nusr/bin/custom-vendor-pkg\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mgr, func(t *testing.T) {
+			var cmds [][]string
+			reg := NewPrivilegedRegistry(PrivilegedDeps{
+				NodeID: "node-boot",
+				Guard:  guard,
+				LookPath: func(bin string) (string, error) {
+					if bin == tc.mgr {
+						return "/usr/bin/" + bin, nil
+					}
+					return "", errors.New("not found")
+				},
+				RunCmd: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+					cmds = append(cmds, append([]string{name}, args...))
+					return []byte("ok"), nil
+				},
+			})
+
+			// 1. /boot/ file owner MUST fail closed before any package-manager upgrade runs.
+			var seenMgr string
+			restoreBoot := policy.SetBootFilesRunner(func(_ context.Context, _ []string, bin string, _ ...string) ([]byte, error) {
+				seenMgr = bin
+				return []byte(tc.bootOutput), nil
+			})
+			resBoot := reg.Execute(context.Background(), core.ToolCall{
+				ID:        "boot-refuse-" + tc.mgr,
+				Name:      "patch_package",
+				Arguments: `{"package":"custom-vendor-pkg"}`,
+			}, true)
+			restoreBoot()
+
+			if !resBoot.IsError || !strings.Contains(resBoot.Content, "/boot/") {
+				t.Fatalf("expected /boot/ owner refused, got %+v", resBoot)
+			}
+			if len(cmds) != 0 {
+				t.Fatalf("package manager upgrade unexpectedly executed despite /boot/ ownership: %v", cmds)
+			}
+			if seenMgr == "" {
+				t.Fatalf("expected policy.PackageOwnsBootFiles runner to be invoked")
+			}
+
+			// 2. Non-/boot/ package proceeds cleanly to package manager command.
+			cmds = nil
+			restoreSafe := policy.SetBootFilesRunner(func(_ context.Context, _ []string, _ string, _ ...string) ([]byte, error) {
+				return []byte(tc.safeOutput), nil
+			})
+			resSafe := reg.Execute(context.Background(), core.ToolCall{
+				ID:        "boot-allow-" + tc.mgr,
+				Name:      "patch_package",
+				Arguments: `{"package":"custom-vendor-pkg"}`,
+			}, true)
+			restoreSafe()
+
+			if resSafe.IsError {
+				t.Fatalf("expected non-/boot/ package to succeed, got %+v", resSafe)
+			}
+			if len(cmds) != 1 || cmds[0][0] != tc.mgr {
+				t.Fatalf("expected single %s upgrade command, got %v", tc.mgr, cmds)
+			}
+
+			// 3. Canceled context during /boot/ ownership check fails closed.
+			cmds = nil
+			cctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			restoreCancel := policy.SetBootFilesRunner(func(_ context.Context, _ []string, _ string, _ ...string) ([]byte, error) {
+				return nil, context.Canceled
+			})
+			resCancel := reg.Execute(cctx, core.ToolCall{
+				ID:        "boot-cancel-" + tc.mgr,
+				Name:      "patch_package",
+				Arguments: `{"package":"custom-vendor-pkg"}`,
+			}, true)
+			restoreCancel()
+
+			if !resCancel.IsError || !strings.Contains(resCancel.Content, "/boot/") {
+				t.Fatalf("expected canceled /boot/ check to fail closed, got %+v", resCancel)
+			}
+			if len(cmds) != 0 {
+				t.Fatalf("package manager upgrade unexpectedly executed on canceled /boot/ check: %v", cmds)
+			}
+		})
+	}
+}
+
+func TestDefaultRunCmdExecsafeEnforcement(t *testing.T) {
+	ctx := context.Background()
+
+	for _, sh := range []string{"sh", "bash", "/bin/sh"} {
+		if _, err := defaultRunCmd(ctx, nil, sh, "-c", "id"); !errors.Is(err, execsafe.ErrShellDisallowed) {
+			t.Fatalf("defaultRunCmd(%q) err = %v, want ErrShellDisallowed", sh, err)
+		}
+	}
+	for _, unlisted := range []string{"curl", "python3", "true"} {
+		if _, err := defaultRunCmd(ctx, nil, unlisted); !errors.Is(err, execsafe.ErrBinaryNotAllowed) {
+			t.Fatalf("defaultRunCmd(%q) err = %v, want ErrBinaryNotAllowed", unlisted, err)
+		}
+	}
+	if _, err := defaultRunCmd(ctx, nil, "systemctl", "bad\x00arg"); !errors.Is(err, execsafe.ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for NUL arg, got %v", err)
+	}
+	if _, err := defaultRunCmd(ctx, []string{"INVALID_ENV"}, "systemctl", "status"); !errors.Is(err, execsafe.ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for malformed env, got %v", err)
+	}
+
+	wantAllowlist := []string{
+		"ufw", "nft", "iptables", "ip6tables", "cscli",
+		"systemctl", "docker", "journalctl",
+		"apt-get", "dnf", "yum", "apk", "dpkg-query", "rpm",
+	}
+	for _, bin := range wantAllowlist {
+		if !slices.Contains(privilegedCmdAllowlist, bin) {
+			t.Fatalf("privilegedCmdAllowlist missing required binary %q", bin)
+		}
+	}
+}
+
+func TestValidateAllowedCacheDirAndDeniedEvidenceSecretPath(t *testing.T) {
+	if p, ok := validateAllowedCacheDir("/root/.cache/pip"); !ok || p != "/root/.cache/pip" {
+		t.Fatalf("expected /root/.cache/pip allowed, got (%q, %v)", p, ok)
+	}
+	if p, ok := validateAllowedCacheDir("/home/alice/.cache/huggingface"); !ok || p != "/home/alice/.cache/huggingface" {
+		t.Fatalf("expected /home/alice/.cache/huggingface allowed, got (%q, %v)", p, ok)
+	}
+	for _, bad := range []string{"/root/.cache/playwright", "/home/alice/.cache/pip/", "/root/.cache/../.ssh", "/tmp/cache"} {
+		if _, ok := validateAllowedCacheDir(bad); ok {
+			t.Fatalf("expected validateAllowedCacheDir(%q) = false", bad)
+		}
+	}
+
+	for _, denied := range []string{
+		"/etc/shadow",
+		"/etc/vigil/config.yaml",
+		"/proc/1/environ",
+		"/tmp/.env",
+		"/tmp/prod.env",
+		"/etc/nginx/htpasswd",
+		"/var/log/tls.key",
+		"/tmp/id_ed25519",
+		"/var/lib/vigil",
+		"/var/lib/vigil/keys/node.key",
+		"/var/lib/vigil/ephemeral_web_token",
+		"/var/lib/vigil/vigil.db",
+		"/var/lib/vigil/state.json",
+		"/var/lib/vigil/../vigil/vigil.env",
+	} {
+		if !isDeniedEvidenceSecretPath(denied) {
+			t.Fatalf("expected isDeniedEvidenceSecretPath(%q) = true", denied)
+		}
+	}
+	for _, allowed := range []string{
+		"/var/log/nginx/access.log",
+		"/tmp/id_ed25519.pub",
+		"/var/lib/vigil_other/log.txt",
+	} {
+		if isDeniedEvidenceSecretPath(allowed) {
+			t.Fatalf("expected isDeniedEvidenceSecretPath(%q) = false", allowed)
 		}
 	}
 }

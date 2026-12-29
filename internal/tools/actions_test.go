@@ -17,6 +17,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 	"vigil/internal/store"
 )
@@ -1066,14 +1067,23 @@ func TestUndoActionReturnsStandardEnvelope(t *testing.T) {
 }
 
 func TestRunCmdFnAppliesDefaultDeadlineWhenMissing(t *testing.T) {
-	// Verify defaultActionCmdTimeout is bounded (20s) and that a caller context with no deadline
-	// gets executed cleanly without hanging or panicking.
+	// Verify defaultActionCmdTimeout is bounded (20s), an allowlisted command runs
+	// with LC_ALL=C under a missing caller deadline, and non-allowlisted/shell commands fail closed.
 	if defaultActionCmdTimeout != 20*time.Second {
 		t.Fatalf("defaultActionCmdTimeout = %v, want 20s", defaultActionCmdTimeout)
 	}
-	out, err := runCmdFn(context.Background(), "true")
+	out, err := runCmdFn(context.Background(), "env")
 	if err != nil {
-		t.Fatalf("runCmdFn(true) failed: %v (out=%q)", err, string(out))
+		t.Fatalf("runCmdFn(env) failed: %v (out=%q)", err, string(out))
+	}
+	if !strings.Contains(string(out), "LC_ALL=C") {
+		t.Fatalf("expected LC_ALL=C in runCmdFn(env) output, got:\n%s", string(out))
+	}
+	if _, err := runCmdFn(context.Background(), "true"); !errors.Is(err, execsafe.ErrBinaryNotAllowed) {
+		t.Fatalf("expected non-allowlisted binary rejected with ErrBinaryNotAllowed, got %v", err)
+	}
+	if _, err := runCmdFn(context.Background(), "sh", "-c", "echo bad"); !errors.Is(err, execsafe.ErrShellDisallowed) {
+		t.Fatalf("expected shell rejected with ErrShellDisallowed, got %v", err)
 	}
 }
 
