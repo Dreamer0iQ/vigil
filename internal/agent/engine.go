@@ -131,8 +131,6 @@ type loopParams struct {
 	targetScope              *actionTargetScope
 	mutatingActionsSucceeded *atomic.Int32
 	readOnlyToolsExecuted    *atomic.Int32
-	usedUntrustedTool        *atomic.Bool
-	pass2InjectionDetected   *atomic.Bool
 	requireReadOnlyToolCall  bool
 	evidenceCollector        *collectorEvidenceAccumulator
 	escalate                 bool
@@ -140,6 +138,15 @@ type loopParams struct {
 	maxTokens                int
 	maxTurns                 int
 	maxToolOutputBytes       int
+}
+
+// LoopResult captures the final LLM response text together with mandatory
+// prompt-injection taint state, detected signals, and untrusted-tool usage.
+type LoopResult struct {
+	Text              string
+	Tainted           bool
+	Signals           []string
+	UsedUntrustedTool bool
 }
 
 func isJSONVerdictPhase(phase string) bool {
@@ -463,8 +470,35 @@ func (e *Engine) runLoop(
 	router *llm.Router,
 	p loopParams,
 	stepNum *int,
-) (string, error) {
+) (LoopResult, error) {
 	excludeUntrusted := p.allowAction || p.phase == core.PhaseResolve
+	var usedUntrusted atomic.Bool
+	var tainted bool
+	var signals []string
+	seenSignals := make(map[string]struct{})
+	addSignal := func(toolName, reason string) {
+		tainted = true
+		sig := strings.TrimSpace(reason)
+		if toolName != "" && sig != "" {
+			sig = toolName + ": " + sig
+		}
+		if sig == "" {
+			return
+		}
+		if _, dup := seenSignals[sig]; dup {
+			return
+		}
+		seenSignals[sig] = struct{}{}
+		signals = append(signals, sig)
+	}
+	makeResult := func(text string) LoopResult {
+		return LoopResult{
+			Text:              text,
+			Tainted:           tainted,
+			Signals:           signals,
+			UsedUntrustedTool: usedUntrusted.Load(),
+		}
+	}
 	var toolSpecs []core.ToolSpec
 	if e.tools != nil {
 		for _, sp := range e.tools.List(core.ToolModeReadOnly) {
@@ -524,7 +558,7 @@ func (e *Engine) runLoop(
 
 	for turn := 0; turn < loopTurns; turn++ {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return makeResult(""), err
 		}
 
 		isFinalTurn := turn == loopTurns-1
@@ -560,7 +594,7 @@ func (e *Engine) runLoop(
 		}, p.phase, p.escalate)
 		dur := time.Since(start).Milliseconds()
 		if err != nil {
-			return "", err
+			return makeResult(""), err
 		}
 
 		e.recordStep(ctx, p.nodeID, &core.AgentStep{
@@ -600,7 +634,7 @@ func (e *Engine) runLoop(
 				)
 				continue
 			}
-			return resp.Content, nil
+			return makeResult(resp.Content), nil
 		}
 		if isFinalTurn {
 			// Reject attempted tool calls cleanly on the final turn without executing them.
@@ -625,7 +659,7 @@ func (e *Engine) runLoop(
 		if p.phase == core.PhaseVerify {
 			toolCtx = tools.WithFreshCollect(ctx)
 		}
-		results := e.executeToolsParallel(toolCtx, p.incidentID, turnCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted, p.usedUntrustedTool)
+		results := e.executeToolsParallel(toolCtx, p.incidentID, turnCalls, p.allowAction, excludeUntrusted, p.allowedActions, p.targetScope, p.mutatingActionsSucceeded, p.readOnlyToolsExecuted, &usedUntrusted)
 		for i, res := range results {
 			call := turnCalls[i]
 			rawOut := res.Content
@@ -649,31 +683,27 @@ func (e *Engine) runLoop(
 			})
 			msgContent := out
 			if _, isPartial := partialUntrustedTools[call.Name]; isPartial {
-				if p.pass2InjectionDetected != nil {
+				if injReason := detectUntrustedToolInjection(rawOut); injReason != "" {
+					addSignal(call.Name, injReason)
+					slog.Warn("prompt injection signals detected in pass-2 tool output",
+						"incident_id", p.incidentID,
+						"node_id", p.nodeID,
+						"tool", call.Name,
+						"reason", injReason,
+					)
+				}
+				// Wrap telemetry tools carrying attacker-influenced strings in every phase (including PhaseResolve).
+				msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
+			} else if !excludeUntrusted {
+				if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
 					if injReason := detectUntrustedToolInjection(rawOut); injReason != "" {
-						p.pass2InjectionDetected.Store(true)
+						addSignal(call.Name, injReason)
 						slog.Warn("prompt injection signals detected in pass-2 tool output",
 							"incident_id", p.incidentID,
 							"node_id", p.nodeID,
 							"tool", call.Name,
 							"reason", injReason,
 						)
-					}
-				}
-				// Wrap telemetry tools carrying attacker-influenced strings in every phase (including PhaseResolve).
-				msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
-			} else if !excludeUntrusted {
-				if _, isUntrusted := untrustedContentTools[call.Name]; isUntrusted {
-					if p.pass2InjectionDetected != nil {
-						if injReason := detectUntrustedToolInjection(rawOut); injReason != "" {
-							p.pass2InjectionDetected.Store(true)
-							slog.Warn("prompt injection signals detected in pass-2 tool output",
-								"incident_id", p.incidentID,
-								"node_id", p.nodeID,
-								"tool", call.Name,
-								"reason", injReason,
-							)
-						}
 					}
 					// Wrap attacker-controlled tool outputs with breakout escaping in read-only phases.
 					msgContent = wrapUntrustedToolOutput(call.Name, msgContent)
@@ -688,7 +718,7 @@ func (e *Engine) runLoop(
 		}
 	}
 
-	return "", fmt.Errorf("agent loop reached max turns (%d) in phase %s", loopTurns, p.phase)
+	return makeResult(""), fmt.Errorf("agent loop reached max turns (%d) in phase %s", loopTurns, p.phase)
 }
 
 func (e *Engine) effectiveAIMode(router *llm.Router) string {
@@ -1017,7 +1047,7 @@ func (e *Engine) executeToolsParallel(
 					}
 					// Strictly decode & canonicalize lowercase JSON keys ONCE before validation and dispatch,
 					// preventing case-folding / duplicate-key parser differentials.
-					_, canonArgs, argErr := decodeCanonicalLowerActionArgs(c.Arguments)
+					_, canonArgs, argErr := policy.DecodeStrictLowerArgs(json.RawMessage(c.Arguments))
 					if argErr != nil {
 						results[i] = core.ToolResult{
 							CallID:  c.ID,
@@ -1027,7 +1057,7 @@ func (e *Engine) executeToolsParallel(
 						}
 						return nil
 					}
-					c.Arguments = canonArgs
+					c.Arguments = string(canonArgs)
 
 					if targetScope != nil {
 						if err := targetScope.verifyActionCall(gctx, e.store, incidentID, c); err != nil {
@@ -1072,12 +1102,12 @@ func (e *Engine) executeToolsParallel(
 
 func injectIncidentIDArg(rawArgs, incidentID string) (string, error) {
 	incidentID = strings.TrimSpace(incidentID)
-	obj, canon, err := decodeCanonicalLowerActionArgs(rawArgs)
+	obj, canon, err := policy.DecodeStrictLowerArgs(json.RawMessage(rawArgs))
 	if err != nil {
 		return "", err
 	}
 	if incidentID == "" {
-		return canon, nil
+		return string(canon), nil
 	}
 	obj["incident_id"] = incidentID
 	b, err := json.Marshal(obj)

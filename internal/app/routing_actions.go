@@ -5,15 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"vigil/internal/agent"
-	"vigil/internal/cloud"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/llm"
@@ -25,17 +23,14 @@ func (a *App) remoteHub() core.HubDispatcher {
 	if a == nil {
 		return nil
 	}
-	if a.remoteDisp != nil {
-		return a.remoteDisp
-	}
-	if a.hubSrv != nil {
-		return a.hubSrv
-	}
-	return nil
+	return a.nodes().RemoteHub()
 }
 
 func (a *App) isRemoteNode(nodeID string) bool {
-	return a.remoteHub() != nil && nodeID != "" && nodeID != a.localNodeName()
+	if a == nil {
+		return false
+	}
+	return a.nodes().IsRemoteNode(nodeID)
 }
 
 func (a *App) actionStore() core.Store {
@@ -94,87 +89,17 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 }
 
 func (a *App) confirmActionByID(ctx context.Context, actionID string) error {
-	actionID = strings.TrimSpace(actionID)
-	if actionID == "" {
-		return errors.New("action_id is required")
-	}
-	if a.sub != nil && a.sub.Store != nil {
-		if rec, err := a.sub.Store.GetAction(ctx, actionID); err == nil && rec != nil {
-			if rec.ActionType == "autonomous_cloud_lock" || rec.ActionType == "cloud_firewall_lock" {
-				if rec.Status != core.ActionStatusApplied {
-					return fmt.Errorf("cannot confirm cloud lock %s with status %q", rec.ID, rec.Status)
-				}
-				return a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusConfirmed)
-			}
-			if a.hubSrv != nil && a.isRemoteNode(rec.NodeID) {
-				if _, err := a.execActionTool(ctx, rec.NodeID, "confirm_action", map[string]any{"action_id": actionID}); err != nil {
-					return err
-				}
-				if err := a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusConfirmed); err != nil {
-					slog.Warn("confirmed remote action but failed to update hub store status", "action", actionID, "node", rec.NodeID, "err", err)
-					return err
-				}
-				return nil
-			}
-		}
-	}
-	if a.sub == nil || a.sub.Journal == nil {
+	if a == nil {
 		return errors.New("action journal unavailable")
 	}
-	return a.sub.Journal.ConfirmAction(ctx, actionID)
+	return a.incidents().ConfirmAction(ctx, actionID)
 }
 
 func (a *App) undoActionByID(ctx context.Context, actionID string) (string, error) {
-	actionID = strings.TrimSpace(actionID)
-	if actionID == "" {
-		return "", errors.New("action_id is required")
-	}
-	if a.sub != nil && a.sub.Store != nil {
-		if rec, err := a.sub.Store.GetAction(ctx, actionID); err == nil && rec != nil {
-			if rec.ActionType == "autonomous_cloud_lock" || rec.ActionType == "cloud_firewall_lock" {
-				if rec.Status != core.ActionStatusApplied {
-					return "", fmt.Errorf("cannot undo %s action %s with status %q", rec.ActionType, rec.ID, rec.Status)
-				}
-				if rec.UndoExpiresAt != nil && time.Now().UTC().After(*rec.UndoExpiresAt) {
-					return "", fmt.Errorf("undo window expired at %s", rec.UndoExpiresAt.Format(time.RFC3339))
-				}
-				n, isLocal := a.resolveNodeInfoScoped(ctx, rec.NodeID)
-				ctrl := a.cloudForNodeScoped(n, isLocal)
-				unlocker, ok := ctrl.(cloudLockUnlocker)
-				if !ok {
-					return "", fmt.Errorf("cloud lock %s on %s is not reversible for provider %q", rec.ID, rec.NodeID, ctrl.ProviderName())
-				}
-				instID := firstNonEmpty(n.CloudInstanceID, rec.Target)
-				if err := unlocker.FirewallUnlock(ctx, instID, rec.SnapshotJSON); err != nil {
-					return "", fmt.Errorf("cloud firewall unlock on %s: %w", rec.NodeID, err)
-				}
-				if err := a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusUndone); err != nil {
-					slog.Warn("unlocked cloud firewall but failed to update hub store status", "action", actionID, "node", rec.NodeID, "err", err)
-					return "", err
-				}
-				return fmt.Sprintf("Unlocked cloud firewall on node %s (instance %s)", firstNonEmpty(n.Name, rec.NodeID), instID), nil
-			}
-			if a.hubSrv != nil && a.isRemoteNode(rec.NodeID) {
-				out, err := a.execActionTool(ctx, rec.NodeID, "undo_action", map[string]any{"action_id": actionID})
-				if err != nil {
-					return out, err
-				}
-				if err := a.sub.Store.UpdateActionStatus(ctx, actionID, core.ActionStatusUndone); err != nil {
-					slog.Warn("reverted remote action but failed to update hub store status", "action", actionID, "node", rec.NodeID, "err", err)
-					return out, err
-				}
-				return fmt.Sprintf("Reverted %s on remote node %s (%s %s)", rec.ID, rec.NodeID, rec.ActionType, rec.Target), nil
-			}
-		}
-	}
-	if a.sub == nil || a.sub.Journal == nil {
+	if a == nil {
 		return "", errors.New("action journal unavailable")
 	}
-	rec, err := a.sub.Journal.UndoAction(ctx, actionID)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
+	return a.incidents().UndoAction(ctx, actionID)
 }
 
 type cloudLockSnapshotter interface {
@@ -250,48 +175,10 @@ func (b *boundCloudController) Suspend(ctx context.Context, node core.NodeInfo) 
 }
 
 func (a *App) resolveNodeInfoScoped(ctx context.Context, nodeID string) (core.NodeInfo, bool) {
-	a.cfgMu.RLock()
-	var c config.Config
-	if a.cfg != nil {
-		c = *a.cfg
+	if a == nil {
+		return core.NodeInfo{ID: strings.TrimSpace(nodeID)}, false
 	}
-	a.cfgMu.RUnlock()
-
-	trimmedID := strings.TrimSpace(nodeID)
-	localName := strings.TrimSpace(c.NodeName)
-	matchesLocal := trimmedID == "" || trimmedID == "local" || (localName != "" && trimmedID == localName)
-
-	if trimmedID != "" && a.sub != nil && a.sub.Store != nil {
-		if n, err := a.sub.Store.GetNode(ctx, trimmedID); err == nil && n != nil {
-			out := *n
-			// An enrolled remote node carries a pinned Ed25519 PubKeyFP and must NEVER
-			// be treated as the local Hub host even if its ID matches localName.
-			isLocal := matchesLocal && strings.TrimSpace(out.PubKeyFP) == ""
-			if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, out.ID); ok {
-				if strings.TrimSpace(out.CloudProvider) == "" && strings.TrimSpace(b.Provider) != "" {
-					out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
-				}
-				if strings.TrimSpace(out.CloudInstanceID) == "" && strings.TrimSpace(b.InstanceID) != "" {
-					out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
-				}
-			}
-			return out, isLocal
-		}
-	}
-	if !matchesLocal {
-		out := core.NodeInfo{ID: trimmedID, Name: trimmedID}
-		if b, ok := lookupNodeCloudBinding(c.Hub.NodeCloudBindings, trimmedID); ok {
-			out.CloudProvider = strings.ToLower(strings.TrimSpace(b.Provider))
-			out.CloudInstanceID = strings.TrimSpace(b.InstanceID)
-		}
-		return out, false
-	}
-	return core.NodeInfo{
-		ID:              trimmedID,
-		Name:            c.NodeName,
-		CloudProvider:   c.Cloud.Provider,
-		CloudInstanceID: c.Cloud.InstanceID,
-	}, true
+	return a.nodes().ResolveNodeInfoScoped(ctx, nodeID)
 }
 
 func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo {
@@ -300,107 +187,17 @@ func (a *App) resolveNodeInfo(ctx context.Context, nodeID string) core.NodeInfo 
 }
 
 func (a *App) cloudForNode(node core.NodeInfo) core.CloudController {
-	a.cfgMu.RLock()
-	var localName string
-	if a.cfg != nil {
-		localName = strings.TrimSpace(a.cfg.NodeName)
+	if a == nil {
+		return nil
 	}
-	a.cfgMu.RUnlock()
-
-	trimmedID := strings.TrimSpace(node.ID)
-	// Enrolled remote nodes carry PubKeyFP and must NEVER inherit local Hub identity.
-	isLocal := strings.TrimSpace(node.PubKeyFP) == "" &&
-		(trimmedID == "" || trimmedID == "local" || (localName != "" && trimmedID == localName))
-	return a.cloudForNodeScoped(node, isLocal)
+	return a.nodes().CloudForNode(node)
 }
 
 func (a *App) cloudForNodeScoped(node core.NodeInfo, isLocal bool) core.CloudController {
-	a.cfgMu.RLock()
-	var nodeCloudCfg config.CloudConfig
-	var hubProv string
-	var binding config.CloudBindingConfig
-	var hasBinding bool
-	if a.cfg != nil {
-		nodeCloudCfg = a.cfg.Cloud
-		hubProv = strings.ToLower(strings.TrimSpace(a.cfg.Cloud.Provider))
-		if !isLocal {
-			binding, hasBinding = lookupNodeCloudBinding(a.cfg.Hub.NodeCloudBindings, node.ID)
-		}
+	if a == nil {
+		return nil
 	}
-	a.cfgMu.RUnlock()
-
-	isRemote := !isLocal
-	prov := strings.ToLower(strings.TrimSpace(node.CloudProvider))
-	dbID := strings.TrimSpace(node.CloudInstanceID)
-	boundProv := strings.ToLower(strings.TrimSpace(binding.Provider))
-	boundID := strings.TrimSpace(binding.InstanceID)
-
-	if isRemote {
-		// Security invariants for remote nodes:
-		// 1. Clear Hub host's InstanceID, FirewallID, and FirewallScopedOverride so a remote
-		//    lockout can NEVER target the Hub host itself or lock out the Hub's firewall.
-		// 2. Key hub.node_cloud_bindings strictly by immutable node.ID (no node.Name fallback).
-		// 3. Return noopController for unbound remote nodes (never fire real webhooks or show
-		//    dead Telegram buttons for unbound nodes).
-		// 4. Clear APIToken/Endpoint/Webhook credentials whenever provider differs from Hub's.
-		nodeCloudCfg.InstanceID = ""
-		nodeCloudCfg.FirewallID = ""
-		nodeCloudCfg.FirewallScopedOverride = false
-
-		if prov == "" && hasBinding {
-			prov = boundProv
-			if prov == "" && boundID != "" {
-				prov = hubProv
-			}
-		}
-		effID := dbID
-		if effID == "" && hasBinding {
-			effID = boundID
-		}
-		if prov == "" || prov == "none" || prov == "noop" {
-			return cloud.New(config.CloudConfig{Provider: "none"})
-		}
-		if prov != "webhook" && effID == "" {
-			return cloud.New(config.CloudConfig{Provider: "none"})
-		}
-		if prov != hubProv {
-			nodeCloudCfg.APIToken = ""
-			nodeCloudCfg.Endpoint = ""
-			nodeCloudCfg.WebhookURL = ""
-			nodeCloudCfg.WebhookSecret = ""
-			nodeCloudCfg.WebhookHeaders = nil
-		}
-		nodeCloudCfg.Provider = prov
-		ctrl := cloud.New(nodeCloudCfg)
-		if hasBinding && (boundProv != "" || boundID != "") {
-			bc := &boundCloudController{
-				CloudController: ctrl,
-				provider:        prov,
-				instanceID:      boundID,
-			}
-			if u, ok := ctrl.(cloudLockUnlocker); ok {
-				return &boundUnlockableCloudController{
-					boundCloudController: bc,
-					unlocker:             u,
-				}
-			}
-			return bc
-		}
-		return ctrl
-	}
-
-	if prov != "" && prov != "none" && prov != "noop" {
-		if prov != hubProv {
-			nodeCloudCfg.APIToken = ""
-			nodeCloudCfg.Endpoint = ""
-			nodeCloudCfg.WebhookURL = ""
-			nodeCloudCfg.WebhookSecret = ""
-			nodeCloudCfg.WebhookHeaders = nil
-		}
-		nodeCloudCfg.Provider = prov
-		return cloud.New(nodeCloudCfg)
-	}
-	return a.cloudCtrl
+	return a.nodes().CloudForNodeScoped(node, isLocal)
 }
 
 func shouldFallbackToDeterministicResolve(ctx context.Context, err error) bool {
@@ -499,31 +296,37 @@ var (
 	}
 )
 
+// TODO(wave2): delegate to policy.IsAllowedPkgCachePath
 func isValidSafePkgCacheTarget(target string) bool {
 	if target == "" || strings.Contains(target, "..") || strings.ContainsAny(target, "\x00\r\n") {
 		return false
 	}
-	if strings.HasPrefix(target, "/root/.cache/") {
-		rest := strings.TrimPrefix(target, "/root/.cache/")
-		if strings.Contains(rest, "/") {
-			return false
-		}
-		_, ok := allowedCleanCacheSubdirs[rest]
-		return ok
+	clean := filepath.Clean(target)
+	if !filepath.IsAbs(clean) || clean != target {
+		return false
 	}
-	if strings.HasPrefix(target, "/home/") {
-		rest := strings.TrimPrefix(target, "/home/")
-		parts := strings.Split(rest, "/")
-		if len(parts) != 3 || parts[1] != ".cache" {
-			return false
-		}
-		if !reValidLinuxUsername.MatchString(parts[0]) {
-			return false
-		}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	switch {
+	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
 		_, ok := allowedCleanCacheSubdirs[parts[2]]
 		return ok
+	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".cache":
+		if !reValidLinuxUsername.MatchString(parts[1]) {
+			return false
+		}
+		_, ok := allowedCleanCacheSubdirs[parts[3]]
+		return ok
+	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
+		return true
+	case len(parts) == 4 && parts[0] == "home" && parts[2] == ".npm" && parts[3] == "_cacache":
+		return reValidLinuxUsername.MatchString(parts[1])
+	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
+		return true
+	case len(parts) == 6 && parts[0] == "home" && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
+		return reValidLinuxUsername.MatchString(parts[1])
+	default:
+		return false
 	}
-	return false
 }
 
 func validateCleanCacheOpTarget(op, target string) (string, string, bool) {

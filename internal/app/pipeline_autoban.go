@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -193,147 +192,22 @@ func (a *App) recordBenignDismiss(nodeID, fp string, sev core.Severity, now time
 	if a == nil {
 		return
 	}
-	key := benignDismissKey(nodeID, fp)
-	if key == "" {
-		return
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	a.benignDismissMu.Lock()
-	defer a.benignDismissMu.Unlock()
-	if a.benignDismissed == nil {
-		a.benignDismissed = make(map[string]benignDismissEntry)
-	}
-	if _, exists := a.benignDismissed[key]; !exists && len(a.benignDismissed) >= maxBenignDismissEntries {
-		for k, entry := range a.benignDismissed {
-			if !now.Before(entry.expiresAt) {
-				delete(a.benignDismissed, k)
-			}
-		}
-		if len(a.benignDismissed) >= maxBenignDismissEntries {
-			type kv struct {
-				k string
-				t time.Time
-			}
-			items := make([]kv, 0, len(a.benignDismissed))
-			for k, entry := range a.benignDismissed {
-				items = append(items, kv{k: k, t: entry.expiresAt})
-			}
-			sort.Slice(items, func(i, j int) bool {
-				if !items[i].t.Equal(items[j].t) {
-					return items[i].t.Before(items[j].t)
-				}
-				return items[i].k < items[j].k
-			})
-			target := maxBenignDismissEntries - max(1, maxBenignDismissEntries/8)
-			for i := 0; i < len(items) && len(a.benignDismissed) > target; i++ {
-				delete(a.benignDismissed, items[i].k)
-			}
-		}
-	}
-	a.benignDismissed[key] = benignDismissEntry{
-		severity:  sev,
-		expiresAt: now.Add(defaultBenignDismissCooldown),
-	}
+	a.incidents().RecordBenignDismiss(nodeID, fp, sev, now)
 }
 
 func (a *App) isBenignDismissSuppressed(nodeID, fp string, sev core.Severity, now time.Time) bool {
 	if a == nil {
 		return false
 	}
-	key := benignDismissKey(nodeID, fp)
-	if key == "" {
-		return false
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	a.benignDismissMu.Lock()
-	defer a.benignDismissMu.Unlock()
-	entry, ok := a.benignDismissed[key]
-	if !ok {
-		return false
-	}
-	if !now.Before(entry.expiresAt) {
-		delete(a.benignDismissed, key)
-		return false
-	}
-	if severityLevel(sev) > severityLevel(entry.severity) {
-		delete(a.benignDismissed, key)
-		return false
-	}
-	return true
+	return a.incidents().IsBenignDismissSuppressed(nodeID, fp, sev, now)
 }
 
-// tryAutoDismissBenignNoise transitions LLM-confirmed benign_noise incidents (with ActionNone)
-// to IncidentStatusIgnored so they stay out of the open queue and suppress noisy push alerts.
-// Under Supervised mode, SeverityHigh/Critical and protected prefixes are never auto-dismissed;
-// under Autonomous Sentinel Mode, only hard tamper/key/canary/injection incidents are protected.
+// tryAutoDismissBenignNoise delegates to IncidentService.TryAutoDismissBenignNoise.
 func (a *App) tryAutoDismissBenignNoise(ctx context.Context, inc *core.Incident) bool {
-	autonomous := a.autonomousModeEnabled()
-	if a == nil || !shouldAutoDismissBenignNoiseForMode(inc, autonomous) {
+	if a == nil {
 		return false
 	}
-	now := time.Now().UTC()
-	if autonomous {
-		inc.Summary = appendSummaryTag(inc.Summary, "[autonomous: closed benign_noise]")
-	}
-	inc.UpdatedAt = now
-
-	if a.sub != nil && a.sub.Store != nil {
-		sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-
-		if cur, err := a.sub.Store.GetIncident(sCtx, inc.ID); err == nil && cur != nil {
-			if strings.ToLower(strings.TrimSpace(cur.Status)) != core.IncidentStatusOpen {
-				return false
-			}
-			if autonomous {
-				if isHardProtectedFromAutonomousDismiss(cur) {
-					return false
-				}
-			} else if isProtectedFromAutoDismiss(cur) {
-				return false
-			}
-		}
-		if err := saveIncidentTriage(sCtx, a.sub.Store, inc); err != nil {
-			slog.Warn("save benign_noise triage before auto-dismiss failed", "incident", inc.ID, "err", err)
-		}
-		claimed := false
-		if atomicStore, ok := a.sub.Store.(core.IncidentAtomicStore); ok {
-			var cErr error
-			claimed, cErr = atomicStore.ClaimIncidentForResolve(sCtx, inc.ID)
-			if cErr != nil {
-				slog.Warn("claim benign_noise incident for auto-dismiss failed", "incident", inc.ID, "err", cErr)
-				return false
-			}
-			if !claimed {
-				return false
-			}
-		}
-		if err := a.sub.Store.UpdateIncidentStatus(sCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
-			slog.Warn("auto-dismiss benign_noise UpdateIncidentStatus failed", "incident", inc.ID, "err", err)
-			if claimed {
-				_ = a.sub.Store.UpdateIncidentStatus(sCtx, inc.ID, core.IncidentStatusOpen)
-			}
-			return false
-		}
-	}
-
-	inc.Status = core.IncidentStatusIgnored
-	a.recordBenignDismiss(inc.NodeID, inc.Fingerprint, inc.Severity, now)
-	if a.sub != nil && a.sub.Bus != nil {
-		a.sub.Bus.Publish(core.BusEvent{
-			Type:       "incident_updated",
-			NodeID:     inc.NodeID,
-			IncidentID: inc.ID,
-			Payload:    *inc,
-			TS:         now,
-		})
-	}
-	slog.Info("auto-dismissed benign_noise incident", "incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint, "autonomous", autonomous)
-	return true
+	return a.incidents().TryAutoDismissBenignNoise(ctx, inc)
 }
 
 func (a *App) canExecAutoBan(nodeID string) bool {
@@ -363,45 +237,7 @@ func (a *App) isKnownPeerOrInfraIP(ctx context.Context, ip string) bool {
 	if a == nil {
 		return false
 	}
-	canon := extractIPFromRemoteAddr(ip)
-	if canon == "" {
-		return false
-	}
-	if a.sub != nil && a.sub.Guard != nil {
-		if g, ok := interface{}(a.sub.Guard).(interface{ IsStaticOwnerOrInfraIP(string) bool }); ok {
-			if g.IsStaticOwnerOrInfraIP(canon) {
-				return true
-			}
-		}
-	}
-	var peerIPs []string
-	if a.hubSrv != nil {
-		for _, n := range a.hubSrv.ListNodes() {
-			if pip := extractIPFromRemoteAddr(n.RemoteAddr); pip != "" {
-				peerIPs = append(peerIPs, pip)
-			}
-		}
-	} else if a.sub != nil && a.sub.Store != nil {
-		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		nodes, err := a.sub.Store.ListNodes(qCtx)
-		cancel()
-		if err == nil {
-			for _, n := range nodes {
-				if pip := extractIPFromRemoteAddr(n.RemoteAddr); pip != "" {
-					peerIPs = append(peerIPs, pip)
-				}
-			}
-		}
-	}
-	if len(peerIPs) > 0 && a.sub != nil && a.sub.Guard != nil {
-		a.sub.Guard.AddProtectedInfraIPs(peerIPs...)
-	}
-	for _, pip := range peerIPs {
-		if pip == canon {
-			return true
-		}
-	}
-	return false
+	return a.nodes().IsKnownPeerOrInfraIP(ctx, ip)
 }
 
 // tryAutoBanSSHBrute automatically bans confirmed public SSH brute-force

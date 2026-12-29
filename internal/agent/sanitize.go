@@ -215,6 +215,14 @@ func formatInjectionWarningBanner(signals []string) string {
 	return fmt.Sprintf("[WARNING: prompt injection signals detected during sanitize pass (%s); action target scope locked to immutable collector metadata]", strings.Join(cleaned, "; "))
 }
 
+func formatPass2InjectionBanner(signals []string) string {
+	cleaned := clampStringSlice(signals, 8, 128)
+	if len(cleaned) == 0 {
+		return "[WARNING: prompt injection signals detected during Pass-2 tool inspection; autonomous actions disabled]"
+	}
+	return fmt.Sprintf("[WARNING: prompt injection signals detected during Pass-2 tool inspection (%s); autonomous actions disabled]", strings.Join(cleaned, "; "))
+}
+
 func appendWarningBanner(summary, banner string) string {
 	if banner == "" {
 		return summary

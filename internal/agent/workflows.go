@@ -85,24 +85,28 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		triageDT = true
 	}
 
-	var pass2Injection atomic.Bool
-	respText, err := e.runLoop(runCtx, router, loopParams{
-		incidentID:             inc.ID,
-		nodeID:                 inc.NodeID,
-		phase:                  core.PhaseTriage,
-		systemPrompt:           sysTriage,
-		hostPrefix:             hostPrefix,
-		userPrompt:             userMsg,
-		pass2InjectionDetected: &pass2Injection,
-		evidenceCollector:      survivalEvidenceAcc,
-		disableThinking:        triageDT,
-		maxTokens:              triageMT,
-		maxTurns:               triageTurns,
-		maxToolOutputBytes:     triageToolBytes,
+	loopRes, err := e.runLoop(runCtx, router, loopParams{
+		incidentID:         inc.ID,
+		nodeID:             inc.NodeID,
+		phase:              core.PhaseTriage,
+		systemPrompt:       sysTriage,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		evidenceCollector:  survivalEvidenceAcc,
+		disableThinking:    triageDT,
+		maxTokens:          triageMT,
+		maxTurns:           triageTurns,
+		maxToolOutputBytes: triageToolBytes,
 	}, &stepNum)
+	pass2Tainted := loopRes.Tainted
+	pass2Signals := append([]string(nil), loopRes.Signals...)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			applyDeterministicTriage(inc)
+			if pass2Tainted {
+				injectionBanner = appendWarningBanner(injectionBanner, formatPass2InjectionBanner(pass2Signals))
+				inc.CanResolve = false
+			}
 			inc.Summary = appendWarningBanner(inc.Summary, injectionBanner)
 			e.saveTriageAndPublishIncident(ctx, inc)
 			return inc, nil
@@ -118,25 +122,28 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 			evidenceChanged = true
 		}
 	}
-	verdict := parseVerdictForSource(respText, inc.Severity, inc.Source)
+	verdict := parseVerdictForSource(loopRes.Text, inc.Severity, inc.Source)
 
 	// Escalate to Tier 2 when compromise is detected and Tier 2 is available.
 	// Wrap Tier-1's untrusted verdict JSON inside escaped <untrusted_tool_output> delimiters.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Incident ID: %s\nSource: %s\nSanitized Evidence JSON:\n%s\nTier-1 Compromise Finding:\n%s",
 			inc.ID, inc.Source, sanitizedJSON, wrapUntrustedToolOutput("tier1_verdict", mustMarshalJSON(verdict)))
-		escText, escErr := e.runLoop(runCtx, router, loopParams{
-			incidentID:             inc.ID,
-			nodeID:                 inc.NodeID,
-			phase:                  core.PhaseTriage,
-			systemPrompt:           sysEscalate,
-			hostPrefix:             hostPrefix,
-			userPrompt:             escPrompt,
-			pass2InjectionDetected: &pass2Injection,
-			escalate:               true,
+		escRes, escErr := e.runLoop(runCtx, router, loopParams{
+			incidentID:   inc.ID,
+			nodeID:       inc.NodeID,
+			phase:        core.PhaseTriage,
+			systemPrompt: sysEscalate,
+			hostPrefix:   hostPrefix,
+			userPrompt:   escPrompt,
+			escalate:     true,
 		}, &stepNum)
+		if escRes.Tainted {
+			pass2Tainted = true
+			pass2Signals = append(pass2Signals, escRes.Signals...)
+		}
 		if escErr == nil {
-			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
+			if escVerdict, ok := parseVerdictStrict(escRes.Text, verdict.Severity); ok {
 				verdict = enforceVerdictActionInvariants(inc.Source, escVerdict)
 			} else {
 				e.recordStep(ctx, inc.NodeID, &core.AgentStep{
@@ -173,16 +180,21 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		}
 	}
 
-	if pass2Injection.Load() && injectionBanner == "" {
-		injectionBanner = "[WARNING: prompt injection signals detected during Pass-2 tool inspection; autonomous actions disabled]"
+	if pass2Tainted {
+		injectionBanner = appendWarningBanner(injectionBanner, formatPass2InjectionBanner(pass2Signals))
+	}
+	tainted := len(sanitized.InjectionSignals) > 0 || pass2Tainted
+	if tainted {
+		verdict.Headline = ""
+		verdict.CanResolve = false
+		if verdict.RecommendedAction == core.ActionCloudKill || verdict.RecommendedAction == core.ActionResolve {
+			verdict.RecommendedAction = core.ActionManual
+		}
 	}
 	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
-	if len(sanitized.InjectionSignals) > 0 || pass2Injection.Load() {
-		verdict.Headline = ""
-	}
 	verdict.Headline = sanitizeVerdictHeadline(e.redactText(verdict.Headline))
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
@@ -250,7 +262,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Execute a full read-only threat hunt on node %q and return the JSON verdict.", nodeID)
 	huntDT, huntMT, huntTurns, huntToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseHunt, true)
-	respText, err := e.runLoop(runCtx, router, loopParams{
+	huntRes, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:         inc.ID,
 		nodeID:             nodeID,
 		phase:              core.PhaseHunt,
@@ -263,25 +275,31 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		maxTurns:           huntTurns,
 		maxToolOutputBytes: huntToolBytes,
 	}, &stepNum)
+	huntTainted := huntRes.Tainted
+	huntSignals := append([]string(nil), huntRes.Signals...)
 	if err != nil {
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			if ev := evidenceAcc.EncodeFilteredJSON("threat_hunt", nil); ev != "" {
 				inc.Evidence = ev
 			}
 			applyDeterministicBudgetFallback(inc, "threat hunt skipped")
+			if huntTainted {
+				inc.CanResolve = false
+				inc.Summary = appendWarningBanner(inc.Summary, formatPass2InjectionBanner(huntSignals))
+			}
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
 		return inc, err
 	}
 
-	verdict := parseVerdictForSource(respText, core.SeverityInfo, "threat_hunt")
+	verdict := parseVerdictForSource(huntRes.Text, core.SeverityInfo, "threat_hunt")
 
 	// Escalate to Tier 2 when threat hunt identifies compromise and Tier 2 is available.
 	if verdict.Verdict == core.VerdictCompromise && router.HasTier2() {
 		escPrompt := fmt.Sprintf("Node: %s\nSource: threat_hunt\nTier-1 Compromise Finding:\n%s",
 			nodeID, wrapUntrustedToolOutput("tier1_verdict", mustMarshalJSON(verdict)))
-		escText, escErr := e.runLoop(runCtx, router, loopParams{
+		escRes, escErr := e.runLoop(runCtx, router, loopParams{
 			incidentID:        inc.ID,
 			nodeID:            nodeID,
 			phase:             core.PhaseHunt,
@@ -291,8 +309,12 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 			evidenceCollector: evidenceAcc,
 			escalate:          true,
 		}, &stepNum)
+		if escRes.Tainted {
+			huntTainted = true
+			huntSignals = append(huntSignals, escRes.Signals...)
+		}
 		if escErr == nil {
-			if escVerdict, ok := parseVerdictStrict(escText, verdict.Severity); ok {
+			if escVerdict, ok := parseVerdictStrict(escRes.Text, verdict.Severity); ok {
 				verdict = enforceVerdictActionInvariants("threat_hunt", escVerdict)
 			} else {
 				e.recordStep(ctx, nodeID, &core.AgentStep{
@@ -327,6 +349,16 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		}
 	}
 
+	var huntInjectionBanner string
+	if huntTainted {
+		huntInjectionBanner = formatPass2InjectionBanner(huntSignals)
+		verdict.Headline = ""
+		verdict.CanResolve = false
+		if verdict.RecommendedAction == core.ActionCloudKill || verdict.RecommendedAction == core.ActionResolve {
+			verdict.RecommendedAction = core.ActionManual
+		}
+	}
+
 	// Validate ONLY LLM-proposed actions against collector observations; NEVER bulk-vacuum
 	// list_services/list_ports/net_connections/get_survival inventory into inc.Evidence.
 	validationScope := evidenceAcc.ToValidationScope("threat_hunt", verdict.RecommendedAction)
@@ -344,6 +376,7 @@ func (e *Engine) RunThreatHunt(ctx context.Context, nodeID string) (*core.Incide
 		inc.Evidence = ev
 	}
 	applyVerdictToIncident(inc, verdict)
+	inc.Summary = appendWarningBanner(inc.Summary, huntInjectionBanner)
 	saveCtx := ctx
 	if saveCtx.Err() != nil {
 		var cancelSave context.CancelFunc
@@ -411,7 +444,7 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 	}
 	hostPrefix := e.buildHostContextPrefix(runCtx, nodeID)
 	userMsg := fmt.Sprintf("Inspect disk usage and caches on node %q using inspect_disk_usage and get_survival, distinguish safe reclaimable junk from protected live data, and return the JSON verdict with exact proposed clean_cache planned_actions.", nodeID)
-	respText, err := e.runLoop(runCtx, router, loopParams{
+	diskRes, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:         inc.ID,
 		nodeID:             nodeID,
 		phase:              core.PhaseHunt,
@@ -431,28 +464,47 @@ func (e *Engine) AnalyzeDiskHygiene(ctx context.Context, nodeID string) (*core.I
 			} else {
 				inc.Summary = appendWarningBanner(inc.Summary, "LLM unavailable — generated deterministic Tier-0 disk report.")
 			}
+			if diskRes.Tainted {
+				inc.CanResolve = false
+				inc.Summary = appendWarningBanner(inc.Summary, formatPass2InjectionBanner(diskRes.Signals))
+			}
 			e.saveAndPublishIncident(saveCtx, inc)
 			return inc, nil
 		}
 		if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, llm.ErrCircuitOpen) {
 			applyDeterministicBudgetFallback(inc, "disk hygiene analysis skipped")
+			if diskRes.Tainted {
+				inc.CanResolve = false
+				inc.Summary = appendWarningBanner(inc.Summary, formatPass2InjectionBanner(diskRes.Signals))
+			}
 			e.saveAndPublishIncident(saveCtx, inc)
 			return inc, nil
 		}
 		return inc, err
 	}
 
-	verdict := parseVerdictForSource(respText, core.SeverityInfo, "disk_hygiene")
+	verdict := parseVerdictForSource(diskRes.Text, core.SeverityInfo, "disk_hygiene")
+	var diskInjectionBanner string
+	if diskRes.Tainted {
+		diskInjectionBanner = formatPass2InjectionBanner(diskRes.Signals)
+		verdict.Headline = ""
+		verdict.CanResolve = false
+		if verdict.RecommendedAction == core.ActionCloudKill || verdict.RecommendedAction == core.ActionResolve {
+			verdict.RecommendedAction = core.ActionManual
+		}
+	}
 	validationScope := evidenceAcc.ToValidationScope("disk_hygiene", verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, validationScope, nil)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Headline = sanitizeVerdictHeadline(e.redactText(verdict.Headline))
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 	if ev := evidenceAcc.EncodeFilteredJSON("disk_hygiene", planned); ev != "" {
 		inc.Evidence = ev
 	}
 	applyVerdictToIncident(inc, verdict)
+	inc.Summary = appendWarningBanner(inc.Summary, diskInjectionBanner)
 	e.saveAndPublishIncident(saveCtx, inc)
 	return inc, nil
 }
@@ -631,7 +683,7 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	vulnDT, vulnMT, vulnTurns, vulnToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseVuln, hasUrgentVuln)
 
 	vulnEvidenceAcc := newCollectorEvidenceAccumulator()
-	respText, err := e.runLoop(runCtx, router, loopParams{
+	vulnRes, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:         inc.ID,
 		nodeID:             nodeID,
 		phase:              core.PhaseVuln,
@@ -650,6 +702,10 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 				inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
 			}
 			applyDeterministicVulnFallback(inc, vulns)
+			if vulnRes.Tainted {
+				inc.CanResolve = false
+				inc.Summary = appendWarningBanner(inc.Summary, formatPass2InjectionBanner(vulnRes.Signals))
+			}
 			e.saveAndPublishIncident(ctx, inc)
 			return inc, nil
 		}
@@ -659,18 +715,29 @@ func (e *Engine) AssessVulns(ctx context.Context, nodeID string, vulns []core.Vu
 	if extraPorts := vulnEvidenceAcc.PortsForVulns(vulns); len(extraPorts) > 0 {
 		inc.Evidence = buildVulnCollectorEvidence(vulns, extraPorts)
 	}
-	verdict := parseVerdictForSource(respText, core.SeverityWarn, "vuln_scan")
+	verdict := parseVerdictForSource(vulnRes.Text, core.SeverityWarn, "vuln_scan")
 	if verdict.Verdict == "" {
 		verdict.Verdict = core.VerdictVulnRisk
+	}
+	var vulnInjectionBanner string
+	if vulnRes.Tainted {
+		vulnInjectionBanner = formatPass2InjectionBanner(vulnRes.Signals)
+		verdict.Headline = ""
+		verdict.CanResolve = false
+		if verdict.RecommendedAction == core.ActionCloudKill || verdict.RecommendedAction == core.ActionResolve {
+			verdict.RecommendedAction = core.ActionManual
+		}
 	}
 	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, vulns)
 	verdict.PlannedActions = planned
 	verdict.ProposedPlan = renderPlannedActionsPlan(planned, verdict.ProposedPlan)
+	verdict.Headline = sanitizeVerdictHeadline(e.redactText(verdict.Headline))
 	verdict.Summary = e.redactText(verdict.Summary)
 	verdict.ProposedPlan = e.redactText(verdict.ProposedPlan)
 
 	applyVerdictToIncident(inc, verdict)
+	inc.Summary = appendWarningBanner(inc.Summary, vulnInjectionBanner)
 	e.saveAndPublishIncident(ctx, inc)
 	return inc, nil
 }
@@ -779,7 +846,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 	resDT, resMT, resTurns, resToolBytes := aiModePolicyFor(aiMode, core.PhaseResolve, protected)
 	var mutatingActions atomic.Int32
-	resolveText, err := e.runLoop(runCtx, router, loopParams{
+	resolveRes, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:               inc.ID,
 		nodeID:                   inc.NodeID,
 		phase:                    core.PhaseResolve,
@@ -795,6 +862,16 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		maxTurns:                 resTurns,
 		maxToolOutputBytes:       resToolBytes,
 	}, &stepNum)
+	if resolveRes.Tainted {
+		banner := formatPass2InjectionBanner(resolveRes.Signals)
+		inc.Summary = appendWarningBanner(inc.Summary, banner)
+		e.recordStep(ctx, inc.NodeID, &core.AgentStep{
+			IncidentID: inc.ID,
+			StepNum:    nextStep(&stepNum),
+			Phase:      core.PhaseResolve,
+			Reasoning:  banner,
+		})
+	}
 	if err != nil {
 		if mutatingActions.Load() > 0 {
 			if errors.Is(err, llm.ErrBudgetExceeded) {
@@ -813,7 +890,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		revertOpen()
 		return inc, err
 	}
-	resolveText = e.redactText(resolveText)
+	resolveText := e.redactText(resolveRes.Text)
 
 	// Never mark an incident resolved/contained if zero mutating action tools actually succeeded.
 	if mutatingActions.Load() == 0 {
@@ -834,7 +911,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 	verDT, verMT, verTurns, verToolBytes := aiModePolicyFor(aiMode, core.PhaseVerify, protected)
 	var verifyReadOnlyTools atomic.Int32
-	verifyText, verifyErr := e.runLoop(runCtx, router, loopParams{
+	verifyRes, verifyErr := e.runLoop(runCtx, router, loopParams{
 		incidentID:              inc.ID,
 		nodeID:                  inc.NodeID,
 		phase:                   core.PhaseVerify,
@@ -848,6 +925,16 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		maxTurns:                verTurns,
 		maxToolOutputBytes:      verToolBytes,
 	}, &stepNum)
+	if verifyRes.Tainted {
+		banner := formatPass2InjectionBanner(verifyRes.Signals)
+		inc.Summary = appendWarningBanner(inc.Summary, banner)
+		e.recordStep(ctx, inc.NodeID, &core.AgentStep{
+			IncidentID: inc.ID,
+			StepNum:    nextStep(&stepNum),
+			Phase:      core.PhaseVerify,
+			Reasoning:  banner,
+		})
+	}
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
 			inc.Summary = strings.TrimSpace(inc.Summary + "\n[action applied; verification interrupted: " + verifyErr.Error() + "]")
@@ -868,7 +955,7 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 		return inc, nil
 	}
 
-	vr := parseVerifyResult(verifyText)
+	vr := parseVerifyResult(verifyRes.Text)
 	vr.Summary = e.redactText(vr.Summary)
 	if vr.Verified && verifyReadOnlyTools.Load() == 0 {
 		vr.Verified = false
@@ -916,9 +1003,8 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 	historyKey := chatHistoryKey(nodeID, chatScopeFromContext(ctx))
 	prior := e.chatHistoryMessages(historyKey)
 	incidentID := "chat:" + nodeID
-	var usedUntrusted atomic.Bool
 	chatDT, chatMT, chatTurns, chatToolBytes := aiModePolicyFor(e.effectiveAIMode(router), core.PhaseChat, false)
-	respText, err := e.runLoop(runCtx, router, loopParams{
+	chatRes, err := e.runLoop(runCtx, router, loopParams{
 		incidentID:         incidentID,
 		nodeID:             nodeID,
 		phase:              core.PhaseChat,
@@ -926,7 +1012,6 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 		hostPrefix:         hostPrefix,
 		priorMessages:      prior,
 		userPrompt:         redactedPrompt,
-		usedUntrustedTool:  &usedUntrusted,
 		disableThinking:    chatDT,
 		maxTokens:          chatMT,
 		maxTurns:           chatTurns,
@@ -938,10 +1023,10 @@ func (e *Engine) AskChat(ctx context.Context, nodeID, prompt string) (string, er
 		}
 		return "", err
 	}
-	redactedResp := e.redactText(respText)
-	// Do NOT replay assistant replies derived from untrustedContentTools or partialUntrustedTools
-	// as trusted role="assistant" turns in chatHistory.
-	if !usedUntrusted.Load() {
+	redactedResp := e.redactText(chatRes.Text)
+	// Do NOT replay assistant replies derived from untrustedContentTools, partialUntrustedTools,
+	// or tainted runs as trusted role="assistant" turns in chatHistory.
+	if !(chatRes.UsedUntrustedTool || chatRes.Tainted) {
 		e.appendChatExchange(historyKey, redactedPrompt, redactedResp)
 	}
 	return redactedResp, nil

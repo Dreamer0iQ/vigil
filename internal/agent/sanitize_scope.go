@@ -6,13 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 // --- Action target scoping, strict argument validation & PlannedAction enforcement ---
@@ -209,113 +209,6 @@ func containsBoundaryMatch(haystack, needle string) bool {
 	}
 }
 
-// decodeCanonicalLowerActionArgs parses raw JSON arguments token-by-token, rejecting
-// ANY non-lowercase key, ANY duplicate key under strings.EqualFold (recursively across
-// nested objects), and any trailing tokens. Returns the canonical map and canonical JSON.
-func decodeCanonicalLowerActionArgs(raw string) (map[string]any, string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return make(map[string]any), "{}", nil
-	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, "", fmt.Errorf("invalid JSON: %w", err)
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, "", fmt.Errorf("arguments must be a JSON object")
-	}
-	obj, err := decodeStrictLowerObject(dec, 0)
-	if err != nil {
-		return nil, "", err
-	}
-	if extra, err := dec.Token(); err != io.EOF {
-		return nil, "", fmt.Errorf("unexpected trailing JSON token %v", extra)
-	}
-	b, err := json.Marshal(obj)
-	if err != nil {
-		return nil, "", fmt.Errorf("marshal canonical arguments: %w", err)
-	}
-	return obj, string(b), nil
-}
-
-func decodeStrictLowerObject(dec *json.Decoder, depth int) (map[string]any, error) {
-	if depth > 16 {
-		return nil, fmt.Errorf("JSON nesting depth exceeded")
-	}
-	obj := make(map[string]any)
-	seenFold := make(map[string]struct{})
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, fmt.Errorf("invalid JSON key: %w", err)
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, fmt.Errorf("expected string key, got %T", keyTok)
-		}
-		lowerKey := strings.ToLower(key)
-		if key != lowerKey {
-			return nil, fmt.Errorf("non-lowercase JSON key %q is rejected", key)
-		}
-		if _, dup := seenFold[lowerKey]; dup {
-			return nil, fmt.Errorf("duplicate JSON key %q is rejected", key)
-		}
-		seenFold[lowerKey] = struct{}{}
-		val, err := decodeStrictLowerValue(dec, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		obj[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, fmt.Errorf("unterminated JSON object: %w", err)
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, fmt.Errorf("expected closing '}', got %v", endTok)
-	}
-	return obj, nil
-}
-
-func decodeStrictLowerValue(dec *json.Decoder, depth int) (any, error) {
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, fmt.Errorf("invalid JSON value: %w", err)
-	}
-	if delim, ok := tok.(json.Delim); ok {
-		switch delim {
-		case '{':
-			return decodeStrictLowerObject(dec, depth)
-		case '[':
-			if depth > 16 {
-				return nil, fmt.Errorf("JSON nesting depth exceeded")
-			}
-			var arr []any
-			for dec.More() {
-				item, err := decodeStrictLowerValue(dec, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, item)
-			}
-			endTok, err := dec.Token()
-			if err != nil {
-				return nil, fmt.Errorf("unterminated JSON array: %w", err)
-			}
-			if d, ok := endTok.(json.Delim); !ok || d != ']' {
-				return nil, fmt.Errorf("expected closing ']', got %v", endTok)
-			}
-			return arr, nil
-		default:
-			return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
-		}
-	}
-	return tok, nil
-}
-
 var allowedForensicRoots = []string{
 	"/var/log/",
 	"/etc/nginx/",
@@ -350,6 +243,7 @@ func isSafeForensicPath(rawPath string) bool {
 	return !isDeniedForensicPath(clean)
 }
 
+// TODO(wave2): delegate to policy.IsDeniedSecretPath
 func isDeniedForensicPath(clean string) bool {
 	lower := strings.ToLower(clean)
 	switch lower {
@@ -363,7 +257,9 @@ func isDeniedForensicPath(clean string) bool {
 		return true
 	}
 	base := strings.ToLower(filepath.Base(clean))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || base == ".netrc" || base == ".pgpass" {
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") ||
+		base == "htpasswd" || base == ".htpasswd" || strings.Contains(base, "htpasswd") ||
+		base == ".netrc" || base == ".pgpass" {
 		return true
 	}
 	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
@@ -559,12 +455,12 @@ func (s *actionTargetScope) verifyActionCall(ctx context.Context, st core.Store,
 		return nil
 	}
 	// Strictly validate lowercase non-duplicate JSON keys BEFORE any unmarshal/validation.
-	_, canonJSON, err := decodeCanonicalLowerActionArgs(call.Arguments)
+	_, canonJSON, err := policy.DecodeStrictLowerArgs(json.RawMessage(call.Arguments))
 	if err != nil {
 		return fmt.Errorf("error: action tool %q arguments rejected: %v", call.Name, err)
 	}
 	var args actionCallArgs
-	if err := json.Unmarshal([]byte(canonJSON), &args); err != nil {
+	if err := json.Unmarshal(canonJSON, &args); err != nil {
 		return fmt.Errorf("error: action tool %q arguments must be valid JSON", call.Name)
 	}
 	if err := s.verifyActionOp(call.Name, args.Op); err != nil {
@@ -1024,6 +920,7 @@ func renderPlannedActionsPlan(actions []core.PlannedAction, origPlan string) str
 	return rendered + "\n\n" + origPlan
 }
 
+// TODO(wave2): delegate to policy.IsAllowedPkgCachePath
 func isAllowedAgentCachePath(raw string) bool {
 	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "..") {
 		return false
@@ -1035,7 +932,7 @@ func isAllowedAgentCachePath(raw string) bool {
 	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
 	allowedSub := func(s string) bool {
 		switch s {
-		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "node-gyp":
+		case "pip", "uv", "npm", "yarn", "pnpm", "go-build", "huggingface", "torch", "node-gyp":
 			return true
 		default:
 			return false

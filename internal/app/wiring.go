@@ -26,41 +26,15 @@ import (
 )
 
 func (a *App) getDeployPhase() (core.DeployPhase, time.Time) {
-	a.workMu.RLock()
-	until := a.workUntil
-	a.workMu.RUnlock()
-	if a.sub != nil && a.sub.Services != nil {
-		return a.sub.Services.Phase(), until
-	}
-	if time.Now().UTC().Before(until) {
-		return core.DeployDeploying, until
-	}
-	return core.DeployNormal, until
+	return a.nodes().GetDeployPhase()
 }
 
 func (a *App) deployPhaseForNode(nodeID string) core.DeployPhase {
-	if p := a.remoteWorkPhase(nodeID); p != core.DeployNormal {
-		return p
-	}
-	if (nodeID == "" || nodeID == a.localNodeName()) && a.sub != nil && a.sub.Services != nil {
-		return a.sub.Services.Phase()
-	}
-	return core.DeployNormal
+	return a.nodes().DeployPhaseForNode(nodeID)
 }
 
 func (a *App) remoteWorkPhase(nodeID string) core.DeployPhase {
-	now := time.Now().UTC()
-	a.workMu.RLock()
-	defer a.workMu.RUnlock()
-	if now.Before(a.workUntil) {
-		return core.DeployDeploying
-	}
-	if nodeID != "" && a.nodeWorkUntil != nil {
-		if until, ok := a.nodeWorkUntil[nodeID]; ok && now.Before(until) {
-			return core.DeployDeploying
-		}
-	}
-	return core.DeployNormal
+	return a.nodes().RemoteWorkPhase(nodeID)
 }
 
 const (
@@ -79,107 +53,23 @@ func clampWorkWindowDuration(dur time.Duration) time.Duration {
 }
 
 func (a *App) setWorkWindow(dur time.Duration) (core.DeployPhase, time.Time) {
-	dur = clampWorkWindowDuration(dur)
-	until := time.Now().UTC().Add(dur)
-	if a.sub != nil && a.sub.Services != nil {
-		a.sub.Services.SetDeployWindow(dur, "operator work window")
-	}
-	a.workMu.Lock()
-	a.workUntil = until
-	a.workMu.Unlock()
-	a.broadcastWorkCommand("deploy", dur, "")
-	if a.sub != nil && a.sub.Services != nil {
-		return a.sub.Services.Phase(), until
-	}
-	return core.DeployDeploying, until
+	return a.nodes().SetWorkWindow(dur)
 }
 
 func (a *App) setNodeWorkWindow(nodeID string, dur time.Duration) time.Time {
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" || nodeID == "*" || nodeID == "all" {
-		_, until := a.setWorkWindow(dur)
-		return until
-	}
-	dur = clampWorkWindowDuration(dur)
-	until := time.Now().UTC().Add(dur)
-	if nodeID == a.localNodeName() && a.sub != nil && a.sub.Services != nil {
-		a.sub.Services.SetDeployWindow(dur, "operator work window")
-	}
-	a.workMu.Lock()
-	if a.nodeWorkUntil == nil {
-		a.nodeWorkUntil = make(map[string]time.Time)
-	}
-	a.nodeWorkUntil[nodeID] = until
-	a.workMu.Unlock()
-	if a.isRemoteNode(nodeID) {
-		a.broadcastWorkCommand("deploy", dur, nodeID)
-	}
-	return until
+	return a.nodes().SetNodeWorkWindow(nodeID, dur)
 }
 
 func (a *App) clearWorkWindow() {
-	if a.sub != nil && a.sub.Services != nil {
-		a.sub.Services.ClearDeployWindow()
-	}
-	a.workMu.Lock()
-	a.workUntil = time.Time{}
-	a.nodeWorkUntil = nil
-	a.workMu.Unlock()
-	a.broadcastWorkCommand("clear", 0, "")
+	a.nodes().ClearWorkWindow()
 }
 
 func (a *App) clearNodeWorkWindow(nodeID string) {
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" || nodeID == "*" || nodeID == "all" {
-		a.clearWorkWindow()
-		return
-	}
-	if nodeID == a.localNodeName() && a.sub != nil && a.sub.Services != nil {
-		a.sub.Services.ClearDeployWindow()
-	}
-	a.workMu.Lock()
-	if a.nodeWorkUntil != nil {
-		delete(a.nodeWorkUntil, nodeID)
-	}
-	a.workMu.Unlock()
-	if a.isRemoteNode(nodeID) {
-		a.broadcastWorkCommand("clear", 0, nodeID)
-	}
+	a.nodes().ClearNodeWorkWindow(nodeID)
 }
 
 func (a *App) broadcastWorkCommand(mode string, dur time.Duration, targetNode string) {
-	if a.hubSrv == nil {
-		return
-	}
-	params := map[string]any{
-		"mode":         mode,
-		"duration_sec": int(dur.Seconds()),
-	}
-	dispatchOne := func(nodeID string) {
-		go func(id string) {
-			dCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if _, err := a.hubSrv.DispatchCommand(dCtx, id, core.CommandRequest{
-				ID:     newIncidentID(),
-				NodeID: id,
-				Action: "work",
-				Params: params,
-			}); err != nil {
-				slog.Debug("remote work window dispatch skipped", "node", id, "mode", mode, "err", err)
-			}
-		}(nodeID)
-	}
-	if targetNode != "" {
-		dispatchOne(targetNode)
-		return
-	}
-	local := a.localNodeName()
-	for _, n := range a.hubSrv.ListNodes() {
-		if n.ID == "" || n.ID == local || n.Status != core.NodeStatusOnline {
-			continue
-		}
-		dispatchOne(n.ID)
-	}
+	a.nodes().BroadcastWorkCommand(mode, dur, targetNode)
 }
 
 func cleanAutoTLSHosts(hosts []string) []string {
@@ -626,54 +516,7 @@ func (a *App) buildTelegramCallbacks() telegram.Callbacks {
 			return err
 		},
 		OnTrust: func(tCtx context.Context, inc *core.Incident, days int) error {
-			if inc == nil {
-				return errors.New("incident required")
-			}
-			matchExpr := strings.TrimSpace(inc.Fingerprint)
-			if matchExpr == "" {
-				matchExpr = strings.TrimSpace(inc.ID)
-			}
-			if matchExpr == "" {
-				return errors.New("incident fingerprint or id required")
-			}
-			if err := core.ValidateTrustRuleMatchExpr(matchExpr); err != nil {
-				return err
-			}
-			now := time.Now().UTC()
-			exp := now.Add(time.Duration(days) * 24 * time.Hour)
-			rule := &core.TrustRule{
-				ID:        newIncidentID(),
-				Scope:     "fingerprint",
-				MatchExpr: matchExpr,
-				Note:      fmt.Sprintf("Trusted via Telegram for %dd", days),
-				ExpiresAt: &exp,
-				CreatedAt: now,
-			}
-			if atomicStore, ok := a.sub.Store.(core.TrustRuleAtomicStore); ok {
-				if err := atomicStore.SaveTrustRuleAndUpdateIncident(tCtx, rule, inc.ID, core.IncidentStatusIgnored); err != nil {
-					return err
-				}
-			} else {
-				if err := a.sub.Store.SaveTrustRule(tCtx, rule); err != nil {
-					return err
-				}
-				if err := a.sub.Store.UpdateIncidentStatus(tCtx, inc.ID, core.IncidentStatusIgnored); err != nil {
-					return err
-				}
-			}
-			inc.Status = core.IncidentStatusIgnored
-			inc.UpdatedAt = now
-			if a.sub.Manager != nil && inc.Fingerprint != "" {
-				a.sub.Manager.ClearFingerprint(inc.Fingerprint)
-			}
-			a.sub.Bus.Publish(core.BusEvent{
-				Type:       "incident_updated",
-				NodeID:     inc.NodeID,
-				IncidentID: inc.ID,
-				Payload:    *inc,
-				TS:         inc.UpdatedAt,
-			})
-			return nil
+			return a.incidents().TrustIncident(tCtx, inc, days, fmt.Sprintf("Trusted via Telegram for %dd", days))
 		},
 		OnGetSurvival: func(_ context.Context) (*core.SurvivalMetrics, error) {
 			m := a.sub.Survival.Latest()
@@ -891,9 +734,7 @@ func (a *App) buildWebDeps() web.Deps {
 		CloudController: a.cloudCtrl,
 		CloudForNodeFn:  a.cloudForNode,
 		OnNodeCloudBinding: func(nodeID, provider, instanceID string) {
-			if a.hubSrv != nil {
-				a.hubSrv.SyncNodeCloudBinding(nodeID, provider, instanceID)
-			}
+			a.nodes().SyncCloudBinding(nodeID, provider, instanceID)
 		},
 		LLMStatusFn: func(lCtx context.Context) core.ProviderStatus {
 			return a.router.Status(lCtx)
@@ -920,39 +761,7 @@ func (a *App) buildWebDeps() web.Deps {
 			a.sub.Manager.CollectOnce(sCtx)
 			return nil
 		},
-		ScanNodeFn: func(sCtx context.Context, nodeID string) error {
-			nodeID = strings.TrimSpace(nodeID)
-			if nodeID == "" || nodeID == "local" || nodeID == a.localNodeName() {
-				a.sub.Manager.CollectOnce(sCtx)
-				localID := firstNonEmpty(a.localNodeName(), "local")
-				if a.sub.Store != nil {
-					snap := collectNodeSnapshot(sCtx, localID, a.sub)
-					snap.CollectedAt = time.Now().UTC()
-					_ = a.sub.Store.SaveNodeSnapshot(sCtx, snap)
-				}
-				return nil
-			}
-			if a.hubSrv == nil {
-				return fmt.Errorf("hub dispatcher unavailable for remote scan on %q", nodeID)
-			}
-			resp, err := a.hubSrv.DispatchCommand(sCtx, nodeID, core.CommandRequest{
-				ID:     newIncidentID(),
-				NodeID: nodeID,
-				Action: "scan",
-				Params: map[string]any{},
-			})
-			if err != nil {
-				return fmt.Errorf("remote scan on %s: %w", nodeID, err)
-			}
-			if resp == nil || !resp.OK {
-				errMsg := "remote scan failed"
-				if resp != nil {
-					errMsg = firstNonEmpty(resp.Error, firstNonEmpty(resp.Output, errMsg))
-				}
-				return fmt.Errorf("remote scan on %s: %s", nodeID, errMsg)
-			}
-			return nil
-		},
+		ScanNodeFn: a.nodes().ScanNode,
 		VulnScanFn: func(vCtx context.Context) ([]core.VulnFinding, error) {
 			return a.runNodeVulnScan(vCtx, a.localNodeName())
 		},

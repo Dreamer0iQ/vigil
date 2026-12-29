@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync/atomic"
 
 	"vigil/internal/core"
 	"vigil/internal/llm"
@@ -191,21 +190,23 @@ func (e *Engine) AssessVulnPatch(ctx context.Context, v core.VulnFinding, affect
 		mt = 1536
 	}
 	stepNum := 0
-	var pass2Injection atomic.Bool
-	respText, err := e.runLoop(runCtx, router, loopParams{
-		nodeID:                 v.NodeID,
-		phase:                  core.PhaseVuln,
-		systemPrompt:           sysPatchAssess,
-		hostPrefix:             hostPrefix,
-		userPrompt:             userMsg,
-		pass2InjectionDetected: &pass2Injection,
-		disableThinking:        dt,
-		maxTokens:              mt,
-		maxTurns:               3,
-		maxToolOutputBytes:     toolBytes,
+	loopRes, err := e.runLoop(runCtx, router, loopParams{
+		nodeID:             v.NodeID,
+		phase:              core.PhaseVuln,
+		systemPrompt:       sysPatchAssess,
+		hostPrefix:         hostPrefix,
+		userPrompt:         userMsg,
+		disableThinking:    dt,
+		maxTokens:          mt,
+		maxTurns:           3,
+		maxToolOutputBytes: toolBytes,
 	}, &stepNum)
-	if pass2Injection.Load() {
-		base.BreakingRisks = append([]string{"Prompt injection signals detected during Pass-2 tool inspection; fell back to deterministic safety check."}, base.BreakingRisks...)
+	if loopRes.Tainted {
+		riskMsg := "Prompt injection signals detected during Pass-2 tool inspection; fell back to deterministic safety check."
+		if cleaned := clampStringSlice(loopRes.Signals, 4, 96); len(cleaned) > 0 {
+			riskMsg = fmt.Sprintf("Prompt injection signals detected during Pass-2 tool inspection (%s); fell back to deterministic safety check.", strings.Join(cleaned, "; "))
+		}
+		base.BreakingRisks = append([]string{riskMsg}, base.BreakingRisks...)
 		return base, nil
 	}
 	if err != nil {
@@ -215,7 +216,7 @@ func (e *Engine) AssessVulnPatch(ctx context.Context, v core.VulnFinding, affect
 		return base, nil
 	}
 
-	parsed, ok := parsePatchAssessJSON(respText)
+	parsed, ok := parsePatchAssessJSON(loopRes.Text)
 	if !ok {
 		return base, nil
 	}
