@@ -554,3 +554,29 @@ func TestHigh1CloudPinOnlyTLSRejectsNonLeafAndInvalidDates(t *testing.T) {
 		t.Fatalf("CA + non-leaf CA pin should fail leaf pin check, got: %v", err)
 	}
 }
+
+func TestEnsureSafeHTTPClientWithConfigNetguardDefaults(t *testing.T) {
+	c, err := common.EnsureSafeHTTPClientWithConfig(nil, config.CloudConfig{HTTPTimeoutSec: 45}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("EnsureSafeHTTPClientWithConfig(nil): %v", err)
+	}
+	if c.Timeout != 45*time.Second {
+		t.Fatalf("Timeout = %v, want 45s", c.Timeout)
+	}
+	if c.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect to be set")
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected Proxy to be nil")
+	}
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0", tr.ResponseHeaderTimeout)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("expected TLS MinVersion >= TLS 1.2, got %+v", tr.TLSClientConfig)
+	}
+}

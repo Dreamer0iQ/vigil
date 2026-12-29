@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -534,37 +533,28 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		tr := &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          4,
-			IdleConnTimeout:       15 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			DisableKeepAlives:     true,
-			Proxy:                 nil,
-			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
-			DialContext: netguard.DialContext(netguard.Options{
+		httpClient := netguard.NewClient(
+			netguard.WithTimeout(20*time.Second),
+			netguard.WithDialTimeout(10*time.Second),
+			netguard.WithTLSHandshakeTimeout(10*time.Second),
+			netguard.WithResponseHeaderTimeout(0),
+			netguard.WithMaxIdleConns(4),
+			netguard.WithDisableKeepAlives(true),
+			netguard.WithDisableRedirects(),
+			netguard.WithEgressOptions(netguard.Options{
 				AllowLoopback: true,
 				AllowPrivate:  !isKeylessLocalPreset(next.Provider.Preset) || sameSavedHost,
-			}, &net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
 			}),
-		}
-		defer tr.CloseIdleConnections()
+		)
+		defer httpClient.CloseIdleConnections()
 
 		client := llm.NewClient(llm.ClientConfig{
-			Provider: next.Provider.Preset,
-			BaseURL:  next.Provider.BaseURL,
-			APIKey:   next.Provider.APIKey,
-			Model:    next.Provider.Model,
-			Timeout:  20 * time.Second,
-			HTTPClient: &http.Client{
-				Transport: tr,
-				CheckRedirect: func(*http.Request, []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-			},
+			Provider:   next.Provider.Preset,
+			BaseURL:    next.Provider.BaseURL,
+			APIKey:     next.Provider.APIKey,
+			Model:      next.Provider.Model,
+			Timeout:    20 * time.Second,
+			HTTPClient: httpClient,
 		})
 		start := time.Now()
 		err := client.TestConnection(r.Context())

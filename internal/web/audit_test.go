@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/bus"
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -786,5 +788,171 @@ func TestV052AutonomyEndpointsAndOverviewField(t *testing.T) {
 	reloaded2, err := config.Load(cfgPath)
 	if err != nil || reloaded2.Provider.AIMode != "deep" {
 		t.Fatalf("expected persisted ai_mode=deep, err=%v cfg=%+v", err, reloaded2)
+	}
+}
+
+func TestAuditMetadataAndListAuditTrackActionsRegistry(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	now := time.Now().UTC()
+	futureUndo := now.Add(12 * time.Hour)
+
+	for _, rec := range []*core.ActionRecord{
+		{
+			ID:            "act-cloud-lock-rev",
+			NodeID:        "hub-main",
+			ActionType:    "cloud_firewall_lock",
+			Target:        "hub-main",
+			Status:        core.ActionStatusApplied,
+			SnapshotJSON:  `{"instance_id":"123"}`,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now,
+		},
+		{
+			ID:            "act-cloud-lock-nonrev",
+			NodeID:        "hub-main",
+			ActionType:    "cloud_firewall_lock",
+			Target:        "hub-main",
+			Status:        core.ActionStatusApplied,
+			SnapshotJSON:  `{"reversible":false}`,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-time.Second),
+		},
+		{
+			ID:            "act-systemd-restart",
+			NodeID:        "hub-main",
+			ActionType:    "systemd_restart",
+			Target:        "nginx.service",
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-2 * time.Second),
+		},
+		{
+			ID:            "act-docker-restart",
+			NodeID:        "hub-main",
+			ActionType:    "docker_restart",
+			Target:        "web",
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-3 * time.Second),
+		},
+		{
+			ID:            "act-autonomy-toggle",
+			NodeID:        "hub-main",
+			ActionType:    "autonomy_toggle",
+			Target:        "autonomous_mode",
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-4 * time.Second),
+		},
+		{
+			ID:            "act-ai-mode-change",
+			NodeID:        "hub-main",
+			ActionType:    "ai_mode_change",
+			Target:        "ai_mode",
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-5 * time.Second),
+		},
+		{
+			ID:            "act-unknown-action",
+			NodeID:        "hub-main",
+			ActionType:    "unregistered_action",
+			Target:        "target",
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+			CreatedAt:     now.Add(-6 * time.Second),
+		},
+	} {
+		if err := st.SaveAction(ctx, rec); err != nil {
+			t.Fatalf("SaveAction(%s): %v", rec.ID, err)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "tok-audit-meta"
+	srv := New(Deps{Config: cfg, Store: st})
+	defer srv.Close()
+
+	// 1. GET /api/audit/metadata requires authentication.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/audit/metadata", nil)
+	unauthRR := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRR, unauthReq)
+	if unauthRR.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/audit/metadata = %d, want 401", unauthRR.Code)
+	}
+
+	// 2. Authenticated GET /api/audit/metadata matches actions.NewDefaultRegistry().Metadata().
+	req := httptest.NewRequest(http.MethodGet, "/api/audit/metadata", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Web.AuthToken)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/audit/metadata = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var meta auditMetadataResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &meta); err != nil {
+		t.Fatalf("decode metadata: %v", err)
+	}
+	wantDescs := actions.NewDefaultRegistry().Metadata()
+	if !reflect.DeepEqual(meta.Descriptors, wantDescs) {
+		t.Fatalf("GET /api/audit/metadata descriptors mismatch:\ngot:  %+v\nwant: %+v", meta.Descriptors, wantDescs)
+	}
+	wantNR := actions.NonReversibleActionTypes()
+	if !reflect.DeepEqual(meta.NonReversibleActionTypes, wantNR) {
+		t.Fatalf("GET /api/audit/metadata non_reversible_action_types = %v, want %v", meta.NonReversibleActionTypes, wantNR)
+	}
+
+	byName := make(map[string]actions.Descriptor, len(meta.Descriptors))
+	for _, d := range meta.Descriptors {
+		byName[d.Name] = d
+	}
+	if !byName["cloud_firewall_lock"].Reversible {
+		t.Fatal("expected cloud_firewall_lock descriptor to be reversible=true")
+	}
+	for _, nr := range []string{
+		"patch_package", "clean_cache", "kill_process",
+		"vuln_quarantine", "vuln_restore",
+		"node_repin", "node_unquarantine", "node_set_cloud",
+		"cloud_snapshot", "cloud_power_off", "cloud_suspend", "cloud_snap_off",
+		"systemd_restart", "docker_restart", "autonomy_toggle", "ai_mode_change",
+	} {
+		d, ok := byName[nr]
+		if !ok || d.Reversible {
+			t.Fatalf("expected %q descriptor with reversible=false, got ok=%v desc=%+v", nr, ok, d)
+		}
+	}
+
+	// 3. GET /api/audit honors internal/actions reversibility (even for non-reversible types missed by policy).
+	reqAudit := httptest.NewRequest(http.MethodGet, "/api/audit?limit=20", nil)
+	reqAudit.Header.Set("Authorization", "Bearer "+cfg.Web.AuthToken)
+	rrAudit := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrAudit, reqAudit)
+	if rrAudit.Code != http.StatusOK {
+		t.Fatalf("GET /api/audit = %d, want 200", rrAudit.Code)
+	}
+	var rows []auditActionResponse
+	if err := json.Unmarshal(rrAudit.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode /api/audit: %v", err)
+	}
+	byID := make(map[string]auditActionResponse, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = row
+	}
+	if !byID["act-cloud-lock-rev"].CanUndo {
+		t.Fatal("expected cloud_firewall_lock with valid undo window to have can_undo=true")
+	}
+	for _, nonUndoID := range []string{
+		"act-cloud-lock-nonrev",
+		"act-systemd-restart",
+		"act-docker-restart",
+		"act-autonomy-toggle",
+		"act-ai-mode-change",
+		"act-unknown-action",
+	} {
+		if byID[nonUndoID].CanUndo {
+			t.Fatalf("expected %s (%s) to have can_undo=false", nonUndoID, byID[nonUndoID].ActionType)
+		}
 	}
 }

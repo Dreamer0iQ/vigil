@@ -453,6 +453,88 @@ func TestV051OverviewExposesUpdateStatus(t *testing.T) {
 	}
 }
 
+func TestHandleTestProviderIgnoresProxyAndDisablesRedirects(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"proxied","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"redirected","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/v1/chat/completions", http.StatusFound)
+	}))
+	defer redirectorSrv.Close()
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"direct","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer okSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "tok-netguard-prov"
+	srv := New(Deps{Config: cfg, AgentEngine: &fakeAgent{}})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Direct loopback test must bypass HTTP_PROXY / HTTPS_PROXY.
+	okBody, _ := json.Marshal(map[string]string{
+		"preset":   "custom",
+		"base_url": okSrv.URL,
+		"model":    "local-model",
+	})
+	resp := doReq(t, http.MethodPost, ts.URL+"/api/providers/test", "tok-netguard-prov", json.RawMessage(okBody))
+	var okOut map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&okOut); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || okOut["ok"] != true {
+		t.Fatalf("expected direct draft test ok=true, got code=%d out=%+v", resp.StatusCode, okOut)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("expected HTTP_PROXY to be ignored, got %d proxy hits", proxyHits.Load())
+	}
+
+	// 2. Redirect responses must NOT be followed.
+	redirBody, _ := json.Marshal(map[string]string{
+		"preset":   "custom",
+		"base_url": redirectorSrv.URL,
+		"model":    "local-model",
+	})
+	respRedir := doReq(t, http.MethodPost, ts.URL+"/api/providers/test", "tok-netguard-prov", json.RawMessage(redirBody))
+	var redirOut map[string]any
+	if err := json.NewDecoder(respRedir.Body).Decode(&redirOut); err != nil {
+		t.Fatal(err)
+	}
+	respRedir.Body.Close()
+	if respRedir.StatusCode != http.StatusOK || redirOut["ok"] != false {
+		t.Fatalf("expected redirect to fail draft test, got code=%d out=%+v", respRedir.StatusCode, redirOut)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target received %d hits, want 0", targetHits.Load())
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("expected HTTP_PROXY to remain unused, got %d proxy hits", proxyHits.Load())
+	}
+}
+
 func stringValue(v any) string {
 	s, _ := v.(string)
 	return s

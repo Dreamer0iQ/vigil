@@ -102,6 +102,8 @@ test("v0.5.1 B9: canUndoAction and canConfirmAction reject confirmed, expired, a
 
   // Non-reversible actions must NEVER be undoable.
   for (const actType of [
+    "systemd_restart",
+    "docker_restart",
     "patch_package",
     "clean_cache",
     "kill_process",
@@ -114,6 +116,8 @@ test("v0.5.1 B9: canUndoAction and canConfirmAction reject confirmed, expired, a
     "cloud_power_off",
     "cloud_suspend",
     "cloud_snap_off",
+    "autonomy_toggle",
+    "ai_mode_change",
   ]) {
     assert.equal(NON_REVERSIBLE_ACTION_TYPES.has(actType), true, `${actType} must be non-reversible`);
     assert.equal(
@@ -229,4 +233,60 @@ test("v0.5.1 Web UI source contracts for B7..B15 fixes", () => {
   assert.match(graphSrc, /useEffect\(\(\) => \{\s*setInspected\(null\);\s*\},\s*\[selectedNodeId\]\)/);
   assert.equal(graphSrc.includes('trigger={`${selectedNodeId || "hub"}:${filter}:${rfNodes.length}`}'), false);
   assert.match(graphSrc, /undo_expires_at/);
+});
+
+test("actions reversibility & label contract: web/src/api.ts stays synced with internal/actions/registry.go", () => {
+  const registryPath = path.resolve(webDir, "../internal/actions/registry.go");
+  const registrySrc = fs.readFileSync(registryPath, "utf8");
+  const blockMatch = registrySrc.match(/var\s+canonicalDescriptors\s*=\s*\[\]Descriptor\{([\s\S]*?)\n\}/);
+  assert.ok(blockMatch, "canonicalDescriptors slice must exist in internal/actions/registry.go");
+
+  const entryRe = /\{Name:\s*"([^"]+)"[^}]*Reversible:\s*(true|false)[^}]*\}/g;
+  const goDescriptors = [];
+  let m;
+  while ((m = entryRe.exec(blockMatch[1])) !== null) {
+    goDescriptors.push({ name: m[1], reversible: m[2] === "true" });
+  }
+  assert.ok(
+    goDescriptors.length >= 30,
+    `expected >= 30 canonical descriptors parsed from registry.go, got ${goDescriptors.length}`
+  );
+
+  const goNonReversible = new Set(goDescriptors.filter((d) => !d.reversible).map((d) => d.name));
+  const goReversible = new Set(goDescriptors.filter((d) => d.reversible).map((d) => d.name));
+
+  // Bidirectional set equality between Go registry.go and TS NON_REVERSIBLE_ACTION_TYPES.
+  for (const name of goNonReversible) {
+    assert.equal(
+      NON_REVERSIBLE_ACTION_TYPES.has(name),
+      true,
+      `NON_REVERSIBLE_ACTION_TYPES in web/src/api.ts missing Go non-reversible action ${name}`
+    );
+    assert.equal(
+      canUndoAction({ status: "applied", action_type: name, undo_expires_at: "2099-01-01T00:00:00Z" }, 0),
+      false,
+      `canUndoAction must reject Go non-reversible action ${name}`
+    );
+  }
+  for (const name of NON_REVERSIBLE_ACTION_TYPES) {
+    assert.equal(
+      goNonReversible.has(name),
+      true,
+      `NON_REVERSIBLE_ACTION_TYPES in web/src/api.ts has ${name} which is not marked Reversible:false in registry.go`
+    );
+  }
+  for (const name of goReversible) {
+    assert.equal(
+      NON_REVERSIBLE_ACTION_TYPES.has(name),
+      false,
+      `Reversible Go action ${name} must not appear in NON_REVERSIBLE_ACTION_TYPES`
+    );
+  }
+  for (const { name } of goDescriptors) {
+    assert.equal(
+      Object.hasOwn(ACTION_LABEL_MAP, name) && ACTION_LABEL_MAP[name].trim().length > 0,
+      true,
+      `ACTION_LABEL_MAP in web/src/api.ts must define a label for canonical Go action ${name}`
+    );
+  }
 });

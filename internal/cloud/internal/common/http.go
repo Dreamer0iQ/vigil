@@ -233,22 +233,33 @@ func EnsureSafeHTTPClientWithConfig(client *http.Client, cfg config.CloudConfig,
 		timeout = DefaultHTTPTimeout
 	}
 
-	var baseTr *http.Transport
-	var c http.Client
 	if client == nil {
-		c = http.Client{
-			Timeout:       timeout,
-			CheckRedirect: NoRedirect,
-		}
-	} else {
-		c = *client
-		c.CheckRedirect = NoRedirect
-		if c.Timeout <= 0 {
-			c.Timeout = timeout
-		}
+		c := *netguard.NewClient(
+			netguard.WithTimeout(timeout),
+			netguard.WithResponseHeaderTimeout(0),
+			netguard.WithEgressOptions(CloudNetguardOpts),
+			netguard.WithCheckRedirect(NoRedirect),
+		)
 		if tr, ok := c.Transport.(*http.Transport); ok {
-			baseTr = tr
+			tlsCfg, err := BuildCloudTLSConfig(tr.TLSClientConfig, cfg.TLSCAFile, cfg.TLSCertFP)
+			if err != nil {
+				return nil, err
+			}
+			if tlsCfg != nil {
+				tr.TLSClientConfig = tlsCfg
+			}
 		}
+		return &c, nil
+	}
+
+	var baseTr *http.Transport
+	c := *client
+	c.CheckRedirect = NoRedirect
+	if c.Timeout <= 0 {
+		c.Timeout = timeout
+	}
+	if tr, ok := c.Transport.(*http.Transport); ok {
+		baseTr = tr
 	}
 
 	if c.Transport == nil || baseTr != nil {

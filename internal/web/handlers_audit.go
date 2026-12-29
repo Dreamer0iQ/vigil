@@ -9,10 +9,17 @@ import (
 	"strings"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/core"
 	"vigil/internal/netguard"
 	"vigil/internal/policy"
 )
+
+var defaultAuditActionRegistry = actions.NewDefaultRegistry()
+
+func isAuditActionUndoable(a core.ActionRecord, now time.Time) bool {
+	return policy.CanUndoAction(a, now) && defaultAuditActionRegistry.IsReversibleSnapshot(a.ActionType, a.SnapshotJSON)
+}
 
 func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) string {
 	if s.deps.Store == nil || rec == nil {
@@ -44,21 +51,40 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit := parseIntQuery(q.Get("limit"), 100, 1, 500)
-	actions, err := s.deps.Store.ListActions(r.Context(), q.Get("incident_id"), q.Get("node_id"), limit)
+	records, err := s.deps.Store.ListActions(r.Context(), q.Get("incident_id"), q.Get("node_id"), limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
 		return
 	}
 	now := time.Now().UTC()
-	out := make([]auditActionResponse, len(actions))
-	for i, a := range actions {
+	out := make([]auditActionResponse, len(records))
+	for i, a := range records {
 		out[i] = auditActionResponse{
 			ActionRecord: a,
-			CanUndo:      policy.CanUndoAction(a, now),
+			CanUndo:      isAuditActionUndoable(a, now),
 			CanConfirm:   policy.CanConfirmAction(a, now),
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+type auditMetadataResponse struct {
+	Descriptors              []actions.Descriptor `json:"descriptors"`
+	NonReversibleActionTypes []string             `json:"non_reversible_action_types"`
+}
+
+func (s *Server) handleAuditMetadata(w http.ResponseWriter, r *http.Request) {
+	descriptors := actions.NewDefaultRegistry().Metadata()
+	nonReversible := make([]string, 0, len(descriptors))
+	for _, d := range descriptors {
+		if !d.Reversible {
+			nonReversible = append(nonReversible, d.Name)
+		}
+	}
+	writeJSON(w, http.StatusOK, auditMetadataResponse{
+		Descriptors:              descriptors,
+		NonReversibleActionTypes: nonReversible,
+	})
 }
 
 func (s *Server) applyAuditDecision(
