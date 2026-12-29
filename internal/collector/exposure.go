@@ -1307,6 +1307,9 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 	}
 
 	tr := &http.Transport{
+		// Explicitly disable Proxy so HTTP_PROXY/HTTPS_PROXY env vars cannot hijack
+		// local exposure probes (ready for Wave 2 netguard transport swap).
+		Proxy:             nil,
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, // #nosec G402 -- read-only localhost exposure probe against local/self-signed TLS listeners
@@ -1388,6 +1391,9 @@ func probeDockerUnauthWithScheme(ctx context.Context, client *http.Client, schem
 
 func probeDockerUnauth(ctx context.Context, host string, port int) bool {
 	tr := &http.Transport{
+		// Explicitly disable Proxy so HTTP_PROXY/HTTPS_PROXY env vars cannot hijack
+		// local Docker daemon exposure probes (ready for Wave 2 netguard transport swap).
+		Proxy:             nil,
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, // #nosec G402 -- read-only local Docker daemon exposure probe against self-signed TLS listener

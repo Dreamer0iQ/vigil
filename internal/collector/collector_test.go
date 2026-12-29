@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -767,4 +769,298 @@ func TestPathTraversalSeverityTiers(t *testing.T) {
 	if gotSev["198.51.100.4"] != core.SeverityHigh {
 		t.Fatalf("expected 50x 404 traversal -> high, got %q", gotSev["198.51.100.4"])
 	}
+}
+
+func TestManagerSeverityEscalationBypass(t *testing.T) {
+	mgr := NewManager(nil, nil, 10*time.Minute)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	mgr.nowFn = func() time.Time { return now }
+
+	fp := "path_traversal:msk-node-1:198.51.100.77"
+	if !mgr.Accept(context.Background(), core.Signal{Source: "ddos_logs", Fingerprint: fp, Severity: core.SeverityInfo}) {
+		t.Fatalf("expected initial info signal accepted")
+	}
+	// Same severity within window -> suppressed.
+	now = now.Add(30 * time.Second)
+	if mgr.Accept(context.Background(), core.Signal{Source: "ddos_logs", Fingerprint: fp, Severity: core.SeverityInfo}) {
+		t.Fatalf("expected duplicate info signal suppressed")
+	}
+	// Severity escalates info -> warn within dedupWindow -> MUST bypass dedup!
+	now = now.Add(15 * time.Second)
+	if !mgr.Accept(context.Background(), core.Signal{Source: "ddos_logs", Fingerprint: fp, Severity: core.SeverityWarn}) {
+		t.Fatalf("expected info -> warn escalation to bypass dedupWindow")
+	}
+	// Severity escalates warn -> high within dedupWindow -> MUST bypass dedup!
+	now = now.Add(15 * time.Second)
+	if !mgr.Accept(context.Background(), core.Signal{Source: "ddos_logs", Fingerprint: fp, Severity: core.SeverityHigh}) {
+		t.Fatalf("expected warn -> high escalation to bypass dedupWindow")
+	}
+}
+
+func TestServicesIgnoresDisabledAndBenignOneshotFailedUnits(t *testing.T) {
+	sc := NewServicesCollector("hub-de-1", time.Minute)
+	sc.listDockerFn = func(ctx context.Context) ([]core.ServiceStatus, error) { return nil, nil }
+	sc.listSystemdFn = func(ctx context.Context) ([]core.ServiceStatus, error) {
+		return []core.ServiceStatus{
+			{Name: "systemd-networkd-wait-online.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+			{Name: "man-db.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+			{Name: "apt-daily.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+			{Name: "apt-daily-upgrade.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+			{Name: "tinyproxy.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+			{Name: "nginx.service", Kind: core.ServiceKindSystemd, State: "failed", SubState: "failed"},
+		}, nil
+	}
+	sc.unitFileStateFn = func(ctx context.Context, unit string) string {
+		if unit == "tinyproxy.service" {
+			return "disabled"
+		}
+		return "enabled"
+	}
+
+	sigs, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sigs) != 1 || sigs[0].Fingerprint != "service_down:hub-de-1:systemd:nginx.service" {
+		t.Fatalf("expected only enabled nginx.service alerted, got %+v", sigs)
+	}
+}
+
+func TestV042MediumServicesDockerHardeningAndCleanSubState(t *testing.T) {
+	// 1. Sensitive host mount prefix matching via pathWithinDir + benign allowlist & boundary checks.
+	sensitivePaths := []string{
+		"/etc/cron.d/evil",
+		"/etc/pam.d/sshd",
+		"/etc/shadow",
+		"/var/run/dbus/system_bus_socket",
+		"/run/systemd/private",
+		"/dev/kmsg",
+		"/dev/sda1",
+		"/proc/sysrq-trigger",
+		"/proc/sys/kernel/core_pattern",
+		"/root/.ssh",
+	}
+	for _, p := range sensitivePaths {
+		if !svcIsSensitiveHostMount(p) {
+			t.Errorf("svcIsSensitiveHostMount(%q) = false, want true", p)
+		}
+	}
+	benignPaths := []string{
+		"/etc/localtime",
+		"/etc/timezone",
+		"/etc2/app",
+		"/running/app",
+		"/data/uploads",
+		"/var/lib/app",
+	}
+	for _, p := range benignPaths {
+		if svcIsSensitiveHostMount(p) {
+			t.Errorf("svcIsSensitiveHostMount(%q) = true, want false", p)
+		}
+	}
+
+	// 2. NET_ADMIN / BPF capability detection.
+	for _, capName := range []string{"NET_ADMIN", "CAP_NET_ADMIN", "BPF", "CAP_BPF"} {
+		if norm, ok := svcIsDangerousCap(capName); !ok || norm == "" {
+			t.Errorf("svcIsDangerousCap(%q) = (%q, %v), want risky=true", capName, norm, ok)
+		}
+	}
+
+	// 3. Container inspect limit raised from 50 to 200 + restarting state + UsernsMode=host + label=disable + clean SubState (no stale_age!).
+	var psLines []string
+	for i := 0; i < 180; i++ {
+		row := fmt.Sprintf(`{"ID":"stop%08d","Names":"stopped-%d","Image":"alpine","State":"exited","Status":"Exited (0) 1d ago","Mounts":""}`, i, i)
+		psLines = append(psLines, row)
+	}
+	psLines = append(psLines,
+		`{"ID":"rest00000001","Names":"crash-escape","Image":"evil:latest","State":"restarting","Status":"Restarting (1) 2s ago","Mounts":""}`,
+		`{"ID":"old000000002","Names":"old-benign","Image":"nginx:1.25","State":"running","Status":"Up 10 months","Mounts":""}`,
+	)
+
+	var inspectedIDs []string
+	runCmd := func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "ps" {
+			return []byte(strings.Join(psLines, "\n") + "\n"), nil
+		}
+		if len(args) > 0 && args[0] == "inspect" {
+			inspectedIDs = append([]string(nil), args[1:]...)
+			return []byte(`[
+				{
+					"Id": "rest00000001ffff",
+					"Name": "/crash-escape",
+					"Created": "2024-01-01T00:00:00Z",
+					"HostConfig": {
+						"Privileged": false,
+						"CapAdd": ["CAP_NET_ADMIN", "BPF"],
+						"UsernsMode": "host",
+						"SecurityOpt": ["label=disable"]
+					},
+					"Mounts": [
+						{"Type": "bind", "Source": "/etc/cron.d/implant"},
+						{"Type": "bind", "Source": "/proc/sys/kernel"}
+					]
+				},
+				{
+					"Id": "old000000002ffff",
+					"Name": "/old-benign",
+					"Created": "2024-01-01T00:00:00Z",
+					"HostConfig": {"Privileged": false},
+					"Mounts": [{"Type": "bind", "Source": "/etc/localtime"}]
+				}
+			]`), nil
+		}
+		return nil, fmt.Errorf("unexpected cmd: %v", args)
+	}
+
+	svcs, err := svcListDockerWithRunner(context.Background(), runCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inspectedIDs) != 182 {
+		t.Fatalf("expected all 182 containers inspected (limit raised to 200), got %d", len(inspectedIDs))
+	}
+
+	// Verify old container SubState has NO noisy stale_age tag!
+	for _, s := range svcs {
+		if strings.Contains(s.SubState, "stale_age=") {
+			t.Fatalf("expected clean SubState without stale_age drift for %s, got %q", s.Name, s.SubState)
+		}
+	}
+
+	// Collect during Deploy Quiet Mode: restarting risky container MUST STILL emit docker_risk!
+	sc := NewServicesCollector("node-svc-v042", time.Minute)
+	sc.SetDeployWindow(10*time.Minute, "deploy")
+	sc.listSystemdFn = func(ctx context.Context) ([]core.ServiceStatus, error) { return nil, nil }
+	sc.listDockerFn = func(ctx context.Context) ([]core.ServiceStatus, error) { return svcs, nil }
+
+	sigs, err := sc.Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sigs) != 1 || sigs[0].Fingerprint != "docker_risk:node-svc-v042:crash-escape" {
+		t.Fatalf("expected docker_risk for restarting crash-escape during deploy quiet mode, got %+v", sigs)
+	}
+	for _, want := range []string{"NET_ADMIN", "BPF", "userns", "label=disable", "/etc/cron.d/implant", "/proc/sys/kernel"} {
+		if !strings.Contains(sigs[0].Title, want) {
+			t.Errorf("docker_risk title missing %q: %q", want, sigs[0].Title)
+		}
+	}
+}
+
+func TestV042MediumManagerConcurrentAcceptRaceAndOldestEviction(t *testing.T) {
+	t.Run("concurrent_accept_same_fingerprint_serialized_no_duplicate_delivery", func(t *testing.T) {
+		mgr := NewManager(nil, nil, 10*time.Minute)
+		var deliveries atomic.Int32
+		mgr.SetSignalHandlerWithResult(func(_ context.Context, sig core.Signal) bool {
+			// Slow handler amplifies any check-then-commit TOCTOU race.
+			time.Sleep(15 * time.Millisecond)
+			deliveries.Add(1)
+			return true
+		})
+
+		const workers = 40
+		start := make(chan struct{})
+		var accepted atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				ok := mgr.Accept(context.Background(), core.Signal{
+					Source:      "ddos_logs",
+					NodeID:      "n1",
+					Fingerprint: "ssh_brute:n1:203.0.113.5",
+					Title:       "SSH brute-force",
+					Severity:    core.SeverityHigh,
+				})
+				if ok {
+					accepted.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if accepted.Load() != 1 || deliveries.Load() != 1 {
+			t.Fatalf("expected EXACTLY 1 accepted & 1 delivery across %d concurrent callers, got accepted=%d deliveries=%d",
+				workers, accepted.Load(), deliveries.Load())
+		}
+	})
+
+	t.Run("unrelated_fingerprint_not_blocked_and_clear_in_handler_no_deadlock", func(t *testing.T) {
+		mgr := NewManager(nil, nil, 10*time.Minute)
+		slowStarted := make(chan struct{})
+		releaseSlow := make(chan struct{})
+		mgr.SetSignalHandler(func(_ context.Context, sig core.Signal) {
+			if sig.Fingerprint == "fp-slow" {
+				close(slowStarted)
+				<-releaseSlow
+			}
+			// Calling ClearFingerprint inside handler must NOT deadlock!
+			if sig.Fingerprint == "fp-fast" {
+				mgr.ClearFingerprint("fp-nonexistent")
+			}
+		})
+
+		doneSlow := make(chan bool, 1)
+		go func() {
+			doneSlow <- mgr.Accept(context.Background(), core.Signal{Fingerprint: "fp-slow", Severity: core.SeverityWarn})
+		}()
+		<-slowStarted
+
+		doneFast := make(chan bool, 1)
+		go func() {
+			doneFast <- mgr.Accept(context.Background(), core.Signal{Fingerprint: "fp-fast", Severity: core.SeverityHigh})
+		}()
+		select {
+		case ok := <-doneFast:
+			if !ok {
+				t.Fatal("expected fp-fast accepted")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("fp-fast was unexpectedly blocked by unrelated fp-slow")
+		}
+		close(releaseSlow)
+		if !<-doneSlow {
+			t.Fatal("expected fp-slow accepted")
+		}
+	})
+
+	t.Run("oldest_entries_evicted_deterministically_at_cap", func(t *testing.T) {
+		mgr := NewManager(nil, nil, 10*time.Minute)
+		mgr.maxLastSeen = 6
+		baseTS := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		curTS := baseTS
+		mgr.nowFn = func() time.Time { return curTS }
+
+		// Insert fp-01..fp-06 with strictly increasing timestamps.
+		for i := 1; i <= 6; i++ {
+			curTS = baseTS.Add(time.Duration(i) * time.Second)
+			fp := fmt.Sprintf("fp-%02d", i)
+			if !mgr.Accept(context.Background(), core.Signal{Fingerprint: fp, Severity: core.SeverityWarn}) {
+				t.Fatalf("expected %s accepted", fp)
+			}
+		}
+
+		// Inserting fp-07 hits cap=6 -> target=3 -> evicts oldest 3 (fp-01, fp-02, fp-03),
+		// retains newest 3 (fp-04, fp-05, fp-06) + adds fp-07!
+		curTS = baseTS.Add(7 * time.Second)
+		if !mgr.Accept(context.Background(), core.Signal{Fingerprint: "fp-07", Severity: core.SeverityWarn}) {
+			t.Fatal("expected fp-07 accepted")
+		}
+
+		mgr.mu.RLock()
+		for _, evicted := range []string{"fp-01", "fp-02", "fp-03"} {
+			if _, stillPresent := mgr.lastSeen[evicted]; stillPresent {
+				t.Errorf("expected oldest entry %s evicted, but still in lastSeen", evicted)
+			}
+		}
+		for _, retained := range []string{"fp-04", "fp-05", "fp-06", "fp-07"} {
+			if _, ok := mgr.lastSeen[retained]; !ok {
+				t.Errorf("expected newest entry %s retained in lastSeen, but it was evicted", retained)
+			}
+		}
+		mgr.mu.RUnlock()
+	})
 }

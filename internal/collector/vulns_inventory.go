@@ -1758,7 +1758,7 @@ func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	}
 	if _, err := exec.LookPath("apk"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := exec.CommandContext(cmdCtx, "apk", "policy", pkgName).CombinedOutput()
+		out, err := exec.CommandContext(cmdCtx, "apk", "policy", "--", pkgName).CombinedOutput()
 		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
