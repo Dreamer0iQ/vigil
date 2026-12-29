@@ -52,45 +52,11 @@ type metricsFlight struct {
 	body []byte
 }
 
-type keyedMutexEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-type keyedLocker struct {
-	mu      sync.Mutex
-	entries map[string]*keyedMutexEntry
-}
-
-func (k *keyedLocker) lock(key string) func() {
-	k.mu.Lock()
-	if k.entries == nil {
-		k.entries = make(map[string]*keyedMutexEntry)
-	}
-	e, ok := k.entries[key]
-	if !ok {
-		e = &keyedMutexEntry{}
-		k.entries[key] = e
-	}
-	e.refs++
-	k.mu.Unlock()
-
-	e.mu.Lock()
-	return func() {
-		e.mu.Unlock()
-		k.mu.Lock()
-		e.refs--
-		if e.refs == 0 {
-			delete(k.entries, key)
-		}
-		k.mu.Unlock()
-	}
-}
-
 // Deps supplies all optional and required subsystems wired into the web server.
 type Deps struct {
 	Config              *config.Config
 	ConfigMu            *sync.RWMutex
+	BuildVersion        string
 	OnConfigUpdate      func(cfg *config.Config) error
 	UpdateConfigFn      func(mut func(cur config.Config) (config.Config, error)) (config.Config, error)
 	Store               core.Store
@@ -459,4 +425,40 @@ func (s *Server) localNodeID() string {
 		return name
 	}
 	return "local"
+}
+
+// updateConfigAtomic serializes read -> mut -> OnConfigUpdate -> commit so concurrent
+// settings saves never interleave, deadlock against OnConfigUpdate, or clobber
+// external concurrent writes when persistence fails.
+func (s *Server) updateConfigAtomic(mut func(cur config.Config) (config.Config, error)) (config.Config, error) {
+	if s.deps.UpdateConfigFn != nil {
+		return s.deps.UpdateConfigFn(mut)
+	}
+	s.cfgUpdateMu.Lock()
+	defer s.cfgUpdateMu.Unlock()
+
+	var prev config.Config
+	s.cfgMu.RLock()
+	if s.deps.Config != nil {
+		prev = *s.deps.Config
+	}
+	s.cfgMu.RUnlock()
+
+	next, err := mut(prev)
+	if err != nil {
+		return prev, err
+	}
+	if s.deps.OnConfigUpdate != nil {
+		cfgCopy := next
+		if err := s.deps.OnConfigUpdate(&cfgCopy); err != nil {
+			return prev, err
+		}
+		next = cfgCopy
+	}
+	s.cfgMu.Lock()
+	if s.deps.Config != nil {
+		*s.deps.Config = next
+	}
+	s.cfgMu.Unlock()
+	return next, nil
 }

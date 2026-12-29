@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -249,11 +247,12 @@ func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is currently being resolved", id))
 		return
 	}
-	if _, loaded := s.analyzingIncidents.LoadOrStore(id, struct{}{}); loaded {
+	releaseAnalyzing, claimed := tryClaimInFlight(&s.analyzingIncidents, id)
+	if !claimed {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being analyzed", id))
 		return
 	}
-	defer s.analyzingIncidents.Delete(id)
+	defer releaseAnalyzing()
 
 	var preloadedInc *core.Incident
 	if s.deps.Store != nil {
@@ -297,27 +296,19 @@ func (s *Server) handleAnalyzeIncident(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.analyzeSem != nil {
-		select {
-		case s.analyzeSem <- struct{}{}:
-			defer func() { <-s.analyzeSem }()
-		default:
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusTooManyRequests, "too many concurrent incident analyses in progress; retry shortly")
-			return
-		}
+	releaseLimit, allowed := acquireOperationLimit(
+		s.analyzeSem,
+		s.analyzeLimiter,
+		"global",
+		w,
+		"too many concurrent incident analyses in progress; retry shortly",
+		"incident analysis rate limit exceeded; retry shortly",
+	)
+	if !allowed {
+		return
 	}
-	if s.analyzeLimiter != nil {
-		if allowed, retryAfter := s.analyzeLimiter.allow("global", time.Now()); !allowed {
-			secs := int(math.Ceil(retryAfter.Seconds()))
-			if secs < 1 {
-				secs = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			writeError(w, http.StatusTooManyRequests, "incident analysis rate limit exceeded; retry shortly")
-			return
-		}
-	}
+	defer releaseLimit()
+
 	if _, resolving := s.resolvingIncidents.Load(id); resolving {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is currently being resolved", id))
 		return
@@ -454,11 +445,12 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := strings.TrimSpace(r.PathValue("id"))
-	if _, loaded := s.resolvingIncidents.LoadOrStore(id, struct{}{}); loaded {
+	releaseResolving, claimedInFlight := tryClaimInFlight(&s.resolvingIncidents, id)
+	if !claimedInFlight {
 		writeError(w, http.StatusConflict, fmt.Sprintf("incident %s is already being resolved", id))
 		return
 	}
-	defer s.resolvingIncidents.Delete(id)
+	defer releaseResolving()
 
 	inc, err := s.deps.Store.GetIncident(r.Context(), id)
 	if err != nil {
@@ -561,6 +553,24 @@ func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, inc)
 }
 
+func (s *Server) saveIncidentTrustRule(ctx context.Context, rule *core.TrustRule, id, targetStatus, prevStatus string) error {
+	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
+		return atomicStore.SaveTrustRuleAndUpdateIncident(ctx, rule, id, targetStatus)
+	}
+	if err := s.deps.Store.UpdateIncidentStatus(ctx, id, targetStatus); err != nil {
+		return err
+	}
+	if err := s.deps.Store.SaveTrustRule(ctx, rule); err != nil {
+		rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
+			slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
+		}
+		cancel()
+		return err
+	}
+	return nil
+}
+
 func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeError(w, http.StatusNotImplemented, "store not configured")
@@ -629,34 +639,13 @@ func (s *Server) handleTrustIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
-		if err := atomicStore.SaveTrustRuleAndUpdateIncident(r.Context(), rule, id, core.IncidentStatusIgnored); err != nil {
-			if errors.Is(err, core.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "incident not found")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+	if err := s.saveIncidentTrustRule(r.Context(), rule, id, core.IncidentStatusIgnored, inc.Status); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-	} else {
-		prevStatus := inc.Status
-		if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusIgnored); err != nil {
-			if errors.Is(err, core.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "incident not found")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-			return
-		}
-		if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
-				slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
-			}
-			cancel()
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-			return
-		}
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
 	}
 	inc.Status = core.IncidentStatusIgnored
 	inc.UpdatedAt = now
@@ -721,34 +710,13 @@ func (s *Server) handleMuteIncident(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: &exp,
 		CreatedAt: now,
 	}
-	if atomicStore, ok := s.deps.Store.(core.TrustRuleAtomicStore); ok {
-		if err := atomicStore.SaveTrustRuleAndUpdateIncident(r.Context(), rule, id, core.IncidentStatusMuted); err != nil {
-			if errors.Is(err, core.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "incident not found")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+	if err := s.saveIncidentTrustRule(r.Context(), rule, id, core.IncidentStatusMuted, inc.Status); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident not found")
 			return
 		}
-	} else {
-		prevStatus := inc.Status
-		if err := s.deps.Store.UpdateIncidentStatus(r.Context(), id, core.IncidentStatusMuted); err != nil {
-			if errors.Is(err, core.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "incident not found")
-				return
-			}
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-			return
-		}
-		if err := s.deps.Store.SaveTrustRule(r.Context(), rule); err != nil {
-			rCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if revErr := s.deps.Store.UpdateIncidentStatus(rCtx, id, prevStatus); revErr != nil {
-				slog.Warn("web: failed to revert incident status after SaveTrustRule error", "incident_id", id, "prev_status", prevStatus, "err", s.redact(revErr.Error()))
-			}
-			cancel()
-			writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
-			return
-		}
+		writeError(w, http.StatusInternalServerError, s.redact(err.Error()))
+		return
 	}
 	inc.Status = core.IncidentStatusMuted
 	inc.UpdatedAt = now
