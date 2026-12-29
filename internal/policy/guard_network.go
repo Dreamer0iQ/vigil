@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vigil/internal/execsafe"
 )
 
 var (
@@ -371,9 +373,11 @@ func ParseSSHPortsFromFiles(mainConfigPath, confDir string) []int {
 func detectSSHPorts() []int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "sshd", "-T").Output(); err == nil {
-		if ports := ParseSSHPorts(string(out)); len(ports) > 0 {
-			return ports
+	if cmd, err := execsafe.CommandContext(ctx, []string{"sshd"}, "sshd", "-T"); err == nil {
+		if out, err := cmd.Output(); err == nil {
+			if ports := ParseSSHPorts(string(out)); len(ports) > 0 {
+				return ports
+			}
 		}
 	}
 	// Fallback: parse /etc/ssh/sshd_config.d/*.conf and /etc/ssh/sshd_config directly.
@@ -1182,7 +1186,12 @@ func defaultDockerInspect(ctx context.Context, target string) (string, string, s
 	if _, err := exec.LookPath("docker"); err != nil {
 		return "", "", "", err
 	}
-	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Name}}|{{.Config.Image}}|{{.Id}}", "--", target).Output()
+	args := execsafe.WithEndOfOptions([]string{"inspect", "--format", "{{.Name}}|{{.Config.Image}}|{{.Id}}"}, target)
+	cmd, err := execsafe.CommandContext(ctx, []string{"docker"}, "docker", args...)
+	if err != nil {
+		return "", "", "", err
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return "", "", "", err
 	}
@@ -1247,7 +1256,11 @@ var reWhoParenIP = regexp.MustCompile(`\(([0-9a-fA-F.:]+)\)`)
 func defaultWhoOutput() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "who").Output()
+	cmd, err := execsafe.CommandContext(ctx, []string{"who"}, "who")
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}

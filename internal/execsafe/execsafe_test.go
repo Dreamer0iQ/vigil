@@ -139,3 +139,76 @@ func TestRunAndRunWithEnvExecution(t *testing.T) {
 		t.Fatalf("expected ErrShellDisallowed, got %v", err)
 	}
 }
+
+func TestCommandContextPathValidationAndExecution(t *testing.T) {
+	ctx := context.Background()
+
+	// Relative, empty, whitespace-padded, unclean, traversal, root, and metachar paths fail closed.
+	for _, bad := range []string{
+		"",
+		"  ",
+		"vigil",
+		"./vigil",
+		"../vigil",
+		" /usr/bin/vigil",
+		"/usr/bin/vigil ",
+		"/",
+		"/usr/bin/../bin/vigil",
+		"/usr/bin//vigil",
+		"/usr/bin/vigil/",
+		"/usr/bin/vigil;id",
+		"/usr/bin/vigil|cat",
+		"/usr/bin/vigil$(id)",
+		"/usr/bin/vigil\x00",
+		"/usr/bin/vigil\n",
+	} {
+		if _, err := CommandContextPath(ctx, nil, bad, "version"); !errors.Is(err, ErrEmptyBinary) {
+			t.Fatalf("CommandContextPath(%q) = %v, want ErrEmptyBinary", bad, err)
+		}
+	}
+
+	// Disallowed shell interpreters fail closed even with clean absolute paths.
+	for _, sh := range []string{
+		"/bin/sh",
+		"/usr/bin/bash",
+		"/bin/zsh",
+		"/bin/dash",
+		"/usr/local/bin/fish",
+		"/usr/local/bin/pwsh",
+		"/tmp/powershell.exe",
+		"/tmp/cmd.exe",
+	} {
+		if _, err := CommandContextPath(ctx, nil, sh, "-c", "echo pwned"); !errors.Is(err, ErrShellDisallowed) {
+			t.Fatalf("CommandContextPath(%q) = %v, want ErrShellDisallowed", sh, err)
+		}
+	}
+
+	// NUL arguments and malformed extraEnv are rejected.
+	if _, err := CommandContextPath(ctx, nil, "/usr/bin/vigil", "bad\x00arg"); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("CommandContextPath with NUL arg = %v, want ErrInvalidArg", err)
+	}
+	if _, err := CommandContextPath(ctx, []string{"BAD_ENV"}, "/usr/bin/vigil", "version"); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("CommandContextPath with malformed env = %v, want ErrInvalidArg", err)
+	}
+
+	// Valid clean absolute path succeeds, enforces LC_ALL=C, preserves extraEnv, and executes.
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		t.Skip("env binary not in PATH")
+	}
+	cmd, err := CommandContextPath(ctx, []string{"VIGIL_SELFCHECK=1", "LC_ALL=de_DE.UTF-8"}, envBin)
+	if err != nil {
+		t.Fatalf("CommandContextPath(%q) failed: %v", envBin, err)
+	}
+	if !slices.Contains(cmd.Env, "LC_ALL=C") {
+		t.Fatalf("expected LC_ALL=C in cmd.Env, got %v", cmd.Env)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cmd.CombinedOutput() failed: %v (out=%s)", err, string(out))
+	}
+	text := string(out)
+	if !strings.Contains(text, "LC_ALL=C") || !strings.Contains(text, "VIGIL_SELFCHECK=1") {
+		t.Fatalf("expected LC_ALL=C and VIGIL_SELFCHECK=1 in output, got:\n%s", text)
+	}
+}

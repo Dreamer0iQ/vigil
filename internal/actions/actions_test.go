@@ -323,6 +323,13 @@ func TestRegistrySingleSourceOfTruthReversibilityAndMetadata(t *testing.T) {
 		if got := IsReversible(tc.actionType); got != tc.wantReversible {
 			t.Errorf("IsReversible(%q) = %v, want %v", tc.actionType, got, tc.wantReversible)
 		}
+		if gotRev, gotKnown := IsReversibleActionType(tc.actionType); gotRev != tc.wantReversible || gotKnown != tc.expectInCatalog {
+			t.Errorf("IsReversibleActionType(%q) = (%v, %v), want (%v, %v)", tc.actionType, gotRev, gotKnown, tc.wantReversible, tc.expectInCatalog)
+		}
+		wantNonRev := tc.expectInCatalog && !tc.wantReversible
+		if gotNR := IsNonReversibleActionType(tc.actionType); gotNR != wantNonRev {
+			t.Errorf("IsNonReversibleActionType(%q) = %v, want %v", tc.actionType, gotNR, wantNonRev)
+		}
 		desc, ok := reg.Descriptor(tc.actionType)
 		if ok != tc.expectInCatalog {
 			t.Errorf("reg.Descriptor(%q) ok = %v, want %v", tc.actionType, ok, tc.expectInCatalog)
@@ -386,6 +393,19 @@ func TestRegistrySingleSourceOfTruthReversibilityAndMetadata(t *testing.T) {
 	}
 	if nrSet["cloud_firewall_lock"] {
 		t.Errorf("cloud_firewall_lock must NOT be in NonReversibleActionTypes()")
+	}
+
+	allDescs := AllDescriptors()
+	if len(allDescs) != len(meta) || len(allDescs) == 0 {
+		t.Fatalf("AllDescriptors() len = %d, want %d", len(allDescs), len(meta))
+	}
+	for _, d := range allDescs {
+		if IsNonReversibleActionType(d.Name) != !d.Reversible {
+			t.Errorf("IsNonReversibleActionType(%q) = %v, want %v", d.Name, IsNonReversibleActionType(d.Name), !d.Reversible)
+		}
+	}
+	if IsNonReversibleActionType("custom_undo") {
+		t.Errorf("unknown/custom action type must return false from IsNonReversibleActionType")
 	}
 }
 
@@ -665,11 +685,29 @@ func TestPackagePatchActionLifecycle(t *testing.T) {
 	}
 	act := NewPackagePatchAction(exec, nil)
 
+	// Bare "linux" and "kernel" are rejected unconditionally even without IsKernelPkgFn.
+	for _, bare := range []string{"linux", "kernel"} {
+		if err := act.Validate(Params{"package": bare}); !errors.Is(err, ErrInvalidParams) {
+			t.Fatalf("expected unconditional rejection for %q, got %v", bare, err)
+		}
+	}
+
+	// Custom kernel checker hook blocks kernel flavor packages without duplicating lists in actions.
+	act.SetKernelChecker(func(pkg string) bool {
+		return strings.HasPrefix(pkg, "linux-image") || strings.HasPrefix(pkg, "pve-kernel-")
+	})
 	if err := act.Validate(Params{"package": "linux-image-6.8.0-generic"}); !errors.Is(err, ErrInvalidParams) {
-		t.Fatalf("expected kernel package rejected, got %v", err)
+		t.Fatalf("expected kernel package rejected via IsKernelPkgFn, got %v", err)
 	}
 	if err := act.Validate(Params{"package": "-o=evil"}); !errors.Is(err, ErrInvalidParams) {
 		t.Fatalf("expected flag injection rejected, got %v", err)
+	}
+
+	chained := NewPackagePatchAction(exec, nil).WithKernelChecker(func(pkg string) bool {
+		return pkg == "pve-kernel-6.8"
+	})
+	if err := chained.Validate(Params{"package": "pve-kernel-6.8"}); !errors.Is(err, ErrInvalidParams) {
+		t.Fatalf("expected WithKernelChecker rejection, got %v", err)
 	}
 
 	params := Params{"package": "openssl", "target_version": "3.0.13-1"}
@@ -696,7 +734,31 @@ func TestCacheCleanActionLifecycle(t *testing.T) {
 		free:     1 << 30,
 		reclaim:  512 << 20,
 	}
-	act := NewCacheCleanAction(exec, nil)
+	// Unconfigured CacheCleanAction MUST fail closed on pkg_cache_clean.
+	unconfigured := NewCacheCleanAction(exec, nil)
+	if err := unconfigured.Validate(Params{"op": "pkg_cache_clean", "target": "/home/deploy/.cache/pip"}); !errors.Is(err, ErrInvalidParams) {
+		t.Fatalf("unconfigured pkg_cache_clean = %v, want ErrInvalidParams (fail-closed)", err)
+	}
+	// Non-pkg_cache_clean built-in allowlisted ops remain valid on unconfigured action.
+	if err := unconfigured.Validate(Params{"op": "journal_vacuum"}); err != nil {
+		t.Fatalf("unconfigured journal_vacuum unexpected error: %v", err)
+	}
+
+	// Test validator injected via WithCacheTargetValidator / SetCacheTargetValidator.
+	allowedTargets := map[string]bool{
+		"/root/.npm/_cacache":           true,
+		"/home/deploy/.npm/_cacache":    true,
+		"/root/go/pkg/mod/cache":        true,
+		"/home/deploy/go/pkg/mod/cache": true,
+		"/home/deploy/.cache/pip":       true,
+	}
+	testValidator := func(raw string) (string, bool) {
+		if allowedTargets[raw] {
+			return raw, true
+		}
+		return "", false
+	}
+	act := NewCacheCleanAction(exec, nil).WithCacheTargetValidator(testValidator)
 
 	// Reject disallowed targets and traversal.
 	for _, bad := range []Params{
@@ -711,7 +773,7 @@ func TestCacheCleanActionLifecycle(t *testing.T) {
 		}
 	}
 
-	// Accept aligned npm/go module cache targets as well as .cache/<subdir>.
+	// Accept aligned npm/go module cache targets via validator callback.
 	for _, good := range []string{
 		"/root/.npm/_cacache",
 		"/home/deploy/.npm/_cacache",
@@ -721,6 +783,23 @@ func TestCacheCleanActionLifecycle(t *testing.T) {
 		if err := act.Validate(Params{"op": "pkg_cache_clean", "target": good}); err != nil {
 			t.Fatalf("Validate(pkg_cache_clean, %q) failed: %v", good, err)
 		}
+	}
+
+	// SetCacheTargetValidator also wires the callback; policyCheck-only also allowed when policyCheck validates.
+	policyChecked := false
+	policyOnly := NewCacheCleanAction(exec, func(actionType, target string, params Params) error {
+		policyChecked = true
+		if target != "/home/deploy/.cache/pip" {
+			return ErrInvalidParams
+		}
+		return nil
+	})
+	if err := policyOnly.Validate(Params{"op": "pkg_cache_clean", "target": "/home/deploy/.cache/pip"}); err != nil || !policyChecked {
+		t.Fatalf("policyCheck-only Validate failed: err=%v checked=%v", err, policyChecked)
+	}
+	policyOnly.SetCacheTargetValidator(testValidator)
+	if err := policyOnly.Validate(Params{"op": "pkg_cache_clean", "target": "/var/lib/postgresql"}); !errors.Is(err, ErrInvalidParams) {
+		t.Fatalf("SetCacheTargetValidator failed to reject disallowed target: %v", err)
 	}
 
 	params := Params{"op": "pkg_cache_clean", "target": "/home/deploy/.cache/pip", "min_free_bytes": int(1 << 30)}

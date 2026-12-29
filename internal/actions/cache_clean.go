@@ -4,24 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
-)
-
-var (
-	reValidLinuxUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-
-	allowedPkgCacheSubdirs = map[string]struct{}{
-		"pip":         {},
-		"uv":          {},
-		"npm":         {},
-		"yarn":        {},
-		"pnpm":        {},
-		"go-build":    {},
-		"huggingface": {},
-		"torch":       {},
-		"node-gyp":    {},
-	}
 )
 
 // CacheCleanResult describes the result of a clean_cache operation.
@@ -41,8 +24,9 @@ type CacheCleanExecutor interface {
 // CacheCleanAction implements the unified Action lifecycle for clean_cache.
 // Cache cleanup is strictly allowlisted and irreversible.
 type CacheCleanAction struct {
-	exec        CacheCleanExecutor
-	policyCheck PolicyCheckFunc
+	exec               CacheCleanExecutor
+	policyCheck        PolicyCheckFunc
+	AllowCacheTargetFn func(string) (string, bool)
 }
 
 var _ Action = (*CacheCleanAction)(nil)
@@ -50,6 +34,18 @@ var _ Action = (*CacheCleanAction)(nil)
 // NewCacheCleanAction constructs a CacheCleanAction with pluggable executor and policy hooks.
 func NewCacheCleanAction(exec CacheCleanExecutor, policyCheck PolicyCheckFunc) *CacheCleanAction {
 	return &CacheCleanAction{exec: exec, policyCheck: policyCheck}
+}
+
+// SetCacheTargetValidator configures the allowlist validator callback used for
+// pkg_cache_clean targets (e.g. policy.IsAllowedPkgCachePath).
+func (a *CacheCleanAction) SetCacheTargetValidator(fn func(string) (string, bool)) {
+	a.AllowCacheTargetFn = fn
+}
+
+// WithCacheTargetValidator configures AllowCacheTargetFn and returns a for chaining.
+func (a *CacheCleanAction) WithCacheTargetValidator(fn func(string) (string, bool)) *CacheCleanAction {
+	a.AllowCacheTargetFn = fn
+	return a
 }
 
 func (a *CacheCleanAction) Name() string     { return "clean_cache" }
@@ -62,33 +58,15 @@ type cacheCleanArgs struct {
 	MinAgeDays int
 }
 
-func isAllowedPkgCacheTarget(target string) bool {
-	if target == "" || strings.Contains(target, "..") || strings.ContainsAny(target, "\x00\r\n") {
+func isBasicCleanAbsPath(target string) bool {
+	if target == "" || strings.Contains(target, "..") || strings.ContainsAny(target, "\x00\r\n\\") {
 		return false
 	}
 	clean := filepath.Clean(target)
 	if !filepath.IsAbs(clean) || clean != target {
 		return false
 	}
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	switch {
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".cache":
-		_, ok := allowedPkgCacheSubdirs[parts[2]]
-		return ok
-	case len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".cache":
-		_, ok := allowedPkgCacheSubdirs[parts[3]]
-		return ok
-	case len(parts) == 3 && parts[0] == "root" && parts[1] == ".npm" && parts[2] == "_cacache":
-		return true
-	case len(parts) == 4 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == ".npm" && parts[3] == "_cacache":
-		return true
-	case len(parts) == 5 && parts[0] == "root" && parts[1] == "go" && parts[2] == "pkg" && parts[3] == "mod" && parts[4] == "cache":
-		return true
-	case len(parts) == 6 && parts[0] == "home" && reValidLinuxUser.MatchString(parts[1]) && parts[2] == "go" && parts[3] == "pkg" && parts[4] == "mod" && parts[5] == "cache":
-		return true
-	default:
-		return false
-	}
+	return true
 }
 
 func parseCacheCleanArgs(params Params) (cacheCleanArgs, error) {
@@ -136,8 +114,8 @@ func parseCacheCleanArgs(params Params) (cacheCleanArgs, error) {
 		}
 		target = clean
 	case "pkg_cache_clean":
-		if !isAllowedPkgCacheTarget(target) {
-			return cacheCleanArgs{}, fmt.Errorf("%w: pkg_cache_clean target %q is not an allowlisted cache path", ErrInvalidParams, target)
+		if !isBasicCleanAbsPath(target) {
+			return cacheCleanArgs{}, fmt.Errorf("%w: pkg_cache_clean target %q must be a clean absolute path", ErrInvalidParams, target)
 		}
 		target = filepath.Clean(target)
 	default:
@@ -152,27 +130,44 @@ func parseCacheCleanArgs(params Params) (cacheCleanArgs, error) {
 	}, nil
 }
 
-func (a *CacheCleanAction) Validate(params Params) error {
+func (a *CacheCleanAction) resolveAndValidate(params Params) (cacheCleanArgs, error) {
 	args, err := parseCacheCleanArgs(params)
 	if err != nil {
-		return err
+		return cacheCleanArgs{}, err
+	}
+	if args.Op == "pkg_cache_clean" {
+		if a.AllowCacheTargetFn == nil && a.policyCheck == nil {
+			return cacheCleanArgs{}, fmt.Errorf("%w: pkg_cache_clean requires a configured cache target validator or policy check", ErrInvalidParams)
+		}
+		if a.AllowCacheTargetFn != nil {
+			canonical, ok := a.AllowCacheTargetFn(args.Target)
+			if !ok || !isBasicCleanAbsPath(canonical) {
+				return cacheCleanArgs{}, fmt.Errorf("%w: pkg_cache_clean target %q is not an allowlisted cache path", ErrInvalidParams, args.Target)
+			}
+			args.Target = canonical
+		}
 	}
 	if a.policyCheck != nil {
 		checkParams := params.Clone()
 		checkParams["op"] = args.Op
 		checkParams["target"] = args.Target
 		if err := a.policyCheck(a.Name(), args.Target, checkParams); err != nil {
-			return err
+			return cacheCleanArgs{}, err
 		}
 	}
-	return nil
+	return args, nil
+}
+
+func (a *CacheCleanAction) Validate(params Params) error {
+	_, err := a.resolveAndValidate(params)
+	return err
 }
 
 func (a *CacheCleanAction) DryRun(ctx context.Context, params Params) (Plan, error) {
-	if err := a.Validate(params); err != nil {
+	args, err := a.resolveAndValidate(params)
+	if err != nil {
 		return Plan{}, err
 	}
-	args, _ := parseCacheCleanArgs(params)
 
 	var est uint64
 	if a.exec != nil {
@@ -195,13 +190,13 @@ func (a *CacheCleanAction) DryRun(ctx context.Context, params Params) (Plan, err
 }
 
 func (a *CacheCleanAction) Apply(ctx context.Context, params Params) (Snapshot, error) {
-	if err := a.Validate(params); err != nil {
+	args, err := a.resolveAndValidate(params)
+	if err != nil {
 		return Snapshot{}, err
 	}
 	if a.exec == nil {
 		return Snapshot{}, fmt.Errorf("%w: cache clean executor", ErrExecutorUnavailable)
 	}
-	args, _ := parseCacheCleanArgs(params)
 
 	beforeFree, _ := a.exec.FreeBytes(ctx, args.Target)
 	res, err := a.exec.Clean(ctx, args.Op, args.Target, args.KeepMB, args.MinAgeDays)
@@ -234,13 +229,13 @@ func (a *CacheCleanAction) Apply(ctx context.Context, params Params) (Snapshot, 
 }
 
 func (a *CacheCleanAction) Verify(ctx context.Context, params Params) error {
-	if err := a.Validate(params); err != nil {
+	args, err := a.resolveAndValidate(params)
+	if err != nil {
 		return err
 	}
 	if a.exec == nil {
 		return fmt.Errorf("%w: cache clean executor", ErrExecutorUnavailable)
 	}
-	args, _ := parseCacheCleanArgs(params)
 	free, err := a.exec.FreeBytes(ctx, args.Target)
 	if err != nil {
 		return fmt.Errorf("%w: inspect free space for %s: %v", ErrVerificationFailed, args.Target, err)

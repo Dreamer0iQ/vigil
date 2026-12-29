@@ -27,22 +27,28 @@ type clientConfig struct {
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
 	responseHeaderSet     bool
+	idleConnTimeout       time.Duration
 	egressOpts            Options
+	dialContextFn         func(ctx context.Context, network, addr string) (net.Conn, error)
 	proxyFn               func(*http.Request) (*url.URL, error)
 	tlsConfig             *tls.Config
 	disableKeepAlives     bool
 	checkRedirect         func(req *http.Request, via []*http.Request) error
 	maxIdleConns          int
+	maxIdleConnsPerHost   int
 }
 
 // ClientOption customizes HTTP clients constructed by NewClient.
 type ClientOption func(*clientConfig)
 
-// WithTimeout sets the overall http.Client timeout.
+// WithTimeout sets the overall http.Client timeout. Passing 0 explicitly
+// disables the client-wide timeout (useful for streaming or long-running calls).
 func WithTimeout(d time.Duration) ClientOption {
 	return func(c *clientConfig) {
-		c.timeout = d
-		c.timeoutSet = true
+		if d >= 0 {
+			c.timeout = d
+			c.timeoutSet = true
+		}
 	}
 }
 
@@ -65,10 +71,31 @@ func WithTLSHandshakeTimeout(d time.Duration) ClientOption {
 }
 
 // WithResponseHeaderTimeout sets the transport response header timeout.
+// Passing 0 disables the response-header timeout (e.g. for streaming/reasoning LLM calls).
 func WithResponseHeaderTimeout(d time.Duration) ClientOption {
 	return func(c *clientConfig) {
-		c.responseHeaderTimeout = d
-		c.responseHeaderSet = true
+		if d >= 0 {
+			c.responseHeaderTimeout = d
+			c.responseHeaderSet = true
+		}
+	}
+}
+
+// WithIdleConnTimeout sets the transport's idle keep-alive connection timeout.
+// Passing 0 disables the idle connection timeout limit.
+func WithIdleConnTimeout(d time.Duration) ClientOption {
+	return func(c *clientConfig) {
+		if d >= 0 {
+			c.idleConnTimeout = d
+		}
+	}
+}
+
+// WithDialContext installs a custom transport DialContext (e.g. for SSH-tunneled
+// or caller-wrapped transports) instead of the default netguard egress dialer.
+func WithDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) ClientOption {
+	return func(c *clientConfig) {
+		c.dialContextFn = fn
 	}
 }
 
@@ -133,6 +160,15 @@ func WithMaxIdleConns(n int) ClientOption {
 	}
 }
 
+// WithMaxIdleConnsPerHost sets the transport's maximum idle connections per host.
+func WithMaxIdleConnsPerHost(n int) ClientOption {
+	return func(c *clientConfig) {
+		if n > 0 {
+			c.maxIdleConnsPerHost = n
+		}
+	}
+}
+
 // NewClient constructs a hardened *http.Client with explicit Proxy: nil by
 // default (ignoring ambient HTTP_PROXY/HTTPS_PROXY unless opted in), strict
 // netguard egress DialContext, minimum TLS 1.2, and bounded transport timeouts.
@@ -142,7 +178,9 @@ func NewClient(opts ...ClientOption) *http.Client {
 		dialTimeout:           defaultDialTimeout,
 		tlsHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		responseHeaderTimeout: defaultResponseHeaderTimeout,
+		idleConnTimeout:       90 * time.Second,
 		maxIdleConns:          100,
+		maxIdleConnsPerHost:   10,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -169,18 +207,22 @@ func NewClient(opts ...ClientOption) *http.Client {
 		tlsCfg.MinVersion = tls.VersionTLS12
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   cfg.dialTimeout,
-		KeepAlive: 30 * time.Second,
+	dialCtx := cfg.dialContextFn
+	if dialCtx == nil {
+		dialer := &net.Dialer{
+			Timeout:   cfg.dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}
+		dialCtx = DialContext(cfg.egressOpts, dialer)
 	}
 
 	tr := &http.Transport{
 		Proxy:                 cfg.proxyFn, // explicit nil by default
-		DialContext:           DialContext(cfg.egressOpts, dialer),
+		DialContext:           dialCtx,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          cfg.maxIdleConns,
-		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   cfg.maxIdleConnsPerHost,
+		IdleConnTimeout:       cfg.idleConnTimeout,
 		TLSHandshakeTimeout:   cfg.tlsHandshakeTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: cfg.responseHeaderTimeout,

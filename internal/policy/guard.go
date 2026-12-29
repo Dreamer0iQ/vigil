@@ -18,6 +18,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 var (
@@ -644,7 +645,12 @@ func defaultSystemdShow(ctx context.Context, unit string) (string, []string, err
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return "", nil, err
 	}
-	out, err := exec.CommandContext(ctx, "systemctl", "show", "--property=Id,Names", "--value", "--", unit).Output()
+	args := execsafe.WithEndOfOptions([]string{"show", "--property=Id,Names", "--value"}, unit)
+	cmd, err := execsafe.CommandContext(ctx, []string{"systemctl"}, "systemctl", args...)
+	if err != nil {
+		return "", nil, err
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return "", nil, err
 	}

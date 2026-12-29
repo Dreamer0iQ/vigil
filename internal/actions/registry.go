@@ -303,11 +303,29 @@ func (r *Registry) Metadata() []Descriptor {
 	return out
 }
 
+// IsReversibleActionType looks up actionType in the canonical vigil action
+// catalog and reports whether it is reversible and whether it is known.
+func IsReversibleActionType(actionType string) (reversible bool, known bool) {
+	d, ok := canonicalDescriptorMap[normalizeActionName(actionType)]
+	if !ok {
+		return false, false
+	}
+	return d.Reversible, true
+}
+
+// IsNonReversibleActionType reports whether actionType is explicitly cataloged
+// as permanently non-reversible (known && !reversible). Unknown/custom action
+// types return false so caller-registered custom reverters remain usable.
+func IsNonReversibleActionType(actionType string) bool {
+	rev, known := IsReversibleActionType(actionType)
+	return known && !rev
+}
+
 // IsReversible is the package-level single-source-of-truth reversibility check
 // against the canonical vigil action catalog. Unknown action types fail closed.
 func IsReversible(actionType string) bool {
-	d, ok := canonicalDescriptorMap[normalizeActionName(actionType)]
-	return ok && d.Reversible
+	rev, known := IsReversibleActionType(actionType)
+	return known && rev
 }
 
 // IsReversibleSnapshot checks both canonical action-type reversibility and
@@ -323,6 +341,11 @@ func IsReversibleSnapshot(actionType, snapshotJSON string) bool {
 func DescriptorFor(actionType string) (Descriptor, bool) {
 	d, ok := canonicalDescriptorMap[normalizeActionName(actionType)]
 	return d, ok
+}
+
+// AllDescriptors returns a sorted copy of all canonical vigil action descriptors.
+func AllDescriptors() []Descriptor {
+	return Metadata()
 }
 
 // Metadata returns a sorted copy of all canonical vigil action descriptors.

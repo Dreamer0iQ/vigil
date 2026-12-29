@@ -78,6 +78,77 @@ func TestNewClientDefaultsAndOptions(t *testing.T) {
 	}
 }
 
+func TestNewClientZeroTimeoutsPoolOptionsAndCustomDialContext(t *testing.T) {
+	// WithTimeout(0) + WithResponseHeaderTimeout(0) leaves both at 0 for streaming/reasoning calls
+	// while keeping Proxy == nil and bounded dial/TLS handshake timeouts.
+	streamClient := NewClient(
+		WithTimeout(0),
+		WithResponseHeaderTimeout(0),
+		WithIdleConnTimeout(45*time.Second),
+		WithMaxIdleConnsPerHost(25),
+		WithEgressOptions(Options{AllowLoopback: true}),
+	)
+	if streamClient.Timeout != 0 {
+		t.Fatalf("streamClient.Timeout = %v, want 0", streamClient.Timeout)
+	}
+	tr, ok := streamClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", streamClient.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("Transport.ResponseHeaderTimeout = %v, want 0", tr.ResponseHeaderTimeout)
+	}
+	if tr.IdleConnTimeout != 45*time.Second {
+		t.Fatalf("Transport.IdleConnTimeout = %v, want 45s", tr.IdleConnTimeout)
+	}
+	if tr.MaxIdleConnsPerHost != 25 {
+		t.Fatalf("Transport.MaxIdleConnsPerHost = %d, want 25", tr.MaxIdleConnsPerHost)
+	}
+	if tr.TLSHandshakeTimeout != defaultTLSHandshakeTimeout {
+		t.Fatalf("Transport.TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout, defaultTLSHandshakeTimeout)
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("expected explicit Proxy == nil")
+	}
+
+	// Explicit WithIdleConnTimeout(0) disables idle timeout cleanly.
+	zeroIdle := NewClient(WithIdleConnTimeout(0))
+	if zeroIdle.Transport.(*http.Transport).IdleConnTimeout != 0 {
+		t.Fatalf("expected IdleConnTimeout == 0, got %v", zeroIdle.Transport.(*http.Transport).IdleConnTimeout)
+	}
+
+	// WithDialContext installs a custom dialer (e.g. SSH tunnel) while keeping Proxy == nil.
+	t.Setenv("HTTP_PROXY", "http://169.254.169.254:80")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("tunneled-ok"))
+	}))
+	defer srv.Close()
+
+	srvAddr := srv.Listener.Addr().String()
+	var dialedAddr string
+	tunnelClient := NewClient(
+		WithTimeout(3*time.Second),
+		WithResponseHeaderTimeout(0),
+		WithDisableRedirects(),
+		WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, srvAddr)
+		}),
+	)
+	resp, err := tunnelClient.Get("http://ssh-tunnel.internal:8080/health")
+	if err != nil {
+		t.Fatalf("tunnelClient.Get failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if dialedAddr != "ssh-tunnel.internal:8080" {
+		t.Fatalf("custom DialContext addr = %q, want ssh-tunnel.internal:8080", dialedAddr)
+	}
+}
+
 func TestNewLoopbackClientHardening(t *testing.T) {
 	// Poison ambient proxy env vars: NewLoopbackClient MUST completely ignore them.
 	t.Setenv("HTTP_PROXY", "http://169.254.169.254:80")

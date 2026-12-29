@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/store"
@@ -1378,5 +1379,64 @@ func TestJournalReversibilityAndConfirmHelpers(t *testing.T) {
 	}
 	if IsKernelPackageName("openssl") {
 		t.Fatal("openssl must not be classified as kernel package")
+	}
+}
+
+func TestJournalNonReversibleParityWithActionsDescriptors(t *testing.T) {
+	descs := actions.AllDescriptors()
+	if len(descs) == 0 {
+		t.Fatal("expected non-empty actions.AllDescriptors()")
+	}
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	futureUndo := now.Add(23 * time.Hour)
+
+	nrFromDescs := make(map[string]bool)
+	for _, d := range descs {
+		wantNR := !d.Reversible
+		if got := IsNonReversibleActionType(d.Name); got != wantNR {
+			t.Errorf("policy.IsNonReversibleActionType(%q) = %v, want %v (descriptor Reversible=%v)", d.Name, got, wantNR, d.Reversible)
+		}
+		if got := actions.IsNonReversibleActionType(d.Name); got != wantNR {
+			t.Errorf("actions.IsNonReversibleActionType(%q) = %v, want %v", d.Name, got, wantNR)
+		}
+		rev, known := actions.IsReversibleActionType(d.Name)
+		if !known || rev != d.Reversible {
+			t.Errorf("actions.IsReversibleActionType(%q) = (%v, %v), want (%v, true)", d.Name, rev, known, d.Reversible)
+		}
+		rec := core.ActionRecord{
+			ActionType:    d.Name,
+			Status:        core.ActionStatusApplied,
+			UndoExpiresAt: &futureUndo,
+		}
+		if gotUndo := CanUndoAction(rec, now); gotUndo != d.Reversible {
+			t.Errorf("CanUndoAction(%q) = %v, want %v", d.Name, gotUndo, d.Reversible)
+		}
+		if wantNR {
+			nrFromDescs[d.Name] = true
+		}
+	}
+
+	nrList := actions.NonReversibleActionTypes()
+	if len(nrList) != len(nrFromDescs) {
+		t.Fatalf("NonReversibleActionTypes() len = %d, want %d", len(nrList), len(nrFromDescs))
+	}
+	for _, name := range nrList {
+		if !nrFromDescs[name] {
+			t.Errorf("NonReversibleActionTypes() returned unexpected %q", name)
+		}
+		if !IsNonReversibleActionType(name) {
+			t.Errorf("IsNonReversibleActionType(%q) = false, want true", name)
+		}
+	}
+
+	// Custom / unknown action types retain existing journal compatibility (not marked non-reversible).
+	for _, custom := range []string{"custom_undo", "hung_action", "custom_op"} {
+		if IsNonReversibleActionType(custom) {
+			t.Errorf("IsNonReversibleActionType(%q) = true, want false for unknown/custom type", custom)
+		}
+		if rev, known := actions.IsReversibleActionType(custom); rev || known {
+			t.Errorf("actions.IsReversibleActionType(%q) = (%v, %v), want (false, false)", custom, rev, known)
+		}
 	}
 }

@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 // ErrActionNotUndoable indicates an action cannot be undone (expired or already reverted).
@@ -243,18 +245,20 @@ func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 		if _, err := exec.LookPath("systemd-run"); err == nil {
 			if exe, err := os.Executable(); err == nil {
 				unitName := "vigil-deadman-" + actionID
-				args := []string{
+				prefixArgs := []string{
 					"--unit=" + unitName,
 					fmt.Sprintf("--on-active=%dm", mins),
-					exe,
 				}
+				cmdArgs := []string{exe}
 				if cfgPath != "" {
-					args = append(args, "--config", cfgPath)
+					cmdArgs = append(cmdArgs, "--config", cfgPath)
 				}
-				args = append(args, "deadman-revert", actionID)
+				cmdArgs = append(cmdArgs, "deadman-revert", actionID)
+				args := execsafe.WithEndOfOptions(prefixArgs, cmdArgs...)
 				cmdCtx, cancel := context.WithTimeout(context.Background(), systemdRunTimeout)
-				cmd := exec.CommandContext(cmdCtx, "systemd-run", args...)
-				_ = cmd.Run() // best-effort; still keep in-process timer as reliable fallback
+				if cmd, err := execsafe.CommandContext(cmdCtx, []string{"systemd-run"}, "systemd-run", args...); err == nil {
+					_ = cmd.Run() // best-effort; still keep in-process timer as reliable fallback
+				}
 				cancel()
 			}
 		}
@@ -296,25 +300,10 @@ func (j *Journal) lockActionFile(actionID string) (func(), error) {
 }
 
 // IsNonReversibleActionType reports whether actionType is permanently
-// non-reversible (never eligible for 24h Undo).
+// non-reversible (never eligible for 24h Undo), delegating to the canonical
+// action descriptor catalog in internal/actions.
 func IsNonReversibleActionType(actionType string) bool {
-	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "patch_package",
-		"clean_cache",
-		"kill_process",
-		"vuln_quarantine",
-		"vuln_restore",
-		"node_repin",
-		"node_unquarantine",
-		"node_set_cloud",
-		"cloud_snapshot",
-		"cloud_power_off",
-		"cloud_suspend",
-		"cloud_snap_off":
-		return true
-	default:
-		return false
-	}
+	return actions.IsNonReversibleActionType(actionType)
 }
 
 func isNonReversibleActionType(actionType string) bool {
@@ -360,17 +349,7 @@ func CanConfirmAction(rec core.ActionRecord, now time.Time) bool {
 }
 
 func isSnapshotMarkedNonReversible(snapshotJSON string) bool {
-	if strings.TrimSpace(snapshotJSON) == "" {
-		return false
-	}
-	var obj struct {
-		Reversible    *bool `json:"reversible"`
-		NonReversible bool  `json:"non_reversible"`
-	}
-	if err := json.Unmarshal([]byte(snapshotJSON), &obj); err != nil {
-		return false
-	}
-	return (obj.Reversible != nil && !*obj.Reversible) || obj.NonReversible
+	return actions.IsSnapshotMarkedNonReversible(snapshotJSON)
 }
 
 func isSnapshotUndoAttempted(snapshotJSON string) bool {
@@ -1064,7 +1043,10 @@ func (j *Journal) cancelSystemdUnit(id string) {
 		timerUnit := "vigil-deadman-" + id + ".timer"
 		serviceUnit := "vigil-deadman-" + id + ".service"
 		cmdCtx, cancel := context.WithTimeout(context.Background(), systemdCancelTimeout)
-		_ = exec.CommandContext(cmdCtx, "systemctl", "stop", timerUnit, serviceUnit).Run()
+		args := execsafe.WithEndOfOptions([]string{"stop"}, timerUnit, serviceUnit)
+		if cmd, err := execsafe.CommandContext(cmdCtx, []string{"systemctl"}, "systemctl", args...); err == nil {
+			_ = cmd.Run()
+		}
 		cancel()
 	}
 }

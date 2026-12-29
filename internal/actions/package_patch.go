@@ -31,8 +31,9 @@ type PackagePatchExecutor interface {
 // PackagePatchAction implements the unified Action lifecycle for patch_package.
 // Package upgrades are irreversible via 24h Undo.
 type PackagePatchAction struct {
-	exec        PackagePatchExecutor
-	policyCheck PolicyCheckFunc
+	exec          PackagePatchExecutor
+	policyCheck   PolicyCheckFunc
+	IsKernelPkgFn func(string) bool
 }
 
 var _ Action = (*PackagePatchAction)(nil)
@@ -42,21 +43,20 @@ func NewPackagePatchAction(exec PackagePatchExecutor, policyCheck PolicyCheckFun
 	return &PackagePatchAction{exec: exec, policyCheck: policyCheck}
 }
 
+// SetKernelChecker configures the callback used to detect host kernel packages
+// (e.g. policy.IsKernelPackageName).
+func (a *PackagePatchAction) SetKernelChecker(fn func(string) bool) {
+	a.IsKernelPkgFn = fn
+}
+
+// WithKernelChecker configures IsKernelPkgFn and returns a for chaining.
+func (a *PackagePatchAction) WithKernelChecker(fn func(string) bool) *PackagePatchAction {
+	a.IsKernelPkgFn = fn
+	return a
+}
+
 func (a *PackagePatchAction) Name() string     { return "patch_package" }
 func (a *PackagePatchAction) Reversible() bool { return false }
-
-func isKernelPackageName(pkg string) bool {
-	lower := strings.ToLower(strings.TrimSpace(pkg))
-	if lower == "kernel" {
-		return true
-	}
-	for _, pfx := range []string{"linux-image", "linux-headers", "linux-modules", "linux-generic", "kernel-"} {
-		if lower == pfx || strings.HasPrefix(lower, pfx) {
-			return true
-		}
-	}
-	return false
-}
 
 func parsePackageName(params Params) (string, error) {
 	pkg := params.String("package")
@@ -66,7 +66,8 @@ func parsePackageName(params Params) (string, error) {
 	if !reValidPackageName.MatchString(pkg) {
 		return "", fmt.Errorf("%w: invalid package name %q", ErrInvalidParams, pkg)
 	}
-	if isKernelPackageName(pkg) {
+	lower := strings.ToLower(strings.TrimSpace(pkg))
+	if lower == "linux" || lower == "kernel" {
 		return "", fmt.Errorf("%w: kernel package %q requires manual maintenance upgrade & reboot", ErrInvalidParams, pkg)
 	}
 	return pkg, nil
@@ -76,6 +77,9 @@ func (a *PackagePatchAction) Validate(params Params) error {
 	pkg, err := parsePackageName(params)
 	if err != nil {
 		return err
+	}
+	if a.IsKernelPkgFn != nil && a.IsKernelPkgFn(pkg) {
+		return fmt.Errorf("%w: kernel package %q requires manual maintenance upgrade & reboot", ErrInvalidParams, pkg)
 	}
 	if a.policyCheck != nil {
 		checkParams := params.Clone()

@@ -30,19 +30,21 @@ var (
 )
 
 var disallowedShells = map[string]struct{}{
-	"sh":         {},
-	"bash":       {},
-	"zsh":        {},
-	"dash":       {},
-	"ash":        {},
-	"ksh":        {},
-	"csh":        {},
-	"tcsh":       {},
-	"fish":       {},
-	"cmd":        {},
-	"cmd.exe":    {},
-	"powershell": {},
-	"pwsh":       {},
+	"sh":             {},
+	"bash":           {},
+	"zsh":            {},
+	"dash":           {},
+	"ash":            {},
+	"ksh":            {},
+	"csh":            {},
+	"tcsh":           {},
+	"fish":           {},
+	"cmd":            {},
+	"cmd.exe":        {},
+	"powershell":     {},
+	"powershell.exe": {},
+	"pwsh":           {},
+	"pwsh.exe":       {},
 }
 
 // IsDisallowedShell reports whether name refers to a prohibited shell interpreter.
@@ -172,6 +174,43 @@ func CommandContextWithEnv(ctx context.Context, allowlist []string, extraEnv []s
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
+	return cmd, nil
+}
+
+// CommandContextPath constructs an *exec.Cmd for a verified absolute executable
+// path (such as a newly staged binary self-check). It strictly requires binPath
+// to be clean and absolute, rejects disallowed shell interpreters, NUL bytes,
+// path traversal, and shell metacharacters, validates args, and enforces LC_ALL=C.
+func CommandContextPath(ctx context.Context, extraEnv []string, binPath string, args ...string) (*exec.Cmd, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(binPath)
+	if trimmed == "" || trimmed != binPath {
+		return nil, fmt.Errorf("%w: %q", ErrEmptyBinary, binPath)
+	}
+	if strings.ContainsRune(trimmed, 0) || strings.ContainsAny(trimmed, "\t\r\n;|&`$()<>") || strings.Contains(trimmed, "..") {
+		return nil, fmt.Errorf("%w: %q", ErrEmptyBinary, binPath)
+	}
+	if !filepath.IsAbs(trimmed) || filepath.Clean(trimmed) != trimmed {
+		return nil, fmt.Errorf("%w: executable path must be clean and absolute: %q", ErrEmptyBinary, binPath)
+	}
+	base := filepath.Base(trimmed)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("%w: %q", ErrEmptyBinary, binPath)
+	}
+	if IsDisallowedShell(trimmed) {
+		return nil, fmt.Errorf("%w: %q", ErrShellDisallowed, binPath)
+	}
+	if err := validateArgs(args); err != nil {
+		return nil, err
+	}
+	env, err := EnsureCLocaleEnv(os.Environ(), extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, trimmed, args...)
 	cmd.Env = env
 	return cmd, nil
 }
