@@ -209,7 +209,7 @@ func (a *App) canExecAutoBan(nodeID string) bool {
 	if a.isRemoteNode(nodeID) {
 		return a.hubSrv != nil
 	}
-	return a.sub != nil && a.sub.Registry != nil
+	return a.localToolRegistry() != nil
 }
 
 func (a *App) execAutoBanTool(ctx context.Context, nodeID, toolName string, args map[string]any) (string, error) {

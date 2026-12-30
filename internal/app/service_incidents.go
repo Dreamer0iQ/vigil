@@ -27,6 +27,7 @@ type IncidentDeps struct {
 	Manager              func() *collector.Manager
 	Vulns                func() *collector.VulnsCollector
 	Journal              func() *policy.Journal
+	UsesExecd            func() bool
 	HubServer            func() *hub.Server
 	ActiveEngine         func() core.AgentEngine
 	TriagePool           func() *triagePool
@@ -323,6 +324,20 @@ func (s *IncidentService) ConfirmAction(ctx context.Context, actionID string) er
 			}
 		}
 	}
+	if s.deps.UsesExecd != nil && s.deps.UsesExecd() {
+		if s.deps.ExecActionTool == nil {
+			return errors.New("action executor unavailable")
+		}
+		if _, err := s.deps.ExecActionTool(ctx, s.localNodeName(), "confirm_action", map[string]any{"action_id": actionID}); err != nil {
+			return err
+		}
+		if st != nil {
+			if err := st.UpdateActionStatus(ctx, actionID, core.ActionStatusConfirmed); err != nil && !errors.Is(err, core.ErrNotFound) {
+				slog.Warn("confirmed execd action but failed to update hub store status", "action", actionID, "err", err)
+			}
+		}
+		return nil
+	}
 	if s.deps.Journal == nil || s.deps.Journal() == nil {
 		return errors.New("action journal unavailable")
 	}
@@ -336,8 +351,10 @@ func (s *IncidentService) UndoAction(ctx context.Context, actionID string) (stri
 		return "", errors.New("action_id is required")
 	}
 	st := s.store()
+	var rec *core.ActionRecord
 	if st != nil {
-		if rec, err := st.GetAction(ctx, actionID); err == nil && rec != nil {
+		if loaded, err := st.GetAction(ctx, actionID); err == nil && loaded != nil {
+			rec = loaded
 			if rec.ActionType == "autonomous_cloud_lock" || rec.ActionType == "cloud_firewall_lock" {
 				if rec.Status != core.ActionStatusApplied {
 					return "", fmt.Errorf("cannot undo %s action %s with status %q", rec.ActionType, rec.ID, rec.Status)
@@ -384,14 +401,32 @@ func (s *IncidentService) UndoAction(ctx context.Context, actionID string) (stri
 			}
 		}
 	}
+	if s.deps.UsesExecd != nil && s.deps.UsesExecd() {
+		if s.deps.ExecActionTool == nil {
+			return "", errors.New("action executor unavailable")
+		}
+		out, err := s.deps.ExecActionTool(ctx, s.localNodeName(), "undo_action", map[string]any{"action_id": actionID})
+		if err != nil {
+			return out, err
+		}
+		if st != nil {
+			if err := st.UpdateActionStatus(ctx, actionID, core.ActionStatusUndone); err != nil && !errors.Is(err, core.ErrNotFound) {
+				slog.Warn("reverted execd action but failed to update hub store status", "action", actionID, "err", err)
+			}
+		}
+		if rec != nil {
+			return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
+		}
+		return fmt.Sprintf("Reverted %s via execd", actionID), nil
+	}
 	if s.deps.Journal == nil || s.deps.Journal() == nil {
 		return "", errors.New("action journal unavailable")
 	}
-	rec, err := s.deps.Journal().UndoAction(ctx, actionID)
+	revertedRec, err := s.deps.Journal().UndoAction(ctx, actionID)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target), nil
+	return fmt.Sprintf("Reverted %s (%s %s)", revertedRec.ID, revertedRec.ActionType, revertedRec.Target), nil
 }
 
 // RecordBenignDismiss records a temporary suppression window for a dismissed benign_noise fingerprint.
@@ -575,6 +610,10 @@ func (s *IncidentService) TriageIncident(ctx context.Context, inc *core.Incident
 	if s.deps.ActiveEngine != nil {
 		eng = s.deps.ActiveEngine()
 	}
+	var initialSeverity core.Severity
+	if inc != nil {
+		initialSeverity = inc.Severity
+	}
 	hasKey := s.deps.HasLLMKey != nil && s.deps.HasLLMKey()
 	if eng != nil && hasKey && !eng.IsPaused() {
 		callCtx := tCtx
@@ -583,6 +622,15 @@ func (s *IncidentService) TriageIncident(ctx context.Context, inc *core.Incident
 		}
 		if triaged, err := eng.TriageIncident(callCtx, inc); err == nil && triaged != nil {
 			inc = triaged
+			if inc.RecommendedAction == core.ActionCloudKill && initialSeverity != core.SeverityCritical {
+				inc.RecommendedAction = core.ActionManual
+				inc.CanResolve = false
+				if st := s.store(); st != nil {
+					sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					_ = saveIncidentTriage(sCtx, st, inc)
+					sCancel()
+				}
+			}
 			if isTier0BudgetFallback(inc) {
 				checkRouterLimit = true
 				prevAction, prevCanResolve := inc.RecommendedAction, inc.CanResolve

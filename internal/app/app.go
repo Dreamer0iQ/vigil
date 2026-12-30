@@ -20,6 +20,7 @@ import (
 	"vigil/internal/collector"
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execd"
 	"vigil/internal/hub"
 	"vigil/internal/llm"
 	"vigil/internal/policy"
@@ -33,6 +34,15 @@ type App struct {
 	cfgPath     string
 	cfgMu       sync.RWMutex
 	cfgUpdateMu sync.Mutex
+
+	// ExecdSocket optionally routes local privileged action tools (and local
+	// confirm_action / undo_action) over a Unix domain socket to vigil-execd.
+	ExecdSocket  string
+	execdMu      sync.Mutex
+	execdClient  execd.ExecdExecutor
+	execdReg     core.ToolRegistry
+	execdRegBase core.ToolRegistry
+	execdRegSock string
 
 	sub          *Subsystems
 	intrusion    *collector.IntrusionCollector
@@ -240,11 +250,12 @@ func (a *App) initServices() {
 			return a.sub.Vulns
 		},
 		Journal: func() *policy.Journal {
-			if a.sub == nil {
+			if a.sub == nil || a.usesExecd() {
 				return nil
 			}
 			return a.sub.Journal
 		},
+		UsesExecd:          a.usesExecd,
 		HubServer:          func() *hub.Server { return a.hubSrv },
 		ActiveEngine:       a.activeEngine,
 		TriagePool:         func() *triagePool { return a.triage },
@@ -299,6 +310,66 @@ func (a *App) Nodes() *NodeService { return a.nodes() }
 
 // Autonomy returns the autonomous sentinel mode and deterministic gate domain service.
 func (a *App) Autonomy() *AutonomyService { return a.autonomy() }
+
+// SetExecdSocket configures optional vigil-execd Unix socket delegation for
+// local privileged actions on this App instance.
+func (a *App) SetExecdSocket(socketPath string) {
+	if a == nil {
+		return
+	}
+	sock := strings.TrimSpace(socketPath)
+	a.execdMu.Lock()
+	a.ExecdSocket = sock
+	a.execdReg = nil
+	a.execdRegBase = nil
+	a.execdRegSock = ""
+	if sock != "" {
+		a.execdClient = execd.NewClient(sock)
+	} else {
+		a.execdClient = nil
+	}
+	a.execdMu.Unlock()
+}
+
+func (a *App) usesExecd() bool {
+	if a == nil {
+		return false
+	}
+	a.execdMu.Lock()
+	defer a.execdMu.Unlock()
+	return a.execdClient != nil || strings.TrimSpace(a.ExecdSocket) != ""
+}
+
+// localToolRegistry returns the effective local ToolRegistry. When ExecdSocket
+// (or a custom execdClient) is configured, privileged actions are delegated via
+// execd.NewDelegatingRegistry while read-only inspection tools stay local.
+func (a *App) localToolRegistry() core.ToolRegistry {
+	if a == nil {
+		return nil
+	}
+	var base core.ToolRegistry
+	if a.sub != nil && a.sub.Registry != nil {
+		base = a.sub.Registry
+	}
+	a.execdMu.Lock()
+	defer a.execdMu.Unlock()
+	sock := strings.TrimSpace(a.ExecdSocket)
+	if a.execdClient == nil && sock == "" {
+		return base
+	}
+	if a.execdReg != nil && a.execdRegBase == base && a.execdRegSock == sock && a.execdClient != nil {
+		return a.execdReg
+	}
+	cli := a.execdClient
+	if cli == nil && sock != "" {
+		cli = execd.NewClient(sock)
+		a.execdClient = cli
+	}
+	a.execdReg = execd.NewDelegatingRegistry(base, cli)
+	a.execdRegBase = base
+	a.execdRegSock = sock
+	return a.execdReg
+}
 
 func (a *App) incidents() *IncidentService {
 	a.ensureServices()

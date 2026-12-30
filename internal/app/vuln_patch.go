@@ -22,10 +22,11 @@ func (a *App) execReadOnlyTool(ctx context.Context, nodeID, toolName string, arg
 	}
 	if a.isRemoteNode(nodeID) {
 		disp := a.remoteHub()
-		if a.sub == nil || a.sub.Registry == nil || disp == nil {
+		baseReg := a.localToolRegistry()
+		if baseReg == nil || disp == nil {
 			return "", fmt.Errorf("remote registry unavailable for node %q", nodeID)
 		}
-		remReg := newRemoteNodeRegistry(a.sub.Registry, nodeID, disp, a.actionStore())
+		remReg := newRemoteNodeRegistry(baseReg, nodeID, disp, a.actionStore())
 		res := remReg.Execute(ctx, core.ToolCall{
 			ID:        newIncidentID(),
 			Name:      toolName,
@@ -36,10 +37,11 @@ func (a *App) execReadOnlyTool(ctx context.Context, nodeID, toolName string, arg
 		}
 		return res.Content, nil
 	}
-	if a.sub == nil || a.sub.Registry == nil {
+	localReg := a.localToolRegistry()
+	if localReg == nil {
 		return "", errors.New("tool registry unavailable")
 	}
-	res := a.sub.Registry.Execute(ctx, core.ToolCall{
+	res := localReg.Execute(ctx, core.ToolCall{
 		ID:        newIncidentID(),
 		Name:      toolName,
 		Arguments: string(raw),

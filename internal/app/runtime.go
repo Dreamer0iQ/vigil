@@ -19,14 +19,32 @@ import (
 	"vigil/internal/collector"
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execd"
 	"vigil/internal/hub"
 	"vigil/internal/llm"
 	"vigil/internal/web"
 )
 
+// RunOptions configures optional runtime overrides for RunWithOptions.
+type RunOptions struct {
+	// ExecdSocket optionally delegates local privileged actions (and local
+	// confirm_action / undo_action) over a Unix domain socket to vigil-execd.
+	ExecdSocket string
+}
+
 // Run starts vigil in the configured role (solo, hub, or node) and blocks until
 // ctx is canceled or a fatal server error occurs.
 func Run(ctx context.Context, cfg *config.Config, cfgPath string) error {
+	return RunWithOptions(ctx, cfg, cfgPath, RunOptions{})
+}
+
+// RunWithExecdSocket starts vigil with local privileged actions delegated to execdSocket.
+func RunWithExecdSocket(ctx context.Context, cfg *config.Config, cfgPath, execdSocket string) error {
+	return RunWithOptions(ctx, cfg, cfgPath, RunOptions{ExecdSocket: execdSocket})
+}
+
+// RunWithOptions starts vigil in the configured role with optional runtime overrides.
+func RunWithOptions(ctx context.Context, cfg *config.Config, cfgPath string, opts RunOptions) error {
 	if cfg == nil {
 		return errors.New("config is required")
 	}
@@ -38,22 +56,22 @@ func Run(ctx context.Context, cfg *config.Config, cfgPath string) error {
 
 	switch role {
 	case core.RoleNode:
-		return runNode(ctx, cfg, cfgPath)
+		return runNodeWithOptions(ctx, cfg, cfgPath, opts)
 	case core.RoleHub:
-		return runHub(ctx, cfg, cfgPath)
+		return runBrainWithOptions(ctx, cfg, cfgPath, true, opts)
 	case core.RoleSolo:
-		return runSolo(ctx, cfg, cfgPath)
+		return runBrainWithOptions(ctx, cfg, cfgPath, false, opts)
 	default:
 		return fmt.Errorf("unsupported role %q (expected solo, hub, or node)", role)
 	}
 }
 
 func runSolo(ctx context.Context, cfg *config.Config, cfgPath string) error {
-	return runBrain(ctx, cfg, cfgPath, false)
+	return runBrainWithOptions(ctx, cfg, cfgPath, false, RunOptions{})
 }
 
 func runHub(ctx context.Context, cfg *config.Config, cfgPath string) error {
-	return runBrain(ctx, cfg, cfgPath, true)
+	return runBrainWithOptions(ctx, cfg, cfgPath, true, RunOptions{})
 }
 
 func consumeJoinToken(cfg *config.Config) string {
@@ -72,6 +90,10 @@ func consumeJoinToken(cfg *config.Config) string {
 }
 
 func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
+	return runNodeWithOptions(ctx, cfg, cfgPath, RunOptions{})
+}
+
+func runNodeWithOptions(ctx context.Context, cfg *config.Config, cfgPath string, opts RunOptions) error {
 	if strings.TrimSpace(cfg.Hub.URL) == "" {
 		return errors.New("hub.url is required for node role (run 'vigil setup --join <hub_url> --token <token>')")
 	}
@@ -94,7 +116,33 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	tokPath := JoinTokenPath(cfg)
 	joinTok := consumeJoinToken(cfg)
 
-	nodeCmdReg := newNodeCommandRegistry(sub.Registry, sub.Services, sub.Journal)
+	var (
+		localReg    core.ToolRegistry
+		execClient  *execd.Client
+		nodeJournal = sub.Journal
+	)
+	if sub.Registry != nil {
+		localReg = sub.Registry
+	}
+	if sock := strings.TrimSpace(opts.ExecdSocket); sock != "" {
+		execClient = execd.NewClient(sock)
+		localReg = execd.NewDelegatingRegistry(localReg, execClient)
+		nodeJournal = nil
+		pingCtx, pingCancel := context.WithTimeout(ctx, 3*time.Second)
+		if health, pErr := execClient.Ping(pingCtx); pErr != nil {
+			slog.Warn("vigil-execd socket not yet reachable; privileged actions will retry per call", "socket", sock, "err", pErr)
+		} else {
+			slog.Info("connected to vigil-execd privilege-separated helper",
+				"socket", sock,
+				"execd_pid", health.PID,
+				"peer_uid", health.PeerUID,
+				"fanotify_active", health.Fanotify.Active,
+			)
+		}
+		pingCancel()
+	}
+
+	nodeCmdReg := newNodeCommandRegistry(localReg, sub.Services, nodeJournal)
 
 	var cfgSaveMu sync.Mutex
 	suppressSelfWrite := func(path string) {
@@ -167,7 +215,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	})
 	if err != nil {
 		// Even if hub client init fails, recover any locally expired Dead-Man's Switch actions.
-		if sub.Journal != nil {
+		if execClient == nil && sub.Journal != nil {
 			_, _ = sub.Journal.RevertExpiredDeadman(ctx)
 		}
 		return fmt.Errorf("init node client: %w", err)
@@ -201,7 +249,7 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		},
 	)
 
-	if sub.Journal != nil {
+	if execClient == nil && sub.Journal != nil {
 		sub.Journal.SetOnReverted(func(rec core.ActionRecord) {
 			rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
@@ -277,11 +325,13 @@ func runNode(ctx context.Context, cfg *config.Config, cfgPath string) error {
 			}
 		}()
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		deadmanSweepLoop(ctx, sub.Journal)
-	}()
+	if execClient == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deadmanSweepLoop(ctx, sub.Journal)
+		}()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -325,6 +375,10 @@ func makeNodeSignalHandler(svcs *collector.ServicesCollector, client *hub.NodeCl
 }
 
 func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool) error {
+	return runBrainWithOptions(ctx, cfg, cfgPath, enableHub, RunOptions{})
+}
+
+func runBrainWithOptions(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, opts RunOptions) error {
 	roleLabel := "solo"
 	if enableHub {
 		roleLabel = "hub"
@@ -337,7 +391,7 @@ func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub
 	}
 	defer sub.Close()
 
-	return runBrainWithSubsystems(ctx, cfg, cfgPath, enableHub, sub)
+	return runBrainWithSubsystemsOpts(ctx, cfg, cfgPath, enableHub, sub, opts)
 }
 
 type httpServerLogWriter struct {
@@ -397,14 +451,45 @@ func buildWebHTTPServer(cfg *config.Config, handler http.Handler) (*http.Server,
 }
 
 func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, sub *Subsystems) error {
+	return runBrainWithSubsystemsOpts(ctx, cfg, cfgPath, enableHub, sub, RunOptions{})
+}
+
+func runBrainWithSubsystemsOpts(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, sub *Subsystems, opts RunOptions) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 
 	// Recover any crash-wedged 'resolving' incidents back to 'open' on startup.
 	resetOrphanedResolvingIncidents(runCtx, sub.Store)
 
+	execdSock := strings.TrimSpace(opts.ExecdSocket)
+	var baseReg core.ToolRegistry
+	if sub != nil && sub.Registry != nil {
+		baseReg = sub.Registry
+	}
+	var (
+		localReg   = baseReg
+		execClient *execd.Client
+	)
+	if execdSock != "" {
+		execClient = execd.NewClient(execdSock)
+		localReg = execd.NewDelegatingRegistry(baseReg, execClient)
+		pingCtx, pingCancel := context.WithTimeout(runCtx, 3*time.Second)
+		if health, pErr := execClient.Ping(pingCtx); pErr != nil {
+			slog.Warn("vigil-execd socket not yet reachable; local privileged actions will retry per call", "socket", execdSock, "err", pErr)
+		} else {
+			slog.Info("connected to vigil-execd privilege-separated helper",
+				"socket", execdSock,
+				"execd_pid", health.PID,
+				"peer_uid", health.PeerUID,
+				"fanotify_active", health.Fanotify.Active,
+			)
+		}
+		pingCancel()
+	}
+
 	// Startup recovery sweep for any Dead-Man's Switch timers that expired while stopped.
-	if sub.Journal != nil {
+	// When vigil-execd owns privileged execution, do not run unprivileged local root reverts.
+	if execClient == nil && sub.Journal != nil {
 		if reverted, rErr := sub.Journal.RevertExpiredDeadman(runCtx); rErr != nil {
 			slog.Warn("startup deadman sweep failed", "err", rErr)
 		} else if reverted > 0 {
@@ -417,14 +502,21 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	a := &App{
 		cfg:          cfg,
 		cfgPath:      cfgPath,
+		ExecdSocket:  execdSock,
 		sub:          sub,
 		intrusion:    sub.Intrusion,
 		router:       router,
-		engine:       agent.New(router, sub.Registry, sub.Store, sub.Bus),
+		engine:       agent.New(router, localReg, sub.Store, sub.Bus),
 		cloudCtrl:    cloud.New(cfg.Cloud),
 		alertWebhook: webhook,
 		lazyNotif:    &lazyNotifier{},
 		triage:       newTriagePoolWithNodeQueueCap(defaultTriageWorkers, defaultTriageBufSize, defaultTriageMaxQueuedPerNode),
+	}
+	if execClient != nil {
+		a.execdClient = execClient
+		a.execdReg = localReg
+		a.execdRegBase = baseReg
+		a.execdRegSock = execdSock
 	}
 	a.ensureServices()
 	router.SetUsageCallback(func(uCtx context.Context, u core.LLMUsage) {
@@ -457,7 +549,7 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 	a.routedEngine = &hubRoutingEngine{
 		inner:       a.engine,
 		router:      router,
-		baseTools:   sub.Registry,
+		baseTools:   localReg,
 		localNode:   cfg.NodeName,
 		hub:         hubDisp,
 		store:       sub.Store,
@@ -600,11 +692,13 @@ func runBrainWithSubsystems(ctx context.Context, cfg *config.Config, cfgPath str
 		defer wg.Done()
 		persistLocalSnapshotLoop(runCtx, cfg.NodeName, sub, 5*time.Second, 60*time.Second)
 	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		deadmanSweepLoop(runCtx, sub.Journal)
-	}()
+	if execClient == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deadmanSweepLoop(runCtx, sub.Journal)
+		}()
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

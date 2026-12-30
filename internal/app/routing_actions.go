@@ -69,20 +69,27 @@ func (a *App) execActionTool(ctx context.Context, nodeID, toolName string, args 
 		}
 		return resp.Output, nil
 	}
-	if a.sub == nil || a.sub.Registry == nil {
+	localReg := a.localToolRegistry()
+	if localReg == nil {
 		return "", errors.New("tool registry unavailable")
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
 		return "", err
 	}
-	res := a.sub.Registry.Execute(tools.WithScrubCmdline(ctx), core.ToolCall{
+	res := localReg.Execute(tools.WithScrubCmdline(ctx), core.ToolCall{
 		ID:        newIncidentID(),
 		Name:      toolName,
 		Arguments: string(raw),
 	}, true)
 	if res.IsError {
 		return res.Content, errors.New(res.Content)
+	}
+	if a.usesExecd() && toolName != "confirm_action" && toolName != "undo_action" {
+		mirrorRemoteActionRecordWithArgs(ctx, a.actionStore(), firstNonEmpty(nodeID, firstNonEmpty(a.localNodeName(), "local")), toolName, args, &core.CommandResponse{
+			OK:     true,
+			Output: res.Content,
+		})
 	}
 	return res.Content, nil
 }

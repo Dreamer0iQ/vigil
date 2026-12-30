@@ -899,6 +899,11 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 				DurationMS: time.Since(start).Milliseconds(),
 			}
 		}
+		if r.inner != nil {
+			if _, ok := r.inner.Get("confirm_action"); ok {
+				return r.inner.Execute(ctx, call, true)
+			}
+		}
 		if r.journal == nil {
 			return core.ToolResult{
 				CallID:     call.ID,
@@ -957,6 +962,11 @@ func (r *nodeCommandRegistry) Execute(ctx context.Context, call core.ToolCall, a
 				Content:    `error: action "undo_action" denied in read-only mode`,
 				IsError:    true,
 				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		if r.inner != nil {
+			if _, ok := r.inner.Get("undo_action"); ok {
+				return normalizeUndoActionResult(r.inner.Execute(ctx, call, true))
 			}
 		}
 		if r.journal == nil {

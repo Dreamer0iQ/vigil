@@ -231,6 +231,35 @@ func appendSummaryTag(summary, tag string) string {
 	return trimmed + "\n" + tag
 }
 
+func isReadOnlyConfigMaydayEvent(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if strings.HasPrefix(fp, "mayday:") && strings.HasSuffix(fp, ":read") {
+		return true
+	}
+	if strings.HasPrefix(fp, "mayday:") || strings.Contains(fp, "mayday") {
+		var ev map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &ev) == nil && ev != nil {
+			if isMayday, ok := ev["mayday"].(bool); ok && !isMayday {
+				return true
+			}
+			if sigMap, ok := ev["signal"].(map[string]any); ok && sigMap != nil {
+				if rawData, ok := sigMap["raw_data"].(map[string]any); ok && rawData != nil {
+					if isMayday, ok := rawData["mayday"].(bool); ok && !isMayday {
+						return true
+					}
+				}
+				if sevStr, ok := sigMap["severity"].(string); ok && strings.EqualFold(strings.TrimSpace(sevStr), string(core.SeverityInfo)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isCollectorConfirmedMaydayOrTamper(inc *core.Incident) bool {
 	if inc == nil {
 		return false
@@ -243,8 +272,18 @@ func isCollectorConfirmedMaydayOrTamper(inc *core.Incident) bool {
 	if strings.Contains(fp, "watcher_") || strings.HasPrefix(fp, "rootkit:") {
 		return false
 	}
+	if strings.HasPrefix(fp, "mayday:") {
+		switch src {
+		case "intrusion", "hub", "mayday", "tamper":
+		default:
+			return false
+		}
+		if isReadOnlyConfigMaydayEvent(inc) {
+			return false
+		}
+		return true
+	}
 	for _, pfx := range []string{
-		"mayday:",
 		"canary:",
 		"binary_sha256:",
 		"binary_sha256_changed:",
@@ -263,7 +302,7 @@ func isCollectorConfirmedMaydayOrTamper(inc *core.Incident) bool {
 }
 
 func isCollectorConfirmedEmergency(inc *core.Incident) bool {
-	if inc == nil {
+	if inc == nil || isReadOnlyConfigMaydayEvent(inc) {
 		return false
 	}
 	if isCollectorConfirmedMaydayOrTamper(inc) {
@@ -325,6 +364,7 @@ func isDeterministicallyAutonomousEligible(inc *core.Incident) bool {
 	if act == core.ActionCloudKill {
 		return inc.Verdict == core.VerdictCompromise &&
 			inc.Severity == core.SeverityCritical &&
+			!isReadOnlyConfigMaydayEvent(inc) &&
 			isCollectorConfirmedMaydayOrTamper(inc)
 	}
 

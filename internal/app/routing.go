@@ -12,11 +12,17 @@ import (
 
 	"vigil/internal/agent"
 	"vigil/internal/core"
+	"vigil/internal/execd"
 	"vigil/internal/llm"
 	"vigil/internal/tools"
 )
 
 const maxRemoteEngines = 128
+
+func isExecdDelegatingRegistry(reg core.ToolRegistry) bool {
+	_, ok := reg.(*execd.DelegatingRegistry)
+	return ok
+}
 
 type cachedRemoteEngine struct {
 	engine   *agent.Engine
@@ -343,6 +349,12 @@ func (e *hubRoutingEngine) ExecTool(ctx context.Context, nodeID, toolName string
 	res := e.baseTools.Execute(tools.WithScrubCmdline(ctx), call, allowAction)
 	if res.IsError {
 		return res.Content, errors.New(res.Content)
+	}
+	if allowAction && isExecdDelegatingRegistry(e.baseTools) && toolName != "confirm_action" && toolName != "undo_action" {
+		mirrorRemoteActionRecordWithArgs(ctx, e.effectiveActionStore(), firstNonEmpty(nodeID, firstNonEmpty(e.localNode, "local")), toolName, args, &core.CommandResponse{
+			OK:     true,
+			Output: res.Content,
+		})
 	}
 	return res.Content, nil
 }
@@ -769,6 +781,12 @@ func (e *hubRoutingEngine) executeLocalDeterministicResolve(ctx context.Context,
 			msg = "local execution failed"
 		}
 		return inc, fmt.Errorf("local %s on %s failed: %s", req.Action, firstNonEmpty(inc.NodeID, e.localNode), msg)
+	}
+	if isExecdDelegatingRegistry(e.baseTools) && req.Action != "confirm_action" && req.Action != "undo_action" {
+		mirrorRemoteActionRecordWithArgs(ctx, e.effectiveActionStore(), firstNonEmpty(inc.NodeID, firstNonEmpty(e.localNode, "local")), req.Action, req.Params, &core.CommandResponse{
+			OK:     true,
+			Output: res.Content,
+		})
 	}
 	if ok, verifyReason := e.verifyDeterministicResolve(ctx, inc, req); !ok {
 		revertOpen()

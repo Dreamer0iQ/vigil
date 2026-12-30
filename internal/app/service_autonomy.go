@@ -418,9 +418,9 @@ func (s *AutonomyService) ExecuteCloudLock(ctx context.Context, inc *core.Incide
 	if s == nil || inc == nil {
 		return false
 	}
-	if !isCollectorConfirmedMaydayOrTamper(inc) || hasInjectionWarning(inc) {
-		slog.Warn("autonomous MAYDAY cloud_kill refused: requires collector-confirmed MAYDAY/tamper without injection",
-			"incident", inc.ID, "node", inc.NodeID, "fingerprint", inc.Fingerprint)
+	if inc.Severity != core.SeverityCritical || !isCollectorConfirmedMaydayOrTamper(inc) || hasInjectionWarning(inc) {
+		slog.Warn("autonomous MAYDAY cloud_kill refused: requires critical collector-confirmed MAYDAY/tamper without injection",
+			"incident", inc.ID, "node", inc.NodeID, "severity", inc.Severity, "fingerprint", inc.Fingerprint)
 		return false
 	}
 	if s.deps.ResolveNode == nil || s.deps.CloudForNode == nil {

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"vigil/internal/agent"
 	"vigil/internal/bus"
 	"vigil/internal/collector"
 	"vigil/internal/config"
@@ -1847,5 +1848,254 @@ func TestShouldAutoDismissBenignNoiseHardFloorAndTaint(t *testing.T) {
 		if shouldAutoDismissBenignNoiseForMode(inc, true) {
 			t.Errorf("High/Critical security signal %s/%s must NOT be auto-dismissed in Autonomous Mode", tc.src, tc.fp)
 		}
+	}
+}
+
+func TestMaydayCloudKillEscalationBlockedForInfoReadOnlyAndWarnSignals(t *testing.T) {
+	ctx := context.Background()
+	st := openV052SQLiteStore(t)
+	evBus := bus.New()
+	now := time.Now().UTC()
+
+	// 1. Unit checks on isCollectorConfirmedMaydayOrTamper / isCollectorConfirmedEmergency / isDeterministicallyAutonomousEligible.
+	roInfoInflated := &core.Incident{
+		ID:                "inc-ro-inflated",
+		NodeID:            "edge-cloud-1",
+		Source:            "intrusion",
+		Title:             "Config read: /etc/vigil/config.yaml by PID 1234 (cat)",
+		Severity:          core.SeverityCritical, // LLM-inflated severity!
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionCloudKill,
+		Fingerprint:       "mayday:edge-cloud-1:/etc/vigil/config.yaml:read",
+		Evidence:          `{"path":"/etc/vigil/config.yaml","pid":1234,"process":"cat","access":"read","mayday":false}`,
+		Status:            core.IncidentStatusOpen,
+	}
+	if isCollectorConfirmedMaydayOrTamper(roInfoInflated) {
+		t.Fatal("read-only config :read / mayday:false event MUST NOT satisfy isCollectorConfirmedMaydayOrTamper")
+	}
+	if isCollectorConfirmedEmergency(roInfoInflated) {
+		t.Fatal("read-only config :read / mayday:false event MUST NOT satisfy isCollectorConfirmedEmergency")
+	}
+	if isDeterministicallyAutonomousEligible(roInfoInflated) {
+		t.Fatal("read-only config :read / mayday:false event MUST NOT be eligible for autonomous cloud_kill")
+	}
+
+	// Evidence with mayday:false even without :read suffix must also be blocked.
+	maydayFalseNoSuffix := &core.Incident{
+		ID:                "inc-mayday-false",
+		NodeID:            "edge-cloud-1",
+		Source:            "intrusion",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionCloudKill,
+		Fingerprint:       "mayday:edge-cloud-1:/etc/vigil/config.yaml:1234",
+		Evidence:          `{"path":"/etc/vigil/config.yaml","pid":1234,"access":"read","mayday":false}`,
+		Status:            core.IncidentStatusOpen,
+	}
+	if isCollectorConfirmedMaydayOrTamper(maydayFalseNoSuffix) || isDeterministicallyAutonomousEligible(maydayFalseNoSuffix) {
+		t.Fatal("mayday:false evidence MUST NOT trigger cloud_kill even without :read suffix")
+	}
+
+	// Spoofed mayday: fingerprint from a non-intrusion/hub/mayday/tamper source must be rejected.
+	spoofedSource := &core.Incident{
+		ID:                "inc-spoof-src",
+		NodeID:            "edge-cloud-1",
+		Source:            "ddos_logs",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionCloudKill,
+		Fingerprint:       "mayday:edge-cloud-1:/etc/vigil/vigil.env:999",
+		Evidence:          `{"path":"/etc/vigil/vigil.env","pid":999,"mayday":true}`,
+		Status:            core.IncidentStatusOpen,
+	}
+	if isCollectorConfirmedMaydayOrTamper(spoofedSource) || isDeterministicallyAutonomousEligible(spoofedSource) {
+		t.Fatal("mayday: fingerprint from non-intrusion/hub/mayday/tamper source MUST be rejected")
+	}
+
+	// Genuine critical collector-confirmed mayday MUST still be allowed.
+	genuineMayday := &core.Incident{
+		ID:                "inc-genuine-mayday",
+		NodeID:            "edge-cloud-1",
+		Source:            "intrusion",
+		Title:             "MAYDAY: /etc/vigil/vigil.env accessed by PID 4242 (sh)",
+		Severity:          core.SeverityCritical,
+		Verdict:           core.VerdictCompromise,
+		RecommendedAction: core.ActionCloudKill,
+		Fingerprint:       "mayday:edge-cloud-1:/etc/vigil/vigil.env:4242",
+		Evidence:          `{"path":"/etc/vigil/vigil.env","pid":4242,"process":"sh","access":"read","mayday":true}`,
+		Status:            core.IncidentStatusOpen,
+	}
+	if !isCollectorConfirmedMaydayOrTamper(genuineMayday) {
+		t.Fatal("genuine critical collector-confirmed mayday MUST satisfy isCollectorConfirmedMaydayOrTamper")
+	}
+	if !isDeterministicallyAutonomousEligible(genuineMayday) {
+		t.Fatal("genuine critical collector-confirmed mayday MUST satisfy isDeterministicallyAutonomousEligible")
+	}
+
+	// 2. End-to-end with real agent.Engine + AutonomyService + bound remote cloud node:
+	//    LLM aggressively emits severity="critical", verdict="compromise", recommended_action="cloud_kill".
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		var sysText string
+		for _, raw := range msgs {
+			mm := raw.(map[string]any)
+			if role, _ := mm["role"].(string); role == "system" {
+				sysText, _ = mm["content"].(string)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(sysText, "strict security telemetry sanitizer") {
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"summary\":\"config read event\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"severity\":\"critical\",\"verdict\":\"compromise\",\"summary\":\"host compromised\",\"can_resolve\":false,\"recommended_action\":\"cloud_kill\",\"proposed_plan\":\"lock cloud firewall\",\"risk_level\":\"high\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":15}}`))
+	}))
+	defer llmSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-mayday-guard"
+	cfg.Policy.AutonomousMode = true
+	cfg.Provider.Preset = "custom"
+	cfg.Provider.BaseURL = llmSrv.URL
+	cfg.Provider.APIKey = "sk-test-mayday"
+	cfg.Provider.Model = "m"
+
+	if err := st.UpsertNode(ctx, &core.NodeInfo{
+		ID:              "edge-cloud-1",
+		Name:            "edge-cloud-1",
+		PubKeyFP:        "ed25519:edge-cloud-1",
+		Status:          core.NodeStatusOnline,
+		CloudProvider:   "hetzner",
+		CloudInstanceID: "55555",
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeCloud := &v052FakeCloudCtrl{provider: "hetzner"}
+	router := llm.NewRouter(cfg.Provider, st)
+	realEngine := agent.New(router, newV050StubRegistry(), st, evBus)
+	a := &App{
+		cfg:       cfg,
+		router:    router,
+		cloudCtrl: fakeCloud,
+		sub:       &Subsystems{Config: cfg, Store: st, Bus: evBus},
+		routedEngine: &hubRoutingEngine{
+			inner:     realEngine,
+			router:    router,
+			localNode: cfg.NodeName,
+			store:     st,
+			bus:       evBus,
+		},
+	}
+
+	// Wire bound cloud controller directly via AutonomyService for deterministic cloud-lock counting on remote node.
+	// Note: NodeService.CloudForNodeScoped uses cfg.Cloud.Provider for remote nodes with explicit binding,
+	// so set a custom CloudForNode via a.cloudCtrl by keeping cfg.Cloud.Provider empty and verifying with a.Autonomy().
+	autoSvc := NewAutonomyService(AutonomyDeps{
+		GetConfig:     func() *config.Config { cp := *cfg; return &cp },
+		Store:         func() core.Store { return st },
+		ActionStore:   func() core.Store { return st },
+		Bus:           func() core.EventBus { return evBus },
+		ActiveEngine:  func() core.AgentEngine { return a.routedEngine },
+		LocalNodeName: func() string { return cfg.NodeName },
+		IsRemoteNode:  func(nodeID string) bool { return nodeID != cfg.NodeName },
+		ResolveNode: func(rCtx context.Context, nodeID string) (core.NodeInfo, bool) {
+			n, err := st.GetNode(rCtx, nodeID)
+			if err == nil && n != nil {
+				return *n, false
+			}
+			return core.NodeInfo{ID: nodeID, Name: nodeID}, false
+		},
+		CloudForNode: func(core.NodeInfo, bool) core.CloudController { return fakeCloud },
+	})
+	a.ensureServices()
+	a.autonomySvc = autoSvc
+
+	// Case A: SeverityInfo read-only config mayday MUST NOT trigger cloud_kill / ExecuteCloudLock.
+	infoInc := &core.Incident{
+		ID:          "inc-e2e-ro-info",
+		NodeID:      "edge-cloud-1",
+		Source:      "intrusion",
+		Title:       "Config read: /etc/vigil/config.yaml by PID 1234 (cat)",
+		Severity:    core.SeverityInfo,
+		Fingerprint: "mayday:edge-cloud-1:/etc/vigil/config.yaml:read",
+		Evidence:    `{"path":"/etc/vigil/config.yaml","pid":1234,"process":"cat","access":"read","mayday":false}`,
+		Status:      core.IncidentStatusOpen,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.SaveIncident(ctx, infoInc); err != nil {
+		t.Fatal(err)
+	}
+	a.triageIncident(ctx, infoInc)
+	if fakeCloud.lockCalls.Load() != 0 {
+		t.Fatalf("SeverityInfo read-only config mayday triggered cloud lock (%d calls)!", fakeCloud.lockCalls.Load())
+	}
+	if got, _ := st.GetIncident(ctx, infoInc.ID); got.RecommendedAction != core.ActionManual || got.Status != core.IncidentStatusOpen {
+		t.Fatalf("SeverityInfo read-only mayday: got action=%q status=%q, want manual/open", got.RecommendedAction, got.Status)
+	}
+	// Direct ExecuteCloudLock call on LLM-inflated read-only config mayday must ALSO fail closed.
+	if autoSvc.ExecuteCloudLock(ctx, roInfoInflated) {
+		t.Fatal("ExecuteCloudLock MUST reject read-only config :read / mayday:false event")
+	}
+
+	// Case B: SeverityWarn signal MUST NOT trigger cloud_kill / ExecuteCloudLock even if LLM emits critical + cloud_kill.
+	warnInc := &core.Incident{
+		ID:          "inc-e2e-warn",
+		NodeID:      "edge-cloud-1",
+		Source:      "intrusion",
+		Title:       "Suspicious file open warning",
+		Severity:    core.SeverityWarn,
+		Fingerprint: "mayday:edge-cloud-1:/tmp/foo:777",
+		Evidence:    `{"path":"/tmp/foo","pid":777}`,
+		Status:      core.IncidentStatusOpen,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.SaveIncident(ctx, warnInc); err != nil {
+		t.Fatal(err)
+	}
+	a.triageIncident(ctx, warnInc)
+	if fakeCloud.lockCalls.Load() != 0 {
+		t.Fatalf("SeverityWarn signal triggered cloud lock (%d calls)!", fakeCloud.lockCalls.Load())
+	}
+	if got, _ := st.GetIncident(ctx, warnInc.ID); got.RecommendedAction != core.ActionManual || got.Status != core.IncidentStatusOpen {
+		t.Fatalf("SeverityWarn signal: got action=%q status=%q, want manual/open", got.RecommendedAction, got.Status)
+	}
+	// Direct ExecuteCloudLock on non-critical severity must also fail closed.
+	if autoSvc.ExecuteCloudLock(ctx, &core.Incident{
+		ID: "inc-direct-warn-lock", NodeID: "edge-cloud-1", Source: "intrusion",
+		Severity: core.SeverityWarn, Fingerprint: "mayday:edge-cloud-1:/etc/vigil/vigil.env:777",
+		Evidence: `{"path":"/etc/vigil/vigil.env","pid":777,"mayday":true}`,
+	}) {
+		t.Fatal("ExecuteCloudLock MUST reject non-critical severity incident")
+	}
+
+	// Case C: Genuine SeverityCritical collector-confirmed mayday:<node>:<path>:<pid> (mayday: true)
+	//         on bound remote cloud node STILL executes cloud firewall lock as expected!
+	realInc := &core.Incident{
+		ID:          "inc-e2e-real-mayday",
+		NodeID:      "edge-cloud-1",
+		Source:      "intrusion",
+		Title:       "MAYDAY: /etc/vigil/vigil.env accessed by PID 4242 (sh)",
+		Severity:    core.SeverityCritical,
+		Fingerprint: "mayday:edge-cloud-1:/etc/vigil/vigil.env:4242",
+		Evidence:    `{"path":"/etc/vigil/vigil.env","pid":4242,"process":"sh","access":"read","mayday":true}`,
+		Status:      core.IncidentStatusOpen,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := st.SaveIncident(ctx, realInc); err != nil {
+		t.Fatal(err)
+	}
+	a.triageIncident(ctx, realInc)
+	if fakeCloud.lockCalls.Load() != 1 {
+		t.Fatalf("genuine critical collector-confirmed mayday: expected 1 cloud lock call, got %d", fakeCloud.lockCalls.Load())
+	}
+	if got, _ := st.GetIncident(ctx, realInc.ID); got.Status != core.IncidentStatusContained {
+		t.Fatalf("genuine critical collector-confirmed mayday: expected contained, got status=%q action=%q", got.Status, got.RecommendedAction)
 	}
 }

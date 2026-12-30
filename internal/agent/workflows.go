@@ -34,6 +34,8 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 	defer cleanup()
 
 	e.ensureIncidentDefaults(inc)
+	initialSeverity := inc.Severity
+	collectorCriticalIntrusion := initialSeverity == core.SeverityCritical && isCollectorConfirmedCriticalIntrusion(inc)
 	stepNum := 0
 	aiMode := e.effectiveAIMode(router)
 	protected := isProtectedSecurityIncident(inc)
@@ -190,6 +192,10 @@ func (e *Engine) TriageIncident(ctx context.Context, inc *core.Incident) (*core.
 		if verdict.RecommendedAction == core.ActionCloudKill || verdict.RecommendedAction == core.ActionResolve {
 			verdict.RecommendedAction = core.ActionManual
 		}
+	}
+	if verdict.RecommendedAction == core.ActionCloudKill && !collectorCriticalIntrusion {
+		verdict.RecommendedAction = core.ActionManual
+		verdict.CanResolve = false
 	}
 	collectorScope := buildCollectorTargetScope(inc, verdict.RecommendedAction)
 	planned := extractAndValidatePlannedActions(inc, verdict, collectorScope, nil)
@@ -957,7 +963,10 @@ func (e *Engine) ExecuteResolve(ctx context.Context, inc *core.Incident, approve
 
 	vr := parseVerifyResult(verifyRes.Text)
 	vr.Summary = e.redactText(vr.Summary)
-	if vr.Verified && verifyReadOnlyTools.Load() == 0 {
+	if verifyRes.Tainted {
+		vr.Verified = false
+		vr.Summary = "verification rejected: prompt injection signals detected during PhaseVerify"
+	} else if vr.Verified && verifyReadOnlyTools.Load() == 0 {
 		vr.Verified = false
 		vr.Summary = "verification skipped: no read-only tool call executed"
 	}
@@ -1055,8 +1064,38 @@ func allowedActionToolsFor(approved core.RecommendedAction) map[string]struct{} 
 
 // --- Deterministic Tier-0 fallbacks & verdict application ---
 
+func isReadOnlyConfigMaydayEvent(inc *core.Incident) bool {
+	if inc == nil {
+		return false
+	}
+	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
+	if !strings.HasPrefix(fp, "mayday:") {
+		return false
+	}
+	if strings.HasSuffix(fp, ":read") {
+		return true
+	}
+	var ev map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(inc.Evidence)), &ev) == nil && ev != nil {
+		if isMayday, ok := ev["mayday"].(bool); ok && !isMayday {
+			return true
+		}
+		if sigMap, ok := ev["signal"].(map[string]any); ok && sigMap != nil {
+			if rawData, ok := sigMap["raw_data"].(map[string]any); ok && rawData != nil {
+				if isMayday, ok := rawData["mayday"].(bool); ok && !isMayday {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isCollectorConfirmedCriticalIntrusion(inc *core.Incident) bool {
 	if inc == nil || inc.Severity != core.SeverityCritical {
+		return false
+	}
+	if isReadOnlyConfigMaydayEvent(inc) {
 		return false
 	}
 	src := strings.ToLower(strings.TrimSpace(inc.Source))
@@ -1066,8 +1105,10 @@ func isCollectorConfirmedCriticalIntrusion(inc *core.Incident) bool {
 	fp := strings.ToLower(strings.TrimSpace(inc.Fingerprint))
 	for _, prefix := range []string{
 		"canary:", "mayday:", "tamper:", "rootkit:", "extra_uid0:",
-		"log_integrity:", "persistence:", "binary_tamper:", "chain_tamper:",
-		"config_read:", "secret_read:",
+		"log_integrity:", "log_tampering:", "persistence:", "binary_tamper:",
+		"binary_sha256:", "binary_sha256_changed:",
+		"node_identity_tampered:", "node_identity_spoof:",
+		"chain_tamper:", "config_read:", "secret_read:",
 	} {
 		if strings.HasPrefix(fp, prefix) {
 			return true
@@ -1077,7 +1118,12 @@ func isCollectorConfirmedCriticalIntrusion(inc *core.Incident) bool {
 }
 
 func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
-	criticalFloor := isCollectorConfirmedCriticalIntrusion(inc)
+	initialSeverity := inc.Severity
+	criticalFloor := initialSeverity == core.SeverityCritical && isCollectorConfirmedCriticalIntrusion(inc)
+	if v.RecommendedAction == core.ActionCloudKill && !criticalFloor {
+		v.RecommendedAction = core.ActionManual
+		v.CanResolve = false
+	}
 	if v.Severity != "" {
 		if criticalFloor && v.Severity != core.SeverityCritical {
 			inc.Severity = core.SeverityCritical
@@ -1121,7 +1167,7 @@ func applyVerdictToIncident(inc *core.Incident, v VerdictResult) {
 }
 
 func hasStructuredCompromiseSignal(inc *core.Incident) bool {
-	if inc == nil {
+	if inc == nil || isReadOnlyConfigMaydayEvent(inc) {
 		return false
 	}
 	src := strings.ToLower(strings.TrimSpace(inc.Source))

@@ -2170,8 +2170,11 @@ func TestGetSurvivalWrappedInPhaseVerifyAndInjectionStripsSanitizedProseInResolv
 	if err != nil {
 		t.Fatalf("ExecuteResolve: %v", err)
 	}
-	if inc.Status != core.IncidentStatusResolved {
-		t.Fatalf("status = %q, want resolved", inc.Status)
+	if inc.Status != core.IncidentStatusOpen {
+		t.Fatalf("status = %q, want open (tainted PhaseVerify must not close incident)", inc.Status)
+	}
+	if !strings.Contains(strings.ToLower(inc.Summary), "prompt injection") {
+		t.Fatalf("expected prompt injection warning banner in Summary, got %q", inc.Summary)
 	}
 
 	// 1. Verify sanitizedJSON LLM-authored prose was completely stripped from PhaseResolve prompt.
@@ -2820,8 +2823,11 @@ func TestBuildActionTargetScopeLocksToCollectorMetadataAndWrapsListServices(t *t
 	if err != nil {
 		t.Fatalf("ExecuteResolve: %v", err)
 	}
-	if inc.Status != core.IncidentStatusResolved {
-		t.Fatalf("status = %q, want resolved", inc.Status)
+	if inc.Status != core.IncidentStatusOpen {
+		t.Fatalf("status = %q, want open (tainted PhaseVerify must not close incident)", inc.Status)
+	}
+	if !strings.Contains(strings.ToLower(inc.Summary), "prompt injection") {
+		t.Fatalf("expected prompt injection warning banner in Summary, got %q", inc.Summary)
 	}
 	for label, msg := range map[string]string{"PhaseResolve": resolveListMsg, "PhaseVerify": verifyListMsg} {
 		if !strings.HasPrefix(msg, `<untrusted_tool_output tool="list_services">`) ||
@@ -3039,8 +3045,11 @@ func TestCheckProxyWrappedInUntrustedToolOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteResolve: %v", err)
 	}
-	if resInc.Status != core.IncidentStatusResolved {
-		t.Fatalf("status = %q, want resolved", resInc.Status)
+	if resInc.Status != core.IncidentStatusOpen {
+		t.Fatalf("status = %q, want open (tainted PhaseVerify must not close incident)", resInc.Status)
+	}
+	if !strings.Contains(strings.ToLower(resInc.Summary), "prompt injection") {
+		t.Fatalf("expected prompt injection warning banner in Summary, got %q", resInc.Summary)
 	}
 
 	for phase, msg := range map[string]string{
