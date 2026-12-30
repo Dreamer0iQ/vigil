@@ -6,7 +6,7 @@ section: admin
 priority: optional
 maintainer: "vigil maintainers <security@github.com/Dreamer0iQ/vigil>"
 description: |
-  Unprivileged central witness Hub control plane for vigil.
+  Unprivileged central witness Hub control plane (User=vigil-hub) for vigil.
   Includes Web UI, Telegram bot, LLM triage engine, and append-only event_chain ledger.
 vendor: Dreamer0iQ
 homepage: "https://github.com/Dreamer0iQ/vigil"

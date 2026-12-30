@@ -194,6 +194,7 @@ jobs:
               "${OUT_DIR}/vigil-cli" version
             fi
             tar -czf "dist/vigil-linux-${arch}.tar.gz" -C "${OUT_DIR}" vigil
+            tar -czf "dist/vigil-cli-linux-${arch}.tar.gz" -C "${OUT_DIR}" vigil-cli
           done
 
           for arch in amd64 arm64; do
@@ -210,6 +211,10 @@ jobs:
               go build -trimpath -ldflags "${LDFLAGS}" -o dist/vigil ./cmd/vigil
             tar -czf "dist/vigil-darwin-${arch}.tar.gz" -C dist vigil
             rm -f dist/vigil
+            GOOS=darwin GOARCH="${arch}" CGO_ENABLED=0 \
+              go build -trimpath -ldflags "${LDFLAGS}" -o dist/vigil-cli ./cmd/vigil-cli
+            tar -czf "dist/vigil-cli-darwin-${arch}.tar.gz" -C dist vigil-cli
+            rm -f dist/vigil-cli
           done
 
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
@@ -217,12 +222,22 @@ jobs:
           (cd dist && zip -q vigil-windows-amd64.zip vigil.exe)
           rm -f dist/vigil.exe
 
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags "${LDFLAGS}" -o dist/vigil-cli.exe ./cmd/vigil-cli
+          (cd dist && zip -q vigil-cli-windows-amd64.zip vigil-cli.exe)
+          rm -f dist/vigil-cli.exe
+
           (cd dist && sha256sum \
             vigil-linux-amd64.tar.gz \
             vigil-linux-arm64.tar.gz \
             vigil-darwin-arm64.tar.gz \
             vigil-darwin-amd64.tar.gz \
             vigil-windows-amd64.zip \
+            vigil-cli-linux-amd64.tar.gz \
+            vigil-cli-linux-arm64.tar.gz \
+            vigil-cli-darwin-arm64.tar.gz \
+            vigil-cli-darwin-amd64.tar.gz \
+            vigil-cli-windows-amd64.zip \
             *.deb \
             *.rpm \
             vigil-sbom.cdx.json > checksums.txt)
@@ -248,6 +263,11 @@ jobs:
             dist/vigil-darwin-arm64.tar.gz
             dist/vigil-darwin-amd64.tar.gz
             dist/vigil-windows-amd64.zip
+            dist/vigil-cli-linux-amd64.tar.gz
+            dist/vigil-cli-linux-arm64.tar.gz
+            dist/vigil-cli-darwin-arm64.tar.gz
+            dist/vigil-cli-darwin-amd64.tar.gz
+            dist/vigil-cli-windows-amd64.zip
             dist/*.deb
             dist/*.rpm
             dist/checksums.txt
@@ -265,6 +285,11 @@ jobs:
             dist/vigil-darwin-arm64.tar.gz
             dist/vigil-darwin-amd64.tar.gz
             dist/vigil-windows-amd64.zip
+            dist/vigil-cli-linux-amd64.tar.gz
+            dist/vigil-cli-linux-arm64.tar.gz
+            dist/vigil-cli-darwin-arm64.tar.gz
+            dist/vigil-cli-darwin-amd64.tar.gz
+            dist/vigil-cli-windows-amd64.zip
             dist/*.deb
             dist/*.rpm
             dist/checksums.txt

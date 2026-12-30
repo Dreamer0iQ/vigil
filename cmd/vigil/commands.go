@@ -25,6 +25,7 @@ import (
 
 	"vigil/internal/agent"
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/collector"
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -110,7 +111,7 @@ func runStatus(cfgPath string, args []string) error {
 			return fmt.Errorf("unknown argument %q (usage: vigil status [--json])", a)
 		}
 	}
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -197,18 +198,18 @@ func runStatus(cfgPath string, args []string) error {
 		return enc.Encode(report)
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("status  role=%s  node=%s", cfg.Role, cfg.NodeName))
+	st.Header(os.Stdout, fmt.Sprintf("status  role=%s  node=%s", cfg.Role, cfg.NodeName))
 
 	// Survival summary.
-	st.section(os.Stdout, "Survival")
-	statusColor := st.green(strings.ToUpper(string(m.Status)))
+	st.Section(os.Stdout, "Survival")
+	statusColor := st.Green(strings.ToUpper(string(m.Status)))
 	if m.Status == core.SurvivalPressure {
-		statusColor = st.yellow(strings.ToUpper(string(m.Status)))
+		statusColor = st.Yellow(strings.ToUpper(string(m.Status)))
 	} else if m.Status == core.SurvivalCritical {
-		statusColor = st.red(strings.ToUpper(string(m.Status)))
+		statusColor = st.Red(strings.ToUpper(string(m.Status)))
 	}
 
-	tw := newTable(os.Stdout)
+	tw := cli.NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  Health\t%s\n", statusColor)
 	fmt.Fprintf(tw, "  PSI (10s)\tcpu=%.2f%%  mem=%.2f%%  io=%.2f%%\n", m.PSI.CPU.SomeAvg10, m.PSI.Mem.SomeAvg10, m.PSI.IO.SomeAvg10)
 	fmt.Fprintf(tw, "  Load / CPU\t%.2f %.2f %.2f (%d cores)  cpu=%.1f%%  iowait=%.1f%%  steal=%.1f%%\n",
@@ -217,68 +218,68 @@ func runStatus(cfgPath string, args []string) error {
 	if m.MemLeakMBPerMin > 0.1 {
 		memNote = fmt.Sprintf("  trend=+%.1fMB/min", m.MemLeakMBPerMin)
 	}
-	fmt.Fprintf(tw, "  Memory\t%s avail / %s total%s\n", humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes), memNote)
-	fmt.Fprintf(tw, "  Disk /\t%.1f%% used (%s free)  inodes=%.1f%%\n", m.DiskPct, humanBytes(m.DiskFreeBytes), m.InodesPct)
+	fmt.Fprintf(tw, "  Memory\t%s avail / %s total%s\n", cli.HumanBytes(m.MemAvailBytes), cli.HumanBytes(m.MemTotalBytes), memNote)
+	fmt.Fprintf(tw, "  Disk /\t%.1f%% used (%s free)  inodes=%.1f%%\n", m.DiskPct, cli.HumanBytes(m.DiskFreeBytes), m.InodesPct)
 	if m.ConntrackMax > 0 {
 		fmt.Fprintf(tw, "  Conntrack\t%d / %d\n", m.ConntrackCount, m.ConntrackMax)
 	}
 	_ = tw.Flush()
 
 	if len(m.TopMem) > 0 || len(m.TopCPU) > 0 {
-		st.section(os.Stdout, "Top Offenders")
-		tw = newTable(os.Stdout)
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.dim("PID"), st.dim("NAME"), st.dim("CPU%"), st.dim("RSS"))
+		st.Section(os.Stdout, "Top Offenders")
+		tw = cli.NewTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.Dim("PID"), st.Dim("NAME"), st.Dim("CPU%"), st.Dim("RSS"))
 		shown := map[int]struct{}{}
 		for _, p := range append(m.TopCPU, m.TopMem...) {
 			if _, ok := shown[p.PID]; ok || len(shown) >= 5 {
 				continue
 			}
 			shown[p.PID] = struct{}{}
-			fmt.Fprintf(tw, "  %d\t%s\t%.1f\t%s\n", p.PID, truncate(cleanTerm(p.Name), 24), p.CPUPct, humanBytes(p.RSSBytes))
+			fmt.Fprintf(tw, "  %d\t%s\t%.1f\t%s\n", p.PID, cli.Truncate(cli.CleanTerm(p.Name), 24), p.CPUPct, cli.HumanBytes(p.RSSBytes))
 		}
 		_ = tw.Flush()
 	}
 
 	// Exposed ports.
-	st.section(os.Stdout, fmt.Sprintf("Listening Ports (%d)", len(ports)))
+	st.Section(os.Stdout, fmt.Sprintf("Listening Ports (%d)", len(ports)))
 	if len(ports) == 0 {
-		fmt.Fprintf(os.Stdout, "  %s\n", st.dim("none detected"))
+		fmt.Fprintf(os.Stdout, "  %s\n", st.Dim("none detected"))
 	} else {
-		tw = newTable(os.Stdout)
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", st.dim("ADDR"), st.dim("SCOPE"), st.dim("PID"), st.dim("PROCESS"), st.dim("FLAGS"))
+		tw = cli.NewTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", st.Dim("ADDR"), st.Dim("SCOPE"), st.Dim("PID"), st.Dim("PROCESS"), st.Dim("FLAGS"))
 		for _, p := range ports {
 			scope := "local"
 			if p.Public {
-				scope = st.yellow("public")
+				scope = st.Yellow("public")
 			}
 			flags := strings.Join(p.Warnings, ",")
 			if p.OpenProxy {
-				flags = st.red("OPEN_PROXY")
+				flags = st.Red("OPEN_PROXY")
 			} else if p.LoopbackSSRF {
-				flags = st.red("SSRF")
+				flags = st.Red("SSRF")
 			}
-			fmt.Fprintf(tw, "  %s:%d\t%s\t%d\t%s\t%s\n", p.LocalAddr, p.Port, scope, p.PID, truncate(cleanTerm(p.ProcessName), 20), cleanTerm(flags))
+			fmt.Fprintf(tw, "  %s:%d\t%s\t%d\t%s\t%s\n", p.LocalAddr, p.Port, scope, p.PID, cli.Truncate(cli.CleanTerm(p.ProcessName), 20), cli.CleanTerm(flags))
 		}
 		_ = tw.Flush()
 	}
 
 	// Services.
-	st.section(os.Stdout, fmt.Sprintf("Services (%d)", len(svcs)))
+	st.Section(os.Stdout, fmt.Sprintf("Services (%d)", len(svcs)))
 	if len(svcs) == 0 {
-		fmt.Fprintf(os.Stdout, "  %s\n", st.dim("none detected"))
+		fmt.Fprintf(os.Stdout, "  %s\n", st.Dim("none detected"))
 	} else {
-		tw = newTable(os.Stdout)
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.dim("KIND"), st.dim("NAME"), st.dim("STATE"), st.dim("FLAGS"))
+		tw = cli.NewTable(os.Stdout)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", st.Dim("KIND"), st.Dim("NAME"), st.Dim("STATE"), st.Dim("FLAGS"))
 		limit := len(svcs)
 		if limit > 15 {
 			limit = 15
 		}
 		for _, s := range svcs[:limit] {
-			state := cleanTerm(s.State)
+			state := cli.CleanTerm(s.State)
 			if s.Active && s.Healthy {
-				state = st.green(state)
+				state = st.Green(state)
 			} else if !s.Active {
-				state = st.yellow(state)
+				state = st.Yellow(state)
 			}
 			var fl []string
 			if s.Privileged {
@@ -287,35 +288,35 @@ func runStatus(cfgPath string, args []string) error {
 			if s.DockerSockMounted {
 				fl = append(fl, "docker.sock")
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", cleanTerm(s.Kind), truncate(cleanTerm(s.Name), 32), state, strings.Join(fl, ","))
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", cli.CleanTerm(s.Kind), cli.Truncate(cli.CleanTerm(s.Name), 32), state, strings.Join(fl, ","))
 		}
 		_ = tw.Flush()
 	}
 
 	if openIncidents != nil {
-		st.section(os.Stdout, "Incidents")
+		st.Section(os.Stdout, "Incidents")
 		if *openIncidents > 0 {
-			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.yellow(fmt.Sprintf("%d", *openIncidents)))
+			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.Yellow(fmt.Sprintf("%d", *openIncidents)))
 		} else {
-			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.green("0"))
+			fmt.Fprintf(os.Stdout, "  Open incidents\t%s\n", st.Green("0"))
 		}
 	}
 
 	if dailySpend != nil {
-		st.section(os.Stdout, "LLM Spend (UTC Today)")
+		st.Section(os.Stdout, "LLM Spend (UTC Today)")
 		fmt.Fprintf(os.Stdout, "  $%.4f / $%.2f  (%d calls, %d in, %d out, %d cached)\n",
 			dailySpend.TotalUSD, cfg.Provider.DailyBudgetUSD, dailySpend.Calls, dailySpend.TokensIn, dailySpend.TokensOut, dailySpend.CachedTokens)
 	}
 
-	if hintVer := cachedUpdateHintVersion(Version, "", true); hintVer != "" {
-		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ vigil %s available — run 'sudo vigil upd' to update", cleanTerm(hintVer))))
+	if hintVer := cli.CachedUpdateHintVersion(Version, "", true); hintVer != "" {
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.Dim(fmt.Sprintf("↑ vigil %s available — run 'sudo vigil upd' to update", cli.CleanTerm(hintVer))))
 	}
 
 	return nil
 }
 
 func runScan(cfgPath string) error {
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -325,7 +326,7 @@ func runScan(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	st.header(os.Stdout, fmt.Sprintf("scan  node=%s", cfg.NodeName))
+	st.Header(os.Stdout, fmt.Sprintf("scan  node=%s", cfg.NodeName))
 	guard := policy.NewGuard(cfg)
 	watchLogs := app.DefaultWatchLogs(cfg)
 	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
@@ -349,7 +350,7 @@ func runScan(cfgPath string) error {
 			if c.Name() == vulns.Name() {
 				vulnErr = cErr
 			}
-			st.warn(os.Stdout, "%s collector error: %v", c.Name(), cErr)
+			st.Warn(os.Stdout, "%s collector error: %v", c.Name(), cErr)
 			continue
 		}
 		all = append(all, sigs...)
@@ -376,14 +377,14 @@ func runScan(cfgPath string) error {
 	}
 
 	if len(all) == 0 {
-		st.ok(os.Stdout, "clean — zero findings across exposure, services, intrusion, survival, ddos/logs, and vulns")
+		st.OK(os.Stdout, "clean — zero findings across exposure, services, intrusion, survival, ddos/logs, and vulns")
 		return nil
 	}
 
-	tw := newTable(os.Stdout)
-	fmt.Fprintf(tw, "  %s\t%s\t%s\n", st.dim("SEVERITY"), st.dim("SOURCE"), st.dim("FINDING"))
+	tw := cli.NewTable(os.Stdout)
+	fmt.Fprintf(tw, "  %s\t%s\t%s\n", st.Dim("SEVERITY"), st.Dim("SOURCE"), st.Dim("FINDING"))
 	for _, sig := range all {
-		fmt.Fprintf(tw, "  %s\t%s\t%s\n", severityBadge(st, cleanTerm(string(sig.Severity))), cleanTerm(sig.Source), truncate(cleanTerm(sig.Title), 72))
+		fmt.Fprintf(tw, "  %s\t%s\t%s\n", cli.SeverityBadge(st, cli.CleanTerm(string(sig.Severity))), cli.CleanTerm(sig.Source), cli.Truncate(cli.CleanTerm(sig.Title), 72))
 	}
 	_ = tw.Flush()
 	fmt.Fprintf(os.Stdout, "\n  %d finding(s)\n", len(all))
@@ -425,7 +426,7 @@ func hasConfiguredLLM(p config.ProviderConfig) bool {
 }
 
 func runHunt(cfgPath string) error {
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -435,11 +436,11 @@ func runHunt(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	st.header(os.Stdout, fmt.Sprintf("hunt  node=%s", cfg.NodeName))
+	st.Header(os.Stdout, fmt.Sprintf("hunt  node=%s", cfg.NodeName))
 
 	if !hasConfiguredLLM(cfg.Provider) {
-		st.warn(os.Stdout, "no LLM API key configured — running deterministic deep security summary")
-		st.info(os.Stdout, "configure with: vigil setup --provider openrouter --api-key <key>")
+		st.Warn(os.Stdout, "no LLM API key configured — running deterministic deep security summary")
+		st.Info(os.Stdout, "configure with: vigil setup --provider openrouter --api-key <key>")
 		fmt.Fprintln(os.Stdout)
 		return runScan(cfgPath)
 	}
@@ -452,29 +453,29 @@ func runHunt(cfgPath string) error {
 
 	router := llm.NewRouter(cfg.Provider, sub.Store)
 	engine := agent.New(router, sub.Registry, sub.Store, sub.Bus)
-	st.info(os.Stdout, "running AI threat hunt via %s (%s)...", cfg.Provider.Preset, cfg.Provider.Model)
+	st.Info(os.Stdout, "running AI threat hunt via %s (%s)...", cfg.Provider.Preset, cfg.Provider.Model)
 
 	inc, err := engine.RunThreatHunt(ctx, cfg.NodeName)
 	if err != nil {
 		return fmt.Errorf("threat hunt failed: %w", err)
 	}
 	if inc == nil {
-		st.ok(os.Stdout, "threat hunt finished — no suspicious activity reported")
+		st.OK(os.Stdout, "threat hunt finished — no suspicious activity reported")
 		return nil
 	}
 
-	fmt.Fprintf(os.Stdout, "\n  %s  %s\n", severityBadge(st, cleanTerm(string(inc.Severity))), st.bold(cleanTerm(inc.Title)))
+	fmt.Fprintf(os.Stdout, "\n  %s  %s\n", cli.SeverityBadge(st, cli.CleanTerm(string(inc.Severity))), st.Bold(cli.CleanTerm(inc.Title)))
 	if inc.Verdict != "" {
-		fmt.Fprintf(os.Stdout, "  verdict: %s  action: %s\n", cleanTerm(string(inc.Verdict)), cleanTerm(string(inc.RecommendedAction)))
+		fmt.Fprintf(os.Stdout, "  verdict: %s  action: %s\n", cli.CleanTerm(string(inc.Verdict)), cli.CleanTerm(string(inc.RecommendedAction)))
 	}
 	if inc.Summary != "" {
-		fmt.Fprintf(os.Stdout, "\n  %s\n", cleanTermMultiline(inc.Summary))
+		fmt.Fprintf(os.Stdout, "\n  %s\n", cli.CleanTermMultiline(inc.Summary))
 	}
 	return nil
 }
 
 func runVulns(cfgPath string) error {
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -484,7 +485,7 @@ func runVulns(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	st.header(os.Stdout, fmt.Sprintf("vulns  node=%s", cfg.NodeName))
+	st.Header(os.Stdout, fmt.Sprintf("vulns  node=%s", cfg.NodeName))
 	exposure := collector.NewExposureCollector(cfg.NodeName, 30*time.Second)
 	_, _ = exposure.Collect(ctx)
 	ports := exposure.LatestPorts()
@@ -492,34 +493,34 @@ func runVulns(cfgPath string) error {
 	vulns := collector.NewVulnsCollector(cfg.NodeName, 6*time.Hour, filepath.Join(cfg.DataDir, "vulns-cache.json"))
 	vulns.SetPortsProvider(exposure.LatestPorts)
 	pkgs := vulns.CollectInventory(ctx)
-	st.info(os.Stdout, "inventoried %d package(s)/module(s); querying OSV.dev + CISA KEV...", len(pkgs))
+	st.Info(os.Stdout, "inventoried %d package(s)/module(s); querying OSV.dev + CISA KEV...", len(pkgs))
 
 	_, cErr := vulns.Collect(ctx)
 	if cErr != nil {
-		st.warn(os.Stdout, "vuln check warning: %v", cErr)
+		st.Warn(os.Stdout, "vuln check warning: %v", cErr)
 	}
 	findings := vulns.LatestVulns()
 	if len(findings) == 0 {
-		st.ok(os.Stdout, "no known vulnerabilities matched")
+		st.OK(os.Stdout, "no known vulnerabilities matched")
 	} else {
-		tw := newTable(os.Stdout)
+		tw := cli.NewTable(os.Stdout)
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-			st.dim("CVE"), st.dim("CVSS"), st.dim("KEV"), st.dim("SCOPE"), st.dim("PACKAGE"), st.dim("PATCH"))
+			st.Dim("CVE"), st.Dim("CVSS"), st.Dim("KEV"), st.Dim("SCOPE"), st.Dim("PACKAGE"), st.Dim("PATCH"))
 		for _, f := range findings {
-			kev := st.dim("-")
+			kev := st.Dim("-")
 			if f.KEV {
-				kev = st.red("KEV")
+				kev = st.Red("KEV")
 			}
 			scope := "local"
 			if f.Exposed {
-				scope = st.red("exposed")
+				scope = st.Red("exposed")
 			}
-			patch := cleanTerm(f.PatchVersion)
+			patch := cli.CleanTerm(f.PatchVersion)
 			if patch == "" {
-				patch = st.dim("none")
+				patch = st.Dim("none")
 			}
 			fmt.Fprintf(tw, "  %s\t%.1f\t%s\t%s\t%s@%s\t%s\n",
-				cleanTerm(f.CVE), f.CVSS, kev, scope, cleanTerm(f.Pkg), cleanTerm(f.Version), patch)
+				cli.CleanTerm(f.CVE), f.CVSS, kev, scope, cli.CleanTerm(f.Pkg), cli.CleanTerm(f.Version), patch)
 		}
 		_ = tw.Flush()
 	}
@@ -531,9 +532,9 @@ func runVulns(cfgPath string) error {
 			if syncer, ok := dbStore.(core.VulnSyncStore); ok {
 				reconciled, sErr := syncer.SyncNodeVulns(dbCtx, cfg.NodeName, findings, cErr == nil)
 				if sErr != nil {
-					st.warn(os.Stdout, "failed to sync findings to %s: %v", driverName, sErr)
+					st.Warn(os.Stdout, "failed to sync findings to %s: %v", driverName, sErr)
 				} else if len(findings) > 0 || reconciled > 0 {
-					st.ok(os.Stdout, "synced %d finding(s) to %s (reconciled %d fixed)", len(findings), driverName, reconciled)
+					st.OK(os.Stdout, "synced %d finding(s) to %s (reconciled %d fixed)", len(findings), driverName, reconciled)
 				}
 			} else {
 				saved := 0
@@ -544,12 +545,12 @@ func runVulns(cfgPath string) error {
 					}
 				}
 				if saved > 0 {
-					st.ok(os.Stdout, "persisted %d finding(s) to %s", saved, driverName)
+					st.OK(os.Stdout, "persisted %d finding(s) to %s", saved, driverName)
 				}
 			}
 			_ = dbStore.Close()
 		} else if len(findings) > 0 {
-			st.warn(os.Stdout, "%s unavailable — findings not persisted (%s)", driverName, cfg.DisplayDBTarget())
+			st.Warn(os.Stdout, "%s unavailable — findings not persisted (%s)", driverName, cfg.DisplayDBTarget())
 		}
 		dbCancel()
 	}
@@ -562,9 +563,9 @@ func runVulns(cfgPath string) error {
 		}
 	}
 	if len(aged) > 0 {
-		st.section(os.Stdout, "Aged Exposed Binaries (>=90d)")
+		st.Section(os.Stdout, "Aged Exposed Binaries (>=90d)")
 		for _, p := range aged {
-			fmt.Fprintf(os.Stdout, "  %s :%d %s (%.0f days old)\n", st.yellow(glyphWarn), p.Port, cleanTerm(p.ProcessName), p.BinaryAgeDays)
+			fmt.Fprintf(os.Stdout, "  %s :%d %s (%.0f days old)\n", st.Yellow(cli.GlyphWarn), p.Port, cli.CleanTerm(p.ProcessName), p.BinaryAgeDays)
 		}
 	}
 	return nil
@@ -699,7 +700,7 @@ func runWork(cfgPath string, args []string) error {
 		fmt.Fprintln(os.Stdout, "Open a quiet deploy/maintenance window (default 30m; critical/canary/tamper alerts are never muted).")
 		return nil
 	}
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	dur := 30 * time.Minute
 	if len(args) > 0 {
 		parsed, err := time.ParseDuration(args[0])
@@ -722,9 +723,9 @@ func runWork(cfgPath string, args []string) error {
 	}
 	defer selfConfigReadExitGrace()
 
-	st.header(os.Stdout, fmt.Sprintf("work window  %s", dur))
+	st.Header(os.Stdout, fmt.Sprintf("work window  %s", dur))
 	if cfg.Role == core.RoleNode {
-		st.info(os.Stdout, "node role has no local web API; trigger /work %s from Telegram on the hub", dur)
+		st.Info(os.Stdout, "node role has no local web API; trigger /work %s from Telegram on the hub", dur)
 		return nil
 	}
 
@@ -748,10 +749,10 @@ func runWork(cfgPath string, args []string) error {
 	// #nosec G704 -- CLI targets locally configured vigil daemon API
 	resp, err := client.Do(req)
 	if err != nil {
-		st.info(os.Stdout, "vigil daemon not reachable at %s — work window not activated", dialAddr)
-		fmt.Fprintf(os.Stdout, "  %s start daemon: vigil start -c %s\n", glyphArrow, cfgPath)
-		fmt.Fprintf(os.Stdout, "  %s or via Telegram: /work %s\n", glyphArrow, dur)
-		fmt.Fprintf(os.Stdout, "  %s note: critical, canary, and tamper alerts are never muted.\n", glyphArrow)
+		st.Info(os.Stdout, "vigil daemon not reachable at %s — work window not activated", dialAddr)
+		fmt.Fprintf(os.Stdout, "  %s start daemon: vigil start -c %s\n", cli.GlyphArrow, cfgPath)
+		fmt.Fprintf(os.Stdout, "  %s or via Telegram: /work %s\n", cli.GlyphArrow, dur)
+		fmt.Fprintf(os.Stdout, "  %s note: critical, canary, and tamper alerts are never muted.\n", cli.GlyphArrow)
 		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -774,9 +775,9 @@ func runWork(cfgPath string, args []string) error {
 	if t, tErr := time.Parse(time.RFC3339, result.Until); tErr == nil {
 		untilText = t.UTC().Format("15:04:05")
 	}
-	st.ok(os.Stdout, "work window active for %dm (until %s UTC)", minutes, untilText)
+	st.OK(os.Stdout, "work window active for %dm (until %s UTC)", minutes, untilText)
 	if result.Phase != "" {
-		st.info(os.Stdout, "phase: %s (critical, canary, and tamper alerts are never muted)", result.Phase)
+		st.Info(os.Stdout, "phase: %s (critical, canary, and tamper alerts are never muted)", result.Phase)
 	}
 	return nil
 }
@@ -793,10 +794,10 @@ func runAutonomy(cfgPath string, args []string) error {
 	}
 	defer selfConfigReadExitGrace()
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, "autonomous sentinel mode")
+	st := cli.NewStyler(os.Stdout)
+	st.Header(os.Stdout, "autonomous sentinel mode")
 	if cfg.Role == core.RoleNode {
-		st.info(os.Stdout, "node role has no local web API; trigger /auto on|off from Telegram or on the hub")
+		st.Info(os.Stdout, "node role has no local web API; trigger /auto on|off from Telegram or on the hub")
 		return nil
 	}
 
@@ -828,7 +829,7 @@ func runAutonomy(cfgPath string, args []string) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		if action == "status" {
-			st.info(os.Stdout, "daemon not reachable at %s; config policy.autonomous_mode = %t", dialAddr, cfg.Policy.AutonomousMode)
+			st.Info(os.Stdout, "daemon not reachable at %s; config policy.autonomous_mode = %t", dialAddr, cfg.Policy.AutonomousMode)
 			return nil
 		}
 		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
@@ -849,9 +850,9 @@ func runAutonomy(cfgPath string, args []string) error {
 	}
 	_ = json.Unmarshal(body, &result)
 	if result.AutonomousMode {
-		st.ok(os.Stdout, "Autonomous Sentinel Mode: ON")
+		st.OK(os.Stdout, "Autonomous Sentinel Mode: ON")
 	} else {
-		st.info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised)")
+		st.Info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised)")
 	}
 	return nil
 }
@@ -868,10 +869,10 @@ func runAIMode(cfgPath string, args []string) error {
 	}
 	defer selfConfigReadExitGrace()
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, "ai coverage mode")
+	st := cli.NewStyler(os.Stdout)
+	st.Header(os.Stdout, "ai coverage mode")
 	if cfg.Role == core.RoleNode {
-		st.info(os.Stdout, "node role has no local web API; change AI mode via /mode on Telegram or on the hub")
+		st.Info(os.Stdout, "node role has no local web API; change AI mode via /mode on Telegram or on the hub")
 		return nil
 	}
 
@@ -903,7 +904,7 @@ func runAIMode(cfgPath string, args []string) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		if mode == "status" {
-			st.info(os.Stdout, "daemon not reachable at %s; config provider.ai_mode = %s", dialAddr, cfg.Provider.EffectiveAIMode())
+			st.Info(os.Stdout, "daemon not reachable at %s; config provider.ai_mode = %s", dialAddr, cfg.Provider.EffectiveAIMode())
 			return nil
 		}
 		return fmt.Errorf("vigil daemon not reachable at %s: %w", dialAddr, err)
@@ -928,9 +929,9 @@ func runAIMode(cfgPath string, args []string) error {
 		applied = cfg.Provider.EffectiveAIMode()
 	}
 	if mode == "status" {
-		st.info(os.Stdout, "AI coverage mode: %s", applied)
+		st.Info(os.Stdout, "AI coverage mode: %s", applied)
 	} else {
-		st.ok(os.Stdout, "AI coverage mode set to: %s", applied)
+		st.OK(os.Stdout, "AI coverage mode set to: %s", applied)
 	}
 	return nil
 }
@@ -952,7 +953,7 @@ func runUndo(cfgPath string, args []string) error {
 		return fmt.Errorf("usage: vigil undo <actionID>")
 	}
 	actionID := strings.TrimSpace(args[0])
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -968,8 +969,8 @@ func runUndo(cfgPath string, args []string) error {
 
 	if err != nil {
 		slog.Warn("undo: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
-		stErr := newStyler(os.Stderr)
-		stErr.warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
+		stErr := cli.NewStyler(os.Stderr)
+		stErr.Warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
 		sub, err = undoBuildSubsystems(opCtx, cfg, cfgPath, false)
 		if err != nil {
 			return err
@@ -981,7 +982,7 @@ func runUndo(cfgPath string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("undo %s: %w", actionID, err)
 	}
-	st.ok(os.Stdout, "reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	st.OK(os.Stdout, "reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
 	return nil
 }
 
@@ -996,7 +997,7 @@ func runDeadmanRevert(cfgPath string, args []string) error {
 		return fmt.Errorf("usage: vigil deadman-revert <actionID>")
 	}
 	actionID := strings.TrimSpace(args[0])
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -1012,8 +1013,8 @@ func runDeadmanRevert(cfgPath string, args []string) error {
 
 	if err != nil {
 		slog.Warn("deadman-revert: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
-		stErr := newStyler(os.Stderr)
-		stErr.warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
+		stErr := cli.NewStyler(os.Stderr)
+		stErr.Warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
 		sub, err = undoBuildSubsystems(opCtx, cfg, cfgPath, false)
 		if err != nil {
 			return err
@@ -1025,7 +1026,7 @@ func runDeadmanRevert(cfgPath string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("deadman-revert %s: %w", actionID, err)
 	}
-	st.ok(os.Stdout, "auto-reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
+	st.OK(os.Stdout, "auto-reverted %s (%s %s)", rec.ID, rec.ActionType, rec.Target)
 	return nil
 }
 

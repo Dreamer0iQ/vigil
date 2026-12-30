@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/core"
 )
 
@@ -64,8 +65,8 @@ func dispatchLocalStart(cfgPath string) error {
 		return err
 	}
 	if !exists {
-		st := newStyler(os.Stdout)
-		st.warn(os.Stdout, "no config at %s; running with defaults (run 'vigil setup' to persist)", cfgPath)
+		st := cli.NewStyler(os.Stdout)
+		st.Warn(os.Stdout, "no config at %s; running with defaults (run 'vigil setup' to persist)", cfgPath)
 	}
 	applyRoleMemoryLimit(cfg.Role)
 	return app.Run(ctx, cfg, cfgPath)

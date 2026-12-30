@@ -27,6 +27,7 @@ import (
 	"unsafe"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
@@ -121,7 +122,7 @@ func writeSecretFileAtomic(targetPath string, data []byte) error {
 }
 
 func runSetup(cfgPath string, args []string) error {
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 
 	roleFlag := fs.String("role", "", "Operating role: solo, hub, or node")
@@ -226,7 +227,7 @@ func runSetup(cfgPath string, args []string) error {
 		cfg.DataDir = app.DefaultDataDirForConfig(cfgPath)
 	}
 
-	st.header(os.Stdout, "setup")
+	st.Header(os.Stdout, "setup")
 
 	// Determine role.
 	role := strings.ToLower(strings.TrimSpace(*roleFlag))
@@ -265,7 +266,7 @@ func runSetup(cfgPath string, args []string) error {
 	fps := parseSSHAuthorizedKeysFiles(sshFiles)
 	if len(fps) > 0 {
 		cfg.Security.OwnerSSHFingerprints = mergeUnique(cfg.Security.OwnerSSHFingerprints, fps)
-		st.ok(os.Stdout, "captured %d owner SSH key fingerprint(s)", len(fps))
+		st.OK(os.Stdout, "captured %d owner SSH key fingerprint(s)", len(fps))
 	}
 
 	// Track whether we stopped a running vigil.service before mutating /etc/vigil or keys/*
@@ -276,9 +277,9 @@ func runSetup(cfgPath string, args []string) error {
 			return
 		}
 		if setupServiceActiveFn() {
-			st.info(os.Stdout, "stopping active vigil.service before updating config and keys...")
+			st.Info(os.Stdout, "stopping active vigil.service before updating config and keys...")
 			if out, sErr := setupSystemctlFn("stop", "vigil"); sErr != nil {
-				st.warn(os.Stdout, "systemctl stop vigil failed: %v (%s)", sErr, strings.TrimSpace(string(out)))
+				st.Warn(os.Stdout, "systemctl stop vigil failed: %v (%s)", sErr, strings.TrimSpace(string(out)))
 			} else {
 				stoppedActiveService = true
 			}
@@ -324,7 +325,7 @@ func runSetup(cfgPath string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("create node keypair: %w", err)
 		}
-		st.ok(os.Stdout, "node keypair ready %s", hub.PubKeyFingerprint(pub))
+		st.OK(os.Stdout, "node keypair ready %s", hub.PubKeyFingerprint(pub))
 
 		// Persist pre-pinned Hub TLS CA/cert fingerprint atomically (0600) before first dial so
 		// TOFU join-token MITM is blocked from the very first TLS handshake.
@@ -333,7 +334,7 @@ func runSetup(cfgPath string, args []string) error {
 			if err := writeSecretFileAtomic(tlsFPPath, []byte(strings.TrimSpace(cfg.Hub.HubTLSCertFP)+"\n")); err != nil {
 				return fmt.Errorf("save hub TLS fingerprint: %w", err)
 			}
-			st.ok(os.Stdout, "hub TLS CA fingerprint pinned %s", cfg.Hub.HubTLSCertFP)
+			st.OK(os.Stdout, "hub TLS CA fingerprint pinned %s", cfg.Hub.HubTLSCertFP)
 		}
 
 		// Persist join token atomically with 0600 permissions if supplied.
@@ -342,7 +343,7 @@ func runSetup(cfgPath string, args []string) error {
 			if err := writeSecretFileAtomic(tPath, []byte(tok+"\n")); err != nil {
 				return fmt.Errorf("save join token: %w", err)
 			}
-			st.ok(os.Stdout, "join token saved to %s (0600)", tPath)
+			st.OK(os.Stdout, "join token saved to %s (0600)", tPath)
 		}
 	} else {
 		// Brain roles: solo or hub — configure SQLite (default for solo) or PostgreSQL 16 (default for hub).
@@ -409,7 +410,7 @@ func runSetup(cfgPath string, args []string) error {
 				// Display RedactedDSN() and read any new DSN without echo via promptSecret.
 				keepExistingDSN := false
 				if cfg.Database.DSN != "" {
-					st.info(os.Stdout, "existing PostgreSQL DSN: %s", cfg.Database.RedactedDSN())
+					st.Info(os.Stdout, "existing PostgreSQL DSN: %s", cfg.Database.RedactedDSN())
 					keepAns := strings.ToLower(promptDefault(reader, "Keep existing PostgreSQL DSN? (y/n)", "y"))
 					keepExistingDSN = keepAns == "y" || keepAns == "yes"
 				}
@@ -438,7 +439,7 @@ func runSetup(cfgPath string, args []string) error {
 
 		effectiveDriver := cfg.EffectiveDBDriver()
 		if cfg.Role == core.RoleHub && effectiveDriver == "sqlite" {
-			st.warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
+			st.Warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
 		}
 
 		if interactive {
@@ -446,12 +447,12 @@ func runSetup(cfgPath string, args []string) error {
 				pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				sqStore, sErr := store.OpenSQLite(pCtx, cfg.EffectiveDBPath())
 				if sErr != nil {
-					st.warn(os.Stdout, "SQLite open/migrate failed (%s): %v", cfg.EffectiveDBPath(), sErr)
+					st.Warn(os.Stdout, "SQLite open/migrate failed (%s): %v", cfg.EffectiveDBPath(), sErr)
 				} else {
 					if pingErr := sqStore.Ping(pCtx); pingErr != nil {
-						st.warn(os.Stdout, "SQLite ping failed (%s): %v", cfg.EffectiveDBPath(), pingErr)
+						st.Warn(os.Stdout, "SQLite ping failed (%s): %v", cfg.EffectiveDBPath(), pingErr)
 					} else {
-						st.ok(os.Stdout, "SQLite database ready (%s, WAL mode)", cfg.EffectiveDBPath())
+						st.OK(os.Stdout, "SQLite database ready (%s, WAL mode)", cfg.EffectiveDBPath())
 					}
 					_ = sqStore.Close()
 				}
@@ -462,7 +463,7 @@ func runSetup(cfgPath string, args []string) error {
 					pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					pgStore, pErr := store.Open(pCtx, cfg.Database.EffectiveDSN(), 2)
 					if pErr != nil {
-						st.warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
+						st.Warn(os.Stdout, "PostgreSQL not reachable (%s): %v", cfg.Database.RedactedDSN(), pErr)
 						pgHost := cfg.Database.Host
 						pgPort := cfg.Database.Port
 						pgUser := nonEmpty(cfg.Database.User, "vigil")
@@ -524,10 +525,10 @@ func runSetup(cfgPath string, args []string) error {
 									}
 								}
 								if runErr != nil {
-									st.warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
-									st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+									st.Warn(os.Stdout, "failed to start vigil-postgres: %v (%s)", runErr, strings.TrimSpace(string(out)))
+									st.Info(os.Stdout, "start manually: %s", dockerCmdRedacted)
 								} else {
-									st.ok(os.Stdout, "started standalone PostgreSQL 16 container (vigil-postgres on 127.0.0.1:%d); waiting for readiness…", pgPort)
+									st.OK(os.Stdout, "started standalone PostgreSQL 16 container (vigil-postgres on 127.0.0.1:%d); waiting for readiness…", pgPort)
 									ready := false
 									for attempt := 0; attempt < 10; attempt++ {
 										time.Sleep(time.Second)
@@ -545,22 +546,22 @@ func runSetup(cfgPath string, args []string) error {
 										}
 									}
 									if ready {
-										st.ok(os.Stdout, "PostgreSQL is ready (%s)", cfg.Database.RedactedDSN())
+										st.OK(os.Stdout, "PostgreSQL is ready (%s)", cfg.Database.RedactedDSN())
 									} else {
-										st.warn(os.Stdout, "PostgreSQL container started but did not accept connections yet; check 'docker logs vigil-postgres'")
+										st.Warn(os.Stdout, "PostgreSQL container started but did not accept connections yet; check 'docker logs vigil-postgres'")
 									}
 								}
 							} else {
-								st.info(os.Stdout, "start manually: %s", dockerCmdRedacted)
+								st.Info(os.Stdout, "start manually: %s", dockerCmdRedacted)
 							}
 						} else {
-							st.info(os.Stdout, "start standalone PostgreSQL 16: %s", dockerCmdRedacted)
+							st.Info(os.Stdout, "start standalone PostgreSQL 16: %s", dockerCmdRedacted)
 						}
 					} else {
 						if pingErr := pgStore.Ping(pCtx); pingErr != nil {
-							st.warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
+							st.Warn(os.Stdout, "PostgreSQL ping failed (%s): %v", cfg.Database.RedactedDSN(), pingErr)
 						} else {
-							st.ok(os.Stdout, "PostgreSQL reachable (%s)", cfg.Database.RedactedDSN())
+							st.OK(os.Stdout, "PostgreSQL reachable (%s)", cfg.Database.RedactedDSN())
 						}
 						_ = pgStore.Close()
 					}
@@ -630,14 +631,14 @@ func runSetup(cfgPath string, args []string) error {
 			if interactive {
 				nonce, nErr := telegram.GeneratePairingNonce()
 				if nErr != nil {
-					st.warn(os.Stdout, "could not generate Telegram pairing nonce: %v (set telegram.allowed_chat_ids later)", nErr)
+					st.Warn(os.Stdout, "could not generate Telegram pairing nonce: %v (set telegram.allowed_chat_ids later)", nErr)
 				} else {
-					st.info(os.Stdout, "Send '/start %s' to your Telegram bot within 90s to capture your chat ID...", nonce)
+					st.Info(os.Stdout, "Send '/start %s' to your Telegram bot within 90s to capture your chat ID...", nonce)
 					wCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 					id, name, wErr := setupWaitForPairedChatIDFn(wCtx, cfg.Telegram.BotToken, nonce)
 					cancel()
 					if wErr != nil {
-						st.warn(os.Stdout, "could not auto-detect Telegram chat ID: %v (set telegram.allowed_chat_ids later)", wErr)
+						st.Warn(os.Stdout, "could not auto-detect Telegram chat ID: %v (set telegram.allowed_chat_ids later)", wErr)
 					} else {
 						safeName := tui.SanitizeTerminalText(name, false)
 						confirmAns := strings.ToLower(strings.TrimSpace(promptDefault(
@@ -647,14 +648,14 @@ func runSetup(cfgPath string, args []string) error {
 						)))
 						if confirmAns == "y" || confirmAns == "yes" {
 							cfg.Telegram.AllowedChatIDs = mergeChatID(cfg.Telegram.AllowedChatIDs, id)
-							st.ok(os.Stdout, "authorized Telegram chat %d (%s)", id, safeName)
+							st.OK(os.Stdout, "authorized Telegram chat %d (%s)", id, safeName)
 						} else {
-							st.warn(os.Stdout, "Telegram chat %d (%s) not authorized — set telegram.allowed_chat_ids manually if needed", id, safeName)
+							st.Warn(os.Stdout, "Telegram chat %d (%s) not authorized — set telegram.allowed_chat_ids manually if needed", id, safeName)
 						}
 					}
 				}
 			} else {
-				st.warn(os.Stdout, "tg-token set without --tg-chat-id; run interactively or pass --tg-chat-id")
+				st.Warn(os.Stdout, "tg-token set without --tg-chat-id; run interactively or pass --tg-chat-id")
 			}
 		}
 
@@ -670,7 +671,7 @@ func runSetup(cfgPath string, args []string) error {
 				return fmt.Errorf("generate web token: %w", err)
 			}
 			cfg.Web.AuthToken = tok
-			st.ok(os.Stdout, "generated 32-byte web auth token (run 'sudo vigil token' to view it)")
+			st.OK(os.Stdout, "generated 32-byte web auth token (run 'sudo vigil token' to view it)")
 		}
 
 		// Hub-specific listener, public URL & Ed25519 keypair.
@@ -687,9 +688,9 @@ func runSetup(cfgPath string, args []string) error {
 				}
 			}
 			if strings.TrimSpace(cfg.Hub.URL) != "" {
-				st.ok(os.Stdout, "hub URL configured %s", cfg.Hub.URL)
+				st.OK(os.Stdout, "hub URL configured %s", cfg.Hub.URL)
 			} else {
-				st.warn(os.Stdout, "hub.url is unset; pass --hub-url wss://<host>:8443 so /addnode generates reachable join commands")
+				st.Warn(os.Stdout, "hub.url is unset; pass --hub-url wss://<host>:8443 so /addnode generates reachable join commands")
 			}
 			stopActiveServiceBeforeMutate()
 			hKeyPath := app.HubKeyPath(cfg)
@@ -698,7 +699,7 @@ func runSetup(cfgPath string, args []string) error {
 			if err != nil {
 				return fmt.Errorf("create hub keypair: %w", err)
 			}
-			st.ok(os.Stdout, "hub keypair ready %s", hub.PubKeyFingerprint(pub))
+			st.OK(os.Stdout, "hub keypair ready %s", hub.PubKeyFingerprint(pub))
 		}
 	}
 
@@ -725,7 +726,7 @@ func runSetup(cfgPath string, args []string) error {
 	if err := cfg.Save(cfgPath); err != nil {
 		return err
 	}
-	st.ok(os.Stdout, "saved config %s (0600)", cfgPath)
+	st.OK(os.Stdout, "saved config %s (0600)", cfgPath)
 
 	// Install hardened systemd unit when running as root.
 	shouldStart := *startDaemon || (*joinURL != "" && !visited["start"]) || (stoppedActiveService && !visited["start"])
@@ -743,31 +744,31 @@ func runSetup(cfgPath string, args []string) error {
 		}
 		unit, uErr := renderSystemdUnitChecked(binPath, cfgPath, cfg.Role, extraRW...)
 		if uErr != nil {
-			st.warn(os.Stdout, "refusing to write %s: %v", systemdUnitPath, uErr)
+			st.Warn(os.Stdout, "refusing to write %s: %v", systemdUnitPath, uErr)
 		} else if err := setupWriteUnitFileFn(systemdUnitPath, []byte(unit)); err != nil {
-			st.warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
+			st.Warn(os.Stdout, "failed to write %s: %v", systemdUnitPath, err)
 		} else {
-			st.ok(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
+			st.OK(os.Stdout, "wrote hardened systemd unit %s", systemdUnitPath)
 			if interactive && !shouldStart {
 				ans := strings.ToLower(promptDefault(reader, "Enable and start vigil service now? (y/n)", "y"))
 				shouldStart = ans == "y" || ans == "yes"
 			}
 			if shouldStart {
 				if out, err := setupSystemctlFn("daemon-reload"); err != nil {
-					st.warn(os.Stdout, "systemctl daemon-reload failed: %v (%s)", err, strings.TrimSpace(string(out)))
+					st.Warn(os.Stdout, "systemctl daemon-reload failed: %v (%s)", err, strings.TrimSpace(string(out)))
 				} else if out, err := setupSystemctlFn("enable", "vigil"); err != nil {
-					st.warn(os.Stdout, "systemctl enable vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
+					st.Warn(os.Stdout, "systemctl enable vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
 				} else if out, err := setupSystemctlFn("restart", "vigil"); err != nil {
-					st.warn(os.Stdout, "systemctl restart vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
+					st.Warn(os.Stdout, "systemctl restart vigil failed: %v (%s)", err, strings.TrimSpace(string(out)))
 				} else {
-					st.ok(os.Stdout, "vigil service enabled and started")
+					st.OK(os.Stdout, "vigil service enabled and started")
 				}
 			} else {
-				st.info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable vigil && systemctl restart vigil")
+				st.Info(os.Stdout, "enable with: systemctl daemon-reload && systemctl enable vigil && systemctl restart vigil")
 			}
 		}
 	} else if !*noSystemd && !setupIsRootFn() {
-		st.info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
+		st.Info(os.Stdout, "skipping systemd unit (non-root); start with: vigil start -c %s", cfgPath)
 	}
 
 	if cfg.Role == core.RoleSolo || cfg.Role == core.RoleHub {
@@ -776,11 +777,11 @@ func runSetup(cfgPath string, args []string) error {
 		if pErr != nil || port == "" {
 			port = "9090"
 		}
-		st.info(os.Stdout, "dashboard: http://%s (remote access: ssh -L %s:127.0.0.1:%s <user>@<server>)", listen, port, port)
-		st.info(os.Stdout, "view access token anytime with: sudo vigil token")
+		st.Info(os.Stdout, "dashboard: http://%s (remote access: ssh -L %s:127.0.0.1:%s <user>@<server>)", listen, port, port)
+		st.Info(os.Stdout, "view access token anytime with: sudo vigil token")
 	}
 	if cfg.Role == core.RoleHub {
-		st.info(os.Stdout, "add nodes via Telegram /addnode or Web UI (Nodes → Add Node)")
+		st.Info(os.Stdout, "add nodes via Telegram /addnode or Web UI (Nodes → Add Node)")
 	}
 	return nil
 }

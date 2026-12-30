@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/llm"
@@ -29,43 +30,43 @@ import (
 )
 
 func runDoctor(cfgPath string) error {
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
 	defer selfConfigReadExitGrace()
 
-	st.header(os.Stdout, fmt.Sprintf("doctor  %s/%s  %s", runtime.GOOS, runtime.GOARCH, runtime.Version()))
+	st.Header(os.Stdout, fmt.Sprintf("doctor  %s/%s  %s", runtime.GOOS, runtime.GOARCH, runtime.Version()))
 
 	// Kernel interfaces.
-	st.section(os.Stdout, "Host Capabilities")
+	st.Section(os.Stdout, "Host Capabilities")
 	checkFile := func(path, label string) {
 		if _, sErr := os.Stat(path); sErr == nil {
-			st.ok(os.Stdout, "%s (%s)", label, path)
+			st.OK(os.Stdout, "%s (%s)", label, path)
 		} else {
-			st.warn(os.Stdout, "%s missing (%s)", label, path)
+			st.Warn(os.Stdout, "%s missing (%s)", label, path)
 		}
 	}
 	checkFile("/proc/pressure/cpu", "PSI CPU pressure")
 	checkFile("/proc/pressure/memory", "PSI Memory pressure")
 	checkFile("/proc/pressure/io", "PSI IO pressure")
 	if fErr := probeFanotify(); fErr == nil {
-		st.ok(os.Stdout, "fanotify available (canary watcher with kernel PID attribution)")
+		st.OK(os.Stdout, "fanotify available (canary watcher with kernel PID attribution)")
 	} else {
-		st.warn(os.Stdout, "fanotify unavailable (%v) — canary watcher will fall back to inotify", fErr)
+		st.Warn(os.Stdout, "fanotify unavailable (%v) — canary watcher will fall back to inotify", fErr)
 		if fd, iErr := syscall.InotifyInit1(syscall.IN_CLOEXEC); iErr == nil {
 			_ = syscall.Close(fd)
-			st.ok(os.Stdout, "inotify fallback available (canary watcher)")
+			st.OK(os.Stdout, "inotify fallback available (canary watcher)")
 		} else {
-			st.warn(os.Stdout, "inotify fallback unavailable: %v", iErr)
+			st.Warn(os.Stdout, "inotify fallback unavailable: %v", iErr)
 		}
 	}
 
 	failures := 0
 
 	// Config, directories, & private key permissions.
-	st.section(os.Stdout, "Config & Keys")
+	st.Section(os.Stdout, "Config & Keys")
 	checkDirPerms := func(dir, label string) {
 		cleanDir := filepath.Clean(dir)
 		// #nosec G703 -- local directory path from operator config
@@ -75,9 +76,9 @@ func runDoctor(cfgPath string) error {
 		}
 		mode := fi.Mode().Perm()
 		if mode&0o077 == 0 {
-			st.ok(os.Stdout, "%s %s (mode %04o)", label, cleanDir, mode)
+			st.OK(os.Stdout, "%s %s (mode %04o)", label, cleanDir, mode)
 		} else {
-			st.warn(os.Stdout, "%s %s permissions %04o (recommend 0700)", label, cleanDir, mode)
+			st.Warn(os.Stdout, "%s %s permissions %04o (recommend 0700)", label, cleanDir, mode)
 		}
 	}
 	checkPrivateKeyPerms := func(keyPath, label string) {
@@ -89,10 +90,10 @@ func runDoctor(cfgPath string) error {
 		}
 		mode := kfi.Mode().Perm()
 		if mode == 0o600 || mode == 0o400 {
-			st.ok(os.Stdout, "%s %s (mode %04o)", label, cleanKey, mode)
+			st.OK(os.Stdout, "%s %s (mode %04o)", label, cleanKey, mode)
 		} else {
 			failures++
-			st.fail(os.Stdout, "%s %s permissions %04o (expected 0600 or 0400)", label, cleanKey, mode)
+			st.Fail(os.Stdout, "%s %s permissions %04o (expected 0600 or 0400)", label, cleanKey, mode)
 		}
 	}
 
@@ -103,9 +104,9 @@ func runDoctor(cfgPath string) error {
 		if sErr == nil {
 			mode := fi.Mode().Perm()
 			if mode == 0o600 {
-				st.ok(os.Stdout, "config %s (mode %04o)", cfgPath, mode)
+				st.OK(os.Stdout, "config %s (mode %04o)", cfgPath, mode)
 			} else {
-				st.warn(os.Stdout, "config %s permissions %04o (recommend 0600)", cfgPath, mode)
+				st.Warn(os.Stdout, "config %s permissions %04o (recommend 0600)", cfgPath, mode)
 			}
 		}
 		cfgDir := filepath.Dir(cleanCfg)
@@ -113,7 +114,7 @@ func runDoctor(cfgPath string) error {
 			checkDirPerms(cfgDir, "config dir")
 		}
 	} else {
-		st.warn(os.Stdout, "config %s not found (run 'vigil setup')", cfgPath)
+		st.Warn(os.Stdout, "config %s not found (run 'vigil setup')", cfgPath)
 	}
 	if strings.TrimSpace(cfg.DataDir) != "" {
 		checkDirPerms(cfg.DataDir, "data dir")
@@ -140,40 +141,40 @@ func runDoctor(cfgPath string) error {
 	}
 
 	if n := len(cfg.Security.OwnerSSHFingerprints); n > 0 {
-		st.ok(os.Stdout, "owner SSH fingerprints configured: %d", n)
+		st.OK(os.Stdout, "owner SSH fingerprints configured: %d", n)
 	} else {
-		st.warn(os.Stdout, "no owner SSH fingerprints configured")
+		st.Warn(os.Stdout, "no owner SSH fingerprints configured")
 	}
 
 	// Optional CLI integrations.
-	st.section(os.Stdout, "CLI Wrappers")
+	st.Section(os.Stdout, "CLI Wrappers")
 	for _, bin := range []string{"systemctl", "docker", "ufw", "nft", "cscli", "osqueryi", "lynis"} {
 		if p, lErr := exec.LookPath(bin); lErr == nil {
-			st.ok(os.Stdout, "%-10s %s", bin, st.dim(p))
+			st.OK(os.Stdout, "%-10s %s", bin, st.Dim(p))
 		} else {
-			st.info(os.Stdout, "%-10s %s", bin, st.dim("not installed (optional)"))
+			st.Info(os.Stdout, "%-10s %s", bin, st.Dim("not installed (optional)"))
 		}
 	}
 
 	// Integrations connectivity.
-	st.section(os.Stdout, "Connectivity")
+	st.Section(os.Stdout, "Connectivity")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if cfg.Role == core.RoleNode {
-		st.info(os.Stdout, "Database not required for node role")
+		st.Info(os.Stdout, "Database not required for node role")
 
 		// Check 1: hub.url configured & parseable.
 		hubURL := strings.TrimSpace(cfg.Hub.URL)
 		var hubTCPAddr string
 		if hubURL == "" {
 			failures++
-			st.fail(os.Stdout, "hub.url is not configured (run 'vigil setup --join <hub-url>')")
+			st.Fail(os.Stdout, "hub.url is not configured (run 'vigil setup --join <hub-url>')")
 		} else if u, uErr := url.Parse(hubURL); uErr != nil || strings.TrimSpace(u.Hostname()) == "" {
 			failures++
-			st.fail(os.Stdout, "hub.url %q is invalid", hubURL)
+			st.Fail(os.Stdout, "hub.url %q is invalid", hubURL)
 		} else {
-			st.ok(os.Stdout, "hub.url configured (%s)", hubURL)
+			st.OK(os.Stdout, "hub.url configured (%s)", hubURL)
 			port := u.Port()
 			if port == "" {
 				switch strings.ToLower(u.Scheme) {
@@ -191,14 +192,14 @@ func runDoctor(cfgPath string) error {
 		// #nosec G703 -- local node key path derived from operator config
 		if kfi, kErr := os.Stat(keyPath); kErr != nil || kfi.IsDir() || kfi.Size() == 0 {
 			failures++
-			st.fail(os.Stdout, "node Ed25519 key missing or empty at %s", keyPath)
+			st.Fail(os.Stdout, "node Ed25519 key missing or empty at %s", keyPath)
 		} else {
 			mode := kfi.Mode().Perm()
 			if mode == 0o600 || mode == 0o400 {
-				st.ok(os.Stdout, "node Ed25519 key %s (mode %04o)", keyPath, mode)
+				st.OK(os.Stdout, "node Ed25519 key %s (mode %04o)", keyPath, mode)
 			} else {
 				failures++
-				st.fail(os.Stdout, "node Ed25519 key %s permissions %04o (expected 0600 or 0400)", keyPath, mode)
+				st.Fail(os.Stdout, "node Ed25519 key %s permissions %04o (expected 0600 or 0400)", keyPath, mode)
 			}
 		}
 
@@ -209,15 +210,15 @@ func runDoctor(cfgPath string) error {
 			dialCancel()
 			if dErr != nil {
 				failures++
-				st.fail(os.Stdout, "hub endpoint %s unreachable: %v", hubTCPAddr, dErr)
+				st.Fail(os.Stdout, "hub endpoint %s unreachable: %v", hubTCPAddr, dErr)
 			} else {
 				_ = conn.Close()
-				st.ok(os.Stdout, "hub endpoint %s reachable (TCP)", hubTCPAddr)
+				st.OK(os.Stdout, "hub endpoint %s reachable (TCP)", hubTCPAddr)
 			}
 		}
 	} else if cfg.EffectiveDBDriver() == "sqlite" {
 		if cfg.Role == core.RoleHub {
-			st.warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
+			st.Warn(os.Stdout, "SQLite in hub role is suitable for small homelabs (<= ~10 nodes); PostgreSQL 16 is recommended for fleet scale")
 		}
 		dbPath := filepath.Clean(cfg.EffectiveDBPath())
 		target := cfg.EffectiveDBTarget()
@@ -230,7 +231,7 @@ func runDoctor(cfgPath string) error {
 		if statErr == nil {
 			mode := fi.Mode().Perm()
 			if mode&0o077 != 0 {
-				st.warn(os.Stdout, "SQLite database %s permissions %04o (recommend 0600)", dbPath, mode)
+				st.Warn(os.Stdout, "SQLite database %s permissions %04o (recommend 0600)", dbPath, mode)
 			}
 			dbStore, openErr = store.OpenTargetReadOnly(ctx, target, 2)
 		} else {
@@ -238,13 +239,13 @@ func runDoctor(cfgPath string) error {
 		}
 		if openErr != nil {
 			failures++
-			st.fail(os.Stdout, "SQLite (%s): %v", dbPath, openErr)
+			st.Fail(os.Stdout, "SQLite (%s): %v", dbPath, openErr)
 		} else {
 			if pingErr := dbStore.Ping(ctx); pingErr != nil {
 				failures++
-				st.fail(os.Stdout, "SQLite ping (%s): %v", dbPath, pingErr)
+				st.Fail(os.Stdout, "SQLite ping (%s): %v", dbPath, pingErr)
 			} else {
-				st.ok(os.Stdout, "SQLite reachable (%s, WAL mode)", dbPath)
+				st.OK(os.Stdout, "SQLite reachable (%s, WAL mode)", dbPath)
 			}
 			_ = dbStore.Close()
 		}
@@ -252,14 +253,14 @@ func runDoctor(cfgPath string) error {
 		redacted := cfg.DisplayDBTarget()
 		if pgStore, pErr := store.OpenTargetReadOnly(ctx, cfg.EffectiveDBTarget(), 2); pErr != nil {
 			failures++
-			st.fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
-			fmt.Fprintf(os.Stdout, "  %s start with: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine  (or pass --db-url)\n", glyphArrow)
+			st.Fail(os.Stdout, "PostgreSQL (%s): %v", redacted, pErr)
+			fmt.Fprintf(os.Stdout, "  %s start with: docker run -d --name vigil-postgres --restart unless-stopped -e POSTGRES_USER=vigil -e POSTGRES_PASSWORD='<password>' -e POSTGRES_DB=vigil -p 127.0.0.1:5432:5432 -v vigil-pgdata:/var/lib/postgresql/data postgres:16-alpine  (or pass --db-url)\n", cli.GlyphArrow)
 		} else {
 			if pingErr := pgStore.Ping(ctx); pingErr != nil {
 				failures++
-				st.fail(os.Stdout, "PostgreSQL ping (%s): %v", redacted, pingErr)
+				st.Fail(os.Stdout, "PostgreSQL ping (%s): %v", redacted, pingErr)
 			} else {
-				st.ok(os.Stdout, "PostgreSQL reachable (%s)", redacted)
+				st.OK(os.Stdout, "PostgreSQL reachable (%s)", redacted)
 			}
 			_ = pgStore.Close()
 		}
@@ -269,28 +270,28 @@ func runDoctor(cfgPath string) error {
 		router := llm.NewRouter(cfg.Provider, nil)
 		if lErr := router.TestConnection(ctx); lErr != nil {
 			failures++
-			st.fail(os.Stdout, "LLM (%s / %s): %v", cfg.Provider.Preset, cfg.Provider.Model, lErr)
+			st.Fail(os.Stdout, "LLM (%s / %s): %v", cfg.Provider.Preset, cfg.Provider.Model, lErr)
 		} else {
-			st.ok(os.Stdout, "LLM (%s / %s) reachable", cfg.Provider.Preset, cfg.Provider.Model)
+			st.OK(os.Stdout, "LLM (%s / %s) reachable", cfg.Provider.Preset, cfg.Provider.Model)
 		}
 	} else {
-		st.info(os.Stdout, "LLM API key not set (deterministic mode)")
+		st.Info(os.Stdout, "LLM API key not set (deterministic mode)")
 	}
 
 	if strings.TrimSpace(cfg.Telegram.BotToken) != "" {
 		tc := telegram.NewClient(cfg.Telegram.BotToken)
 		if me, tErr := tc.GetMe(ctx); tErr != nil {
 			failures++
-			st.fail(os.Stdout, "Telegram bot: %v", tErr)
+			st.Fail(os.Stdout, "Telegram bot: %v", tErr)
 		} else {
-			st.ok(os.Stdout, "Telegram bot @%s reachable", me.Username)
+			st.OK(os.Stdout, "Telegram bot @%s reachable", me.Username)
 		}
 	} else {
-		st.info(os.Stdout, "Telegram bot token not set")
+		st.Info(os.Stdout, "Telegram bot token not set")
 	}
 
 	// Memory/disk check.
-	st.section(os.Stdout, "Resources")
+	st.Section(os.Stdout, "Resources")
 	var fsStat syscall.Statfs_t
 	target := filepath.Clean(cfg.DataDir)
 	// #nosec G703 -- local data directory from operator config
@@ -299,7 +300,7 @@ func runDoctor(cfgPath string) error {
 	}
 	if sErr := syscall.Statfs(target, &fsStat); sErr == nil && fsStat.Bsize > 0 {
 		freeBytes := fsStat.Bavail * uint64(fsStat.Bsize)
-		st.ok(os.Stdout, "disk free on %s: %s", target, humanBytes(freeBytes))
+		st.OK(os.Stdout, "disk free on %s: %s", target, cli.HumanBytes(freeBytes))
 	}
 	if failures > 0 {
 		return fmt.Errorf("doctor found %d failing check(s)", failures)
@@ -425,7 +426,7 @@ func runMigrate(cfgPath string, args []string) error {
 		return errors.New("--db-driver postgres cannot be combined with --db-path")
 	}
 
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -463,7 +464,7 @@ func runMigrate(cfgPath string, args []string) error {
 	_ = dbStore.Close()
 
 	ver := store.LatestSchemaVersion()
-	st.ok(os.Stdout, "%s schema up to date (version=%d, target=%s)", driverLabel, ver, display)
+	st.OK(os.Stdout, "%s schema up to date (version=%d, target=%s)", driverLabel, ver, display)
 	return nil
 }
 

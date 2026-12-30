@@ -6,8 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=vigil
-Group=vigil
+User=vigil-hub
+Group=vigil-hub
+SupplementaryGroups=vigil
 EnvironmentFile=-/etc/vigil/vigil.env
 ExecStart=/usr/bin/vigil-hub --config /etc/vigil/config.yaml
 Restart=always
@@ -19,7 +20,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/vigil /etc/vigil
+StateDirectory=vigil-hub
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/vigil-hub /etc/vigil
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes

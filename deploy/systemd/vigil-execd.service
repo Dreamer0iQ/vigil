@@ -7,24 +7,33 @@ Before=vigil-agent.service
 [Service]
 Type=simple
 User=root
-Group=vigil
-EnvironmentFile=-/etc/vigil/vigil.env
-ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigil/config.yaml --allow-user vigil --socket-group vigil
+Group=vigil-agent
+# Never load EnvironmentFile in root vigil-execd so unprivileged/hub config cannot inject env vars into root.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=GOMEMLIMIT=64MiB
+ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigil/config.yaml --allow-user vigil-agent --socket-group vigil-agent
 Restart=on-failure
 RestartSec=3
 
-# Runtime socket directory (/run/vigil owned by root:vigil, mode 0750)
+# Runtime socket directory (/run/vigil owned by root:vigil-agent, mode 0750)
 RuntimeDirectory=vigil
 RuntimeDirectoryMode=0750
+# Isolated root-only state directory (/var/lib/vigil-execd, mode 0700)
+StateDirectory=vigil-execd
+StateDirectoryMode=0700
 UMask=0027
 
-# Strict network & capability containment (zero TCP/UDP sockets, zero HTTP)
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
-RestrictAddressFamilies=AF_UNIX AF_NETLINK
-IPAddressDeny=any
+# Capability & filesystem containment:
+# - vigil-execd itself opens zero network sockets (no TCP/UDP listeners);
+#   AF_INET/AF_INET6 are permitted solely for child apt/dnf/apk and cscli localhost:8080 calls.
+# - Package managers drop privileges and chown files during upgrades.
+# - ProtectHome=no permits pkg_cache_clean in /root/.cache and /home/*/.cache.
+# - PrivateTmp=no permits save_evidence in /tmp/*.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectHome=read-only
+PrivateTmp=no
+ProtectHome=no
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
@@ -38,7 +47,6 @@ SystemCallArchitectures=native
 
 # Resource ceiling
 MemoryMax=128M
-Environment=GOMEMLIMIT=64MiB
 OOMScoreAdjust=-500
 LimitNOFILE=16384
 

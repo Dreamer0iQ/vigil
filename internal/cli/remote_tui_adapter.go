@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -31,15 +31,16 @@ var (
 	reSummaryReclaimMB = regexp.MustCompile(`(?i)Found\s+([0-9]+(?:\.[0-9]+)?)\s*MiB`)
 )
 
-// remoteBackend adapts *remote.Client to the transport-agnostic tui.Backend interface.
-type remoteBackend struct {
+// RemoteBackend adapts *remote.Client to the transport-agnostic tui.Backend interface.
+type RemoteBackend struct {
 	client *remote.Client
 
 	mu       sync.RWMutex
 	lastMeta tui.HubMeta
 }
 
-func newRemoteBackend(client *remote.Client) *remoteBackend {
+// NewRemoteBackend wraps an active remote.Client as a tui.Backend.
+func NewRemoteBackend(client *remote.Client) *RemoteBackend {
 	prof := client.Profile()
 	name := prof.Name
 	if name == "" {
@@ -48,7 +49,7 @@ func newRemoteBackend(client *remote.Client) *remoteBackend {
 	if name == "" {
 		name = prof.SSHHost
 	}
-	return &remoteBackend{
+	return &RemoteBackend{
 		client: client,
 		lastMeta: tui.HubMeta{
 			Name:      name,
@@ -59,17 +60,17 @@ func newRemoteBackend(client *remote.Client) *remoteBackend {
 	}
 }
 
-func (b *remoteBackend) Meta() tui.HubMeta {
+func (b *RemoteBackend) Meta() tui.HubMeta {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.lastMeta
 }
 
-func (b *remoteBackend) Connected() bool {
+func (b *RemoteBackend) Connected() bool {
 	return b != nil && b.client != nil && b.client.Connected()
 }
 
-func (b *remoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapshot, error) {
+func (b *RemoteBackend) FetchOverview(ctx context.Context) (*tui.OverviewSnapshot, error) {
 	ov, err := b.client.Overview(ctx)
 	if err != nil {
 		return nil, err
@@ -303,11 +304,11 @@ func nodeRowFromSurvival(id, name, status string, uptimeSec int64, m core.Surviv
 	}
 }
 
-func (b *remoteBackend) FetchIncidents(ctx context.Context, nodeID, status string) ([]core.Incident, error) {
+func (b *RemoteBackend) FetchIncidents(ctx context.Context, nodeID, status string) ([]core.Incident, error) {
 	return b.client.Incidents(ctx, nodeID, status, 200)
 }
 
-func (b *remoteBackend) FetchIncidentDetail(ctx context.Context, id string) (*tui.IncidentDetail, error) {
+func (b *RemoteBackend) FetchIncidentDetail(ctx context.Context, id string) (*tui.IncidentDetail, error) {
 	det, err := b.client.IncidentDetail(ctx, id)
 	if err != nil {
 		return nil, err
@@ -318,7 +319,7 @@ func (b *remoteBackend) FetchIncidentDetail(ctx context.Context, id string) (*tu
 	}, nil
 }
 
-func (b *remoteBackend) AnalyzeIncident(ctx context.Context, id string) (*core.Incident, error) {
+func (b *RemoteBackend) AnalyzeIncident(ctx context.Context, id string) (*core.Incident, error) {
 	return b.client.AnalyzeIncident(ctx, id)
 }
 
@@ -331,14 +332,14 @@ func extractResolveFailureReason(summary string) string {
 		if end := strings.LastIndexByte(s[start:], ']'); end > 1 {
 			reason := strings.TrimSpace(s[start+1 : start+end])
 			if reason != "" {
-				return truncate(cleanTerm(reason), 160)
+				return Truncate(CleanTerm(reason), 160)
 			}
 		}
 	}
 	return ""
 }
 
-func (b *remoteBackend) ResolveIncident(ctx context.Context, id string) (string, error) {
+func (b *RemoteBackend) ResolveIncident(ctx context.Context, id string) (string, error) {
 	resp, err := b.client.ResolveIncident(ctx, id)
 	if err != nil {
 		return "", err
@@ -366,47 +367,47 @@ func (b *remoteBackend) ResolveIncident(ctx context.Context, id string) (string,
 	return fmt.Sprintf("incident %s resolved", id), nil
 }
 
-func (b *remoteBackend) MuteIncident(ctx context.Context, id string) error {
+func (b *RemoteBackend) MuteIncident(ctx context.Context, id string) error {
 	return b.client.MuteIncident(ctx, id)
 }
 
-func (b *remoteBackend) TrustIncident(ctx context.Context, id string) error {
+func (b *RemoteBackend) TrustIncident(ctx context.Context, id string) error {
 	return b.client.TrustIncident(ctx, id)
 }
 
-func (b *remoteBackend) FetchVulns(ctx context.Context, nodeID string) ([]core.VulnFinding, error) {
+func (b *RemoteBackend) FetchVulns(ctx context.Context, nodeID string) ([]core.VulnFinding, error) {
 	return b.client.Vulns(ctx, nodeID, "")
 }
 
-func (b *remoteBackend) ScanVulns(ctx context.Context, nodeID string) error {
+func (b *RemoteBackend) ScanVulns(ctx context.Context, nodeID string) error {
 	return b.client.ScanVulns(ctx, nodeID)
 }
 
-func (b *remoteBackend) QuarantineVuln(ctx context.Context, id string) error {
+func (b *RemoteBackend) QuarantineVuln(ctx context.Context, id string) error {
 	return b.client.QuarantineVuln(ctx, id)
 }
 
-func (b *remoteBackend) AcceptVuln(ctx context.Context, id string) error {
+func (b *RemoteBackend) AcceptVuln(ctx context.Context, id string) error {
 	return b.client.AcceptVuln(ctx, id, 30, "accepted via vigil TUI")
 }
 
-func (b *remoteBackend) PlanVulnPatch(ctx context.Context, id string) (*core.VulnPatchPlan, error) {
+func (b *RemoteBackend) PlanVulnPatch(ctx context.Context, id string) (*core.VulnPatchPlan, error) {
 	return b.client.PlanVulnPatch(ctx, id)
 }
 
-func (b *remoteBackend) ApplyVulnPatch(ctx context.Context, id string) (*core.VulnPatchResult, error) {
+func (b *RemoteBackend) ApplyVulnPatch(ctx context.Context, id string) (*core.VulnPatchResult, error) {
 	return b.client.ApplyVulnPatch(ctx, id)
 }
 
-func (b *remoteBackend) FetchPorts(ctx context.Context, nodeID string) ([]core.PortExposure, error) {
+func (b *RemoteBackend) FetchPorts(ctx context.Context, nodeID string) ([]core.PortExposure, error) {
 	return b.client.Ports(ctx, nodeID)
 }
 
-func (b *remoteBackend) FetchServices(ctx context.Context, nodeID string) ([]core.ServiceStatus, error) {
+func (b *RemoteBackend) FetchServices(ctx context.Context, nodeID string) ([]core.ServiceStatus, error) {
 	return b.client.Services(ctx, nodeID)
 }
 
-func (b *remoteBackend) ListCronJobs(ctx context.Context, nodeID string) ([]core.CronJob, error) {
+func (b *RemoteBackend) ListCronJobs(ctx context.Context, nodeID string) ([]core.CronJob, error) {
 	resp, err := b.client.ListCronJobs(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -414,23 +415,23 @@ func (b *remoteBackend) ListCronJobs(ctx context.Context, nodeID string) ([]core
 	return resp.CronJobs, nil
 }
 
-func (b *remoteBackend) FetchAudit(ctx context.Context) ([]core.ActionRecord, error) {
+func (b *RemoteBackend) FetchAudit(ctx context.Context) ([]core.ActionRecord, error) {
 	return b.client.AuditActions(ctx, 100)
 }
 
-func (b *remoteBackend) UndoAudit(ctx context.Context, id string) error {
+func (b *RemoteBackend) UndoAudit(ctx context.Context, id string) error {
 	return b.client.UndoAudit(ctx, id)
 }
 
-func (b *remoteBackend) TriggerScan(ctx context.Context, nodeID string) error {
+func (b *RemoteBackend) TriggerScan(ctx context.Context, nodeID string) error {
 	return b.client.TriggerScan(ctx, nodeID)
 }
 
-func (b *remoteBackend) TriggerHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
+func (b *RemoteBackend) TriggerHunt(ctx context.Context, nodeID string) (*core.Incident, error) {
 	return b.client.TriggerHunt(ctx, nodeID)
 }
 
-func (b *remoteBackend) TriggerClean(ctx context.Context, nodeID string) (*tui.CleanReport, error) {
+func (b *RemoteBackend) TriggerClean(ctx context.Context, nodeID string) (*tui.CleanReport, error) {
 	inc, err := b.client.TriggerClean(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -438,11 +439,11 @@ func (b *remoteBackend) TriggerClean(ctx context.Context, nodeID string) (*tui.C
 	return buildCleanReportWithEnrichment(ctx, b.client, inc, nodeID), nil
 }
 
-func (b *remoteBackend) Ask(ctx context.Context, nodeID, prompt string) (string, error) {
+func (b *RemoteBackend) Ask(ctx context.Context, nodeID, prompt string) (string, error) {
 	return b.client.Ask(ctx, nodeID, prompt)
 }
 
-func (b *remoteBackend) SetKillSwitch(ctx context.Context, paused bool) (bool, error) {
+func (b *RemoteBackend) SetKillSwitch(ctx context.Context, paused bool) (bool, error) {
 	res, err := b.client.SetKillSwitch(ctx, paused)
 	if err != nil {
 		return false, err
@@ -453,7 +454,7 @@ func (b *remoteBackend) SetKillSwitch(ctx context.Context, paused bool) (bool, e
 	return res, nil
 }
 
-func (b *remoteBackend) SetAutonomousMode(ctx context.Context, enabled bool) (bool, error) {
+func (b *RemoteBackend) SetAutonomousMode(ctx context.Context, enabled bool) (bool, error) {
 	res, err := b.client.SetAutonomousMode(ctx, enabled)
 	if err != nil {
 		return false, err
@@ -464,7 +465,7 @@ func (b *remoteBackend) SetAutonomousMode(ctx context.Context, enabled bool) (bo
 	return res, nil
 }
 
-func (b *remoteBackend) SetAIMode(ctx context.Context, mode string) (string, error) {
+func (b *RemoteBackend) SetAIMode(ctx context.Context, mode string) (string, error) {
 	res, err := b.client.SetAIMode(ctx, mode)
 	if err != nil {
 		return "", err
@@ -475,13 +476,14 @@ func (b *remoteBackend) SetAIMode(ctx context.Context, mode string) (string, err
 	return res, nil
 }
 
+// Overridable backoff parameters for tests.
 var (
-	remoteStreamInitialBackoff = 2 * time.Second
-	remoteStreamMaxBackoff     = 30 * time.Second
-	remoteReconnectTimeout     = 20 * time.Second
+	RemoteStreamInitialBackoff = 2 * time.Second
+	RemoteStreamMaxBackoff     = 30 * time.Second
+	RemoteReconnectTimeout     = 20 * time.Second
 )
 
-func (b *remoteBackend) Subscribe(ctx context.Context) (<-chan tui.StreamUpdate, error) {
+func (b *RemoteBackend) Subscribe(ctx context.Context) (<-chan tui.StreamUpdate, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -504,11 +506,11 @@ func (b *remoteBackend) Subscribe(ctx context.Context) (<-chan tui.StreamUpdate,
 
 	go func() {
 		defer close(ch)
-		initBackoff := remoteStreamInitialBackoff
+		initBackoff := RemoteStreamInitialBackoff
 		if initBackoff <= 0 {
 			initBackoff = 100 * time.Millisecond
 		}
-		maxBackoff := remoteStreamMaxBackoff
+		maxBackoff := RemoteStreamMaxBackoff
 		if maxBackoff < initBackoff {
 			maxBackoff = initBackoff
 		}
@@ -575,7 +577,7 @@ func (b *remoteBackend) Subscribe(ctx context.Context) (<-chan tui.StreamUpdate,
 			// If the SSH tunnel dropped, actively re-establish it via Client.Reconnect instead
 			// of abandoning the subscription permanently.
 			if errors.Is(err, remote.ErrNotConnected) || !b.Connected() {
-				rTimeout := remoteReconnectTimeout
+				rTimeout := RemoteReconnectTimeout
 				if rTimeout <= 0 {
 					rTimeout = 20 * time.Second
 				}
@@ -622,7 +624,7 @@ func buildCleanReportWithEnrichment(ctx context.Context, client *remote.Client, 
 			for i := len(det.AgentSteps) - 1; i >= 0; i-- {
 				step := det.AgentSteps[i]
 				if step.ToolName == "inspect_disk_usage" && strings.TrimSpace(step.ToolOutput) != "" {
-					mergeCleanJSON(rep, step.ToolOutput)
+					MergeCleanJSON(rep, step.ToolOutput)
 					break
 				}
 			}
@@ -667,7 +669,7 @@ func ParseCleanEvidence(inc *core.Incident, fallbackNodeID string) *tui.CleanRep
 	rep.CanResolve = inc.CanResolve
 
 	if rawEv := strings.TrimSpace(inc.Evidence); rawEv != "" {
-		mergeCleanJSON(rep, rawEv)
+		MergeCleanJSON(rep, rawEv)
 	}
 
 	// Graceful fallback: extract candidates and protected dirs from ProposedPlan if needed.
@@ -723,7 +725,8 @@ type cleanCandidateJSON struct {
 	Reason        string  `json:"reason"`
 }
 
-func mergeCleanJSON(rep *tui.CleanReport, raw string) {
+// MergeCleanJSON parses raw JSON disk-hygiene output into rep.
+func MergeCleanJSON(rep *tui.CleanReport, raw string) {
 	var payload cleanEvidencePayload
 	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &payload); err != nil {
 		return
@@ -846,7 +849,7 @@ func applyCleanPayload(rep *tui.CleanReport, p *cleanEvidencePayload) {
 				}
 				if err := json.Unmarshal(rawDir, &obj); err == nil && strings.TrimSpace(obj.Path) != "" {
 					if obj.SizeBytes > 0 {
-						label = fmt.Sprintf("%s (%s)", strings.TrimSpace(obj.Path), humanBytes(uint64(obj.SizeBytes)))
+						label = fmt.Sprintf("%s (%s)", strings.TrimSpace(obj.Path), HumanBytes(uint64(obj.SizeBytes)))
 					} else {
 						label = strings.TrimSpace(obj.Path)
 					}
@@ -965,24 +968,35 @@ func mergeCleanFromSummary(rep *tui.CleanReport, summary string) {
 	}
 }
 
-// remoteHubManager implements tui.HubManager backed by remote.RemotesConfig,
+// RemoteHubManager implements tui.HubManager backed by remote.RemotesConfig,
 // remote.DiscoverSSHHosts, and remote.ProbeAndPair, while tracking the active
 // *remote.Client so SSH tunnels are cleanly closed on hub switch and TUI exit.
-type remoteHubManager struct {
+type RemoteHubManager struct {
 	mu           sync.Mutex
+	appName      string
 	remotesPath  string
 	dialOpts     remote.DialOptions
 	activeClient *remote.Client
 }
 
-func newRemoteHubManager(remotesPath string, dialOpts remote.DialOptions) *remoteHubManager {
-	return &remoteHubManager{
+// NewRemoteHubManager constructs a RemoteHubManager defaulting hints to "vigil".
+func NewRemoteHubManager(remotesPath string, dialOpts remote.DialOptions) *RemoteHubManager {
+	return NewRemoteHubManagerForApp("vigil", remotesPath, dialOpts)
+}
+
+// NewRemoteHubManagerForApp constructs a RemoteHubManager using appName in CLI hints.
+func NewRemoteHubManagerForApp(appName, remotesPath string, dialOpts remote.DialOptions) *RemoteHubManager {
+	if strings.TrimSpace(appName) == "" {
+		appName = "vigil"
+	}
+	return &RemoteHubManager{
+		appName:     appName,
 		remotesPath: remotesPath,
 		dialOpts:    dialOpts,
 	}
 }
 
-func (m *remoteHubManager) SetActiveClient(c *remote.Client) {
+func (m *RemoteHubManager) SetActiveClient(c *remote.Client) {
 	m.mu.Lock()
 	prev := m.activeClient
 	m.activeClient = c
@@ -992,7 +1006,7 @@ func (m *remoteHubManager) SetActiveClient(c *remote.Client) {
 	}
 }
 
-func (m *remoteHubManager) Close() error {
+func (m *RemoteHubManager) Close() error {
 	m.mu.Lock()
 	prev := m.activeClient
 	m.activeClient = nil
@@ -1003,7 +1017,7 @@ func (m *remoteHubManager) Close() error {
 	return nil
 }
 
-func (m *remoteHubManager) ListHubs() []tui.SavedHub {
+func (m *RemoteHubManager) ListHubs() []tui.SavedHub {
 	m.mu.Lock()
 	cfg, err := remote.LoadRemotes(m.remotesPath)
 	m.mu.Unlock()
@@ -1023,7 +1037,7 @@ func (m *remoteHubManager) ListHubs() []tui.SavedHub {
 	return out
 }
 
-func (m *remoteHubManager) DiscoverSSHHosts() []tui.SSHHostSuggestion {
+func (m *RemoteHubManager) DiscoverSSHHosts() []tui.SSHHostSuggestion {
 	hosts := remote.DiscoverSSHHosts()
 	out := make([]tui.SSHHostSuggestion, 0, len(hosts))
 	for _, h := range hosts {
@@ -1042,7 +1056,7 @@ func (m *remoteHubManager) DiscoverSSHHosts() []tui.SSHHostSuggestion {
 	return out
 }
 
-func (m *remoteHubManager) SwitchHub(ctx context.Context, name string) (tui.Backend, error) {
+func (m *RemoteHubManager) SwitchHub(ctx context.Context, name string) (tui.Backend, error) {
 	m.mu.Lock()
 	cfg, err := remote.LoadRemotes(m.remotesPath)
 	m.mu.Unlock()
@@ -1055,7 +1069,7 @@ func (m *remoteHubManager) SwitchHub(ctx context.Context, name string) (tui.Back
 	}
 	cli, err := remote.NewClient(ctx, *prof, m.dialOpts)
 	if err != nil {
-		return nil, wrapTUIDialError(err, prof.SSHTarget())
+		return nil, wrapTUIDialError(m.appName, err, prof.SSHTarget())
 	}
 
 	m.mu.Lock()
@@ -1071,10 +1085,10 @@ func (m *remoteHubManager) SwitchHub(ctx context.Context, name string) (tui.Back
 		_ = prev.Close()
 	}
 
-	return newRemoteBackend(cli), nil
+	return NewRemoteBackend(cli), nil
 }
 
-func (m *remoteHubManager) ConnectNewHub(ctx context.Context, target, name string, onStatus func(string)) (tui.Backend, error) {
+func (m *RemoteHubManager) ConnectNewHub(ctx context.Context, target, name string, onStatus func(string)) (tui.Backend, error) {
 	var safeOnStatus func(string)
 	if onStatus != nil {
 		safeOnStatus = func(msg string) {
@@ -1093,7 +1107,7 @@ func (m *remoteHubManager) ConnectNewHub(ctx context.Context, target, name strin
 		OnStatus:           safeOnStatus,
 	})
 	if err != nil {
-		return nil, wrapTUIDialError(err, target)
+		return nil, wrapTUIDialError(m.appName, err, target)
 	}
 
 	m.mu.Lock()
@@ -1126,14 +1140,14 @@ func (m *remoteHubManager) ConnectNewHub(ctx context.Context, target, name strin
 	}
 	cli, err := remote.NewClient(ctx, *prof, m.dialOpts)
 	if err != nil {
-		return nil, wrapTUIDialError(err, prof.SSHTarget())
+		return nil, wrapTUIDialError(m.appName, err, prof.SSHTarget())
 	}
 
 	m.SetActiveClient(cli)
-	return newRemoteBackend(cli), nil
+	return NewRemoteBackend(cli), nil
 }
 
-func (m *remoteHubManager) RemoveHub(name string) error {
+func (m *RemoteHubManager) RemoveHub(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cfg, err := remote.LoadRemotes(m.remotesPath)
@@ -1146,17 +1160,20 @@ func (m *remoteHubManager) RemoveHub(name string) error {
 	return remote.SaveRemotes(m.remotesPath, cfg)
 }
 
-func wrapTUIDialError(err error, target string) error {
+func wrapTUIDialError(appName string, err error, target string) error {
 	if err == nil {
 		return nil
 	}
+	if strings.TrimSpace(appName) == "" {
+		appName = "vigil"
+	}
 	switch {
 	case errors.Is(err, remote.ErrUnknownHostKey):
-		return fmt.Errorf("%w — run 'vigil connect %s' in terminal to verify & trust host key", err, strings.TrimSpace(target))
+		return fmt.Errorf("%w — run '%s connect %s' in terminal to verify & trust host key", err, appName, strings.TrimSpace(target))
 	case errors.Is(err, remote.ErrPassphraseRequired):
-		return fmt.Errorf("%w — add key to ssh-agent or run 'vigil connect %s' in terminal", err, strings.TrimSpace(target))
+		return fmt.Errorf("%w — add key to ssh-agent or run '%s connect %s' in terminal", err, appName, strings.TrimSpace(target))
 	case errors.Is(err, remote.ErrTokenUnavailable):
-		return fmt.Errorf("%w — run 'vigil connect %s' in terminal to enter a Hub access token", err, strings.TrimSpace(target))
+		return fmt.Errorf("%w — run '%s connect %s' in terminal to enter a Hub access token", err, appName, strings.TrimSpace(target))
 	default:
 		return err
 	}

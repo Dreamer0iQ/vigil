@@ -77,7 +77,7 @@ func TestPrivilegeSeparationDependencyIsolation(t *testing.T) {
 		assertNoForbiddenDeps(t, "linux", "amd64", "vigil/cmd/vigil-agent", forbidden)
 	})
 
-	t.Run("cmd/vigil-cli has zero daemon/collector/store/hub/execd imports across all OSes", func(t *testing.T) {
+	t.Run("cmd/vigil-cli and internal/cli have zero daemon/collector/store/hub/llm/execd imports across all OSes", func(t *testing.T) {
 		forbidden := []string{
 			"vigil/internal/collector",
 			"vigil/internal/store",
@@ -85,6 +85,7 @@ func TestPrivilegeSeparationDependencyIsolation(t *testing.T) {
 			"vigil/internal/web",
 			"vigil/internal/telegram",
 			"vigil/internal/agent",
+			"vigil/internal/llm",
 			"vigil/internal/cloud",
 			"vigil/internal/execd",
 			"vigil/internal/app",
@@ -94,6 +95,7 @@ func TestPrivilegeSeparationDependencyIsolation(t *testing.T) {
 			{"darwin", "arm64"},
 			{"windows", "amd64"},
 		} {
+			assertNoForbiddenDeps(t, target[0], target[1], "vigil/internal/cli", forbidden)
 			assertNoForbiddenDeps(t, target[0], target[1], "vigil/cmd/vigil-cli", forbidden)
 		}
 	})

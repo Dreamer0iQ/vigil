@@ -31,6 +31,7 @@ import (
 
 	"vigil/internal/app"
 	"vigil/internal/bus"
+	"vigil/internal/cli"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/hub"
@@ -190,34 +191,34 @@ func TestRunNodesRePinAPI(t *testing.T) {
 }
 
 func TestStyleGlyphAndFormattingHelpers(t *testing.T) {
-	if glyphBrand != "◎" {
-		t.Fatalf("expected Sentinel Radar glyphBrand ◎, got %q", glyphBrand)
+	if cli.GlyphBrand != "◎" {
+		t.Fatalf("expected Sentinel Radar GlyphBrand ◎, got %q", cli.GlyphBrand)
 	}
 
 	var buf bytes.Buffer
-	st := styler{color: true}
-	st.header(&buf, "test")
-	st.header(&buf, "")
-	st.ok(&buf, "ready %d", 1)
-	st.info(&buf, "note %s", "x")
-	st.warn(&buf, "caution")
-	st.fail(&buf, "error")
-	st.section(&buf, "Section")
+	st := cli.Styler{Color: true}
+	st.Header(&buf, "test")
+	st.Header(&buf, "")
+	st.OK(&buf, "ready %d", 1)
+	st.Info(&buf, "note %s", "x")
+	st.Warn(&buf, "caution")
+	st.Fail(&buf, "error")
+	st.Section(&buf, "Section")
 	out := buf.String()
 	if !strings.Contains(out, "◎") || !strings.Contains(out, "\x1b[32m") || !strings.Contains(out, "\x1b[31m") {
 		t.Fatalf("unexpected styled output: %q", out)
 	}
 
 	// Non-TTY buffer must disable colors.
-	plain := newStyler(&buf)
-	if plain.color {
+	plain := cli.NewStyler(&buf)
+	if plain.Color {
 		t.Fatalf("expected color=false for bytes.Buffer")
 	}
-	if got := plain.wrap("31", "text"); got != "text" {
+	if got := plain.Wrap("31", "text"); got != "text" {
 		t.Fatalf("expected plain text, got %q", got)
 	}
 
-	// Verify humanBytes across units.
+	// Verify HumanBytes across units.
 	cases := []struct {
 		in   uint64
 		want string
@@ -229,22 +230,22 @@ func TestStyleGlyphAndFormattingHelpers(t *testing.T) {
 		{3 * 1024 * 1024 * 1024 * 1024, "3.0T"},
 	}
 	for _, tc := range cases {
-		if got := humanBytes(tc.in); got != tc.want {
-			t.Errorf("humanBytes(%d) = %q, want %q", tc.in, got, tc.want)
+		if got := cli.HumanBytes(tc.in); got != tc.want {
+			t.Errorf("HumanBytes(%d) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
-	// Verify severityBadge & truncate.
+	// Verify SeverityBadge & Truncate.
 	for _, sev := range []string{"critical", "high", "warn", "info"} {
-		if b := severityBadge(plain, sev); !strings.Contains(b, strings.ToUpper(sev)) {
-			t.Errorf("severityBadge(%q) = %q", sev, b)
+		if b := cli.SeverityBadge(plain, sev); !strings.Contains(b, strings.ToUpper(sev)) {
+			t.Errorf("SeverityBadge(%q) = %q", sev, b)
 		}
 	}
-	if got := truncate("hello world\nline2", 10); got != "hello w..." {
-		t.Errorf("truncate = %q, want %q", got, "hello w...")
+	if got := cli.Truncate("hello world\nline2", 10); got != "hello w..." {
+		t.Errorf("Truncate = %q, want %q", got, "hello w...")
 	}
-	if got := truncate("short", 20); got != "short" {
-		t.Errorf("truncate short = %q", got)
+	if got := cli.Truncate("short", 20); got != "short" {
+		t.Errorf("Truncate short = %q", got)
 	}
 }
 
@@ -792,29 +793,29 @@ func TestGlobalLogLevelFlagAndEnv(t *testing.T) {
 	}
 
 	t.Setenv("VIGIL_LOG_LEVEL", "error")
-	if err := configureLogger("", ""); err != nil {
-		t.Fatalf("configureLogger env error: %v", err)
+	if err := cli.ConfigureLogger("", ""); err != nil {
+		t.Fatalf("ConfigureLogger env error: %v", err)
 	}
 	if slog.Default().Enabled(context.Background(), slog.LevelWarn) || !slog.Default().Enabled(context.Background(), slog.LevelError) {
 		t.Fatalf("expected slog level=error from VIGIL_LOG_LEVEL")
 	}
 
 	// Flag overrides env.
-	if err := configureLogger("debug", "json"); err != nil {
-		t.Fatalf("configureLogger flag debug/json: %v", err)
+	if err := cli.ConfigureLogger("debug", "json"); err != nil {
+		t.Fatalf("ConfigureLogger flag debug/json: %v", err)
 	}
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		t.Fatalf("expected slog level=debug from flag")
 	}
 
 	// Restore default info/text level.
-	if err := configureLogger("info", "text"); err != nil {
-		t.Fatalf("configureLogger info: %v", err)
+	if err := cli.ConfigureLogger("info", "text"); err != nil {
+		t.Fatalf("ConfigureLogger info: %v", err)
 	}
-	if err := configureLogger("verbose", ""); err == nil {
+	if err := cli.ConfigureLogger("verbose", ""); err == nil {
 		t.Fatalf("expected error for invalid log level")
 	}
-	if err := configureLogger("info", "xml"); err == nil {
+	if err := cli.ConfigureLogger("info", "xml"); err == nil {
 		t.Fatalf("expected error for invalid log format")
 	}
 }
@@ -1178,7 +1179,7 @@ func TestStatusJSONIncludesDBMetricsAndInstallShCompat(t *testing.T) {
 
 func TestLogFormatJSONAndEnv(t *testing.T) {
 	var jsonBuf bytes.Buffer
-	jLog := slog.New(newLogHandler(&jsonBuf, slog.LevelInfo, "json"))
+	jLog := slog.New(cli.NewLogHandler(&jsonBuf, slog.LevelInfo, "json"))
 	jLog.Info("hello vigil", "node", "edge-1")
 
 	var payload map[string]any
@@ -1190,23 +1191,23 @@ func TestLogFormatJSONAndEnv(t *testing.T) {
 	}
 
 	var textBuf bytes.Buffer
-	tLog := slog.New(newLogHandler(&textBuf, slog.LevelInfo, "text"))
+	tLog := slog.New(cli.NewLogHandler(&textBuf, slog.LevelInfo, "text"))
 	tLog.Info("hello text", "node", "edge-2")
 	if !strings.Contains(textBuf.String(), `msg="hello text"`) || !strings.Contains(textBuf.String(), "node=edge-2") {
 		t.Fatalf("unexpected text log output: %q", textBuf.String())
 	}
 
 	t.Setenv("VIGIL_LOG_FORMAT", "json")
-	if err := configureLogger("info", ""); err != nil {
-		t.Fatalf("configureLogger with VIGIL_LOG_FORMAT=json failed: %v", err)
+	if err := cli.ConfigureLogger("info", ""); err != nil {
+		t.Fatalf("ConfigureLogger with VIGIL_LOG_FORMAT=json failed: %v", err)
 	}
 	if _, ok := slog.Default().Handler().(*slog.JSONHandler); !ok {
 		t.Fatalf("expected *slog.JSONHandler when VIGIL_LOG_FORMAT=json, got %T", slog.Default().Handler())
 	}
 
 	// Flag overrides env.
-	if err := configureLogger("info", "text"); err != nil {
-		t.Fatalf("configureLogger flag override to text failed: %v", err)
+	if err := cli.ConfigureLogger("info", "text"); err != nil {
+		t.Fatalf("ConfigureLogger flag override to text failed: %v", err)
 	}
 	if _, ok := slog.Default().Handler().(*slog.TextHandler); !ok {
 		t.Fatalf("expected *slog.TextHandler when --log-format=text overrides env, got %T", slog.Default().Handler())
@@ -2419,7 +2420,7 @@ exit 1
 		target,
 		backup,
 		strings.Repeat("a", 64),
-		updateFlags{yes: true},
+		cli.UpdateFlags{Yes: true},
 	); err != nil {
 		t.Fatalf("finalizePlatformUpdate with -y on node failed: %v", err)
 	}
@@ -2442,7 +2443,7 @@ exit 1
 		target,
 		backup,
 		strings.Repeat("a", 64),
-		updateFlags{autoRestart: true},
+		cli.UpdateFlags{AutoRestart: true},
 	); err != nil {
 		t.Fatalf("finalizePlatformUpdate with --auto-restart failed: %v", err)
 	}

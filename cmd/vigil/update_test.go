@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"vigil/internal/cli"
 	"vigil/internal/updater"
 )
 
@@ -94,13 +95,13 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 
 	t.Run("help_and_invalid_flag", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		if err := runUpdateWithDeps(context.Background(), []string{"--help"}, updateDeps{stdout: &out, stderr: &errBuf}); err != nil {
+		if err := cli.RunUpdateWithDeps(context.Background(), []string{"--help"}, cli.UpdateDeps{Stdout: &out, Stderr: &errBuf}); err != nil {
 			t.Fatalf("--help error: %v", err)
 		}
 		if !strings.Contains(out.String(), "Usage: vigil upd") {
 			t.Fatalf("unexpected help output: %q", out.String())
 		}
-		if err := runUpdateWithDeps(context.Background(), []string{"--bogus"}, updateDeps{stdout: &out, stderr: &errBuf}); err == nil {
+		if err := cli.RunUpdateWithDeps(context.Background(), []string{"--bogus"}, cli.UpdateDeps{Stdout: &out, Stderr: &errBuf}); err == nil {
 			t.Fatal("expected error on unknown flag")
 		}
 	})
@@ -108,15 +109,15 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 	t.Run("check_only_reports_available_without_replacing", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		cachePath := filepath.Join(t.TempDir(), "update_check.json")
-		err := runUpdateWithDeps(context.Background(), []string{"--check"}, updateDeps{
-			currentVersion: "v0.5.0",
-			stdout:         &out,
-			stderr:         &errBuf,
-			newClient:      newTestClient(false),
-			cachePath:      cachePath,
-			goos:           goos,
-			goarch:         goarch,
-			replaceFn: func(string, string, func(string) error) (string, error) {
+		err := cli.RunUpdateWithDeps(context.Background(), []string{"--check"}, cli.UpdateDeps{
+			CurrentVersion: "v0.5.0",
+			Stdout:         &out,
+			Stderr:         &errBuf,
+			NewClient:      newTestClient(false),
+			CachePath:      cachePath,
+			GOOS:           goos,
+			GOARCH:         goarch,
+			ReplaceFn: func(string, string, func(string) error) (string, error) {
 				t.Fatal("replaceFn must not be called on --check")
 				return "", nil
 			},
@@ -131,14 +132,14 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 
 	t.Run("already_up_to_date_skips_download_unless_force", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
-		err := runUpdateWithDeps(context.Background(), nil, updateDeps{
-			currentVersion: "v0.5.1",
-			stdout:         &out,
-			stderr:         &errBuf,
-			newClient:      newTestClient(false),
-			goos:           goos,
-			goarch:         goarch,
-			replaceFn: func(string, string, func(string) error) (string, error) {
+		err := cli.RunUpdateWithDeps(context.Background(), nil, cli.UpdateDeps{
+			CurrentVersion: "v0.5.1",
+			Stdout:         &out,
+			Stderr:         &errBuf,
+			NewClient:      newTestClient(false),
+			GOOS:           goos,
+			GOARCH:         goarch,
+			ReplaceFn: func(string, string, func(string) error) (string, error) {
 				t.Fatal("replaceFn must not be called when already up to date")
 				return "", nil
 			},
@@ -160,16 +161,16 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 
 		// --require-signature without cosign/gh fails closed BEFORE swap.
 		var out1, err1 bytes.Buffer
-		if err := runUpdateWithDeps(context.Background(), []string{"--require-signature"}, updateDeps{
-			currentVersion: "v0.5.0",
-			stdout:         &out1,
-			stderr:         &err1,
-			newClient:      newTestClient(false),
-			executablePath: func() (string, error) { return exe, nil },
-			cachePath:      cachePath,
-			goos:           goos,
-			goarch:         goarch,
-			selfCheckFn:    func(string) error { return nil },
+		if err := cli.RunUpdateWithDeps(context.Background(), []string{"--require-signature"}, cli.UpdateDeps{
+			CurrentVersion: "v0.5.0",
+			Stdout:         &out1,
+			Stderr:         &err1,
+			NewClient:      newTestClient(false),
+			ExecutablePath: func() (string, error) { return exe, nil },
+			CachePath:      cachePath,
+			GOOS:           goos,
+			GOARCH:         goarch,
+			SelfCheckFn:    func(string) error { return nil },
 		}); err == nil {
 			t.Fatal("expected --require-signature without cosign/gh to fail")
 		}
@@ -180,20 +181,20 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 
 		// Warn-by-default updates smoothly with clear warning on stderr.
 		var out2, err2 bytes.Buffer
-		if err := runUpdateWithDeps(context.Background(), nil, updateDeps{
-			currentVersion: "v0.5.0",
-			stdout:         &out2,
-			stderr:         &err2,
-			newClient:      newTestClient(false),
-			executablePath: func() (string, error) { return exe, nil },
-			cachePath:      cachePath,
-			goos:           goos,
-			goarch:         goarch,
-			prepareFn:      func(string) platformUpdateInfo { return platformUpdateInfo{} },
-			finalizeFn: func(context.Context, io.Writer, io.Writer, platformUpdateInfo, string, string, string, updateFlags) error {
+		if err := cli.RunUpdateWithDeps(context.Background(), nil, cli.UpdateDeps{
+			CurrentVersion: "v0.5.0",
+			Stdout:         &out2,
+			Stderr:         &err2,
+			NewClient:      newTestClient(false),
+			ExecutablePath: func() (string, error) { return exe, nil },
+			CachePath:      cachePath,
+			GOOS:           goos,
+			GOARCH:         goarch,
+			PrepareFn:      func(string) any { return platformUpdateInfo{} },
+			FinalizeFn: func(context.Context, io.Writer, io.Writer, any, string, string, string, cli.UpdateFlags) error {
 				return nil
 			},
-			selfCheckFn: func(string) error { return nil },
+			SelfCheckFn: func(string) error { return nil },
 		}); err != nil {
 			t.Fatalf("warn-by-default update failed: %v", err)
 		}
@@ -219,26 +220,26 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 		cachePath := filepath.Join(dir, "update_check.json")
 
 		var outBuf, errBuf bytes.Buffer
-		if err := runUpdateWithDeps(context.Background(), nil, updateDeps{
-			currentVersion: "v0.5.0",
-			stdout:         &outBuf,
-			stderr:         &errBuf,
-			newClient: func() *updater.Client {
+		if err := cli.RunUpdateWithDeps(context.Background(), nil, cli.UpdateDeps{
+			CurrentVersion: "v0.5.0",
+			Stdout:         &outBuf,
+			Stderr:         &errBuf,
+			NewClient: func() *updater.Client {
 				c := updater.NewClient()
 				c.BaseURL = winSrv.URL
 				c.AllowTestURL = true
 				c.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
 				return c
 			},
-			executablePath: func() (string, error) { return exe, nil },
-			cachePath:      cachePath,
-			goos:           "windows",
-			goarch:         "amd64",
-			prepareFn:      func(string) platformUpdateInfo { return platformUpdateInfo{} },
-			finalizeFn: func(context.Context, io.Writer, io.Writer, platformUpdateInfo, string, string, string, updateFlags) error {
+			ExecutablePath: func() (string, error) { return exe, nil },
+			CachePath:      cachePath,
+			GOOS:           "windows",
+			GOARCH:         "amd64",
+			PrepareFn:      func(string) any { return platformUpdateInfo{} },
+			FinalizeFn: func(context.Context, io.Writer, io.Writer, any, string, string, string, cli.UpdateFlags) error {
 				return nil
 			},
-			selfCheckFn: func(string) error { return nil },
+			SelfCheckFn: func(string) error { return nil },
 		}); err != nil {
 			t.Fatalf("windows zip update failed: %v", err)
 		}
@@ -251,10 +252,10 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 	t.Run("cached_update_hint_respects_ttl_and_dev_skip", func(t *testing.T) {
 		cachePath := filepath.Join(t.TempDir(), "update_check.json")
 		_ = updater.WriteCache(cachePath, "v0.5.1", updater.NewClient().NowFn())
-		if got := cachedUpdateHintVersion("v0.5.0", cachePath, false); got != "v0.5.1" {
-			t.Fatalf("cachedUpdateHintVersion = %q, want v0.5.1", got)
+		if got := cli.CachedUpdateHintVersion("v0.5.0", cachePath, false); got != "v0.5.1" {
+			t.Fatalf("CachedUpdateHintVersion = %q, want v0.5.1", got)
 		}
-		if got := cachedUpdateHintVersion("dev", cachePath, true); got != "" {
+		if got := cli.CachedUpdateHintVersion("dev", cachePath, true); got != "" {
 			t.Fatalf("dev build should return empty hint, got %q", got)
 		}
 	})
@@ -268,16 +269,16 @@ func TestVigilUpdCommandEndToEnd(t *testing.T) {
 		// VIGIL_REQUIRE_SIGNATURE=1 fails closed even without --require-signature flag.
 		t.Setenv("VIGIL_REQUIRE_SIGNATURE", "1")
 		var outBuf, errBuf bytes.Buffer
-		if err := runUpdateWithDeps(context.Background(), nil, updateDeps{
-			currentVersion: "v0.5.0",
-			stdout:         &outBuf,
-			stderr:         &errBuf,
-			newClient:      newTestClient(false),
-			executablePath: func() (string, error) { return exe, nil },
-			cachePath:      cachePath,
-			goos:           goos,
-			goarch:         goarch,
-			selfCheckFn:    func(string) error { return nil },
+		if err := cli.RunUpdateWithDeps(context.Background(), nil, cli.UpdateDeps{
+			CurrentVersion: "v0.5.0",
+			Stdout:         &outBuf,
+			Stderr:         &errBuf,
+			NewClient:      newTestClient(false),
+			ExecutablePath: func() (string, error) { return exe, nil },
+			CachePath:      cachePath,
+			GOOS:           goos,
+			GOARCH:         goarch,
+			SelfCheckFn:    func(string) error { return nil },
 		}); err == nil {
 			t.Fatal("expected VIGIL_REQUIRE_SIGNATURE=1 without cosign/gh to fail closed")
 		}

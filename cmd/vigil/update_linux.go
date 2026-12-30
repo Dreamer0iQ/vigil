@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/core"
 	"vigil/internal/updater"
 )
@@ -88,10 +89,10 @@ func finalizePlatformUpdate(
 	stdout, stderr io.Writer,
 	info platformUpdateInfo,
 	targetPath, backupPath, binSHA256 string,
-	opts updateFlags,
+	opts cli.UpdateFlags,
 ) error {
-	st := newStyler(stdout)
-	stErr := newStyler(stderr)
+	st := cli.NewStyler(stdout)
+	stErr := cli.NewStyler(stderr)
 
 	defer func() {
 		if backupPath != "" {
@@ -110,7 +111,7 @@ func finalizePlatformUpdate(
 		} else {
 			repinCmd = fmt.Sprintf("vigil nodes re-pin %s", nodeID)
 		}
-		st.info(stdout, "remote node upgrade detected")
+		st.Info(stdout, "remote node upgrade detected")
 		if binSHA256 != "" {
 			fmt.Fprintf(stdout, "  new binary sha256: %s\n", binSHA256)
 		}
@@ -118,8 +119,8 @@ func finalizePlatformUpdate(
 		fmt.Fprintf(stdout, "    %s\n", repinCmd)
 	}
 
-	if opts.noRestart {
-		st.info(stdout, "skipping vigil.service restart (--no-restart)")
+	if opts.NoRestart {
+		st.Info(stdout, "skipping vigil.service restart (--no-restart)")
 		if repinCmd != "" {
 			fmt.Fprintln(stdout, "  after re-pinning on the hub, run: sudo systemctl restart vigil")
 		}
@@ -133,31 +134,31 @@ func finalizePlatformUpdate(
 	doRestart := true
 	if info.role == core.RoleNode {
 		switch {
-		case opts.autoRestart:
-			st.info(stdout, "auto-restarting remote node (--auto-restart)")
-		case opts.yes:
+		case opts.AutoRestart:
+			st.Info(stdout, "auto-restarting remote node (--auto-restart)")
+		case opts.Yes:
 			doRestart = false
-			stErr.warn(stderr, "non-interactive (-y) on node role: skipping vigil.service restart until re-pinned on the hub")
+			stErr.Warn(stderr, "non-interactive (-y) on node role: skipping vigil.service restart until re-pinned on the hub")
 			fmt.Fprintf(stderr, "  1) Run on the hub:    %s\n", repinCmd)
 			fmt.Fprintln(stderr, "  2) Run on this node:  sudo systemctl restart vigil")
-		case isStdinTerminal():
-			doRestart = promptYesNo(fmt.Sprintf("  Have you run %q on the hub? Restart vigil now? [Y/n]: ", repinCmd), true)
+		case cli.IsStdinTerminal():
+			doRestart = cli.PromptYesNo(fmt.Sprintf("  Have you run %q on the hub? Restart vigil now? [Y/n]: ", repinCmd), true)
 		default:
 			doRestart = false
-			stErr.warn(stderr, "non-interactive node upgrade: skipping restart until re-pinned on the hub")
+			stErr.Warn(stderr, "non-interactive node upgrade: skipping restart until re-pinned on the hub")
 			fmt.Fprintf(stderr, "  1) Run on the hub:    %s\n", repinCmd)
 			fmt.Fprintln(stderr, "  2) Run on this node:  sudo systemctl restart vigil")
 		}
 	}
 
 	if !doRestart {
-		st.info(stdout, "skipped vigil.service restart; run 'sudo systemctl restart vigil' after re-pinning on the hub")
+		st.Info(stdout, "skipped vigil.service restart; run 'sudo systemctl restart vigil' after re-pinning on the hub")
 		return nil
 	}
 
-	st.info(stdout, "restarting vigil systemd service to verify upgrade")
+	st.Info(stdout, "restarting vigil systemd service to verify upgrade")
 	if err := restartSystemdService(ctx, "vigil"); err != nil {
-		stErr.fail(stderr, "systemctl restart vigil failed after upgrade; rolling back")
+		stErr.Fail(stderr, "systemctl restart vigil failed after upgrade; rolling back")
 		if rbErr := updater.RollbackExecutable(targetPath, backupPath); rbErr == nil {
 			backupPath = ""
 			_ = restartSystemdService(ctx, "vigil")
@@ -166,13 +167,13 @@ func finalizePlatformUpdate(
 	}
 	time.Sleep(1 * time.Second)
 	if !isSystemdServiceActive(ctx, "vigil") {
-		stErr.fail(stderr, "vigil service did not stay active after upgrade; rolling back")
+		stErr.Fail(stderr, "vigil service did not stay active after upgrade; rolling back")
 		if rbErr := updater.RollbackExecutable(targetPath, backupPath); rbErr == nil {
 			backupPath = ""
 			_ = restartSystemdService(ctx, "vigil")
 		}
 		return fmt.Errorf("vigil service failed to stay active after upgrade (rolled back)")
 	}
-	st.ok(stdout, "vigil service restarted cleanly")
+	st.OK(stdout, "vigil service restarted cleanly")
 	return nil
 }

@@ -345,7 +345,7 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 		}{
 			{name: "vigil", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
 		}), 0o600)
-		if _, _, err := extractBinaryFromTarGz(symTar, badDir, "linux", "amd64"); err == nil {
+		if _, _, err := extractBinaryFromTarGz(symTar, badDir, DefaultBinaryName, "linux", "amd64"); err == nil {
 			t.Fatal("expected symlink tar entry rejected")
 		}
 
@@ -358,13 +358,13 @@ func TestDownloadAndExtractVerificationAndSafety(t *testing.T) {
 		}{
 			{name: "../../evil", typeflag: tar.TypeReg, body: binPayload},
 		}), 0o600)
-		if _, _, err := extractBinaryFromTarGz(travTar, badDir, "linux", "amd64"); err == nil {
+		if _, _, err := extractBinaryFromTarGz(travTar, badDir, DefaultBinaryName, "linux", "amd64"); err == nil {
 			t.Fatal("expected path traversal tar entry rejected")
 		}
 
 		travZip := filepath.Join(badDir, "trav.zip")
 		_ = os.WriteFile(travZip, makeTestZip(t, map[string][]byte{"../vigil.exe": binPayload}), 0o600)
-		if _, _, err := extractBinaryFromZip(travZip, badDir, "windows", "amd64"); err == nil {
+		if _, _, err := extractBinaryFromZip(travZip, badDir, DefaultBinaryName, "windows", "amd64"); err == nil {
 			t.Fatal("expected zip slip traversal rejected")
 		}
 	})
@@ -509,5 +509,132 @@ func TestClientExecSafeAllowlistBlocksDisallowedBinaries(t *testing.T) {
 	}
 	if _, err := cli.runCmd(context.Background(), "curl", "https://evil.example"); !errors.Is(err, execsafe.ErrBinaryNotAllowed) {
 		t.Fatalf("expected ErrBinaryNotAllowed for curl, got %v", err)
+	}
+}
+
+func TestAssetNameForBinaryAndVigilCLIDownload(t *testing.T) {
+	cases := []struct {
+		binary, goos, goarch string
+		want                 string
+		ok                   bool
+	}{
+		{"", "linux", "amd64", "vigil-linux-amd64.tar.gz", true},
+		{"vigil", "darwin", "arm64", "vigil-darwin-arm64.tar.gz", true},
+		{"vigil", "windows", "amd64", "vigil-windows-amd64.zip", true},
+		{"vigil-cli", "linux", "amd64", "vigil-cli-linux-amd64.tar.gz", true},
+		{"vigil-cli", "linux", "arm64", "vigil-cli-linux-arm64.tar.gz", true},
+		{"vigil-cli", "darwin", "arm64", "vigil-cli-darwin-arm64.tar.gz", true},
+		{"vigil-cli", "darwin", "amd64", "vigil-cli-darwin-amd64.tar.gz", true},
+		{"vigil-cli", "windows", "amd64", "vigil-cli-windows-amd64.zip", true},
+		{"vigil-cli", "freebsd", "amd64", "", false},
+		{"../evil", "linux", "amd64", "", false},
+		{"vigil-hub", "linux", "amd64", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := AssetNameForBinary(tc.binary, tc.goos, tc.goarch)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("AssetNameForBinary(%q, %q, %q) = (%q, %v), want (%q, %v)",
+				tc.binary, tc.goos, tc.goarch, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	cliPayload := []byte("#!/bin/sh\necho 'vigil-cli v0.5.4'\n")
+	cliTar := makeTestTarGz(t, []struct {
+		name     string
+		typeflag byte
+		body     []byte
+		linkname string
+	}{
+		{name: "vigil-cli", typeflag: tar.TypeReg, body: cliPayload},
+	})
+	cliSum := sha256.Sum256(cliTar)
+	cliSHA := hex.EncodeToString(cliSum[:])
+
+	cliWinZip := makeTestZip(t, map[string][]byte{"vigil-cli.exe": cliPayload})
+	cliWinSum := sha256.Sum256(cliWinZip)
+	cliWinSHA := hex.EncodeToString(cliWinSum[:])
+
+	// Archive containing monolithic `vigil` instead of `vigil-cli` MUST be rejected when updating vigil-cli.
+	wrongBinTar := makeTestTarGz(t, []struct {
+		name     string
+		typeflag byte
+		body     []byte
+		linkname string
+	}{
+		{name: "vigil", typeflag: tar.TypeReg, body: []byte("MONOLITH")},
+	})
+	wrongSum := sha256.Sum256(wrongBinTar)
+	wrongSHA := hex.EncodeToString(wrongSum[:])
+
+	checksums := fmt.Sprintf("%s  vigil-cli-darwin-arm64.tar.gz\n%s  vigil-cli-windows-amd64.zip\n%s  vigil-cli-linux-amd64.tar.gz\n",
+		cliSHA, cliWinSHA, wrongSHA)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.4/vigil-cli-darwin-arm64.tar.gz":
+			_, _ = w.Write(cliTar)
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.4/vigil-cli-windows-amd64.zip":
+			_, _ = w.Write(cliWinZip)
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.4/vigil-cli-linux-amd64.tar.gz":
+			_, _ = w.Write(wrongBinTar)
+		case "/Dreamer0iQ/vigil/releases/download/v0.5.4/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. DownloadOptions.BinaryName = "vigil-cli" on darwin/arm64 fetches vigil-cli-darwin-arm64.tar.gz.
+	cli := NewClient()
+	cli.BaseURL = srv.URL
+	cli.AllowTestURL = true
+	cli.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+
+	res, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+		Tag: "v0.5.4", BinaryName: BinaryNameCLI, GOOS: "darwin", GOARCH: "arm64",
+	})
+	if err != nil {
+		t.Fatalf("DownloadAndExtract vigil-cli darwin: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(res.TempDir) }()
+	if res.AssetName != "vigil-cli-darwin-arm64.tar.gz" || filepath.Base(res.BinaryPath) != "vigil-cli" {
+		t.Fatalf("unexpected darwin result: %+v", res)
+	}
+
+	// 2. Client.BinaryName = "vigil-cli" on windows/amd64 fetches vigil-cli-windows-amd64.zip and extracts vigil-cli.exe.
+	cliWin := NewClient()
+	cliWin.BaseURL = srv.URL
+	cliWin.AllowTestURL = true
+	cliWin.BinaryName = BinaryNameCLI
+	cliWin.LookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+
+	resWin, err := cliWin.DownloadAndExtract(context.Background(), DownloadOptions{
+		Tag: "v0.5.4", GOOS: "windows", GOARCH: "amd64",
+	})
+	if err != nil {
+		t.Fatalf("DownloadAndExtract vigil-cli windows: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(resWin.TempDir) }()
+	if resWin.AssetName != "vigil-cli-windows-amd64.zip" || filepath.Base(resWin.BinaryPath) != "vigil-cli.exe" {
+		t.Fatalf("unexpected windows result: %+v", resWin)
+	}
+
+	// 3. Mismatched binary inside archive (vigil instead of vigil-cli) fails extraction.
+	if _, err := cli.DownloadAndExtract(context.Background(), DownloadOptions{
+		Tag: "v0.5.4", BinaryName: BinaryNameCLI, GOOS: "linux", GOARCH: "amd64",
+	}); err == nil {
+		t.Fatal("expected archive lacking vigil-cli executable to be rejected")
+	}
+
+	// 4. VerifyBinaryVersionSelfCheck enforces both binary name and tag.
+	dir := t.TempDir()
+	cliScript := filepath.Join(dir, "vigil-cli")
+	_ = os.WriteFile(cliScript, []byte("#!/bin/sh\necho '◎ vigil-cli v0.5.4 (abc, 2026-12-30)'\n"), 0o755)
+	if err := VerifyBinaryVersionSelfCheck(BinaryNameCLI, "v0.5.4")(cliScript); err != nil {
+		t.Fatalf("expected matching binary+tag self-check to pass: %v", err)
+	}
+	if err := VerifyBinaryVersionSelfCheck(DefaultBinaryName, "v0.5.4")(cliScript); err == nil {
+		t.Fatal("expected mismatched binary self-check (vigil vs vigil-cli) to fail")
 	}
 }

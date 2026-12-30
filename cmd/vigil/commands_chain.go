@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/core"
 	"vigil/internal/hub"
 	"vigil/internal/store"
@@ -111,7 +112,7 @@ func runChainVerify(cfgPath string, args []string) error {
 		return fmt.Errorf("%s", usage)
 	}
 
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -171,12 +172,12 @@ func runChainVerify(cfgPath string, args []string) error {
 		afterSeq = lastSeq
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("chain verify  %s", cleanTerm(nodeID)))
+	st.Header(os.Stdout, fmt.Sprintf("chain verify  %s", cli.CleanTerm(nodeID)))
 	if len(allEvents) == 0 {
 		if sinceSeq > 1 {
-			st.info(os.Stdout, "no event_chain records found for node %s at seq >= %d (pubkey=%s)", cleanTerm(nodeID), sinceSeq, hub.PubKeyFingerprint(pub))
+			st.Info(os.Stdout, "no event_chain records found for node %s at seq >= %d (pubkey=%s)", cli.CleanTerm(nodeID), sinceSeq, hub.PubKeyFingerprint(pub))
 		} else {
-			st.info(os.Stdout, "no event_chain records found for node %s (pubkey=%s)", cleanTerm(nodeID), hub.PubKeyFingerprint(pub))
+			st.Info(os.Stdout, "no event_chain records found for node %s (pubkey=%s)", cli.CleanTerm(nodeID), hub.PubKeyFingerprint(pub))
 		}
 		return nil
 	}
@@ -196,8 +197,8 @@ func runChainVerify(cfgPath string, args []string) error {
 
 	first := allEvents[0]
 	last := allEvents[len(allEvents)-1]
-	st.ok(os.Stdout, "verified %d signed event(s) for %s (seq %d..%d, pubkey=%s, tip=%s)",
-		len(allEvents), cleanTerm(nodeID), first.Seq, last.Seq, hub.PubKeyFingerprint(pub), last.Hash)
+	st.OK(os.Stdout, "verified %d signed event(s) for %s (seq %d..%d, pubkey=%s, tip=%s)",
+		len(allEvents), cli.CleanTerm(nodeID), first.Seq, last.Seq, hub.PubKeyFingerprint(pub), last.Hash)
 	return nil
 }
 
@@ -335,9 +336,9 @@ func runArchiveChain(cfgPath string, args []string) error {
 		})
 	}
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, fmt.Sprintf("archive-chain  %s", cleanTerm(nodeID)))
-	st.ok(os.Stdout, "archived %d event(s) (seq %d..%d) to %s (sha256=%s, tip=%s)",
+	st := cli.NewStyler(os.Stdout)
+	st.Header(os.Stdout, fmt.Sprintf("archive-chain  %s", cli.CleanTerm(nodeID)))
+	st.OK(os.Stdout, "archived %d event(s) (seq %d..%d) to %s (sha256=%s, tip=%s)",
 		res.Count, res.MinSeq, res.MaxSeq, cleanOut, res.SHA256, res.TipHash)
 	return nil
 }

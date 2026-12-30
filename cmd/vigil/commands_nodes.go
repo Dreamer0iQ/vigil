@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vigil/internal/app"
+	"vigil/internal/cli"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/store"
@@ -103,22 +104,22 @@ func runNodesList(cfgPath string, args []string) error {
 		return enc.Encode(nodes)
 	}
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, fmt.Sprintf("fleet nodes (%d)", len(nodes)))
+	st := cli.NewStyler(os.Stdout)
+	st.Header(os.Stdout, fmt.Sprintf("fleet nodes (%d)", len(nodes)))
 	if len(nodes) == 0 {
-		st.info(os.Stdout, "no enrolled remote nodes")
+		st.Info(os.Stdout, "no enrolled remote nodes")
 		return nil
 	}
-	tw := newTable(os.Stdout)
+	tw := cli.NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  ID\tNAME\tSTATUS\tUPTIME\tADDR\tCLOUD\n")
 	for _, n := range nodes {
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-			cleanTerm(n.ID),
-			cleanTerm(nonEmptyStr(n.Name, n.ID)),
-			formatNodeStatus(st, n.Status),
-			formatUptimeShort(n.UptimeSec),
-			cleanTerm(nonEmptyStr(n.RemoteAddr, "-")),
-			cleanTerm(nonEmptyStr(n.CloudProvider, "-")))
+			cli.CleanTerm(n.ID),
+			cli.CleanTerm(cli.NonEmptyStr(n.Name, n.ID)),
+			cli.FormatNodeStatus(st, n.Status),
+			cli.FormatUptimeShort(n.UptimeSec),
+			cli.CleanTerm(cli.NonEmptyStr(n.RemoteAddr, "-")),
+			cli.CleanTerm(cli.NonEmptyStr(n.CloudProvider, "-")))
 	}
 	_ = tw.Flush()
 	return nil
@@ -283,7 +284,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 		return fmt.Errorf("invalid --sha256 %q: expected 64-character hex string", sha256Hex)
 	}
 
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -294,11 +295,11 @@ func runNodesRePin(cfgPath string, args []string) error {
 	}
 
 	if repinAll {
-		st.header(os.Stdout, "nodes re-pin  --all")
+		st.Header(os.Stdout, "nodes re-pin  --all")
 		return runNodesRePinAll(st, cfg, sha256Hex)
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
+	st.Header(os.Stdout, fmt.Sprintf("nodes re-pin  %s", nodeID))
 	baseURL, dialAddr, client := localWebAPIClient(cfg, rePinPrimaryTimeout)
 	webTok := resolveLocalWebToken(cfg)
 
@@ -313,7 +314,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 
 	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
 	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
+	st.Info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), rePinFallbackTimeout)
 	defer fbCancel()
 
@@ -328,7 +329,7 @@ func runNodesRePin(cfgPath string, args []string) error {
 		return err
 	}
 	if keptTampered && updated.Status == core.NodeStatusTampered {
-		st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident (log_tampering / node_identity_tampered)", nodeID)
+		st.Warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident (log_tampering / node_identity_tampered)", nodeID)
 	}
 	printRePinOutcome(st, nodeID, *updated, driverName, resolved)
 	return nil
@@ -374,7 +375,7 @@ func postSingleNodeRePin(baseURL string, client *http.Client, token, nodeID, sha
 	return result.Node, resp.StatusCode, msg, nil
 }
 
-func printRePinOutcome(st styler, nodeID string, node core.NodeInfo, offlineDriver string, resolved int) {
+func printRePinOutcome(st cli.Styler, nodeID string, node core.NodeInfo, offlineDriver string, resolved int) {
 	where := ""
 	if offlineDriver != "" {
 		where = " in " + offlineDriver
@@ -385,18 +386,18 @@ func printRePinOutcome(st styler, nodeID string, node core.NodeInfo, offlineDriv
 	}
 	switch {
 	case node.PendingBinarySHA256 != "":
-		st.ok(os.Stdout, "node %s staged rolling upgrade%s pending_sha256=%s (current=%s, status=%s%s)",
+		st.OK(os.Stdout, "node %s staged rolling upgrade%s pending_sha256=%s (current=%s, status=%s%s)",
 			nodeID, where, node.PendingBinarySHA256, node.BinarySHA256, node.Status, resolvedNote)
 	case node.BinarySHA256 != "":
-		st.ok(os.Stdout, "node %s re-pinned%s to sha256=%s (status=%s%s)",
+		st.OK(os.Stdout, "node %s re-pinned%s to sha256=%s (status=%s%s)",
 			nodeID, where, node.BinarySHA256, node.Status, resolvedNote)
 	default:
-		st.ok(os.Stdout, "node %s binary hash cleared%s (status=%s%s)",
+		st.OK(os.Stdout, "node %s binary hash cleared%s (status=%s%s)",
 			nodeID, where, node.Status, resolvedNote)
 	}
 }
 
-func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
+func runNodesRePinAll(st cli.Styler, cfg *config.Config, sha256Hex string) error {
 	baseURL, dialAddr, client := localWebAPIClient(cfg, rePinPrimaryTimeout)
 	webTok := resolveLocalWebToken(cfg)
 
@@ -430,7 +431,7 @@ func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
 			nodes = wrapped.Nodes
 		}
 		if len(nodes) == 0 {
-			st.info(os.Stdout, "no enrolled nodes found on hub")
+			st.Info(os.Stdout, "no enrolled nodes found on hub")
 			return nil
 		}
 		var errs []error
@@ -448,14 +449,14 @@ func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
 			succeeded++
 			printRePinOutcome(st, n.ID, updated, "", -1)
 		}
-		st.info(os.Stdout, "bulk re-pin complete: %d/%d node(s) updated", succeeded, len(nodes))
+		st.Info(os.Stdout, "bulk re-pin complete: %d/%d node(s) updated", succeeded, len(nodes))
 		return errors.Join(errs...)
 	}
 	listCancel()
 
 	// Offline DB fallback for bulk re-pin.
 	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating all nodes in %s directly", dialAddr, driverName)
+	st.Info(os.Stdout, "hub daemon not reachable at %s; updating all nodes in %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), rePinFallbackTimeout)
 	defer fbCancel()
 
@@ -474,7 +475,7 @@ func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
 		return fmt.Errorf("list nodes: %w", err)
 	}
 	if len(nodes) == 0 {
-		st.info(os.Stdout, "no enrolled nodes found in %s", driverName)
+		st.Info(os.Stdout, "no enrolled nodes found in %s", driverName)
 		return nil
 	}
 
@@ -487,12 +488,12 @@ func runNodesRePinAll(st styler, cfg *config.Config, sha256Hex string) error {
 			continue
 		}
 		if keptTampered && updated.Status == core.NodeStatusTampered {
-			st.warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident", n.ID)
+			st.Warn(os.Stdout, "node %s remains status=tampered due to active non-binary tamper incident", n.ID)
 		}
 		succeeded++
 		printRePinOutcome(st, n.ID, *updated, driverName, resolved)
 	}
-	st.info(os.Stdout, "bulk re-pin complete in %s: %d/%d node(s) updated", driverName, succeeded, len(nodes))
+	st.Info(os.Stdout, "bulk re-pin complete in %s: %d/%d node(s) updated", driverName, succeeded, len(nodes))
 	return errors.Join(errs...)
 }
 
@@ -519,13 +520,13 @@ func isValidCloudProviderFlag(p string) bool {
 	}
 }
 
-func warnStaticCloudBinding(st styler, cfg *config.Config, cfgPath, nodeID string) {
+func warnStaticCloudBinding(st cli.Styler, cfg *config.Config, cfgPath, nodeID string) {
 	if cfg == nil || len(cfg.Hub.NodeCloudBindings) == 0 {
 		return
 	}
 	for k := range cfg.Hub.NodeCloudBindings {
 		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(nodeID)) {
-			st.warn(os.Stdout, "note: %s still has a static hub.node_cloud_bindings.%s entry in %s; remove it from YAML to clear permanently", nodeID, k, cfgPath)
+			st.Warn(os.Stdout, "note: %s still has a static hub.node_cloud_bindings.%s entry in %s; remove it from YAML to clear permanently", nodeID, k, cfgPath)
 			return
 		}
 	}
@@ -594,7 +595,7 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		}
 	}
 
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -604,7 +605,7 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		return fmt.Errorf("nodes set-cloud must be run on the hub (current role=%s)", cfg.Role)
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("nodes set-cloud  %s", nodeID))
+	st.Header(os.Stdout, fmt.Sprintf("nodes set-cloud  %s", nodeID))
 
 	baseURL, dialAddr, client := localWebAPIClient(cfg, setCloudPrimaryTimeout)
 	endpoint := baseURL + "/api/nodes/" + url.PathEscape(nodeID) + "/cloud"
@@ -640,10 +641,10 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 			return fmt.Errorf("POST %s returned %d: %s", endpoint, resp.StatusCode, msg)
 		}
 		if clearBinding {
-			st.ok(os.Stdout, "node %s cloud binding cleared", nodeID)
+			st.OK(os.Stdout, "node %s cloud binding cleared", nodeID)
 			warnStaticCloudBinding(st, cfg, cfgPath, nodeID)
 		} else {
-			st.ok(os.Stdout, "node %s bound to cloud provider=%s instance=%s", nodeID, provider, instanceID)
+			st.OK(os.Stdout, "node %s bound to cloud provider=%s instance=%s", nodeID, provider, instanceID)
 		}
 		return nil
 	}
@@ -651,7 +652,7 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 
 	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
 	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
+	st.Info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), setCloudFallbackTimeout)
 	defer fbCancel()
 
@@ -665,10 +666,10 @@ func runNodesSetCloud(cfgPath string, args []string) error {
 		return fmt.Errorf("set cloud binding for node %s: %w", nodeID, err)
 	}
 	if clearBinding {
-		st.ok(os.Stdout, "node %s cloud binding cleared in %s", nodeID, driverName)
+		st.OK(os.Stdout, "node %s cloud binding cleared in %s", nodeID, driverName)
 		warnStaticCloudBinding(st, cfg, cfgPath, nodeID)
 	} else {
-		st.ok(os.Stdout, "node %s bound in %s to cloud provider=%s instance=%s", nodeID, driverName, provider, instanceID)
+		st.OK(os.Stdout, "node %s bound in %s to cloud provider=%s instance=%s", nodeID, driverName, provider, instanceID)
 	}
 	return nil
 }
@@ -833,7 +834,7 @@ func runNodesUnquarantine(cfgPath string, args []string) error {
 		return fmt.Errorf("%s", usage)
 	}
 
-	st := newStyler(os.Stdout)
+	st := cli.NewStyler(os.Stdout)
 	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
 	if err != nil {
 		return err
@@ -843,7 +844,7 @@ func runNodesUnquarantine(cfgPath string, args []string) error {
 		return fmt.Errorf("nodes unquarantine must be run on the hub (current role=%s)", cfg.Role)
 	}
 
-	st.header(os.Stdout, fmt.Sprintf("nodes unquarantine  %s", cleanTerm(nodeID)))
+	st.Header(os.Stdout, fmt.Sprintf("nodes unquarantine  %s", cli.CleanTerm(nodeID)))
 	baseURL, dialAddr, client := localWebAPIClient(cfg, unquarantinePrimaryTimeout)
 	webTok := resolveLocalWebToken(cfg)
 
@@ -852,13 +853,13 @@ func runNodesUnquarantine(cfgPath string, args []string) error {
 		if httpStatus < 200 || httpStatus >= 300 {
 			return fmt.Errorf("POST %s/api/nodes/%s/unquarantine returned %d: %s", baseURL, url.PathEscape(nodeID), httpStatus, bodyText)
 		}
-		st.ok(os.Stdout, "node %s unquarantined (status=%s)", cleanTerm(nodeID), cleanTerm(status))
+		st.OK(os.Stdout, "node %s unquarantined (status=%s)", cli.CleanTerm(nodeID), cli.CleanTerm(status))
 		return nil
 	}
 
 	// Hub daemon unreachable locally — fall back to updating the store directly with a fresh timeout.
 	driverName := dbDriverDisplayName(cfg.EffectiveDBDriver())
-	st.info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
+	st.Info(os.Stdout, "hub daemon not reachable at %s; updating %s directly", dialAddr, driverName)
 	fbCtx, fbCancel := context.WithTimeout(context.Background(), unquarantineFallbackTimeout)
 	defer fbCancel()
 
@@ -872,7 +873,7 @@ func runNodesUnquarantine(cfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
-	st.ok(os.Stdout, "node %s unquarantined in %s (status=%s, resolved %d tamper incident(s))",
-		cleanTerm(nodeID), driverName, cleanTerm(updated.Status), resolved)
+	st.OK(os.Stdout, "node %s unquarantined in %s (status=%s, resolved %d tamper incident(s))",
+		cli.CleanTerm(nodeID), driverName, cli.CleanTerm(updated.Status), resolved)
 	return nil
 }

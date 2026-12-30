@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bufio"
@@ -25,8 +25,8 @@ import (
 
 // Overridable in tests for hermetic SSH / terminal control.
 var (
-	defaultRemoteDialOpts = func() remote.DialOptions { return remote.DialOptions{} }
-	isInteractiveTTYFn    = func() bool {
+	DefaultRemoteDialOpts = func() remote.DialOptions { return remote.DialOptions{} }
+	IsInteractiveTTYFn    = func() bool {
 		inFD, okIn := fdToInt(os.Stdin.Fd())
 		outFD, okOut := fdToInt(os.Stdout.Fd())
 		if !okIn || !okOut {
@@ -43,14 +43,25 @@ func fdToInt(fd uintptr) (int, bool) {
 	return int(fd), true
 }
 
-func isInteractiveTTY() bool {
-	if isInteractiveTTYFn != nil {
-		return isInteractiveTTYFn()
+// IsInteractiveTTY reports whether both stdin and stdout are interactive terminals.
+func IsInteractiveTTY() bool {
+	if IsInteractiveTTYFn != nil {
+		return IsInteractiveTTYFn()
 	}
 	return false
 }
 
-func hasAnyRemoteHub() bool {
+// IsStdinTerminal reports whether stdin is attached to a terminal.
+func IsStdinTerminal() bool {
+	fd, ok := fdToInt(os.Stdin.Fd())
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(fd)
+}
+
+// HasAnyRemoteHub reports whether at least one remote Hub profile is saved.
+func HasAnyRemoteHub() bool {
 	cfg, err := remote.LoadRemotes("")
 	if err != nil || cfg == nil {
 		return false
@@ -58,7 +69,8 @@ func hasAnyRemoteHub() bool {
 	return len(cfg.Remotes) > 0
 }
 
-func hasActiveRemoteHub() bool {
+// HasActiveRemoteHub reports whether an active/resolvable remote Hub profile exists.
+func HasActiveRemoteHub() bool {
 	cfg, err := remote.LoadRemotes("")
 	if err != nil || cfg == nil || len(cfg.Remotes) == 0 {
 		return false
@@ -67,9 +79,9 @@ func hasActiveRemoteHub() bool {
 	return err == nil
 }
 
-// shouldUseRemote determines whether a dual-mode subcommand should route over SSH
+// ShouldUseRemote determines whether a dual-mode subcommand should route over SSH
 // to a remote Hub rather than running against the local Linux host.
-func shouldUseRemote(hubFlag, cfgFlag, cfgPath string) bool {
+func ShouldUseRemote(hubFlag, cfgFlag, cfgPath string, hasLocalConfigFn func(string) bool) bool {
 	if strings.TrimSpace(hubFlag) != "" {
 		return true
 	}
@@ -79,30 +91,30 @@ func shouldUseRemote(hubFlag, cfgFlag, cfgPath string) bool {
 	if runtime.GOOS != "linux" {
 		return true
 	}
-	return !hasLocalConfig(cfgPath) && hasActiveRemoteHub()
+	hasLocal := false
+	if hasLocalConfigFn != nil {
+		hasLocal = hasLocalConfigFn(cfgPath)
+	}
+	return !hasLocal && HasActiveRemoteHub()
 }
 
-func cleanTerm(s string) string {
-	return tui.SanitizeTerminalText(s, false)
-}
-
-func cleanTermMultiline(s string) string {
-	return tui.SanitizeTerminalText(s, true)
+func (a *App) styler(w *os.File) Styler {
+	return NewStylerForApp(w, a.Meta.EffectiveAppName())
 }
 
 func buildInteractiveDialOpts(acceptNewHostKey bool) remote.DialOptions {
-	opts := defaultRemoteDialOpts()
-	if opts.PassphraseFn == nil && isStdinTerminal() {
+	opts := DefaultRemoteDialOpts()
+	if opts.PassphraseFn == nil && IsStdinTerminal() {
 		opts.PassphraseFn = promptSSHPassphrase
 	}
 	if opts.TrustHostKeyFn == nil {
 		if acceptNewHostKey {
 			opts.TrustHostKeyFn = func(host, keyType, fp string) (bool, error) {
-				st := newStyler(os.Stderr)
-				st.info(os.Stderr, "accepting new SSH host key for %s (%s %s)", cleanTerm(host), cleanTerm(keyType), cleanTerm(fp))
+				st := NewStyler(os.Stderr)
+				st.Info(os.Stderr, "accepting new SSH host key for %s (%s %s)", CleanTerm(host), CleanTerm(keyType), CleanTerm(fp))
 				return true, nil
 			}
-		} else if isStdinTerminal() {
+		} else if IsStdinTerminal() {
 			opts.TrustHostKeyFn = promptTrustHostKey
 		}
 	}
@@ -111,26 +123,18 @@ func buildInteractiveDialOpts(acceptNewHostKey bool) remote.DialOptions {
 
 func buildTUIDialOpts() remote.DialOptions {
 	// Inside Bubble Tea's alt-screen UI, interactive stdin callbacks cannot run directly.
-	return defaultRemoteDialOpts()
-}
-
-func isStdinTerminal() bool {
-	fd, ok := fdToInt(os.Stdin.Fd())
-	if !ok {
-		return false
-	}
-	return term.IsTerminal(fd)
+	return DefaultRemoteDialOpts()
 }
 
 func promptSSHPassphrase(keyPath string) (string, error) {
-	fmt.Fprintf(os.Stderr, "SSH key passphrase for %s: ", cleanTerm(keyPath))
+	fmt.Fprintf(os.Stderr, "SSH key passphrase for %s: ", CleanTerm(keyPath))
 	return readSecretLine()
 }
 
 func promptManualHubToken(remoteURL string) (string, error) {
-	st := newStyler(os.Stderr)
-	st.warn(os.Stderr, "could not fetch token via 'sudo -n vigil token' (run 'sudo vigil token' on the Hub)")
-	fmt.Fprintf(os.Stderr, "Hub access token (%s): ", cleanTerm(remoteURL))
+	st := NewStyler(os.Stderr)
+	st.Warn(os.Stderr, "could not fetch token via 'sudo -n vigil token' (run 'sudo vigil token' on the Hub)")
+	fmt.Fprintf(os.Stderr, "Hub access token (%s): ", CleanTerm(remoteURL))
 	return readSecretLine()
 }
 
@@ -151,10 +155,10 @@ func readSecretLine() (string, error) {
 }
 
 func promptTrustHostKey(host, keyType, fp string) (bool, error) {
-	st := newStyler(os.Stderr)
-	st.warn(os.Stderr, "unknown SSH host key for %s", cleanTerm(host))
-	fmt.Fprintf(os.Stderr, "  Key type:    %s\n", cleanTerm(keyType))
-	fmt.Fprintf(os.Stderr, "  Fingerprint: %s\n", cleanTerm(fp))
+	st := NewStyler(os.Stderr)
+	st.Warn(os.Stderr, "unknown SSH host key for %s", CleanTerm(host))
+	fmt.Fprintf(os.Stderr, "  Key type:    %s\n", CleanTerm(keyType))
+	fmt.Fprintf(os.Stderr, "  Fingerprint: %s\n", CleanTerm(fp))
 	fmt.Fprintf(os.Stderr, "  Trust and append to ~/.ssh/known_hosts? [y/N]: ")
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil && len(line) == 0 {
@@ -164,7 +168,8 @@ func promptTrustHostKey(host, keyType, fp string) (bool, error) {
 	return ans == "y" || ans == "yes", nil
 }
 
-func promptYesNo(prompt string, defaultYes bool) bool {
+// PromptYesNo displays prompt on stdout and reads a y/n confirmation line.
+func PromptYesNo(prompt string, defaultYes bool) bool {
 	fmt.Fprint(os.Stdout, prompt)
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil && len(line) == 0 {
@@ -177,7 +182,9 @@ func promptYesNo(prompt string, defaultYes bool) bool {
 	return ans == "y" || ans == "yes"
 }
 
-func openRemoteClient(ctx context.Context, hubFlag string) (*remote.Client, *remote.RemoteProfile, error) {
+// OpenRemoteClient loads saved remotes, resolves hubFlag, and opens an SSH-tunneled API client.
+func (a *App) OpenRemoteClient(ctx context.Context, hubFlag string) (*remote.Client, *remote.RemoteProfile, error) {
+	appName := a.Meta.EffectiveAppName()
 	cfg, err := remote.LoadRemotes("")
 	if err != nil {
 		return nil, nil, err
@@ -185,7 +192,7 @@ func openRemoteClient(ctx context.Context, hubFlag string) (*remote.Client, *rem
 	prof, err := cfg.Resolve(hubFlag)
 	if err != nil {
 		if errors.Is(err, remote.ErrNoActiveProfile) {
-			return nil, nil, errors.New("no remote Hub configured; run 'vigil connect' to pair a Linux Hub over SSH key")
+			return nil, nil, fmt.Errorf("no remote Hub configured; run '%s connect' to pair a Linux Hub over SSH key", appName)
 		}
 		return nil, nil, err
 	}
@@ -196,9 +203,8 @@ func openRemoteClient(ctx context.Context, hubFlag string) (*remote.Client, *rem
 	return cli, prof, nil
 }
 
-// --- vigil ui / tui / dash / top ---
-
-func parseInitialTab(raw string) (tui.Tab, error) {
+// ParseInitialTab parses an optional initial TUI tab name.
+func ParseInitialTab(raw string) (tui.Tab, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "overview", "ov", "fleet", "nodes":
 		return tui.TabOverview, nil
@@ -217,38 +223,41 @@ func parseInitialTab(raw string) (tui.Tab, error) {
 	}
 }
 
-func runTUI(hubFlag string, args []string) error {
+// RunTUI launches the interactive Sentinel Bubble Tea interface over SSH.
+func (a *App) RunTUI(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	ver := a.Meta.EffectiveVersion()
 	var tabArg string
-	for _, a := range args {
-		if isHelpFlag(a) {
-			fmt.Fprintln(os.Stdout, "Usage: vigil ui [overview|incidents|vulns|clean|ask|cron]")
+	for _, aArg := range args {
+		if IsHelpFlag(aArg) {
+			fmt.Fprintf(os.Stdout, "Usage: %s ui [overview|incidents|vulns|clean|ask|cron]\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Launch the interactive Sentinel TUI over SSH key-only transport.")
-			fmt.Fprintln(os.Stdout, "Aliases: vigil tui, vigil dash, vigil top")
+			fmt.Fprintf(os.Stdout, "Aliases: %s tui, %s dash, %s top\n", appName, appName, appName)
 			return nil
 		}
-		if strings.HasPrefix(a, "-") {
-			return fmt.Errorf("unknown flag %q (usage: vigil ui [overview|incidents|vulns|clean|ask|cron])", a)
+		if strings.HasPrefix(aArg, "-") {
+			return fmt.Errorf("unknown flag %q (usage: %s ui [overview|incidents|vulns|clean|ask|cron])", aArg, appName)
 		}
 		if tabArg != "" {
-			return fmt.Errorf("unexpected extra argument %q (usage: vigil ui [overview|incidents|vulns|clean|ask|cron])", a)
+			return fmt.Errorf("unexpected extra argument %q (usage: %s ui [overview|incidents|vulns|clean|ask|cron])", aArg, appName)
 		}
-		tabArg = a
+		tabArg = aArg
 	}
 
-	initialTab, err := parseInitialTab(tabArg)
+	initialTab, err := ParseInitialTab(tabArg)
 	if err != nil {
 		return err
 	}
 
-	if !isInteractiveTTY() {
-		return errors.New("vigil ui requires an interactive terminal (TTY); use CLI commands like 'vigil status --json' or 'vigil incidents --json' for non-interactive output")
+	if !IsInteractiveTTY() {
+		return fmt.Errorf("%s ui requires an interactive terminal (TTY); use CLI commands like '%s status --json' or '%s incidents --json' for non-interactive output", appName, appName, appName)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	hubMgr := newRemoteHubManager("", buildTUIDialOpts())
+	hubMgr := NewRemoteHubManagerForApp(appName, "", buildTUIDialOpts())
 	defer func() { _ = hubMgr.Close() }()
 
 	remotesCfg, err := remote.LoadRemotes("")
@@ -261,7 +270,7 @@ func runTUI(hubFlag string, args []string) error {
 		prof, rErr := remotesCfg.Resolve(hubFlag)
 		if rErr != nil {
 			if strings.TrimSpace(hubFlag) != "" {
-				return fmt.Errorf("%w (run 'vigil connect %s' to pair this host)", rErr, strings.TrimSpace(hubFlag))
+				return fmt.Errorf("%w (run '%s connect %s' to pair this host)", rErr, appName, strings.TrimSpace(hubFlag))
 			}
 		} else {
 			dialCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -271,24 +280,22 @@ func runTUI(hubFlag string, args []string) error {
 				return cErr
 			}
 			hubMgr.SetActiveClient(cli)
-			backend = newRemoteBackend(cli)
+			backend = NewRemoteBackend(cli)
 		}
 	}
 
-	updVer := cachedUpdateHintVersion(Version, "", false)
+	updVer := CachedUpdateHintVersion(ver, "", false)
 	if updVer == "" {
-		asyncRefreshUpdateCache(Version, "")
+		AsyncRefreshUpdateCache(ver, "")
 	}
 	return tui.Run(ctx, tui.Options{
 		Backend:                backend,
 		HubManager:             hubMgr,
 		InitialTab:             initialTab,
-		Version:                Version,
+		Version:                ver,
 		UpdateAvailableVersion: updVer,
 	})
 }
-
-// --- vigil connect / add / pair ---
 
 type connectFlags struct {
 	Target           string
@@ -301,12 +308,12 @@ type connectFlags struct {
 	ShowHelp         bool
 }
 
-func parseConnectArgs(args []string) (connectFlags, error) {
+func parseConnectArgs(appName string, args []string) (connectFlags, error) {
 	var f connectFlags
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case isHelpFlag(a):
+		case IsHelpFlag(a):
 			f.ShowHelp = true
 			return f, nil
 		case a == "-n" || a == "--name":
@@ -350,7 +357,7 @@ func parseConnectArgs(args []string) (connectFlags, error) {
 		case a == "--accept-new-hostkey":
 			f.AcceptNewHostKey = true
 		case strings.HasPrefix(a, "-"):
-			return f, fmt.Errorf("unknown flag %q (usage: vigil connect [alias|user@host[:port]] [flags])", a)
+			return f, fmt.Errorf("unknown flag %q (usage: %s connect [alias|user@host[:port]] [flags])", a, appName)
 		default:
 			if f.Target != "" {
 				return f, fmt.Errorf("unexpected extra argument %q", a)
@@ -361,13 +368,15 @@ func parseConnectArgs(args []string) (connectFlags, error) {
 	return f, nil
 }
 
-func runConnect(args []string) error {
-	flags, err := parseConnectArgs(args)
+// RunConnect pairs a remote Linux Hub over SSH public-key authentication.
+func (a *App) RunConnect(args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	flags, err := parseConnectArgs(appName, args)
 	if err != nil {
 		return err
 	}
 	if flags.ShowHelp {
-		fmt.Fprintln(os.Stdout, "Usage: vigil connect [alias|user@host[:port]] [flags]")
+		fmt.Fprintf(os.Stdout, "Usage: %s connect [alias|user@host[:port]] [flags]\n", appName)
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Pair a remote Linux Vigil Hub using strict SSH public-key authentication.")
 		fmt.Fprintln(os.Stdout, "When no target is provided in an interactive terminal, lists hosts from ~/.ssh/config and known_hosts.")
@@ -382,11 +391,11 @@ func runConnect(args []string) error {
 		return nil
 	}
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	target := flags.Target
 	if target == "" {
-		if !isStdinTerminal() {
-			return errors.New("target SSH host required (usage: vigil connect [alias|user@host[:port]])")
+		if !IsStdinTerminal() {
+			return fmt.Errorf("target SSH host required (usage: %s connect [alias|user@host[:port]])", appName)
 		}
 		picked, pErr := runSmartHostPicker(st)
 		if pErr != nil {
@@ -410,10 +419,10 @@ func runConnect(args []string) error {
 		PassphraseFn:       dialOpts.PassphraseFn,
 		TrustHostKeyFn:     dialOpts.TrustHostKeyFn,
 		OnStatus: func(msg string) {
-			st.info(os.Stdout, "%s", cleanTerm(msg))
+			st.Info(os.Stdout, "%s", CleanTerm(msg))
 		},
 	}
-	if isStdinTerminal() {
+	if IsStdinTerminal() {
 		pairOpts.ManualTokenFn = promptManualHubToken
 	}
 
@@ -444,10 +453,10 @@ func runConnect(args []string) error {
 		return err
 	}
 
-	st.ok(os.Stdout, "Connected and saved Hub %s (%s · ssh-key ✓ · token=%s)", st.bold(cleanTerm(prof.Name)), cleanTerm(prof.SSHTarget()), cleanTerm(prof.TokenMode))
+	st.OK(os.Stdout, "Connected and saved Hub %s (%s · ssh-key ✓ · token=%s)", st.Bold(CleanTerm(prof.Name)), CleanTerm(prof.SSHTarget()), CleanTerm(prof.TokenMode))
 	if ov != nil {
-		tw := newTable(os.Stdout)
-		fmt.Fprintf(tw, "  Hub:\t%s (%s, %s)\n", cleanTerm(ov.NodeName), cleanTerm(string(ov.Role)), cleanTerm(nonEmptyStr(ov.Version, prof.LastHubVersion, "dev")))
+		tw := NewTable(os.Stdout)
+		fmt.Fprintf(tw, "  Hub:\t%s (%s, %s)\n", CleanTerm(ov.NodeName), CleanTerm(string(ov.Role)), CleanTerm(NonEmptyStr(ov.Version, prof.LastHubVersion, "dev")))
 		fmt.Fprintf(tw, "  Fleet:\t%d/%d online nodes · %d open alerts (%d crit) · %d vulns (%d KEV)\n",
 			ov.OnlineNodes, max(ov.NodeCount, 1), ov.ActiveIncidents, ov.CriticalIncidents, ov.OpenVulns, ov.KEVVulns)
 		fmt.Fprintf(tw, "  Resources:\tCPU %.1f%% · Disk %.1f%% · AI $%.3f/$%.2f\n",
@@ -455,18 +464,18 @@ func runConnect(args []string) error {
 		_ = tw.Flush()
 	}
 
-	if isInteractiveTTY() {
+	if IsInteractiveTTY() {
 		fmt.Fprintln(os.Stdout)
-		if promptYesNo("Open Sentinel TUI now? [Y/n]: ", true) {
-			return runTUI(prof.Name, nil)
+		if PromptYesNo("Open Sentinel TUI now? [Y/n]: ", true) {
+			return a.RunTUI(prof.Name, nil)
 		}
 	}
 	return nil
 }
 
-func runSmartHostPicker(st styler) (string, error) {
+func runSmartHostPicker(st Styler) (string, error) {
 	hosts := remote.DiscoverSSHHosts()
-	st.header(os.Stdout, "SSH Smart Connect (key-only)")
+	st.Header(os.Stdout, "SSH Smart Connect (key-only)")
 	reader := bufio.NewReader(os.Stdin)
 
 	if len(hosts) == 0 {
@@ -488,7 +497,7 @@ func runSmartHostPicker(st styler) (string, error) {
 		maxShow = 20
 	}
 	fmt.Fprintln(os.Stdout)
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	for i := 0; i < maxShow; i++ {
 		h := hosts[i]
 		src := "~/.ssh/config"
@@ -497,11 +506,11 @@ func runSmartHostPicker(st styler) (string, error) {
 		}
 		jump := ""
 		if h.ProxyJump != "" {
-			jump = " via " + cleanTerm(h.ProxyJump)
+			jump = " via " + CleanTerm(h.ProxyJump)
 		}
-		fmt.Fprintf(tw, "  [%d]\t%s\t%s\t%s\n", i+1, st.bold(cleanTerm(h.Alias)), cleanTerm(h.Target())+jump, st.dim(src))
+		fmt.Fprintf(tw, "  [%d]\t%s\t%s\t%s\n", i+1, st.Bold(CleanTerm(h.Alias)), CleanTerm(h.Target())+jump, st.Dim(src))
 	}
-	fmt.Fprintf(tw, "  [0]\t%s\t%s\n", st.bold("Custom"), st.dim("Enter custom user@host[:port]"))
+	fmt.Fprintf(tw, "  [0]\t%s\t%s\n", st.Bold("Custom"), st.Dim("Enter custom user@host[:port]"))
 	_ = tw.Flush()
 	fmt.Fprintln(os.Stdout)
 	fmt.Fprintf(os.Stdout, "Select host [1-%d, 0 for custom]: ", maxShow)
@@ -540,11 +549,11 @@ func runSmartHostPicker(st styler) (string, error) {
 	return choice, nil
 }
 
-// --- vigil hubs / remote ---
-
-func runHubs(args []string) error {
-	if len(args) > 0 && isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "Usage: vigil hubs [ls [--json] | use <name> | rm <name> | add ...]")
+// RunHubs manages saved SSH Hub profiles (~/.config/vigil/remotes.yaml).
+func (a *App) RunHubs(args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	if len(args) > 0 && IsHelpFlag(args[0]) {
+		fmt.Fprintf(os.Stdout, "Usage: %s hubs [ls [--json] | use <name> | rm <name> | add ...]\n", appName)
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Manage saved remote SSH Vigil Hub profiles (~/.config/vigil/remotes.yaml).")
 		return nil
@@ -557,19 +566,19 @@ func runHubs(args []string) error {
 		subArgs = args[1:]
 	}
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	switch sub {
 	case "ls", "list":
 		jsonOut := false
-		for _, a := range subArgs {
-			switch a {
+		for _, arg := range subArgs {
+			switch arg {
 			case "--json":
 				jsonOut = true
 			case "-h", "--help":
-				fmt.Fprintln(os.Stdout, "Usage: vigil hubs ls [--json]")
+				fmt.Fprintf(os.Stdout, "Usage: %s hubs ls [--json]\n", appName)
 				return nil
 			default:
-				return fmt.Errorf("unknown argument %q (usage: vigil hubs ls [--json])", a)
+				return fmt.Errorf("unknown argument %q (usage: %s hubs ls [--json])", arg, appName)
 			}
 		}
 		cfg, err := remote.LoadRemotes("")
@@ -586,35 +595,35 @@ func runHubs(args []string) error {
 			})
 		}
 		if len(profiles) == 0 {
-			st.info(os.Stdout, "No remote Hubs configured. Run 'vigil connect' to pair a Linux Hub over SSH key.")
+			st.Info(os.Stdout, "No remote Hubs configured. Run '%s connect' to pair a Linux Hub over SSH key.", appName)
 			return nil
 		}
-		st.header(os.Stdout, "saved SSH Hubs")
-		tw := newTable(os.Stdout)
+		st.Header(os.Stdout, "saved SSH Hubs")
+		tw := NewTable(os.Stdout)
 		fmt.Fprintf(tw, "  \tNAME\tSSH TARGET\tTOKEN\tVERSION\tREMOTE URL\n")
 		for _, p := range profiles {
 			mark := " "
 			if p.Name == cfg.Active {
-				mark = st.green("*")
+				mark = st.Green("*")
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
 				mark,
-				cleanTerm(p.Name),
-				cleanTerm(p.SSHTarget()),
-				cleanTerm(p.TokenMode),
-				cleanTerm(nonEmptyStr(p.LastHubVersion, "-")),
-				cleanTerm(p.RemoteURL))
+				CleanTerm(p.Name),
+				CleanTerm(p.SSHTarget()),
+				CleanTerm(p.TokenMode),
+				CleanTerm(NonEmptyStr(p.LastHubVersion, "-")),
+				CleanTerm(p.RemoteURL))
 		}
 		_ = tw.Flush()
 		return nil
 
 	case "use", "switch", "select":
-		if len(subArgs) != 1 || isHelpFlag(subArgs[0]) {
-			if len(subArgs) > 0 && isHelpFlag(subArgs[0]) {
-				fmt.Fprintln(os.Stdout, "Usage: vigil hubs use <name>")
+		if len(subArgs) != 1 || IsHelpFlag(subArgs[0]) {
+			if len(subArgs) > 0 && IsHelpFlag(subArgs[0]) {
+				fmt.Fprintf(os.Stdout, "Usage: %s hubs use <name>\n", appName)
 				return nil
 			}
-			return errors.New("usage: vigil hubs use <name>")
+			return fmt.Errorf("usage: %s hubs use <name>", appName)
 		}
 		cfg, err := remote.LoadRemotes("")
 		if err != nil {
@@ -630,16 +639,16 @@ func runHubs(args []string) error {
 		if err := remote.SaveRemotes("", cfg); err != nil {
 			return err
 		}
-		st.ok(os.Stdout, "Active Hub set to %s (%s)", st.bold(cleanTerm(prof.Name)), cleanTerm(prof.SSHTarget()))
+		st.OK(os.Stdout, "Active Hub set to %s (%s)", st.Bold(CleanTerm(prof.Name)), CleanTerm(prof.SSHTarget()))
 		return nil
 
 	case "rm", "remove", "delete", "del":
-		if len(subArgs) != 1 || isHelpFlag(subArgs[0]) {
-			if len(subArgs) > 0 && isHelpFlag(subArgs[0]) {
-				fmt.Fprintln(os.Stdout, "Usage: vigil hubs rm <name>")
+		if len(subArgs) != 1 || IsHelpFlag(subArgs[0]) {
+			if len(subArgs) > 0 && IsHelpFlag(subArgs[0]) {
+				fmt.Fprintf(os.Stdout, "Usage: %s hubs rm <name>\n", appName)
 				return nil
 			}
-			return errors.New("usage: vigil hubs rm <name>")
+			return fmt.Errorf("usage: %s hubs rm <name>", appName)
 		}
 		cfg, err := remote.LoadRemotes("")
 		if err != nil {
@@ -655,39 +664,40 @@ func runHubs(args []string) error {
 		if err := remote.SaveRemotes("", cfg); err != nil {
 			return err
 		}
-		st.ok(os.Stdout, "Removed Hub %s", cleanTerm(prof.Name))
+		st.OK(os.Stdout, "Removed Hub %s", CleanTerm(prof.Name))
 		return nil
 
 	case "add", "connect", "pair":
-		return runConnect(subArgs)
+		return a.RunConnect(subArgs)
 
 	default:
 		return fmt.Errorf("unknown hubs subcommand %q (expected ls, use, rm, or add)", sub)
 	}
 }
 
-// --- Remote Dual-Mode & Client-First Subcommands ---
-
-func runRemoteStatus(hubFlag string, args []string) error {
+// RunRemoteStatus fetches and renders the remote Hub overview, fleet nodes, and telemetry.
+func (a *App) RunRemoteStatus(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	ver := a.Meta.EffectiveVersion()
 	jsonOut := false
-	for _, a := range args {
-		switch strings.TrimSpace(a) {
+	for _, arg := range args {
+		switch strings.TrimSpace(arg) {
 		case "-h", "--help", "-help":
-			fmt.Fprintln(os.Stdout, "Usage: vigil status [--json] [-H <hub>]")
+			fmt.Fprintf(os.Stdout, "Usage: %s status [--json] [-H <hub>]\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Show remote Hub overview, survival telemetry, fleet nodes, open alerts, and AI spend.")
 			return nil
 		case "--json":
 			jsonOut = true
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil status [--json])", a)
+			return fmt.Errorf("unknown argument %q (usage: %s status [--json])", arg, appName)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -710,27 +720,27 @@ func runRemoteStatus(hubFlag string, args []string) error {
 		})
 	}
 
-	st := newStyler(os.Stdout)
-	subtitle := fmt.Sprintf("%s (%s · ssh-key ✓)", cleanTerm(prof.Name), cleanTerm(prof.SSHTarget()))
-	st.header(os.Stdout, subtitle)
+	st := a.styler(os.Stdout)
+	subtitle := fmt.Sprintf("%s (%s · ssh-key ✓)", CleanTerm(prof.Name), CleanTerm(prof.SSHTarget()))
+	st.Header(os.Stdout, subtitle)
 
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	pausedTag := ""
 	if ov.Paused {
-		pausedTag = "  " + st.yellow("[PAUSED]")
+		pausedTag = "  " + st.Yellow("[PAUSED]")
 	}
 	memUsedPct := 0.0
 	if ov.Survival.MemTotalBytes > 0 && ov.Survival.MemAvailBytes <= ov.Survival.MemTotalBytes {
 		memUsedPct = float64(ov.Survival.MemTotalBytes-ov.Survival.MemAvailBytes) * 100.0 / float64(ov.Survival.MemTotalBytes)
 	}
 	fmt.Fprintf(tw, "  Hub:\t%s  role=%s  status=%s  version=%s%s\n",
-		st.bold(cleanTerm(ov.NodeName)),
-		cleanTerm(string(ov.Role)),
-		cleanTerm(string(ov.Status)),
-		cleanTerm(nonEmptyStr(ov.Version, prof.LastHubVersion, "dev")),
+		st.Bold(CleanTerm(ov.NodeName)),
+		CleanTerm(string(ov.Role)),
+		CleanTerm(string(ov.Status)),
+		CleanTerm(NonEmptyStr(ov.Version, prof.LastHubVersion, "dev")),
 		pausedTag)
 	fmt.Fprintf(tw, "  Resources:\tCPU %.1f%% · Mem %.1f%% (%s free) · Disk %.1f%% (%s free) · Load %.2f\n",
-		ov.Survival.CPUPct, memUsedPct, humanBytes(ov.Survival.MemAvailBytes), ov.Survival.DiskPct, humanBytes(ov.Survival.DiskFreeBytes), ov.Survival.Load1)
+		ov.Survival.CPUPct, memUsedPct, HumanBytes(ov.Survival.MemAvailBytes), ov.Survival.DiskPct, HumanBytes(ov.Survival.DiskFreeBytes), ov.Survival.Load1)
 	fmt.Fprintf(tw, "  Security:\t%d open alerts (%d crit) · %d vulns (%d KEV) · %d public ports\n",
 		ov.ActiveIncidents, ov.CriticalIncidents, ov.OpenVulns, ov.KEVVulns, ov.ExposedPorts)
 	fmt.Fprintf(tw, "  AI Spend:\t$%.4f / $%.2f today (cache hit %.0f%%)\n",
@@ -738,28 +748,30 @@ func runRemoteStatus(hubFlag string, args []string) error {
 	_ = tw.Flush()
 
 	if len(nodes) > 0 {
-		st.section(os.Stdout, fmt.Sprintf("Fleet Nodes (%d/%d online)", ov.OnlineNodes, len(nodes)))
-		ntw := newTable(os.Stdout)
+		st.Section(os.Stdout, fmt.Sprintf("Fleet Nodes (%d/%d online)", ov.OnlineNodes, len(nodes)))
+		ntw := NewTable(os.Stdout)
 		fmt.Fprintf(ntw, "  NODE\tSTATUS\tUPTIME\tADDR\tCLOUD\n")
 		for _, n := range nodes {
 			fmt.Fprintf(ntw, "  %s\t%s\t%s\t%s\t%s\n",
-				cleanTerm(nonEmptyStr(n.Name, n.ID)),
-				formatNodeStatus(st, n.Status),
-				formatUptimeShort(n.UptimeSec),
-				cleanTerm(nonEmptyStr(n.RemoteAddr, "-")),
-				cleanTerm(nonEmptyStr(n.CloudProvider, "-")))
+				CleanTerm(NonEmptyStr(n.Name, n.ID)),
+				FormatNodeStatus(st, n.Status),
+				FormatUptimeShort(n.UptimeSec),
+				CleanTerm(NonEmptyStr(n.RemoteAddr, "-")),
+				CleanTerm(NonEmptyStr(n.CloudProvider, "-")))
 		}
 		_ = ntw.Flush()
 	}
-	if hintVer := cachedUpdateHintVersion(Version, "", true); hintVer != "" {
-		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ vigil %s available — run 'vigil upd' to update", cleanTerm(hintVer))))
+	if hintVer := CachedUpdateHintVersion(ver, "", true); hintVer != "" {
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.Dim(fmt.Sprintf("↑ %s %s available — run '%s upd' to update", appName, CleanTerm(hintVer), appName)))
 	} else if ov.UpdateAvailable && updater.ValidTag(ov.LatestVersion) {
-		fmt.Fprintf(os.Stdout, "\n%s\n", st.dim(fmt.Sprintf("↑ hub release %s available — run 'sudo vigil upd' on the hub", cleanTerm(ov.LatestVersion))))
+		fmt.Fprintf(os.Stdout, "\n%s\n", st.Dim(fmt.Sprintf("↑ hub release %s available — run 'sudo vigil upd' on the hub", CleanTerm(ov.LatestVersion))))
 	}
 	return nil
 }
 
-func runRemoteIncidents(hubFlag string, args []string) error {
+// RunRemoteIncidents lists incidents from the connected Vigil Hub.
+func (a *App) RunRemoteIncidents(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	var (
 		jsonOut bool
 		nodeID  string
@@ -767,34 +779,34 @@ func runRemoteIncidents(hubFlag string, args []string) error {
 		limit   = 50
 	)
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case isHelpFlag(a):
-			fmt.Fprintln(os.Stdout, "Usage: vigil incidents [--all] [--status <status>] [--node <id>] [--limit <n>] [--json]")
+		case IsHelpFlag(arg):
+			fmt.Fprintf(os.Stdout, "Usage: %s incidents [--all] [--status <status>] [--node <id>] [--limit <n>] [--json]\n", appName)
 			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, "List incidents from the connected Vigil Hub. Aliases: vigil inc, vigil alerts.")
+			fmt.Fprintf(os.Stdout, "List incidents from the connected Vigil Hub. Aliases: %s inc, %s alerts.\n", appName, appName)
 			return nil
-		case a == "--json":
+		case arg == "--json":
 			jsonOut = true
-		case a == "--all" || a == "-a":
+		case arg == "--all" || arg == "-a":
 			status = ""
-		case a == "--node" || a == "-n":
+		case arg == "--node" || arg == "-n":
 			if i+1 >= len(args) {
-				return fmt.Errorf("flag %s requires a node ID", a)
+				return fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
-		case a == "--status":
+		case strings.HasPrefix(arg, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case arg == "--status":
 			if i+1 >= len(args) {
 				return errors.New("flag --status requires a value")
 			}
 			status = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--status="):
-			status = strings.TrimSpace(strings.TrimPrefix(a, "--status="))
-		case a == "--limit":
+		case strings.HasPrefix(arg, "--status="):
+			status = strings.TrimSpace(strings.TrimPrefix(arg, "--status="))
+		case arg == "--limit":
 			if i+1 >= len(args) {
 				return errors.New("flag --limit requires an integer")
 			}
@@ -804,22 +816,22 @@ func runRemoteIncidents(hubFlag string, args []string) error {
 			}
 			limit = n
 			i++
-		case strings.HasPrefix(a, "--limit="):
-			raw := strings.TrimSpace(strings.TrimPrefix(a, "--limit="))
+		case strings.HasPrefix(arg, "--limit="):
+			raw := strings.TrimSpace(strings.TrimPrefix(arg, "--limit="))
 			n, err := strconv.Atoi(raw)
 			if err != nil || n <= 0 {
 				return fmt.Errorf("invalid --limit %q", raw)
 			}
 			limit = n
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil incidents [--all] [--node <id>] [--json])", a)
+			return fmt.Errorf("unknown argument %q (usage: %s incidents [--all] [--node <id>] [--json])", arg, appName)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -836,64 +848,66 @@ func runRemoteIncidents(hubFlag string, args []string) error {
 		return enc.Encode(items)
 	}
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, fmt.Sprintf("incidents · %s (%d)", cleanTerm(prof.Name), len(items)))
+	st := a.styler(os.Stdout)
+	st.Header(os.Stdout, fmt.Sprintf("incidents · %s (%d)", CleanTerm(prof.Name), len(items)))
 	if len(items) == 0 {
-		st.ok(os.Stdout, "No matching incidents.")
+		st.OK(os.Stdout, "No matching incidents.")
 		return nil
 	}
 
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  ID\tSEV\tSTATUS\tNODE\tVERDICT\tTITLE\n")
 	for _, inc := range items {
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-			cleanTerm(inc.ID),
-			severityBadge(st, cleanTerm(string(inc.Severity))),
-			cleanTerm(inc.Status),
-			cleanTerm(nonEmptyStr(inc.NodeID, "-")),
-			cleanTerm(nonEmptyStr(string(inc.Verdict), "-")),
-			truncate(cleanTerm(inc.Title), 56))
+			CleanTerm(inc.ID),
+			SeverityBadge(st, CleanTerm(string(inc.Severity))),
+			CleanTerm(inc.Status),
+			CleanTerm(NonEmptyStr(inc.NodeID, "-")),
+			CleanTerm(NonEmptyStr(string(inc.Verdict), "-")),
+			Truncate(CleanTerm(inc.Title), 56))
 	}
 	_ = tw.Flush()
-	fmt.Fprintln(os.Stdout, st.dim("  Use 'vigil resolve <id>' or 'vigil mute <id>' to act on an incident."))
+	fmt.Fprintln(os.Stdout, st.Dim(fmt.Sprintf("  Use '%s resolve <id>' or '%s mute <id>' to act on an incident.", appName, appName)))
 	return nil
 }
 
-func runRemoteVulns(hubFlag string, args []string) error {
+// RunRemoteVulns lists OSV.dev + CISA KEV vulnerability findings from the Hub.
+func (a *App) RunRemoteVulns(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	var (
 		jsonOut bool
 		doScan  bool
 		nodeID  string
 	)
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case isHelpFlag(a):
-			fmt.Fprintln(os.Stdout, "Usage: vigil vulns [--node <id>] [--scan] [--json]")
+		case IsHelpFlag(arg):
+			fmt.Fprintf(os.Stdout, "Usage: %s vulns [--node <id>] [--scan] [--json]\n", appName)
 			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, "List OSV.dev + CISA KEV vulnerability findings from the connected Vigil Hub. Alias: vigil cve.")
+			fmt.Fprintf(os.Stdout, "List OSV.dev + CISA KEV vulnerability findings from the connected Vigil Hub. Alias: %s cve.\n", appName)
 			return nil
-		case a == "--json":
+		case arg == "--json":
 			jsonOut = true
-		case a == "--scan":
+		case arg == "--scan":
 			doScan = true
-		case a == "--node" || a == "-n":
+		case arg == "--node" || arg == "-n":
 			if i+1 >= len(args) {
-				return fmt.Errorf("flag %s requires a node ID", a)
+				return fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
+		case strings.HasPrefix(arg, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil vulns [--node <id>] [--scan] [--json])", a)
+			return fmt.Errorf("unknown argument %q (usage: %s vulns [--node <id>] [--scan] [--json])", arg, appName)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -926,77 +940,79 @@ func runRemoteVulns(hubFlag string, args []string) error {
 		return enc.Encode(vulns)
 	}
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, fmt.Sprintf("vulnerabilities · %s (%d)", cleanTerm(prof.Name), len(vulns)))
+	st := a.styler(os.Stdout)
+	st.Header(os.Stdout, fmt.Sprintf("vulnerabilities · %s (%d)", CleanTerm(prof.Name), len(vulns)))
 	if len(vulns) == 0 {
-		st.ok(os.Stdout, "No vulnerabilities found.")
+		st.OK(os.Stdout, "No vulnerabilities found.")
 		return nil
 	}
 
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  CVE\tPKG\tNODE\tCVSS\tFLAGS\tSTATUS\tFIX\n")
 	for _, v := range vulns {
 		var flags []string
 		if v.KEV {
-			flags = append(flags, st.red("KEV"))
+			flags = append(flags, st.Red("KEV"))
 		}
 		if v.Exposed {
-			flags = append(flags, st.yellow("EXPOSED"))
+			flags = append(flags, st.Yellow("EXPOSED"))
 		}
 		flagStr := "-"
 		if len(flags) > 0 {
 			flagStr = strings.Join(flags, ",")
 		}
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%.1f\t%s\t%s\t%s\n",
-			cleanTerm(v.CVE),
-			truncate(cleanTerm(v.Pkg), 24),
-			cleanTerm(nonEmptyStr(v.NodeID, "-")),
+			CleanTerm(v.CVE),
+			Truncate(CleanTerm(v.Pkg), 24),
+			CleanTerm(NonEmptyStr(v.NodeID, "-")),
 			v.CVSS,
 			flagStr,
-			cleanTerm(nonEmptyStr(v.Status, core.VulnStatusOpen)),
-			cleanTerm(nonEmptyStr(v.PatchVersion, "-")))
+			CleanTerm(NonEmptyStr(v.Status, core.VulnStatusOpen)),
+			CleanTerm(NonEmptyStr(v.PatchVersion, "-")))
 	}
 	_ = tw.Flush()
 	return nil
 }
 
-func runRemoteCron(hubFlag string, args []string) error {
+// RunRemoteCron lists cron jobs and systemd timers from the connected Vigil Hub.
+func (a *App) RunRemoteCron(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	var (
 		jsonOut        bool
 		suspiciousOnly bool
 		nodeID         string
 	)
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case isHelpFlag(a):
-			fmt.Fprintln(os.Stdout, "Usage: vigil cron [--node <id>] [--suspicious] [--json]")
+		case IsHelpFlag(arg):
+			fmt.Fprintf(os.Stdout, "Usage: %s cron [--node <id>] [--suspicious] [--json]\n", appName)
 			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, "List cron jobs and systemd timers from the connected Vigil Hub. Aliases: vigil crons, vigil timers.")
+			fmt.Fprintf(os.Stdout, "List cron jobs and systemd timers from the connected Vigil Hub. Aliases: %s crons, %s timers.\n", appName, appName)
 			return nil
-		case a == "--json":
+		case arg == "--json":
 			jsonOut = true
-		case a == "--suspicious" || a == "-s":
+		case arg == "--suspicious" || arg == "-s":
 			suspiciousOnly = true
-		case a == "--node" || a == "-n":
+		case arg == "--node" || arg == "-n":
 			if i+1 >= len(args) {
-				return fmt.Errorf("flag %s requires a node ID", a)
+				return fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
-		case strings.HasPrefix(a, "-n="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "-n="))
+		case strings.HasPrefix(arg, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case strings.HasPrefix(arg, "-n="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "-n="))
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil cron [--node <id>] [--suspicious] [--json])", a)
+			return fmt.Errorf("unknown argument %q (usage: %s cron [--node <id>] [--suspicious] [--json])", arg, appName)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1048,103 +1064,105 @@ func runRemoteCron(hubFlag string, args []string) error {
 		})
 	}
 
-	st := newStyler(os.Stdout)
-	subtitle := fmt.Sprintf("cron & timers · %s", cleanTerm(prof.Name))
+	st := a.styler(os.Stdout)
+	subtitle := fmt.Sprintf("cron & timers · %s", CleanTerm(prof.Name))
 	if nodeID != "" {
-		subtitle += "/" + cleanTerm(nodeID)
+		subtitle += "/" + CleanTerm(nodeID)
 	}
 	if suspiciousOnly {
 		subtitle += " · suspicious"
 	}
-	st.header(os.Stdout, subtitle)
+	st.Header(os.Stdout, subtitle)
 
 	if len(items) == 0 {
 		if suspiciousOnly {
-			st.ok(os.Stdout, "No suspicious cron jobs or systemd timers found.")
+			st.OK(os.Stdout, "No suspicious cron jobs or systemd timers found.")
 		} else {
-			st.ok(os.Stdout, "No cron jobs or systemd timers found.")
+			st.OK(os.Stdout, "No cron jobs or systemd timers found.")
 		}
 		fmt.Fprintf(os.Stdout, "  %d jobs (%d suspicious)\n", len(items), suspCount)
 		return nil
 	}
 
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  NODE\tKIND\tSCHEDULE\tUSER\tRISK\tCOMMAND\n")
 	for _, j := range items {
-		riskCol := st.dim("ok")
+		riskCol := st.Dim("ok")
 		if j.Suspicious {
-			reason := cleanTerm(strings.TrimSpace(j.RiskReason))
+			reason := CleanTerm(strings.TrimSpace(j.RiskReason))
 			if reason != "" {
-				riskCol = st.red("RISK: " + truncate(reason, 28))
+				riskCol = st.Red("RISK: " + Truncate(reason, 28))
 			} else {
-				riskCol = st.red("RISK")
+				riskCol = st.Red("RISK")
 			}
 		}
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-			cleanTerm(nonEmptyStr(j.NodeID, "-")),
-			cleanTerm(nonEmptyStr(j.Kind, "cron")),
-			cleanTerm(nonEmptyStr(j.Schedule, "-")),
-			cleanTerm(nonEmptyStr(j.User, "-")),
+			CleanTerm(NonEmptyStr(j.NodeID, "-")),
+			CleanTerm(NonEmptyStr(j.Kind, "cron")),
+			CleanTerm(NonEmptyStr(j.Schedule, "-")),
+			CleanTerm(NonEmptyStr(j.User, "-")),
 			riskCol,
-			truncate(cleanTerm(nonEmptyStr(j.Command, "-")), 64))
+			Truncate(CleanTerm(NonEmptyStr(j.Command, "-")), 64))
 	}
 	_ = tw.Flush()
 	fmt.Fprintf(os.Stdout, "  %d jobs (%d suspicious)\n", len(items), suspCount)
 	return nil
 }
 
-func runRemoteClean(hubFlag string, args []string) error {
+// RunRemoteClean runs Smart Disk & Cache Hygiene analysis and optional cleanup.
+func (a *App) RunRemoteClean(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	var (
 		nodeID  string
 		autoYes bool
 		jsonOut bool
 	)
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case isHelpFlag(a):
-			fmt.Fprintln(os.Stdout, "Usage: vigil clean [node] [--node <id>] [--yes|-y] [--json]")
+		case IsHelpFlag(arg):
+			fmt.Fprintf(os.Stdout, "Usage: %s clean [node] [--node <id>] [--yes|-y] [--json]\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Run Smart Disk & Cache Hygiene analysis on a remote Hub/node and optionally execute safe cleanup.")
 			return nil
-		case a == "--yes" || a == "-y":
+		case arg == "--yes" || arg == "-y":
 			autoYes = true
-		case a == "--json":
+		case arg == "--json":
 			jsonOut = true
-		case a == "--node" || a == "-n":
+		case arg == "--node" || arg == "-n":
 			if i+1 >= len(args) {
-				return fmt.Errorf("flag %s requires a node ID", a)
+				return fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
-		case strings.HasPrefix(a, "-"):
-			return fmt.Errorf("unknown flag %q (usage: vigil clean [node] [--yes] [--json])", a)
+		case strings.HasPrefix(arg, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown flag %q (usage: %s clean [node] [--yes] [--json])", arg, appName)
 		default:
 			if nodeID != "" {
-				return fmt.Errorf("unexpected extra argument %q", a)
+				return fmt.Errorf("unexpected extra argument %q", arg)
 			}
-			nodeID = strings.TrimSpace(a)
+			nodeID = strings.TrimSpace(arg)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cli.Close() }()
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	if !jsonOut {
 		targetLabel := prof.Name
 		if nodeID != "" {
 			targetLabel = prof.Name + "/" + nodeID
 		}
-		st.info(os.Stdout, "Analyzing disk & safe cache candidates on %s...", cleanTerm(targetLabel))
+		st.Info(os.Stdout, "Analyzing disk & safe cache candidates on %s...", CleanTerm(targetLabel))
 	}
 
 	inc, err := cli.TriggerClean(ctx, nodeID)
@@ -1160,39 +1178,39 @@ func runRemoteClean(hubFlag string, args []string) error {
 	}
 
 	if !jsonOut {
-		st.header(os.Stdout, fmt.Sprintf("disk hygiene · %s (%s)", cleanTerm(nonEmptyStr(rep.NodeID, prof.Name)), cleanTerm(rep.Mount)))
+		st.Header(os.Stdout, fmt.Sprintf("disk hygiene · %s (%s)", CleanTerm(NonEmptyStr(rep.NodeID, prof.Name)), CleanTerm(rep.Mount)))
 		if rep.DiskUsedPct > 0 || rep.DiskFreeMB > 0 {
-			fmt.Fprintf(os.Stdout, "  Root Disk (%s): %.1f%% used · %.0f MiB free\n", cleanTerm(rep.Mount), rep.DiskUsedPct, rep.DiskFreeMB)
+			fmt.Fprintf(os.Stdout, "  Root Disk (%s): %.1f%% used · %.0f MiB free\n", CleanTerm(rep.Mount), rep.DiskUsedPct, rep.DiskFreeMB)
 		}
 		if rep.Summary != "" {
-			fmt.Fprintf(os.Stdout, "  %s\n", cleanTermMultiline(rep.Summary))
+			fmt.Fprintf(os.Stdout, "  %s\n", CleanTermMultiline(rep.Summary))
 		}
 		if len(rep.Candidates) > 0 {
-			st.section(os.Stdout, fmt.Sprintf("Reclaimable Candidates (%.1f MiB total)", rep.TotalReclaimMB))
-			tw := newTable(os.Stdout)
+			st.Section(os.Stdout, fmt.Sprintf("Reclaimable Candidates (%.1f MiB total)", rep.TotalReclaimMB))
+			tw := NewTable(os.Stdout)
 			fmt.Fprintf(tw, "  CATEGORY\tTARGET\tSIZE\tSAFETY\n")
 			for _, c := range rep.Candidates {
-				badge := st.green("SAFE")
+				badge := st.Green("SAFE")
 				if !c.Safe {
-					badge = st.yellow("REVIEW")
+					badge = st.Yellow("REVIEW")
 				}
 				sizeStr := "-"
 				if c.ReclaimableMB > 0 {
 					sizeStr = fmt.Sprintf("%.1f MiB", c.ReclaimableMB)
 				}
-				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", cleanTerm(c.Category), cleanTerm(c.Target), sizeStr, badge)
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", CleanTerm(c.Category), CleanTerm(c.Target), sizeStr, badge)
 			}
 			_ = tw.Flush()
 		}
 		if len(rep.ProtectedDirs) > 0 {
-			st.section(os.Stdout, "Protected Data Directories (untouched)")
+			st.Section(os.Stdout, "Protected Data Directories (untouched)")
 			for _, d := range rep.ProtectedDirs {
-				fmt.Fprintf(os.Stdout, "  %s %s\n", st.dim("•"), cleanTerm(d))
+				fmt.Fprintf(os.Stdout, "  %s %s\n", st.Dim("•"), CleanTerm(d))
 			}
 		}
 		if len(rep.Candidates) == 0 && rep.ProposedPlan != "" {
-			st.section(os.Stdout, "Proposed Plan")
-			fmt.Fprintln(os.Stdout, cleanTermMultiline(rep.ProposedPlan))
+			st.Section(os.Stdout, "Proposed Plan")
+			fmt.Fprintln(os.Stdout, CleanTermMultiline(rep.ProposedPlan))
 		}
 	}
 
@@ -1200,11 +1218,11 @@ func runRemoteClean(hubFlag string, args []string) error {
 		execute := false
 		if autoYes {
 			execute = true
-		} else if !jsonOut && isInteractiveTTY() {
+		} else if !jsonOut && IsInteractiveTTY() {
 			fmt.Fprintln(os.Stdout)
-			execute = promptYesNo(fmt.Sprintf("Execute safe cleanup now (%.1f MiB)? [y/N]: ", rep.TotalReclaimMB), false)
+			execute = PromptYesNo(fmt.Sprintf("Execute safe cleanup now (%.1f MiB)? [y/N]: ", rep.TotalReclaimMB), false)
 		} else if !jsonOut {
-			st.info(os.Stdout, "Pass --yes or run 'vigil resolve %s' to execute safe cleanup.", cleanTerm(rep.IncidentID))
+			st.Info(os.Stdout, "Pass --yes or run '%s resolve %s' to execute safe cleanup.", appName, CleanTerm(rep.IncidentID))
 		}
 
 		if execute {
@@ -1220,10 +1238,10 @@ func runRemoteClean(hubFlag string, args []string) error {
 					"execute": resp,
 				})
 			}
-			st.ok(os.Stdout, "%s", cleanTerm(nonEmptyStr(resp.Message, fmt.Sprintf("Cleanup executed (incident %s: %s)", resp.ID, resp.Status))))
+			st.OK(os.Stdout, "%s", CleanTerm(NonEmptyStr(resp.Message, fmt.Sprintf("Cleanup executed (incident %s: %s)", resp.ID, resp.Status))))
 			return nil
-		} else if !jsonOut && isInteractiveTTY() {
-			st.info(os.Stdout, "Skipped execution (run 'vigil resolve %s' anytime).", cleanTerm(rep.IncidentID))
+		} else if !jsonOut && IsInteractiveTTY() {
+			st.Info(os.Stdout, "Skipped execution (run '%s resolve %s' anytime).", appName, CleanTerm(rep.IncidentID))
 		}
 	}
 
@@ -1239,43 +1257,45 @@ func runRemoteClean(hubFlag string, args []string) error {
 	return nil
 }
 
-func runRemoteAsk(hubFlag string, args []string) error {
+// RunRemoteAsk asks the connected Hub's AI sentinel a read-only question.
+func (a *App) RunRemoteAsk(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	var (
 		nodeID string
 		parts  []string
 	)
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case a == "--" && len(parts) == 0:
+		case arg == "--" && len(parts) == 0:
 			parts = append(parts, args[i+1:]...)
 			i = len(args)
-		case isHelpFlag(a) && len(parts) == 0:
-			fmt.Fprintln(os.Stdout, "Usage: vigil ask [--node <id>] [node] <question...>")
+		case IsHelpFlag(arg) && len(parts) == 0:
+			fmt.Fprintf(os.Stdout, "Usage: %s ask [--node <id>] [node] <question...>\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Ask the Vigil AI sentinel a read-only operational or security question.")
 			return nil
-		case (a == "--node" || a == "-n") && len(parts) == 0:
+		case (arg == "--node" || arg == "-n") && len(parts) == 0:
 			if i+1 >= len(args) {
-				return fmt.Errorf("flag %s requires a node ID", a)
+				return fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node=") && len(parts) == 0:
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
+		case strings.HasPrefix(arg, "--node=") && len(parts) == 0:
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
 		default:
-			parts = append(parts, a)
+			parts = append(parts, arg)
 		}
 	}
 
 	if len(parts) == 0 {
-		return errors.New("usage: vigil ask [--node <id>] [node] <question...>")
+		return fmt.Errorf("usage: %s ask [--node <id>] [node] <question...>", appName)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1306,34 +1326,36 @@ func runRemoteAsk(hubFlag string, args []string) error {
 		return err
 	}
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	target := prof.Name
 	if nodeID != "" {
 		target = prof.Name + "/" + nodeID
 	}
-	st.header(os.Stdout, "ask · "+cleanTerm(target))
-	fmt.Fprintln(os.Stdout, cleanTermMultiline(strings.TrimSpace(ans)))
+	st.Header(os.Stdout, "ask · "+CleanTerm(target))
+	fmt.Fprintln(os.Stdout, CleanTermMultiline(strings.TrimSpace(ans)))
 	return nil
 }
 
-func runRemoteResolve(hubFlag string, args []string) error {
-	if len(args) == 0 || isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "Usage: vigil resolve <incident-id>")
+// RunRemoteResolve approves and executes remediation for an open incident.
+func (a *App) RunRemoteResolve(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	if len(args) == 0 || IsHelpFlag(args[0]) {
+		fmt.Fprintf(os.Stdout, "Usage: %s resolve <incident-id>\n", appName)
 		fmt.Fprintln(os.Stdout)
-		fmt.Fprintln(os.Stdout, "Approve and execute remediation for an open incident on the connected Hub. Alias: vigil approve.")
+		fmt.Fprintf(os.Stdout, "Approve and execute remediation for an open incident on the connected Hub. Alias: %s approve.\n", appName)
 		if len(args) == 0 {
 			return errors.New("incident ID is required")
 		}
 		return nil
 	}
 	if len(args) > 1 {
-		return fmt.Errorf("unexpected extra argument %q (usage: vigil resolve <incident-id>)", args[1])
+		return fmt.Errorf("unexpected extra argument %q (usage: %s resolve <incident-id>)", args[1], appName)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	cli, _, err := openRemoteClient(ctx, hubFlag)
+	cli, _, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1343,14 +1365,16 @@ func runRemoteResolve(hubFlag string, args []string) error {
 	if err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
-	st.ok(os.Stdout, "%s", cleanTerm(nonEmptyStr(resp.Message, fmt.Sprintf("Resolved incident %s (%s)", resp.ID, resp.Status))))
+	st := a.styler(os.Stdout)
+	st.OK(os.Stdout, "%s", CleanTerm(NonEmptyStr(resp.Message, fmt.Sprintf("Resolved incident %s (%s)", resp.ID, resp.Status))))
 	return nil
 }
 
-func runRemoteMute(hubFlag string, args []string) error {
-	if len(args) == 0 || isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "Usage: vigil mute <incident-id>")
+// RunRemoteMute mutes an incident on the connected Vigil Hub.
+func (a *App) RunRemoteMute(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	if len(args) == 0 || IsHelpFlag(args[0]) {
+		fmt.Fprintf(os.Stdout, "Usage: %s mute <incident-id>\n", appName)
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Mute an incident on the connected Vigil Hub.")
 		if len(args) == 0 {
@@ -1359,13 +1383,13 @@ func runRemoteMute(hubFlag string, args []string) error {
 		return nil
 	}
 	if len(args) > 1 {
-		return fmt.Errorf("unexpected extra argument %q (usage: vigil mute <incident-id>)", args[1])
+		return fmt.Errorf("unexpected extra argument %q (usage: %s mute <incident-id>)", args[1], appName)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, _, err := openRemoteClient(ctx, hubFlag)
+	cli, _, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1374,13 +1398,15 @@ func runRemoteMute(hubFlag string, args []string) error {
 	if err := cli.MuteIncident(ctx, args[0]); err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
-	st.ok(os.Stdout, "Muted incident %s", cleanTerm(args[0]))
+	st := a.styler(os.Stdout)
+	st.OK(os.Stdout, "Muted incident %s", CleanTerm(args[0]))
 	return nil
 }
 
-func runRemoteScan(hubFlag string, args []string) error {
-	nodeID, helped, err := parseOptionalNodeArg("scan", "Trigger immediate deterministic security & survival scan on the connected Hub.", args)
+// RunRemoteScan triggers an immediate deterministic security & survival scan on the Hub.
+func (a *App) RunRemoteScan(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	nodeID, helped, err := parseOptionalNodeArg(appName, "scan", "Trigger immediate deterministic security & survival scan on the connected Hub.", args)
 	if helped || err != nil {
 		return err
 	}
@@ -1388,7 +1414,7 @@ func runRemoteScan(hubFlag string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1397,17 +1423,19 @@ func runRemoteScan(hubFlag string, args []string) error {
 	if err := cli.TriggerScan(ctx, nodeID); err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	target := prof.Name
 	if nodeID != "" {
 		target = prof.Name + "/" + nodeID
 	}
-	st.ok(os.Stdout, "Scan completed on %s", cleanTerm(target))
+	st.OK(os.Stdout, "Scan completed on %s", CleanTerm(target))
 	return nil
 }
 
-func runRemoteHunt(hubFlag string, args []string) error {
-	nodeID, helped, err := parseOptionalNodeArg("hunt", "Trigger AI threat hunt on the connected Hub.", args)
+// RunRemoteHunt triggers an AI threat hunt on the connected Hub.
+func (a *App) RunRemoteHunt(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	nodeID, helped, err := parseOptionalNodeArg(appName, "hunt", "Trigger AI threat hunt on the connected Hub.", args)
 	if helped || err != nil {
 		return err
 	}
@@ -1415,7 +1443,7 @@ func runRemoteHunt(hubFlag string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1425,22 +1453,24 @@ func runRemoteHunt(hubFlag string, args []string) error {
 	if err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	if inc == nil {
-		st.ok(os.Stdout, "Threat hunt completed on %s — no new threats detected.", cleanTerm(prof.Name))
+		st.OK(os.Stdout, "Threat hunt completed on %s — no new threats detected.", CleanTerm(prof.Name))
 		return nil
 	}
-	st.header(os.Stdout, fmt.Sprintf("threat hunt · %s (%s)", cleanTerm(prof.Name), cleanTerm(inc.ID)))
-	fmt.Fprintf(os.Stdout, "  %s  %s (%s)\n", severityBadge(st, cleanTerm(string(inc.Severity))), st.bold(cleanTerm(inc.Title)), cleanTerm(string(inc.Verdict)))
+	st.Header(os.Stdout, fmt.Sprintf("threat hunt · %s (%s)", CleanTerm(prof.Name), CleanTerm(inc.ID)))
+	fmt.Fprintf(os.Stdout, "  %s  %s (%s)\n", SeverityBadge(st, CleanTerm(string(inc.Severity))), st.Bold(CleanTerm(inc.Title)), CleanTerm(string(inc.Verdict)))
 	if inc.Summary != "" {
-		fmt.Fprintf(os.Stdout, "  %s\n", cleanTermMultiline(inc.Summary))
+		fmt.Fprintf(os.Stdout, "  %s\n", CleanTermMultiline(inc.Summary))
 	}
 	return nil
 }
 
-func runRemoteUndo(hubFlag string, args []string) error {
-	if len(args) == 0 || isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "Usage: vigil undo <action-id>")
+// RunRemoteUndo reverts a journaled remediation action on the connected Hub.
+func (a *App) RunRemoteUndo(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	if len(args) == 0 || IsHelpFlag(args[0]) {
+		fmt.Fprintf(os.Stdout, "Usage: %s undo <action-id>\n", appName)
 		fmt.Fprintln(os.Stdout)
 		fmt.Fprintln(os.Stdout, "Revert a journaled remediation action on the connected Vigil Hub.")
 		if len(args) == 0 {
@@ -1449,13 +1479,13 @@ func runRemoteUndo(hubFlag string, args []string) error {
 		return nil
 	}
 	if len(args) > 1 {
-		return fmt.Errorf("unexpected extra argument %q (usage: vigil undo <action-id>)", args[1])
+		return fmt.Errorf("unexpected extra argument %q (usage: %s undo <action-id>)", args[1], appName)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1464,17 +1494,19 @@ func runRemoteUndo(hubFlag string, args []string) error {
 	if err := cli.UndoAudit(ctx, args[0]); err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
-	st.ok(os.Stdout, "Reverted action %s on %s", cleanTerm(args[0]), cleanTerm(prof.Name))
+	st := a.styler(os.Stdout)
+	st.OK(os.Stdout, "Reverted action %s on %s", CleanTerm(args[0]), CleanTerm(prof.Name))
 	return nil
 }
 
-func runRemoteNodes(hubFlag string, args []string) error {
+// RunRemoteNodes lists fleet nodes enrolled on the connected Hub.
+func (a *App) RunRemoteNodes(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	jsonOut := false
-	for _, a := range args {
-		switch strings.TrimSpace(a) {
+	for _, arg := range args {
+		switch strings.TrimSpace(arg) {
 		case "-h", "--help", "-help":
-			fmt.Fprintln(os.Stdout, "Usage: vigil nodes [ls] [--json]")
+			fmt.Fprintf(os.Stdout, "Usage: %s nodes [ls] [--json]\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "List fleet nodes enrolled on the connected Vigil Hub.")
 			fmt.Fprintln(os.Stdout, "On a Linux Hub host, local subcommands also include: re-pin, unquarantine, set-cloud.")
@@ -1483,14 +1515,14 @@ func runRemoteNodes(hubFlag string, args []string) error {
 		case "--json":
 			jsonOut = true
 		default:
-			return fmt.Errorf("unknown argument %q (usage: vigil nodes [ls] [--json])", a)
+			return fmt.Errorf("unknown argument %q (usage: %s nodes [ls] [--json])", arg, appName)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1506,38 +1538,40 @@ func runRemoteNodes(hubFlag string, args []string) error {
 		return enc.Encode(nodes)
 	}
 
-	st := newStyler(os.Stdout)
-	st.header(os.Stdout, fmt.Sprintf("fleet nodes · %s (%d)", cleanTerm(prof.Name), len(nodes)))
+	st := a.styler(os.Stdout)
+	st.Header(os.Stdout, fmt.Sprintf("fleet nodes · %s (%d)", CleanTerm(prof.Name), len(nodes)))
 	if len(nodes) == 0 {
-		st.info(os.Stdout, "No remote nodes enrolled (Hub may be running in solo mode).")
+		st.Info(os.Stdout, "No remote nodes enrolled (Hub may be running in solo mode).")
 		return nil
 	}
-	tw := newTable(os.Stdout)
+	tw := NewTable(os.Stdout)
 	fmt.Fprintf(tw, "  ID\tNAME\tSTATUS\tUPTIME\tADDR\tCLOUD\n")
 	for _, n := range nodes {
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-			cleanTerm(n.ID),
-			cleanTerm(nonEmptyStr(n.Name, n.ID)),
-			formatNodeStatus(st, n.Status),
-			formatUptimeShort(n.UptimeSec),
-			cleanTerm(nonEmptyStr(n.RemoteAddr, "-")),
-			cleanTerm(nonEmptyStr(n.CloudProvider, "-")))
+			CleanTerm(n.ID),
+			CleanTerm(NonEmptyStr(n.Name, n.ID)),
+			FormatNodeStatus(st, n.Status),
+			FormatUptimeShort(n.UptimeSec),
+			CleanTerm(NonEmptyStr(n.RemoteAddr, "-")),
+			CleanTerm(NonEmptyStr(n.CloudProvider, "-")))
 	}
 	_ = tw.Flush()
 	return nil
 }
 
-func runRemoteWork(hubFlag string, args []string) error {
+// RunRemoteWork opens a quiet deploy/maintenance window on the connected Hub.
+func (a *App) RunRemoteWork(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
 	minutes := 30
 	if len(args) > 0 {
-		if isHelpFlag(args[0]) {
-			fmt.Fprintln(os.Stdout, "Usage: vigil work [duration]")
+		if IsHelpFlag(args[0]) {
+			fmt.Fprintf(os.Stdout, "Usage: %s work [duration]\n", appName)
 			fmt.Fprintln(os.Stdout)
 			fmt.Fprintln(os.Stdout, "Open a quiet deploy/maintenance window on the connected Vigil Hub (default 30m).")
 			return nil
 		}
 		if len(args) > 1 {
-			return fmt.Errorf("unexpected extra argument %q (usage: vigil work [duration])", args[1])
+			return fmt.Errorf("unexpected extra argument %q (usage: %s work [duration])", args[1], appName)
 		}
 		raw := strings.TrimSpace(args[0])
 		if n, err := strconv.Atoi(raw); err == nil {
@@ -1560,7 +1594,7 @@ func runRemoteWork(hubFlag string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
@@ -1569,13 +1603,15 @@ func runRemoteWork(hubFlag string, args []string) error {
 	if err := cli.SetWorkWindow(ctx, minutes); err != nil {
 		return err
 	}
-	st := newStyler(os.Stdout)
-	st.ok(os.Stdout, "Maintenance window active for %dm on %s", minutes, cleanTerm(prof.Name))
+	st := a.styler(os.Stdout)
+	st.OK(os.Stdout, "Maintenance window active for %dm on %s", minutes, CleanTerm(prof.Name))
 	return nil
 }
 
-func runRemoteAutonomy(hubFlag string, args []string) error {
-	action, helped, err := parseAutonomyArgs(args)
+// RunRemoteAutonomy inspects or toggles Autonomous Sentinel Mode on the Hub.
+func (a *App) RunRemoteAutonomy(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	action, helped, err := ParseAutonomyArgs(appName, args)
 	if helped || err != nil {
 		return err
 	}
@@ -1583,22 +1619,22 @@ func runRemoteAutonomy(hubFlag string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cli.Close() }()
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	if action == "status" {
 		enabled, err := cli.GetAutonomousMode(ctx)
 		if err != nil {
 			return err
 		}
 		if enabled {
-			st.ok(os.Stdout, "Autonomous Sentinel Mode: ON on %s", cleanTerm(prof.Name))
+			st.OK(os.Stdout, "Autonomous Sentinel Mode: ON on %s", CleanTerm(prof.Name))
 		} else {
-			st.info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised) on %s", cleanTerm(prof.Name))
+			st.Info(os.Stdout, "Autonomous Sentinel Mode: OFF (Supervised) on %s", CleanTerm(prof.Name))
 		}
 		return nil
 	}
@@ -1609,15 +1645,17 @@ func runRemoteAutonomy(hubFlag string, args []string) error {
 		return err
 	}
 	if enabled {
-		st.ok(os.Stdout, "Autonomous Sentinel Mode ENABLED on %s", cleanTerm(prof.Name))
+		st.OK(os.Stdout, "Autonomous Sentinel Mode ENABLED on %s", CleanTerm(prof.Name))
 	} else {
-		st.info(os.Stdout, "Autonomous Sentinel Mode DISABLED (Supervised) on %s", cleanTerm(prof.Name))
+		st.Info(os.Stdout, "Autonomous Sentinel Mode DISABLED (Supervised) on %s", CleanTerm(prof.Name))
 	}
 	return nil
 }
 
-func runRemoteAIMode(hubFlag string, args []string) error {
-	mode, helped, err := parseAIModeArgs(args)
+// RunRemoteAIMode inspects or changes the AI coverage & depth mode on the Hub.
+func (a *App) RunRemoteAIMode(hubFlag string, args []string) error {
+	appName := a.Meta.EffectiveAppName()
+	mode, helped, err := ParseAIModeArgs(appName, args)
 	if helped || err != nil {
 		return err
 	}
@@ -1625,13 +1663,13 @@ func runRemoteAIMode(hubFlag string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cli, prof, err := openRemoteClient(ctx, hubFlag)
+	cli, prof, err := a.OpenRemoteClient(ctx, hubFlag)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cli.Close() }()
 
-	st := newStyler(os.Stdout)
+	st := a.styler(os.Stdout)
 	if mode == "status" {
 		cur, err := cli.GetAIMode(ctx)
 		if err != nil {
@@ -1640,7 +1678,7 @@ func runRemoteAIMode(hubFlag string, args []string) error {
 		if cur == "" {
 			cur = core.AIModeBalanced
 		}
-		st.info(os.Stdout, "AI coverage mode on %s: %s", cleanTerm(prof.Name), cur)
+		st.Info(os.Stdout, "AI coverage mode on %s: %s", CleanTerm(prof.Name), cur)
 		return nil
 	}
 
@@ -1648,72 +1686,33 @@ func runRemoteAIMode(hubFlag string, args []string) error {
 	if err != nil {
 		return err
 	}
-	st.ok(os.Stdout, "AI coverage mode set to %s on %s", applied, cleanTerm(prof.Name))
+	st.OK(os.Stdout, "AI coverage mode set to %s on %s", applied, CleanTerm(prof.Name))
 	return nil
 }
 
-func parseOptionalNodeArg(cmd, summary string, args []string) (nodeID string, helped bool, err error) {
+func parseOptionalNodeArg(appName, cmd, summary string, args []string) (nodeID string, helped bool, err error) {
 	for i := 0; i < len(args); i++ {
-		a := args[i]
+		arg := args[i]
 		switch {
-		case isHelpFlag(a):
-			fmt.Fprintf(os.Stdout, "Usage: vigil %s [--node <id>]\n\n%s\n", cmd, summary)
+		case IsHelpFlag(arg):
+			fmt.Fprintf(os.Stdout, "Usage: %s %s [--node <id>]\n\n%s\n", appName, cmd, summary)
 			return "", true, nil
-		case a == "--node" || a == "-n":
+		case arg == "--node" || arg == "-n":
 			if i+1 >= len(args) {
-				return "", false, fmt.Errorf("flag %s requires a node ID", a)
+				return "", false, fmt.Errorf("flag %s requires a node ID", arg)
 			}
 			nodeID = strings.TrimSpace(args[i+1])
 			i++
-		case strings.HasPrefix(a, "--node="):
-			nodeID = strings.TrimSpace(strings.TrimPrefix(a, "--node="))
-		case strings.HasPrefix(a, "-"):
-			return "", false, fmt.Errorf("unknown argument %q (usage: vigil %s [--node <id>])", a, cmd)
+		case strings.HasPrefix(arg, "--node="):
+			nodeID = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case strings.HasPrefix(arg, "-"):
+			return "", false, fmt.Errorf("unknown argument %q (usage: %s %s [--node <id>])", arg, appName, cmd)
 		default:
 			if nodeID != "" {
-				return "", false, fmt.Errorf("unexpected extra argument %q", a)
+				return "", false, fmt.Errorf("unexpected extra argument %q", arg)
 			}
-			nodeID = strings.TrimSpace(a)
+			nodeID = strings.TrimSpace(arg)
 		}
 	}
 	return nodeID, false, nil
-}
-
-func nonEmptyStr(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
-func formatNodeStatus(st styler, status string) string {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case core.NodeStatusOnline:
-		return st.green("online")
-	case core.NodeStatusTampered:
-		return st.red("tampered")
-	case core.NodeStatusOffline:
-		return st.yellow("offline")
-	default:
-		return st.dim(cleanTerm(nonEmptyStr(status, "unknown")))
-	}
-}
-
-func formatUptimeShort(sec int64) string {
-	if sec <= 0 {
-		return "-"
-	}
-	d := sec / 86400
-	h := (sec % 86400) / 3600
-	m := (sec % 3600) / 60
-	switch {
-	case d > 0:
-		return fmt.Sprintf("%dd%dh", d, h)
-	case h > 0:
-		return fmt.Sprintf("%dh%dm", h, m)
-	default:
-		return fmt.Sprintf("%dm", m)
-	}
 }

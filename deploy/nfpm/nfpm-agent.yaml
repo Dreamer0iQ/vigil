@@ -7,7 +7,7 @@ priority: optional
 maintainer: "vigil maintainers <security@github.com/Dreamer0iQ/vigil>"
 description: |
   Privilege-separated Linux host sensor and privileged execution daemon for vigil.
-  Runs unprivileged vigil-agent (User=vigil) paired with minimal vigil-execd
+  Runs unprivileged vigil-agent (User=vigil-agent) paired with minimal vigil-execd
   over an SO_PEERCRED-authenticated Unix domain socket.
 vendor: Dreamer0iQ
 homepage: "https://github.com/Dreamer0iQ/vigil"

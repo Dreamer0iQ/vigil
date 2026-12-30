@@ -37,6 +37,10 @@ const (
 	DefaultRepo = "Dreamer0iQ/vigil"
 	// DefaultBaseURL is the base GitHub web origin used for release redirects and asset downloads.
 	DefaultBaseURL = "https://github.com"
+	// DefaultBinaryName is the default release binary targeted by the updater.
+	DefaultBinaryName = "vigil"
+	// BinaryNameCLI is the standalone cross-platform CLI/TUI release binary name.
+	BinaryNameCLI = "vigil-cli"
 
 	// DefaultCheckTTL controls how long cached release checks stay fresh.
 	DefaultCheckTTL = 12 * time.Hour
@@ -94,6 +98,7 @@ type CheckResult struct {
 // DownloadOptions configures downloading, verifying, and extracting a release binary.
 type DownloadOptions struct {
 	Tag              string
+	BinaryName       string
 	GOOS             string
 	GOARCH           string
 	ExpectedSHA256   string
@@ -122,6 +127,7 @@ type updateCacheEntry struct {
 type Client struct {
 	Repo         string
 	BaseURL      string
+	BinaryName   string
 	HTTPClient   *http.Client
 	AllowTestURL bool // Permits http:// loopback URLs in unit tests only.
 	LookPathFn   func(file string) (string, error)
@@ -136,6 +142,7 @@ func NewClient() *Client {
 	return &Client{
 		Repo:       DefaultRepo,
 		BaseURL:    DefaultBaseURL,
+		BinaryName: DefaultBinaryName,
 		LookPathFn: exec.LookPath,
 		RunCmdFn: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return execsafe.Run(ctx, updaterAllowedBinaries, name, args...)
@@ -356,27 +363,54 @@ func IsUpdateAvailable(current, latest string) bool {
 
 // AssetName returns the official release archive name for (goos, goarch).
 func AssetName(goos, goarch string) (string, bool) {
+	return AssetNameForBinary(DefaultBinaryName, goos, goarch)
+}
+
+// AssetNameForBinary returns the official release archive name for the named
+// release binary ("vigil" or "vigil-cli") and platform (goos, goarch).
+func AssetNameForBinary(binary, goos, goarch string) (string, bool) {
+	bin := strings.TrimSpace(binary)
+	if bin == "" {
+		bin = DefaultBinaryName
+	}
+	if bin != DefaultBinaryName && bin != BinaryNameCLI {
+		return "", false
+	}
 	switch goos {
 	case "linux":
 		switch goarch {
 		case "amd64":
-			return "vigil-linux-amd64.tar.gz", true
+			return bin + "-linux-amd64.tar.gz", true
 		case "arm64":
-			return "vigil-linux-arm64.tar.gz", true
+			return bin + "-linux-arm64.tar.gz", true
 		}
 	case "darwin":
 		switch goarch {
 		case "arm64":
-			return "vigil-darwin-arm64.tar.gz", true
+			return bin + "-darwin-arm64.tar.gz", true
 		case "amd64":
-			return "vigil-darwin-amd64.tar.gz", true
+			return bin + "-darwin-amd64.tar.gz", true
 		}
 	case "windows":
 		if goarch == "amd64" {
-			return "vigil-windows-amd64.zip", true
+			return bin + "-windows-amd64.zip", true
 		}
 	}
 	return "", false
+}
+
+func (c *Client) resolveBinaryName(override string) (string, error) {
+	bin := strings.TrimSpace(override)
+	if bin == "" && c != nil {
+		bin = strings.TrimSpace(c.BinaryName)
+	}
+	if bin == "" {
+		bin = DefaultBinaryName
+	}
+	if bin != DefaultBinaryName && bin != BinaryNameCLI {
+		return "", fmt.Errorf("unsupported release binary %q (expected %q or %q)", bin, DefaultBinaryName, BinaryNameCLI)
+	}
+	return bin, nil
 }
 
 // UpdateCheckDisabled reports whether passive release checking is disabled via env.
@@ -699,6 +733,10 @@ func (c *Client) DownloadAndExtract(ctx context.Context, opts DownloadOptions) (
 	if !ValidTag(tag) {
 		return nil, fmt.Errorf("invalid release tag %q", opts.Tag)
 	}
+	binaryName, err := c.resolveBinaryName(opts.BinaryName)
+	if err != nil {
+		return nil, err
+	}
 	goos := opts.GOOS
 	if goos == "" {
 		goos = runtime.GOOS
@@ -707,9 +745,9 @@ func (c *Client) DownloadAndExtract(ctx context.Context, opts DownloadOptions) (
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
-	asset, ok := AssetName(goos, goarch)
+	asset, ok := AssetNameForBinary(binaryName, goos, goarch)
 	if !ok {
-		return nil, fmt.Errorf("unsupported platform %s/%s for prebuilt release binaries", goos, goarch)
+		return nil, fmt.Errorf("unsupported platform %s/%s for prebuilt %s release binaries", goos, goarch, binaryName)
 	}
 
 	pinnedHex := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256))
@@ -773,7 +811,7 @@ func (c *Client) DownloadAndExtract(ctx context.Context, opts DownloadOptions) (
 		return nil, err
 	}
 
-	binPath, binSHA, err := extractReleaseBinary(archivePath, workDir, goos, goarch)
+	binPath, binSHA, err := extractReleaseBinary(archivePath, workDir, binaryName, goos, goarch)
 	if err != nil {
 		return nil, err
 	}
@@ -865,21 +903,27 @@ func isSafeArchiveEntryPath(rawName string) (string, bool) {
 	return clean, true
 }
 
-func isExpectedBinaryEntry(cleanPath, goos, goarch string) bool {
+func isExpectedBinaryEntry(cleanPath, binaryName, goos, goarch string) bool {
 	if strings.ContainsRune(cleanPath, '/') {
 		return false
 	}
-	if goos == "windows" {
-		return cleanPath == "vigil.exe" || cleanPath == fmt.Sprintf("vigil-%s-%s.exe", goos, goarch)
+	if strings.TrimSpace(binaryName) == "" {
+		binaryName = DefaultBinaryName
 	}
-	return cleanPath == "vigil" || cleanPath == fmt.Sprintf("vigil-%s-%s", goos, goarch)
+	if goos == "windows" {
+		return cleanPath == binaryName+".exe" || cleanPath == fmt.Sprintf("%s-%s-%s.exe", binaryName, goos, goarch)
+	}
+	return cleanPath == binaryName || cleanPath == fmt.Sprintf("%s-%s-%s", binaryName, goos, goarch)
 }
 
-func extractReleaseBinary(archivePath, workDir, goos, goarch string) (binPath, shaHex string, err error) {
-	if strings.HasSuffix(archivePath, ".zip") {
-		return extractBinaryFromZip(archivePath, workDir, goos, goarch)
+func extractReleaseBinary(archivePath, workDir, binaryName, goos, goarch string) (binPath, shaHex string, err error) {
+	if strings.TrimSpace(binaryName) == "" {
+		binaryName = DefaultBinaryName
 	}
-	return extractBinaryFromTarGz(archivePath, workDir, goos, goarch)
+	if strings.HasSuffix(archivePath, ".zip") {
+		return extractBinaryFromZip(archivePath, workDir, binaryName, goos, goarch)
+	}
+	return extractBinaryFromTarGz(archivePath, workDir, binaryName, goos, goarch)
 }
 
 type boundedArchiveReader struct {
@@ -907,7 +951,10 @@ func (b *boundedArchiveReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, string, error) {
+func extractBinaryFromTarGz(archivePath, workDir, binaryName, goos, goarch string) (string, string, error) {
+	if strings.TrimSpace(binaryName) == "" {
+		binaryName = DefaultBinaryName
+	}
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return "", "", err
@@ -955,16 +1002,16 @@ func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, 
 		if hdr.Size < 0 || hdr.Size > maxArchiveBytes {
 			return "", "", fmt.Errorf("refusing oversized tar entry %q (%d bytes)", hdr.Name, hdr.Size)
 		}
-		if !isExpectedBinaryEntry(clean, goos, goarch) {
+		if !isExpectedBinaryEntry(clean, binaryName, goos, goarch) {
 			continue
 		}
 		if found {
-			return "", "", fmt.Errorf("archive contains multiple vigil binaries")
+			return "", "", fmt.Errorf("archive contains multiple %s binaries", binaryName)
 		}
 
-		dstName := "vigil"
+		dstName := binaryName
 		if goos == "windows" {
-			dstName = "vigil.exe"
+			dstName = binaryName + ".exe"
 		}
 		outPath = filepath.Join(workDir, dstName)
 		outF, err := openExclusiveExecutable(outPath)
@@ -988,12 +1035,15 @@ func extractBinaryFromTarGz(archivePath, workDir, goos, goarch string) (string, 
 	}
 
 	if !found {
-		return "", "", errors.New("release archive does not contain vigil executable")
+		return "", "", fmt.Errorf("release archive does not contain %s executable", binaryName)
 	}
 	return outPath, outSHA, nil
 }
 
-func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, string, error) {
+func extractBinaryFromZip(archivePath, workDir, binaryName, goos, goarch string) (string, string, error) {
+	if strings.TrimSpace(binaryName) == "" {
+		binaryName = DefaultBinaryName
+	}
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return "", "", fmt.Errorf("open zip archive: %w", err)
@@ -1028,20 +1078,20 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 			return "", "", fmt.Errorf("refusing zip archive exceeding %d uncompressed bytes", maxUncompressedTarBytes)
 		}
 		totalDeclared += zf.UncompressedSize64
-		if !isExpectedBinaryEntry(clean, goos, goarch) {
+		if !isExpectedBinaryEntry(clean, binaryName, goos, goarch) {
 			continue
 		}
 		if found {
-			return "", "", errors.New("zip archive contains multiple vigil binaries")
+			return "", "", fmt.Errorf("zip archive contains multiple %s binaries", binaryName)
 		}
 
 		rc, err := zf.Open()
 		if err != nil {
 			return "", "", err
 		}
-		dstName := "vigil.exe"
+		dstName := binaryName + ".exe"
 		if goos != "windows" {
-			dstName = "vigil"
+			dstName = binaryName
 		}
 		outPath = filepath.Join(workDir, dstName)
 		outF, err := openExclusiveExecutable(outPath)
@@ -1067,7 +1117,7 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 	}
 
 	if !found {
-		return "", "", errors.New("zip archive does not contain vigil.exe")
+		return "", "", fmt.Errorf("zip archive does not contain %s.exe", binaryName)
 	}
 	return outPath, outSHA, nil
 }
@@ -1076,6 +1126,14 @@ func extractBinaryFromZip(archivePath, workDir, goos, goarch string) (string, st
 // `binPath version` and requires the output to report the exact expectedTag
 // (stopping cross-tag rollback/replay of older signed binaries).
 func VerifyVersionSelfCheck(expectedTag string) func(binPath string) error {
+	return VerifyBinaryVersionSelfCheck("", expectedTag)
+}
+
+// VerifyBinaryVersionSelfCheck returns a ReplaceExecutable selfCheckFn that
+// executes `binPath version` and verifies both expectedBinary (if non-empty)
+// and expectedTag (if non-empty) appear as exact whitespace-delimited tokens.
+func VerifyBinaryVersionSelfCheck(expectedBinary, expectedTag string) func(binPath string) error {
+	expectedBinary = strings.TrimSpace(expectedBinary)
 	expectedTag = strings.TrimSpace(expectedTag)
 	return func(binPath string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1088,18 +1146,20 @@ func VerifyVersionSelfCheck(expectedTag string) func(binPath string) error {
 		if err != nil {
 			return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		if expectedTag != "" {
-			matched := false
-			for _, tok := range strings.Fields(string(out)) {
-				clean := strings.Trim(tok, "(),;:")
-				if clean == expectedTag {
-					matched = true
-					break
+		fields := strings.Fields(string(out))
+		hasToken := func(want string) bool {
+			for _, tok := range fields {
+				if strings.Trim(tok, "(),;:") == want {
+					return true
 				}
 			}
-			if !matched {
-				return fmt.Errorf("version self-check mismatch: expected %q, got %q", expectedTag, strings.TrimSpace(string(out)))
-			}
+			return false
+		}
+		if expectedBinary != "" && !hasToken(expectedBinary) {
+			return fmt.Errorf("binary self-check mismatch: expected %q, got %q", expectedBinary, strings.TrimSpace(string(out)))
+		}
+		if expectedTag != "" && !hasToken(expectedTag) {
+			return fmt.Errorf("version self-check mismatch: expected %q, got %q", expectedTag, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}

@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"vigil/internal/cli"
 )
 
 func captureCLIStdout(t *testing.T, fn func() error) (string, error) {
@@ -46,21 +48,32 @@ func TestCLIVersionAndHelp(t *testing.T) {
 			t.Fatalf("run(%v) output missing usage: %q", args, out)
 		}
 	}
+
+	updHelp, err := captureCLIStdout(t, func() error { return run([]string{"upd", "--help"}) })
+	if err != nil {
+		t.Fatalf("run(upd --help) error: %v", err)
+	}
+	if !strings.Contains(updHelp, "Usage: vigil-cli upd") || !strings.Contains(updHelp, "prebuilt vigil-cli releases") {
+		t.Fatalf("upd --help did not target vigil-cli: %q", updHelp)
+	}
+	if app := cliApp(); app.Meta.EffectiveBinaryName() != "vigil-cli" {
+		t.Fatalf("EffectiveBinaryName = %q, want vigil-cli", app.Meta.EffectiveBinaryName())
+	}
 }
 
 func TestCLIExtractGlobalFlags(t *testing.T) {
-	hub, lvl, format, rest, err := extractGlobalFlags([]string{"-H", "prod-hub", "--log-level", "debug", "--log-format", "json", "status", "--json"})
+	gf, rest, err := cli.ExtractGlobalFlags([]string{"-H", "prod-hub", "--log-level", "debug", "--log-format", "json", "status", "--json"}, false)
 	if err != nil {
-		t.Fatalf("extractGlobalFlags: %v", err)
+		t.Fatalf("ExtractGlobalFlags: %v", err)
 	}
-	if hub != "prod-hub" || lvl != "debug" || format != "json" || len(rest) != 2 || rest[0] != "status" || rest[1] != "--json" {
-		t.Fatalf("unexpected parse: hub=%q lvl=%q format=%q rest=%v", hub, lvl, format, rest)
+	if gf.Hub != "prod-hub" || gf.LogLevel != "debug" || gf.LogFormat != "json" || len(rest) != 2 || rest[0] != "status" || rest[1] != "--json" {
+		t.Fatalf("unexpected parse: gf=%+v rest=%v", gf, rest)
 	}
 
 	// Ensure ask preserves positional prompt tokens verbatim.
-	_, _, _, askRest, err := extractGlobalFlags([]string{"ask", "--node", "edge-1", "why", "is", "--hub", "mentioned"})
+	_, askRest, err := cli.ExtractGlobalFlags([]string{"ask", "--node", "edge-1", "why", "is", "--hub", "mentioned"}, false)
 	if err != nil {
-		t.Fatalf("ask extractGlobalFlags: %v", err)
+		t.Fatalf("ask ExtractGlobalFlags: %v", err)
 	}
 	if len(askRest) != 7 || askRest[5] != "--hub" {
 		t.Fatalf("ask prompt mutated: %v", askRest)

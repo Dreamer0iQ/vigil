@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"vigil/internal/cli"
 	"vigil/internal/core"
 	"vigil/internal/remote"
 )
@@ -102,7 +103,7 @@ func TestParseCleanEvidenceFormats(t *testing.T) {
 			}`,
 		}
 
-		rep := ParseCleanEvidence(inc, "fallback-node")
+		rep := cli.ParseCleanEvidence(inc, "fallback-node")
 		if rep.NodeID != "prod-eu-1" || rep.IncidentID != "inc-clean-1" || !rep.CanResolve {
 			t.Fatalf("unexpected report header: %+v", rep)
 		}
@@ -143,7 +144,7 @@ func TestParseCleanEvidenceFormats(t *testing.T) {
 				}
 			}`,
 		}
-		rep := ParseCleanEvidence(inc, "node-a")
+		rep := cli.ParseCleanEvidence(inc, "node-a")
 		if rep.NodeID != "node-a" || rep.Mount != "/var" || rep.DiskUsedPct != 91.5 {
 			t.Fatalf("unexpected wrapped report: %+v", rep)
 		}
@@ -164,7 +165,7 @@ func TestParseCleanEvidenceFormats(t *testing.T) {
 			Evidence:     `{"source":"disk_hygiene","safe_cache_targets":["journal_vacuum:/var/log/journal","apt_clean:/var/cache/apt/archives"]}`,
 			ProposedPlan: "- clean_cache op=journal_vacuum target=/var/log/journal (150.0 MiB)\n- clean_cache op=apt_clean target=/var/cache/apt/archives (200.0 MiB)\nProtected (DO NOT DELETE):\n- /var/lib/postgresql (4096.0 MiB)",
 		}
-		rep := ParseCleanEvidence(inc, "")
+		rep := cli.ParseCleanEvidence(inc, "")
 		if rep.DiskUsedPct != 84.5 || rep.TotalReclaimMB != 350.0 {
 			t.Fatalf("summary fallback failed: pct=%.1f reclaim=%.1f", rep.DiskUsedPct, rep.TotalReclaimMB)
 		}
@@ -232,9 +233,9 @@ func TestZeroArgNonTTYPrintsUsage(t *testing.T) {
 	_ = cfg.AddOrUpdate(remote.RemoteProfile{Name: "prod", SSHHost: "10.0.0.1"})
 	_ = remote.SaveRemotes(remotesPath, cfg)
 
-	origTTY := isInteractiveTTYFn
-	isInteractiveTTYFn = func() bool { return false }
-	defer func() { isInteractiveTTYFn = origTTY }()
+	origTTY := cli.IsInteractiveTTYFn
+	cli.IsInteractiveTTYFn = func() bool { return false }
+	defer func() { cli.IsInteractiveTTYFn = origTTY }()
 
 	out, err := captureStdout(t, func() error { return run(nil) })
 	if err != nil {
@@ -693,9 +694,9 @@ func TestRemoteCLIRoutingAndAdapterEndToEnd(t *testing.T) {
 	remotesPath := filepath.Join(t.TempDir(), "remotes.yaml")
 	t.Setenv(remote.EnvRemotesPath, remotesPath)
 
-	origDialOpts := defaultRemoteDialOpts
-	origTTY := isInteractiveTTYFn
-	defaultRemoteDialOpts = func() remote.DialOptions {
+	origDialOpts := cli.DefaultRemoteDialOpts
+	origTTY := cli.IsInteractiveTTYFn
+	cli.DefaultRemoteDialOpts = func() remote.DialOptions {
 		return remote.DialOptions{
 			KnownHostsPath:     hub.knownHosts,
 			DisableSSHAgent:    true,
@@ -704,10 +705,10 @@ func TestRemoteCLIRoutingAndAdapterEndToEnd(t *testing.T) {
 			KeepAliveInterval:  -1,
 		}
 	}
-	isInteractiveTTYFn = func() bool { return false }
+	cli.IsInteractiveTTYFn = func() bool { return false }
 	defer func() {
-		defaultRemoteDialOpts = origDialOpts
-		isInteractiveTTYFn = origTTY
+		cli.DefaultRemoteDialOpts = origDialOpts
+		cli.IsInteractiveTTYFn = origTTY
 	}()
 
 	// 1. Pair using `vigil connect` with SSH key + --accept-new-hostkey.
@@ -837,8 +838,8 @@ func TestRemoteCLIRoutingAndAdapterEndToEnd(t *testing.T) {
 		t.Fatalf("vigil cron --help failed: err=%v out=%q", err, cronHelpOut)
 	}
 
-	if tab, err := parseInitialTab("cron"); err != nil || tab.String() != "Cron" {
-		t.Fatalf("parseInitialTab(cron) = %v, %v", tab, err)
+	if tab, err := cli.ParseInitialTab("cron"); err != nil || tab.String() != "Cron" {
+		t.Fatalf("ParseInitialTab(cron) = %v, %v", tab, err)
 	}
 
 	cleanOut, err := captureStdout(t, func() error {
@@ -883,7 +884,7 @@ func TestRemoteCLIRoutingAndAdapterEndToEnd(t *testing.T) {
 	hub.mu.Unlock()
 
 	// 3. Test TUI Backend + HubManager adapter directly (Overview merge, TriggerClean, SSE Subscribe, SwitchHub cleanup).
-	mgr := newRemoteHubManager(remotesPath, defaultRemoteDialOpts())
+	mgr := cli.NewRemoteHubManager(remotesPath, cli.DefaultRemoteDialOpts())
 	defer func() { _ = mgr.Close() }()
 
 	if hubs := mgr.ListHubs(); len(hubs) != 1 || hubs[0].Name != "prod-hub" || !hubs[0].Active {
@@ -1020,25 +1021,25 @@ func TestExtractGlobalFlagsEdgeCases(t *testing.T) {
 
 func TestTruncateUTF8MultiByteSafe(t *testing.T) {
 	cyrillic := "Критическая ошибка безопасности на сервере"
-	got := truncate(cyrillic, 12)
+	got := cli.Truncate(cyrillic, 12)
 	if !utf8.ValidString(got) {
-		t.Fatalf("truncate produced invalid UTF-8: %q", got)
+		t.Fatalf("Truncate produced invalid UTF-8: %q", got)
 	}
 	if len([]rune(got)) != 12 || !strings.HasSuffix(got, "...") {
-		t.Fatalf("truncate Cyrillic = %q (runes=%d), want 12 runes ending in ...", got, len([]rune(got)))
+		t.Fatalf("Truncate Cyrillic = %q (runes=%d), want 12 runes ending in ...", got, len([]rune(got)))
 	}
 }
 
 func TestRunTUIRejectsNonTTYBeforeDialing(t *testing.T) {
-	origTTY := isInteractiveTTYFn
-	isInteractiveTTYFn = func() bool { return false }
-	defer func() { isInteractiveTTYFn = origTTY }()
+	origTTY := cli.IsInteractiveTTYFn
+	cli.IsInteractiveTTYFn = func() bool { return false }
+	defer func() { cli.IsInteractiveTTYFn = origTTY }()
 
-	// Point to an invalid remotes path so if runTUI tried to load remotes or dial SSH,
+	// Point to an invalid remotes path so if RunTUI tried to load remotes or dial SSH,
 	// we'd get a different error.
 	t.Setenv(remote.EnvRemotesPath, filepath.Join(t.TempDir(), "remotes.yaml"))
 
-	err := runTUI("nonexistent-hub", nil)
+	err := cliApp().RunTUI("nonexistent-hub", nil)
 	if err == nil || !strings.Contains(err.Error(), "interactive terminal (TTY)") {
 		t.Fatalf("expected non-TTY rejection before dialing, got: %v", err)
 	}
@@ -1128,9 +1129,9 @@ func TestRemoteCLISanitizesANSIAndCleanJSONAlwaysEmits(t *testing.T) {
 	t.Setenv(remote.EnvRemotesPath, remotesPath)
 	t.Setenv("NO_COLOR", "1")
 
-	origDialOpts := defaultRemoteDialOpts
-	origTTY := isInteractiveTTYFn
-	defaultRemoteDialOpts = func() remote.DialOptions {
+	origDialOpts := cli.DefaultRemoteDialOpts
+	origTTY := cli.IsInteractiveTTYFn
+	cli.DefaultRemoteDialOpts = func() remote.DialOptions {
 		return remote.DialOptions{
 			KnownHostsPath:     sshSrv.knownHosts,
 			DisableSSHAgent:    true,
@@ -1139,10 +1140,10 @@ func TestRemoteCLISanitizesANSIAndCleanJSONAlwaysEmits(t *testing.T) {
 			KeepAliveInterval:  -1,
 		}
 	}
-	isInteractiveTTYFn = func() bool { return false }
+	cli.IsInteractiveTTYFn = func() bool { return false }
 	defer func() {
-		defaultRemoteDialOpts = origDialOpts
-		isInteractiveTTYFn = origTTY
+		cli.DefaultRemoteDialOpts = origDialOpts
+		cli.IsInteractiveTTYFn = origTTY
 	}()
 
 	// 1. Pair via connect and verify NO raw ESC escapes leak to stdout.
@@ -1190,8 +1191,8 @@ func TestRemoteCLISanitizesANSIAndCleanJSONAlwaysEmits(t *testing.T) {
 	// 4. Profile conflict check: pairing a DIFFERENT host with explicit --name hub-clean MUST fail!
 	sshSrv2 := startCustomMockSSHHub(t, apiSrv.URL, "tok-ansi-2")
 	target2 := fmt.Sprintf("ops@%s:%d", sshSrv2.host, sshSrv2.port)
-	origDial := defaultRemoteDialOpts
-	defaultRemoteDialOpts = func() remote.DialOptions {
+	origDial := cli.DefaultRemoteDialOpts
+	cli.DefaultRemoteDialOpts = func() remote.DialOptions {
 		return remote.DialOptions{
 			KnownHostsPath:     sshSrv2.knownHosts,
 			DisableSSHAgent:    true,
@@ -1204,24 +1205,24 @@ func TestRemoteCLISanitizesANSIAndCleanJSONAlwaysEmits(t *testing.T) {
 	if !errors.Is(err, remote.ErrProfileNameConflict) {
 		t.Fatalf("expected ErrProfileNameConflict when explicit --name collides with different host, got: %v", err)
 	}
-	defaultRemoteDialOpts = origDial
+	cli.DefaultRemoteDialOpts = origDial
 
 	// 5. Subscribe fails closed (NO false LIVE) when /api/stream returns HTTP 500!
-	mgr := newRemoteHubManager(remotesPath, defaultRemoteDialOpts())
+	mgr := cli.NewRemoteHubManager(remotesPath, cli.DefaultRemoteDialOpts())
 	defer func() { _ = mgr.Close() }()
 	backend, err := mgr.SwitchHub(context.Background(), "hub-clean")
 	if err != nil {
 		t.Fatalf("SwitchHub: %v", err)
 	}
-	rb := backend.(*remoteBackend)
+	rb := backend.(*cli.RemoteBackend)
 	if _, err := rb.Subscribe(context.Background()); err == nil {
 		t.Fatalf("expected Subscribe to return error on HTTP 500 (preventing false LIVE)")
 	}
 
 	// 6. Subscribe succeeds on HTTP 200 + ready, forwards real events, and reconnects after tunnel/stream drop!
-	origBackoff := remoteStreamInitialBackoff
-	remoteStreamInitialBackoff = 25 * time.Millisecond
-	defer func() { remoteStreamInitialBackoff = origBackoff }()
+	origBackoff := cli.RemoteStreamInitialBackoff
+	cli.RemoteStreamInitialBackoff = 25 * time.Millisecond
+	defer func() { cli.RemoteStreamInitialBackoff = origBackoff }()
 
 	streamStatus.Store(http.StatusOK)
 	subCtx, subCancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1449,7 +1450,7 @@ func TestV051_ParseCleanEvidenceSafeCacheTargetsPipeDedup(t *testing.T) {
 		}`,
 	}
 
-	rep := ParseCleanEvidence(inc, "de-hub")
+	rep := cli.ParseCleanEvidence(inc, "de-hub")
 	if len(rep.Candidates) != 2 {
 		t.Fatalf("expected 2 initial candidates, got %d: %+v", len(rep.Candidates), rep.Candidates)
 	}
@@ -1475,7 +1476,7 @@ func TestV051_ParseCleanEvidenceSafeCacheTargetsPipeDedup(t *testing.T) {
 		],
 		"reclaimable_total_bytes": 159383552
 	}`
-	mergeCleanJSON(rep, inspectOutput)
+	cli.MergeCleanJSON(rep, inspectOutput)
 
 	if len(rep.Candidates) != 2 {
 		t.Fatalf("expected deduped 2 candidates after inspect merge (no ghost 0 MB duplicate), got %d: %+v", len(rep.Candidates), rep.Candidates)
@@ -1602,7 +1603,7 @@ func TestV051_RemoteBackendResolveIncidentOpenReturnsError(t *testing.T) {
 		TokenMode:    remote.TokenModeCached,
 		AuthToken:    apiToken,
 	}
-	cli, err := remote.NewClient(ctx, prof, remote.DialOptions{
+	remoteCli, err := remote.NewClient(ctx, prof, remote.DialOptions{
 		KnownHostsPath:     khPath,
 		TrustHostKeyFn:     func(string, string, string) (bool, error) { return true, nil },
 		DisableSSHAgent:    true,
@@ -1613,9 +1614,9 @@ func TestV051_RemoteBackendResolveIncidentOpenReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("remote.Connect: %v", err)
 	}
-	defer cli.Close()
+	defer remoteCli.Close()
 
-	backend := newRemoteBackend(cli)
+	backend := cli.NewRemoteBackend(remoteCli)
 
 	if _, err := backend.ResolveIncident(ctx, "inc-open-verify"); err == nil || !strings.Contains(err.Error(), "verification unconfirmed") {
 		t.Fatalf("expected error with verification unconfirmed for still-open incident, got err=%v", err)

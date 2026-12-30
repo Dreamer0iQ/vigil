@@ -6,8 +6,9 @@ Wants=network-online.target vigil-execd.service
 
 [Service]
 Type=simple
-User=vigil
-Group=vigil
+User=vigil-agent
+Group=vigil-agent
+SupplementaryGroups=vigil
 EnvironmentFile=-/etc/vigil/vigil.env
 ExecStart=/usr/bin/vigil-agent --config /etc/vigil/config.yaml --execd-socket /run/vigil/execd.sock
 Restart=always
@@ -19,7 +20,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/vigil
+StateDirectory=vigil-agent
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/vigil-agent
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes

@@ -5,8 +5,8 @@ package main
 import (
 	"context"
 	"io"
-	"os"
-	"vigil/internal/updater"
+
+	"vigil/internal/cli"
 )
 
 type platformUpdateInfo struct{}
@@ -16,17 +16,11 @@ func preparePlatformUpdate(string) platformUpdateInfo {
 }
 
 func finalizePlatformUpdate(
-	_ context.Context,
-	_ io.Writer,
-	_ io.Writer,
+	ctx context.Context,
+	stdout, stderr io.Writer,
 	_ platformUpdateInfo,
-	targetPath, backupPath, _ string,
-	_ updateFlags,
+	targetPath, backupPath, binSHA256 string,
+	opts cli.UpdateFlags,
 ) error {
-	if backupPath != "" {
-		// On Windows the running backup .exe may stay locked until process exit; ignore error and prune next run.
-		_ = os.Remove(backupPath)
-	}
-	updater.CleanStaleBackups(targetPath)
-	return nil
+	return cli.DefaultFinalizeUpdate(ctx, stdout, stderr, nil, targetPath, backupPath, binSHA256, opts)
 }
