@@ -235,11 +235,11 @@ test("v0.5.1 Web UI source contracts for B7..B15 fixes", () => {
   assert.match(graphSrc, /undo_expires_at/);
 });
 
-test("actions reversibility & label contract: web/src/api.ts stays synced with internal/actions/registry.go", () => {
-  const registryPath = path.resolve(webDir, "../internal/actions/registry.go");
-  const registrySrc = fs.readFileSync(registryPath, "utf8");
-  const blockMatch = registrySrc.match(/var\s+canonicalDescriptors\s*=\s*\[\]Descriptor\{([\s\S]*?)\n\}/);
-  assert.ok(blockMatch, "canonicalDescriptors slice must exist in internal/actions/registry.go");
+test("actions reversibility & label contract: web/src/api.ts stays synced with internal/core/actions_meta.go", () => {
+  const metaPath = path.resolve(webDir, "../internal/core/actions_meta.go");
+  const metaSrc = fs.readFileSync(metaPath, "utf8");
+  const blockMatch = metaSrc.match(/var\s+canonicalActionDescriptors\s*=\s*\[\]ActionDescriptor\{([\s\S]*?)\n\}/);
+  assert.ok(blockMatch, "canonicalActionDescriptors slice must exist in internal/core/actions_meta.go");
 
   const entryRe = /\{Name:\s*"([^"]+)"[^}]*Reversible:\s*(true|false)[^}]*\}/g;
   const goDescriptors = [];
@@ -249,13 +249,13 @@ test("actions reversibility & label contract: web/src/api.ts stays synced with i
   }
   assert.ok(
     goDescriptors.length >= 30,
-    `expected >= 30 canonical descriptors parsed from registry.go, got ${goDescriptors.length}`
+    `expected >= 30 canonical descriptors parsed from actions_meta.go, got ${goDescriptors.length}`
   );
 
   const goNonReversible = new Set(goDescriptors.filter((d) => !d.reversible).map((d) => d.name));
   const goReversible = new Set(goDescriptors.filter((d) => d.reversible).map((d) => d.name));
 
-  // Bidirectional set equality between Go registry.go and TS NON_REVERSIBLE_ACTION_TYPES.
+  // Bidirectional set equality between Go actions_meta.go and TS NON_REVERSIBLE_ACTION_TYPES.
   for (const name of goNonReversible) {
     assert.equal(
       NON_REVERSIBLE_ACTION_TYPES.has(name),
@@ -272,7 +272,7 @@ test("actions reversibility & label contract: web/src/api.ts stays synced with i
     assert.equal(
       goNonReversible.has(name),
       true,
-      `NON_REVERSIBLE_ACTION_TYPES in web/src/api.ts has ${name} which is not marked Reversible:false in registry.go`
+      `NON_REVERSIBLE_ACTION_TYPES in web/src/api.ts has ${name} which is not marked Reversible:false in actions_meta.go`
     );
   }
   for (const name of goReversible) {

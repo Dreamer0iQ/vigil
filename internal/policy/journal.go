@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"vigil/internal/actions"
 	"vigil/internal/core"
 	"vigil/internal/execsafe"
 )
@@ -168,8 +167,8 @@ func (j *Journal) now() time.Time {
 }
 
 // RecordAndArm saves the full core.ActionRecord JSON (0600) under <dataDir>/snapshots/<id>.json,
-// persists it to store if available with a 24h Undo window, and arms a Dead-Man's Switch timer
-// if isNetworkAction is true.
+// persists it to store if available with a 24h Undo window (omitted when the action type or
+// snapshot marks it non-reversible), and arms a Dead-Man's Switch timer if isNetworkAction is true.
 func (j *Journal) RecordAndArm(
 	ctx context.Context,
 	incidentID, nodeID, actionType, target string,
@@ -179,7 +178,6 @@ func (j *Journal) RecordAndArm(
 ) (*core.ActionRecord, error) {
 	id := newActionID()
 	now := j.now()
-	undoExp := now.Add(24 * time.Hour)
 
 	paramsBytes, _ := json.Marshal(params)
 	snapBytes, _ := json.Marshal(snapshot)
@@ -188,6 +186,13 @@ func (j *Journal) RecordAndArm(
 	}
 	if len(snapBytes) == 0 {
 		snapBytes = []byte("{}")
+	}
+	snapJSON := string(snapBytes)
+
+	var undoExp *time.Time
+	if !IsNonReversibleActionType(actionType) && !isSnapshotMapNonReversible(snapshot) && !isSnapshotMarkedNonReversible(snapJSON) {
+		exp := now.Add(core.DefaultActionUndoTTL)
+		undoExp = &exp
 	}
 
 	j.mu.Lock()
@@ -204,9 +209,9 @@ func (j *Journal) RecordAndArm(
 		ActionType:    actionType,
 		Target:        target,
 		ParamsJSON:    string(paramsBytes),
-		SnapshotJSON:  string(snapBytes),
+		SnapshotJSON:  snapJSON,
 		Status:        core.ActionStatusApplied,
-		UndoExpiresAt: &undoExp,
+		UndoExpiresAt: undoExp,
 		CreatedAt:     now,
 	}
 
@@ -301,9 +306,9 @@ func (j *Journal) lockActionFile(actionID string) (func(), error) {
 
 // IsNonReversibleActionType reports whether actionType is permanently
 // non-reversible (never eligible for 24h Undo), delegating to the canonical
-// action descriptor catalog in internal/actions.
+// action descriptor catalog in internal/core.
 func IsNonReversibleActionType(actionType string) bool {
-	return actions.IsNonReversibleActionType(actionType)
+	return core.IsNonReversibleActionType(actionType)
 }
 
 func isNonReversibleActionType(actionType string) bool {
@@ -348,8 +353,21 @@ func CanConfirmAction(rec core.ActionRecord, now time.Time) bool {
 	return rec.DeadmanExpiresAt != nil && now.Before(*rec.DeadmanExpiresAt)
 }
 
+func isSnapshotMapNonReversible(snap map[string]any) bool {
+	if snap == nil {
+		return false
+	}
+	if rev, ok := snap["reversible"].(bool); ok && !rev {
+		return true
+	}
+	if nr, ok := snap["non_reversible"].(bool); ok && nr {
+		return true
+	}
+	return false
+}
+
 func isSnapshotMarkedNonReversible(snapshotJSON string) bool {
-	return actions.IsSnapshotMarkedNonReversible(snapshotJSON)
+	return core.IsSnapshotMarkedNonReversible(snapshotJSON)
 }
 
 func isSnapshotUndoAttempted(snapshotJSON string) bool {

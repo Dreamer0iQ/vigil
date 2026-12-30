@@ -5,62 +5,26 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"vigil/internal/core"
 )
 
-// canonicalDescriptors is the single source of truth for all vigil action
-// types, aliases, reversibility, default undo TTLs, and Dead-Man's Switch
-// requirements.
-var canonicalDescriptors = []Descriptor{
-	// Firewall & network containment (reversible + Dead-Man's Switch).
-	{Name: "firewall_action", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "firewall_block", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "firewall_close_port", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "block_ip", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "nft_ban", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "ban_ip", CanonicalName: "firewall_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-	{Name: "crowdsec_ban", CanonicalName: "crowdsec_ban", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: true},
-
-	// Systemd unit control (stop/disable are reversible; restart is not).
-	{Name: "systemd_action", CanonicalName: "systemd_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "systemd_stop", CanonicalName: "systemd_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "systemd_disable", CanonicalName: "systemd_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "disable_service", CanonicalName: "systemd_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "systemd_restart", CanonicalName: "systemd_action", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Docker container control (stop/start/pause are reversible; restart is not).
-	{Name: "docker_action", CanonicalName: "docker_action", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "docker_restart", CanonicalName: "docker_action", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Process containment.
-	{Name: "process_freeze", CanonicalName: "process_freeze", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "freeze_process", CanonicalName: "process_freeze", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "kill_process", CanonicalName: "kill_process", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Package patching & disk hygiene (irreversible).
-	{Name: "patch_package", CanonicalName: "patch_package", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "clean_cache", CanonicalName: "clean_cache", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Vulnerability & node administrative actions (irreversible).
-	{Name: "vuln_quarantine", CanonicalName: "vuln_quarantine", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "vuln_restore", CanonicalName: "vuln_restore", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "node_repin", CanonicalName: "node_repin", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "node_unquarantine", CanonicalName: "node_unquarantine", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "node_set_cloud", CanonicalName: "node_set_cloud", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Cloud controls: firewall lock is reversible when provider supports unlock
-	// (snapshots flag reversible=false/non_reversible=true when unlock is unsupported);
-	// snap/power/suspend are irreversible.
-	{Name: "cloud_firewall_lock", CanonicalName: "cloud_firewall_lock", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "autonomous_cloud_lock", CanonicalName: "cloud_firewall_lock", Reversible: true, DefaultUndoTTL: DefaultUndoTTL, RequiresDeadman: false},
-	{Name: "cloud_snap_off", CanonicalName: "cloud_snap_off", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "cloud_snapshot", CanonicalName: "cloud_snapshot", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "cloud_power_off", CanonicalName: "cloud_power_off", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "cloud_suspend", CanonicalName: "cloud_suspend", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-
-	// Policy & AI configuration audit records (not 24h-undoable).
-	{Name: "autonomy_toggle", CanonicalName: "autonomy_toggle", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-	{Name: "ai_mode_change", CanonicalName: "ai_mode_change", Reversible: false, DefaultUndoTTL: 0, RequiresDeadman: false},
-}
+// canonicalDescriptors delegates to the pure-stdlib canonical catalog in
+// internal/core so policy, actions, and web stay in sync without import cycles.
+var canonicalDescriptors = func() []Descriptor {
+	coreDescs := core.CanonicalActionDescriptors()
+	out := make([]Descriptor, len(coreDescs))
+	for i, d := range coreDescs {
+		out[i] = Descriptor{
+			Name:            d.Name,
+			CanonicalName:   d.CanonicalName,
+			Reversible:      d.Reversible,
+			DefaultUndoTTL:  d.DefaultUndoTTL,
+			RequiresDeadman: d.RequiresDeadman,
+		}
+	}
+	return out
+}()
 
 var canonicalDescriptorMap = func() map[string]Descriptor {
 	m := make(map[string]Descriptor, len(canonicalDescriptors))
@@ -285,7 +249,7 @@ func (r *Registry) IsReversibleSnapshot(actionType, snapshotJSON string) bool {
 	if !r.IsReversible(actionType) {
 		return false
 	}
-	return !IsSnapshotMarkedNonReversible(snapshotJSON)
+	return !core.IsSnapshotMarkedNonReversible(snapshotJSON)
 }
 
 // Metadata returns all known action descriptors sorted by Name.
@@ -306,25 +270,20 @@ func (r *Registry) Metadata() []Descriptor {
 // IsReversibleActionType looks up actionType in the canonical vigil action
 // catalog and reports whether it is reversible and whether it is known.
 func IsReversibleActionType(actionType string) (reversible bool, known bool) {
-	d, ok := canonicalDescriptorMap[normalizeActionName(actionType)]
-	if !ok {
-		return false, false
-	}
-	return d.Reversible, true
+	return core.IsReversibleActionType(actionType)
 }
 
 // IsNonReversibleActionType reports whether actionType is explicitly cataloged
 // as permanently non-reversible (known && !reversible). Unknown/custom action
 // types return false so caller-registered custom reverters remain usable.
 func IsNonReversibleActionType(actionType string) bool {
-	rev, known := IsReversibleActionType(actionType)
-	return known && !rev
+	return core.IsNonReversibleActionType(actionType)
 }
 
 // IsReversible is the package-level single-source-of-truth reversibility check
 // against the canonical vigil action catalog. Unknown action types fail closed.
 func IsReversible(actionType string) bool {
-	rev, known := IsReversibleActionType(actionType)
+	rev, known := core.IsReversibleActionType(actionType)
 	return known && rev
 }
 
@@ -334,7 +293,7 @@ func IsReversibleSnapshot(actionType, snapshotJSON string) bool {
 	if !IsReversible(actionType) {
 		return false
 	}
-	return !IsSnapshotMarkedNonReversible(snapshotJSON)
+	return !core.IsSnapshotMarkedNonReversible(snapshotJSON)
 }
 
 // DescriptorFor returns the canonical Descriptor for actionType.
@@ -361,12 +320,5 @@ func Metadata() []Descriptor {
 // NonReversibleActionTypes returns the sorted list of canonical action type
 // names whose Descriptor has Reversible == false.
 func NonReversibleActionTypes() []string {
-	var out []string
-	for _, d := range canonicalDescriptors {
-		if !d.Reversible {
-			out = append(out, d.Name)
-		}
-	}
-	sort.Strings(out)
-	return out
+	return core.NonReversibleActionTypes()
 }

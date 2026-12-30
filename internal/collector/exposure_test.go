@@ -3,17 +3,21 @@ package collector
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"vigil/internal/netguard"
 )
 
 func TestProbeHTTPExposureDetectsHTTPSServer(t *testing.T) {
@@ -370,33 +374,40 @@ table ip filter {
 
 // TestV050LowExposureIptablesWaitFlag verifies GetFirewallStatus passes "-w 5" to iptables.
 func TestV050LowExposureIptablesWaitFlag(t *testing.T) {
-	binDir := t.TempDir()
-	argsFile := filepath.Join(binDir, "iptables.args")
-	fakeIptables := filepath.Join(binDir, "iptables")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho '-P INPUT ACCEPT'\n"
-	if err := os.WriteFile(fakeIptables, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	firewallCmdMu.Lock()
+	origLook := firewallLookPathFn
+	origRun := firewallCmdRunnerFn
+	var gotName string
+	var gotArgs []string
+	firewallLookPathFn = func(name string) (string, error) {
+		if name == "iptables" {
+			return "/usr/sbin/iptables", nil
+		}
+		return "", exec.ErrNotFound
 	}
-	// Restrict PATH to binDir only so ufw/nft are absent and iptables fallback is invoked.
-	t.Setenv("PATH", binDir)
+	firewallCmdRunnerFn = func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte("-P INPUT ACCEPT\n"), nil
+	}
+	firewallCmdMu.Unlock()
+	defer func() {
+		firewallCmdMu.Lock()
+		firewallLookPathFn = origLook
+		firewallCmdRunnerFn = origRun
+		firewallCmdMu.Unlock()
+	}()
 
 	out := GetFirewallStatus(context.Background())
 	if !strings.Contains(out, "=== iptables ===") || !strings.Contains(out, "-P INPUT ACCEPT") {
 		t.Fatalf("unexpected GetFirewallStatus output: %q", out)
 	}
-	gotArgsBytes, err := os.ReadFile(argsFile)
-	if err != nil {
-		t.Fatalf("read recorded iptables args: %v", err)
+	if gotName != "iptables" {
+		t.Fatalf("invoked binary = %q, want iptables", gotName)
 	}
-	gotArgs := strings.Split(strings.TrimSpace(string(gotArgsBytes)), "\n")
 	wantArgs := []string{"-w", "5", "-S"}
-	if len(gotArgs) != len(wantArgs) {
+	if !slices.Equal(gotArgs, wantArgs) {
 		t.Fatalf("iptables args = %q, want %q", gotArgs, wantArgs)
-	}
-	for i := range wantArgs {
-		if gotArgs[i] != wantArgs[i] {
-			t.Fatalf("iptables arg[%d] = %q, want %q (all=%q)", i, gotArgs[i], wantArgs[i], gotArgs)
-		}
 	}
 }
 
@@ -455,5 +466,147 @@ func TestExposureProbesIgnoreHTTPProxyEnv(t *testing.T) {
 
 	if proxyHits.Load() != 0 {
 		t.Fatalf("SECURITY REGRESSION: exposure probes routed %d request(s) through HTTP_PROXY", proxyHits.Load())
+	}
+}
+
+func findBindableNonLoopbackLocalIP() (netip.Addr, bool) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	// Prefer IPv4 first for broad test reliability, then IPv6.
+	var candidates []netip.Addr
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || len(ipNet.IP) == 0 {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap().WithZone("")
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			continue
+		}
+		candidates = append(candidates, ip)
+	}
+	for _, want4 := range []bool{true, false} {
+		for _, ip := range candidates {
+			if ip.Is4() != want4 {
+				continue
+			}
+			ln, err := net.Listen("tcp", net.JoinHostPort(ip.String(), "0"))
+			if err == nil {
+				_ = ln.Close()
+				return ip, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// TestExposureProbesLocalInterfaceNonLoopbackAndFailClosed verifies that:
+//  1. ProbeHTTPExposure and probeDockerUnauth work against listeners bound to a
+//     non-loopback local network interface IP while ignoring HTTP_PROXY/HTTPS_PROXY.
+//  2. External IPs, cloud metadata 169.254.169.254, and non-localhost hostnames
+//     fail closed with netguard.ErrBlockedIP and never touch HTTP_PROXY.
+func TestExposureProbesLocalInterfaceNonLoopbackAndFailClosed(t *testing.T) {
+	var proxyHits atomic.Int32
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer fakeProxy.Close()
+
+	t.Setenv("HTTP_PROXY", fakeProxy.URL)
+	t.Setenv("HTTPS_PROXY", fakeProxy.URL)
+	t.Setenv("ALL_PROXY", fakeProxy.URL)
+	t.Setenv("NO_PROXY", "")
+
+	// 1. Fail-closed checks for external IP, metadata IP, and non-localhost hostname.
+	client := netguard.NewLocalInterfaceClient(500*time.Millisecond, true)
+	defer client.CloseIdleConnections()
+	for _, badURL := range []string{
+		"http://1.1.1.1:80/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://example.com/",
+	} {
+		if resp, err := client.Get(badURL); err == nil {
+			resp.Body.Close()
+			t.Fatalf("expected NewLocalInterfaceClient to reject %s", badURL)
+		} else if !errors.Is(err, netguard.ErrBlockedIP) {
+			t.Fatalf("NewLocalInterfaceClient(%s) err = %v, want netguard.ErrBlockedIP", badURL, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if findings := ProbeHTTPExposure(ctx, "1.1.1.1", 80); len(findings) != 0 {
+		t.Fatalf("expected empty findings for blocked external IP, got %v", findings)
+	}
+	if findings := ProbeHTTPExposure(ctx, "169.254.169.254", 80); len(findings) != 0 {
+		t.Fatalf("expected empty findings for blocked metadata IP, got %v", findings)
+	}
+	if probeDockerUnauth(ctx, "1.1.1.1", 2375) {
+		t.Fatal("expected probeDockerUnauth=false for blocked external IP")
+	}
+	if probeDockerUnauth(ctx, "169.254.169.254", 2375) {
+		t.Fatal("expected probeDockerUnauth=false for blocked metadata IP")
+	}
+
+	// 2. Non-loopback local interface listener MUST be probed successfully.
+	t.Run("non_loopback_local_interface_ip", func(t *testing.T) {
+		localIP, ok := findBindableNonLoopbackLocalIP()
+		if !ok {
+			t.Skip("no bindable non-loopback local network interface IP available in this environment")
+		}
+
+		httpLn, err := net.Listen("tcp", net.JoinHostPort(localIP.String(), "0"))
+		if err != nil {
+			t.Fatalf("listen on local interface %s: %v", localIP, err)
+		}
+		httpSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.env" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("APP_SECRET=local-iface-test\n"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		httpSrv.Listener = httpLn
+		httpSrv.Start()
+		defer httpSrv.Close()
+
+		httpPort := httpLn.Addr().(*net.TCPAddr).Port
+		findings := ProbeHTTPExposure(ctx, localIP.String(), httpPort)
+		if len(findings) == 0 || !strings.Contains(strings.Join(findings, " | "), "exposed /.env") {
+			t.Fatalf("expected ProbeHTTPExposure on non-loopback local IP %s:%d to detect /.env, got %v", localIP, httpPort, findings)
+		}
+
+		dockerLn, err := net.Listen("tcp", net.JoinHostPort(localIP.String(), "0"))
+		if err != nil {
+			t.Fatalf("listen docker mock on local interface %s: %v", localIP, err)
+		}
+		dockerSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/version" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"Version":"27.3.1","ApiVersion":"1.47"}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		dockerSrv.Listener = dockerLn
+		dockerSrv.Start()
+		defer dockerSrv.Close()
+
+		dockerPort := dockerLn.Addr().(*net.TCPAddr).Port
+		if !probeDockerUnauth(ctx, localIP.String(), dockerPort) {
+			t.Fatalf("expected probeDockerUnauth on non-loopback local IP %s:%d to detect unauth Docker API", localIP, dockerPort)
+		}
+	})
+
+	if proxyHits.Load() != 0 {
+		t.Fatalf("SECURITY REGRESSION: local-interface probes hit HTTP_PROXY %d time(s)", proxyHits.Load())
 	}
 }

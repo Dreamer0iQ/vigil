@@ -833,3 +833,82 @@ func TestVerifiedOwnerSSHProcessNonInteractiveAndFailClosed(t *testing.T) {
 		t.Fatal("expected CanAutoFreeze(8002) = true after RevokeOwnerIP")
 	}
 }
+
+func TestGuardIsProtectedProcessSplitVigilBinaries(t *testing.T) {
+	procDir := t.TempDir()
+	mkProc := func(pid int, comm, exeTarget, cgroupUnit string, uid int) {
+		d := filepath.Join(procDir, strconv.Itoa(pid))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		status := fmt.Sprintf("Name:\t%s\nPPid:\t1\nUid:\t%d\t%d\t%d\t%d\n", comm, uid, uid, uid, uid)
+		if err := os.WriteFile(filepath.Join(d, "status"), []byte(status), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if exeTarget != "" {
+			if err := os.Symlink(exeTarget, filepath.Join(d, "exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cgroupUnit != "" {
+			cg := fmt.Sprintf("0::/system.slice/%s\n", cgroupUnit)
+			if err := os.WriteFile(filepath.Join(d, "cgroup"), []byte(cg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Legitimate split binaries running as root / system service UID (< 1000).
+	mkProc(3001, "vigil-execd", "/usr/bin/vigil-execd", "vigil-execd.service", 0)
+	mkProc(3002, "vigil-agent", "/usr/bin/vigil-agent", "vigil-agent.service", 995)
+	mkProc(3003, "vigil-hub", "/usr/bin/vigil-hub", "vigil-hub.service", 995)
+
+	// Upgraded "(deleted)" binaries inside protected systemd cgroups remain protected.
+	mkProc(3004, "vigil-execd", "/usr/bin/vigil-execd (deleted)", "vigil-execd.service", 0)
+	mkProc(3005, "vigil-agent", "/usr/bin/vigil-agent (deleted)", "vigil-agent.service", 995)
+	mkProc(3006, "vigil-hub", "/usr/bin/vigil-hub (deleted)", "vigil-hub.service", 995)
+
+	// Spoofed / non-system binaries MUST NOT be protected.
+	mkProc(3101, "vigil-execd", "/tmp/vigil-execd", "", 0)
+	mkProc(3102, "vigil-agent", "/usr/bin/vigil-agent", "", 1000)
+	mkProc(3103, "vigil-hub", "/tmp/vigil-hub", "", 1000)
+
+	g := NewGuard(config.DefaultConfig())
+	g.SetProcRoot(procDir)
+
+	for _, tc := range []struct {
+		pid  int
+		desc string
+	}{
+		{3001, "/usr/bin/vigil-execd (root)"},
+		{3002, "/usr/bin/vigil-agent (uid 995)"},
+		{3003, "/usr/bin/vigil-hub (uid 995)"},
+		{3004, "upgraded vigil-execd in vigil-execd.service cgroup"},
+		{3005, "upgraded vigil-agent in vigil-agent.service cgroup"},
+		{3006, "upgraded vigil-hub in vigil-hub.service cgroup"},
+	} {
+		if !g.IsProtectedProcess(tc.pid, "", false) {
+			t.Errorf("expected IsProtectedProcess(%d) = true for %s", tc.pid, tc.desc)
+		}
+		if g.CanAutoFreeze(tc.pid, "", false) {
+			t.Errorf("expected CanAutoFreeze(%d) = false for %s", tc.pid, tc.desc)
+		}
+	}
+
+	for _, tc := range []struct {
+		pid  int
+		name string
+		desc string
+	}{
+		{3101, "vigil-execd", "spoofed /tmp/vigil-execd"},
+		{3102, "vigil-agent", "non-system uid 1000 vigil-agent"},
+		{3103, "vigil-hub", "spoofed /tmp/vigil-hub"},
+	} {
+		if g.IsProtectedProcess(tc.pid, tc.name, false) {
+			t.Errorf("expected IsProtectedProcess(%d) = false for %s", tc.pid, tc.desc)
+		}
+	}
+}

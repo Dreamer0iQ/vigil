@@ -9,16 +9,17 @@ import (
 	"strings"
 	"time"
 
-	"vigil/internal/actions"
 	"vigil/internal/core"
 	"vigil/internal/netguard"
 	"vigil/internal/policy"
 )
 
-var defaultAuditActionRegistry = actions.NewDefaultRegistry()
-
 func isAuditActionUndoable(a core.ActionRecord, now time.Time) bool {
-	return policy.CanUndoAction(a, now) && defaultAuditActionRegistry.IsReversibleSnapshot(a.ActionType, a.SnapshotJSON)
+	if !policy.CanUndoAction(a, now) {
+		return false
+	}
+	rev, known := core.IsReversibleActionType(a.ActionType)
+	return known && rev && !core.IsSnapshotMarkedNonReversible(a.SnapshotJSON)
 }
 
 func (s *Server) saveAuditAction(ctx context.Context, rec *core.ActionRecord) string {
@@ -69,21 +70,14 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 type auditMetadataResponse struct {
-	Descriptors              []actions.Descriptor `json:"descriptors"`
-	NonReversibleActionTypes []string             `json:"non_reversible_action_types"`
+	Descriptors              []core.ActionDescriptor `json:"descriptors"`
+	NonReversibleActionTypes []string                `json:"non_reversible_action_types"`
 }
 
 func (s *Server) handleAuditMetadata(w http.ResponseWriter, r *http.Request) {
-	descriptors := actions.NewDefaultRegistry().Metadata()
-	nonReversible := make([]string, 0, len(descriptors))
-	for _, d := range descriptors {
-		if !d.Reversible {
-			nonReversible = append(nonReversible, d.Name)
-		}
-	}
 	writeJSON(w, http.StatusOK, auditMetadataResponse{
-		Descriptors:              descriptors,
-		NonReversibleActionTypes: nonReversible,
+		Descriptors:              core.CanonicalActionDescriptors(),
+		NonReversibleActionTypes: core.NonReversibleActionTypes(),
 	})
 }
 

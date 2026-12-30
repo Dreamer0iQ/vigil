@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -615,15 +616,29 @@ func TestCheckPackagePatchApkDoubleDash(t *testing.T) {
 		t.Fatal("expected CheckPackagePatch to reject leading '-' package name")
 	}
 
-	binDir := t.TempDir()
-	argsFile := filepath.Join(binDir, "apk.args")
-	fakeApk := filepath.Join(binDir, "apk")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho 'openssl policy: 3.3.2-r0'\n"
-	if err := os.WriteFile(fakeApk, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	pkgPatchCmdMu.Lock()
+	origLook := pkgPatchLookPathFn
+	origRun := pkgPatchCmdRunnerFn
+	var gotName string
+	var gotArgs []string
+	pkgPatchLookPathFn = func(name string) (string, error) {
+		if name == "apk" {
+			return "/sbin/apk", nil
+		}
+		return "", exec.ErrNotFound
 	}
-	// Restrict PATH to binDir only so apt-cache/dnf/yum are absent and apk is invoked.
-	t.Setenv("PATH", binDir)
+	pkgPatchCmdRunnerFn = func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte("openssl policy: 3.3.2-r0\n"), nil
+	}
+	pkgPatchCmdMu.Unlock()
+	defer func() {
+		pkgPatchCmdMu.Lock()
+		pkgPatchLookPathFn = origLook
+		pkgPatchCmdRunnerFn = origRun
+		pkgPatchCmdMu.Unlock()
+	}()
 
 	out, err := CheckPackagePatch(context.Background(), "openssl")
 	if err != nil {
@@ -632,12 +647,9 @@ func TestCheckPackagePatchApkDoubleDash(t *testing.T) {
 	if !strings.Contains(out, "openssl policy") {
 		t.Fatalf("unexpected CheckPackagePatch output: %q", out)
 	}
-
-	rawArgs, err := os.ReadFile(argsFile)
-	if err != nil {
-		t.Fatalf("read recorded apk args: %v", err)
+	if gotName != "apk" {
+		t.Fatalf("invoked binary = %q, want apk", gotName)
 	}
-	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
 	wantArgs := []string{"policy", "--", "openssl"}
 	if len(gotArgs) != len(wantArgs) {
 		t.Fatalf("apk args = %q, want %q", gotArgs, wantArgs)

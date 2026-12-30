@@ -101,6 +101,18 @@ func (c *ServicesCollector) SetNowFunc(fn func() time.Time) {
 	c.mu.Unlock()
 }
 
+// SetListSystemdFunc overrides systemd unit listing (for tests). Passing nil
+// restores the default systemctl-backed lister.
+func (c *ServicesCollector) SetListSystemdFunc(fn func(ctx context.Context) ([]core.ServiceStatus, error)) {
+	c.mu.Lock()
+	if fn == nil {
+		c.listSystemdFn = defaultListSystemd
+	} else {
+		c.listSystemdFn = fn
+	}
+	c.mu.Unlock()
+}
+
 // SetDeployWindow activates Deploy Quiet Mode: NORMAL -> DEPLOYING -> SETTLING -> NORMAL.
 func (c *ServicesCollector) SetDeployWindow(dur time.Duration, reason string) {
 	if dur <= 0 {

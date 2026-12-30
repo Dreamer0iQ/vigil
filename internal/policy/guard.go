@@ -76,6 +76,12 @@ var (
 		"dbus-org.freedesktop.login1.service":   {},
 		"vigil":                                 {},
 		"vigil.service":                         {},
+		"vigil-execd":                           {},
+		"vigil-execd.service":                   {},
+		"vigil-agent":                           {},
+		"vigil-agent.service":                   {},
+		"vigil-hub":                             {},
+		"vigil-hub.service":                     {},
 		"tailscaled":                            {},
 		"tailscaled.service":                    {},
 		"networking":                            {},
@@ -623,6 +629,9 @@ func isProtectedService(name string) bool {
 		strings.HasPrefix(trimmed, "postgresql@") ||
 		strings.HasPrefix(trimmed, "postgresql-") ||
 		strings.HasPrefix(trimmed, "vigil@") ||
+		strings.HasPrefix(trimmed, "vigil-execd@") ||
+		strings.HasPrefix(trimmed, "vigil-agent@") ||
+		strings.HasPrefix(trimmed, "vigil-hub@") ||
 		strings.HasPrefix(trimmed, "sshd@") ||
 		strings.HasPrefix(trimmed, "ssh@") {
 		return true
@@ -638,7 +647,14 @@ func isDangerousSystemdUnit(name string) bool {
 
 func isVigilService(name string) bool {
 	trimmed := stripSystemdActionSuffix(name)
-	return trimmed == "vigil" || strings.HasPrefix(trimmed, "vigil@")
+	return trimmed == "vigil" ||
+		trimmed == "vigil-execd" ||
+		trimmed == "vigil-agent" ||
+		trimmed == "vigil-hub" ||
+		strings.HasPrefix(trimmed, "vigil@") ||
+		strings.HasPrefix(trimmed, "vigil-execd@") ||
+		strings.HasPrefix(trimmed, "vigil-agent@") ||
+		strings.HasPrefix(trimmed, "vigil-hub@")
 }
 
 func defaultSystemdShow(ctx context.Context, unit string) (string, []string, error) {

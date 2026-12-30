@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -1767,32 +1768,53 @@ func mergeServiceNames(a, b string) string {
 	return strings.Join(out, ",")
 }
 
+var (
+	pkgPatchCmdMu       sync.RWMutex
+	pkgPatchLookPathFn  = execsafe.LookPath
+	pkgPatchCmdRunnerFn = execsafe.Run
+)
+
+func getPkgPatchCmdHooks() (func(string) (string, error), func(context.Context, []string, string, ...string) ([]byte, error)) {
+	pkgPatchCmdMu.RLock()
+	lookFn := pkgPatchLookPathFn
+	runFn := pkgPatchCmdRunnerFn
+	pkgPatchCmdMu.RUnlock()
+	if lookFn == nil {
+		lookFn = execsafe.LookPath
+	}
+	if runFn == nil {
+		runFn = execsafe.Run
+	}
+	return lookFn, runFn
+}
+
 // CheckPackagePatch inspects whether apt/apk/dnf/yum has an upgrade candidate for pkgName.
 func CheckPackagePatch(ctx context.Context, pkgName string) (string, error) {
 	pkgName = strings.TrimSpace(pkgName)
 	if pkgName == "" || strings.HasPrefix(pkgName, "-") {
 		return "", fmt.Errorf("invalid package name %q", pkgName)
 	}
-	if _, err := exec.LookPath("apt-cache"); err == nil {
+	lookPath, runCmd := getPkgPatchCmdHooks()
+	if _, err := lookPath("apt-cache"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := execsafe.Run(cmdCtx, []string{"apt-cache"}, "apt-cache", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
+		out, err := runCmd(cmdCtx, []string{"apt-cache"}, "apt-cache", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
 		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
 		}
 	}
-	if _, err := exec.LookPath("apk"); err == nil {
+	if _, err := lookPath("apk"); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-		out, err := execsafe.Run(cmdCtx, []string{"apk"}, "apk", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
+		out, err := runCmd(cmdCtx, []string{"apk"}, "apk", execsafe.WithEndOfOptions([]string{"policy"}, pkgName)...)
 		cancel()
 		if err == nil {
 			return strings.TrimSpace(string(out)), nil
 		}
 	}
 	for _, bin := range []string{"dnf", "yum"} {
-		if _, err := exec.LookPath(bin); err == nil {
+		if _, err := lookPath(bin); err == nil {
 			cmdCtx, cancel := context.WithTimeout(ctx, vulnPkgCmdTimeout)
-			out, _ := execsafe.Run(cmdCtx, []string{"dnf", "yum"}, bin, execsafe.WithEndOfOptions([]string{"list", "--showduplicates"}, pkgName)...)
+			out, _ := runCmd(cmdCtx, []string{"dnf", "yum"}, bin, execsafe.WithEndOfOptions([]string{"list", "--showduplicates"}, pkgName)...)
 			cancel()
 			if len(out) > 0 {
 				return strings.TrimSpace(string(out)), nil

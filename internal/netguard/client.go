@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -384,6 +385,189 @@ func NewLoopbackClient(timeout time.Duration, tlsInsecure bool) *http.Client {
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: tlsInsecure, // caller-opted for local loopback self-signed probes only
+		},
+	}
+
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+var (
+	localInterfaceAddrsMu sync.RWMutex
+	localInterfaceAddrsFn = net.InterfaceAddrs
+
+	localBlockedMetadataIPs = map[netip.Addr]struct{}{
+		netip.MustParseAddr("100.100.100.200"): {},
+		netip.MustParseAddr("192.0.0.192"):     {},
+		netip.MustParseAddr("fd00:ec2::254"):   {},
+	}
+)
+
+func getLocalInterfaceAddrsFn() func() ([]net.Addr, error) {
+	localInterfaceAddrsMu.RLock()
+	fn := localInterfaceAddrsFn
+	localInterfaceAddrsMu.RUnlock()
+	if fn == nil {
+		return net.InterfaceAddrs
+	}
+	return fn
+}
+
+func isAllowedLocalInterfaceAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() {
+		return true
+	}
+	if addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if addr.Is4() && addr.As4()[0] == 0 {
+		return false
+	}
+	if _, meta := localBlockedMetadataIPs[addr]; meta {
+		return false
+	}
+	return true
+}
+
+func hostHasLocalInterfaceIP(target netip.Addr, ifaceAddrsFn func() ([]net.Addr, error)) (bool, error) {
+	addrs, err := ifaceAddrsFn()
+	if err != nil {
+		return false, err
+	}
+	for _, a := range addrs {
+		var netIP net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			netIP = v.IP
+		case *net.IPAddr:
+			netIP = v.IP
+		}
+		if len(netIP) == 0 {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(netIP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap().WithZone("")
+		if ip.IsLoopback() || !isAllowedLocalInterfaceAddr(ip) {
+			continue
+		}
+		if ip == target {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// LocalInterfaceDialContext returns a net.Dialer-compatible DialContext that
+// permits ONLY literal IPs that are loopback (127.0.0.0/8, ::1) OR assigned to
+// one of this host's local network interfaces (ignoring unspecified, link-local,
+// multicast, and cloud metadata addresses), plus "localhost" when resolving
+// exclusively to loopback IPs. Any external IP, non-local private/LAN IP,
+// cloud metadata IP, or non-localhost hostname fails closed with ErrBlockedIP.
+func LocalInterfaceDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if base == nil {
+		base = &net.Dialer{
+			Timeout: defaultLoopbackTimeout,
+		}
+	}
+	resolver := base.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	return localInterfaceDialWithHooks(resolver.LookupNetIP, nil, base.DialContext, base.Timeout)
+}
+
+func localInterfaceDialWithHooks(
+	lookupFn func(ctx context.Context, network, host string) ([]netip.Addr, error),
+	ifaceAddrsFn func() ([]net.Addr, error),
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+	dialTimeout time.Duration,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	loopbackFallback := loopbackDialWithLookup(lookupFn, dialFn, dialTimeout)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("netguard local-interface dial invalid address %q: %w", address, err)
+		}
+		trimmedHost := strings.Trim(host, "[]")
+		if ip, parseErr := netip.ParseAddr(trimmedHost); parseErr == nil {
+			unmapped := ip.Unmap().WithZone("")
+			if unmapped.IsLoopback() {
+				return dialFn(ctx, network, net.JoinHostPort(unmapped.String(), port))
+			}
+			if !isAllowedLocalInterfaceAddr(unmapped) {
+				return nil, fmt.Errorf("%w: local-interface client rejected disallowed IP %s", ErrBlockedIP, unmapped)
+			}
+			addrFn := ifaceAddrsFn
+			if addrFn == nil {
+				addrFn = getLocalInterfaceAddrsFn()
+			}
+			matched, ifErr := hostHasLocalInterfaceIP(unmapped, addrFn)
+			if ifErr != nil {
+				return nil, fmt.Errorf("%w: local-interface client failed to read host interfaces: %v", ErrBlockedIP, ifErr)
+			}
+			if !matched {
+				return nil, fmt.Errorf("%w: local-interface client rejected non-local IP %s", ErrBlockedIP, unmapped)
+			}
+			return dialFn(ctx, network, net.JoinHostPort(unmapped.String(), port))
+		}
+		if strings.EqualFold(trimmedHost, "localhost") {
+			return loopbackFallback(ctx, network, address)
+		}
+		return nil, fmt.Errorf("%w: local-interface client rejected non-localhost hostname %q", ErrBlockedIP, host)
+	}
+}
+
+// NewLocalInterfaceClient constructs an *http.Client confined to loopback
+// targets and literal IP addresses owned by this host's local network
+// interfaces: explicit Proxy: nil (ignoring HTTP_PROXY/HTTPS_PROXY),
+// LocalInterfaceDialContext rejecting external, non-local private/LAN,
+// link-local/metadata IPs, and non-localhost hostnames with ErrBlockedIP,
+// minimum TLS 1.2, redirects disabled (http.ErrUseLastResponse), and
+// DisableKeepAlives: true.
+func NewLocalInterfaceClient(timeout time.Duration, tlsInsecure bool) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultLoopbackTimeout
+	}
+	dialTimeout := timeout
+	if dialTimeout > defaultDialTimeout {
+		dialTimeout = defaultDialTimeout
+	}
+	tlsTimeout := timeout
+	if tlsTimeout > defaultTLSHandshakeTimeout {
+		tlsTimeout = defaultTLSHandshakeTimeout
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: -1,
+	}
+
+	tr := &http.Transport{
+		Proxy:                 nil, // explicit nil: never honor HTTP_PROXY/HTTPS_PROXY
+		DialContext:           LocalInterfaceDialContext(dialer),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: tlsInsecure, // caller-opted for local interface self-signed probes only
 		},
 	}
 

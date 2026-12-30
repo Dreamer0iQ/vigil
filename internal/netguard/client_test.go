@@ -268,3 +268,192 @@ func TestNewLoopbackClientHardening(t *testing.T) {
 		t.Fatalf("TLS status = %d, want 204", respTLS.StatusCode)
 	}
 }
+
+func TestLocalInterfaceDialContextAndClientHardening(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://169.254.169.254:80")
+	t.Setenv("HTTPS_PROXY", "http://169.254.169.254:80")
+	t.Setenv("ALL_PROXY", "socks5://169.254.169.254:1080")
+
+	// 1. Transport hardening invariants on NewLocalInterfaceClient.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("local-ok"))
+	}))
+	defer srv.Close()
+
+	client := NewLocalInterfaceClient(2*time.Second, false)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected explicit Proxy == nil on NewLocalInterfaceClient")
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("expected DisableKeepAlives == true on NewLocalInterfaceClient")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 || tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("unexpected TLSClientConfig: %+v", tr.TLSClientConfig)
+	}
+
+	// Loopback succeeds while ignoring poisoned HTTP_PROXY, and redirects are NOT followed.
+	resp, err := client.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatalf("NewLocalInterfaceClient loopback GET failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	respRedir, err := client.Get(srv.URL + "/redirect")
+	if err != nil {
+		t.Fatalf("NewLocalInterfaceClient redirect GET failed: %v", err)
+	}
+	respRedir.Body.Close()
+	if respRedir.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 returned without following redirect, got %d", respRedir.StatusCode)
+	}
+
+	// 2. Deterministic hook testing via localInterfaceAddrsFn & localInterfaceDialWithHooks.
+	fakeIfaces := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("192.168.50.10"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("203.0.113.25"), Mask: net.CIDRMask(32, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8::10"), Mask: net.CIDRMask(64, 128)},
+			// Even if link-local, multicast, unspecified, or metadata appear on an interface, they must be ignored.
+			&net.IPNet{IP: net.ParseIP("169.254.169.254"), Mask: net.CIDRMask(16, 32)},
+			&net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("0.0.0.0"), Mask: net.CIDRMask(32, 32)},
+			&net.IPNet{IP: net.ParseIP("224.0.0.1"), Mask: net.CIDRMask(32, 32)},
+		}, nil
+	}
+
+	localInterfaceAddrsMu.Lock()
+	origHook := localInterfaceAddrsFn
+	localInterfaceAddrsFn = fakeIfaces
+	localInterfaceAddrsMu.Unlock()
+	defer func() {
+		localInterfaceAddrsMu.Lock()
+		localInterfaceAddrsFn = origHook
+		localInterfaceAddrsMu.Unlock()
+	}()
+
+	var dialed []string
+	var lookupCalls int
+	dial := localInterfaceDialWithHooks(
+		func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			lookupCalls++
+			if host == "localhost" {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("192.168.50.10")}, nil
+		},
+		nil, // exercise package-level localInterfaceAddrsFn hook
+		func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+		time.Second,
+	)
+
+	// Allowed: loopback, host local interface IPv4/IPv6 (including IPv4-mapped IPv6), and pure-loopback localhost.
+	for _, tc := range []struct {
+		target string
+		want   string
+	}{
+		{"127.0.0.1:8080", "127.0.0.1:8080"},
+		{"[::1]:8080", "[::1]:8080"},
+		{"[::ffff:127.0.0.1]:8080", "127.0.0.1:8080"},
+		{"192.168.50.10:8080", "192.168.50.10:8080"},
+		{"[::ffff:192.168.50.10]:8080", "192.168.50.10:8080"},
+		{"203.0.113.25:443", "203.0.113.25:443"},
+		{"[2001:db8::10]:8443", "[2001:db8::10]:8443"},
+		{"localhost:9000", "127.0.0.1:9000"},
+	} {
+		dialed = nil
+		conn, err := dial(context.Background(), "tcp", tc.target)
+		if err != nil {
+			t.Fatalf("expected %s permitted, got error: %v", tc.target, err)
+		}
+		_ = conn.Close()
+		if len(dialed) != 1 || dialed[0] != tc.want {
+			t.Fatalf("target %s dialed %v, want [%s]", tc.target, dialed, tc.want)
+		}
+	}
+
+	// Blocked: external internet IPs, non-local LAN/private IPs, metadata/link-local/multicast/unspecified, non-localhost hostnames.
+	lookupBefore := lookupCalls
+	for _, bad := range []string{
+		"1.1.1.1:80",
+		"8.8.8.8:443",
+		"203.0.113.99:80",    // same /24, not local interface IP
+		"192.168.50.1:8080",  // same LAN subnet, not this host's IP
+		"10.0.0.1:8080",      // private IP not on local interface
+		"169.254.169.254:80", // cloud metadata (even when present in fakeIfaces!)
+		"[::ffff:169.254.169.254]:80",
+		"[fe80::1]:80",       // IPv6 link-local (even when present in fakeIfaces!)
+		"0.0.0.0:80",         // unspecified
+		"[::]:80",            // IPv6 unspecified
+		"224.0.0.1:80",       // multicast
+		"100.100.100.200:80", // Alibaba metadata
+		"192.0.0.192:80",     // Oracle metadata
+		"[fd00:ec2::254]:80", // AWS IPv6 metadata
+		"example.com:80",     // non-localhost hostname
+		"metadata.google.internal:80",
+	} {
+		dialed = nil
+		conn, err := dial(context.Background(), "tcp", bad)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected %s blocked with ErrBlockedIP, got nil error (dialed=%v)", bad, dialed)
+		}
+		if !errors.Is(err, ErrBlockedIP) {
+			t.Fatalf("target %s err = %v, want ErrBlockedIP", bad, err)
+		}
+		if len(dialed) != 0 {
+			t.Fatalf("dialFn must not be called for blocked target %s, got %v", bad, dialed)
+		}
+	}
+	if lookupCalls != lookupBefore {
+		t.Fatalf("non-localhost hostnames must fail closed without DNS lookup, got %d extra lookup(s)", lookupCalls-lookupBefore)
+	}
+
+	// Interface enumeration failure must fail closed with ErrBlockedIP.
+	errDial := localInterfaceDialWithHooks(
+		nil,
+		func() ([]net.Addr, error) { return nil, errors.New("netlink unavailable") },
+		func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("dialFn must not be invoked when InterfaceAddrs fails")
+			return nil, nil
+		},
+		time.Second,
+	)
+	if conn, err := errDial(context.Background(), "tcp", "192.168.50.10:8080"); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected InterfaceAddrs failure to fail closed")
+	} else if !errors.Is(err, ErrBlockedIP) {
+		t.Fatalf("expected ErrBlockedIP on InterfaceAddrs failure, got %v", err)
+	}
+
+	// Client-level check: external IP and metadata IP return ErrBlockedIP.
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://1.1.1.1:80/",
+		"http://192.168.50.1:80/",
+		"http://example.com/",
+	} {
+		if r, err := client.Get(badURL); err == nil {
+			r.Body.Close()
+			t.Fatalf("expected NewLocalInterfaceClient to block %s", badURL)
+		} else if !errors.Is(err, ErrBlockedIP) {
+			t.Fatalf("NewLocalInterfaceClient(%s) err = %v, want ErrBlockedIP", badURL, err)
+		}
+	}
+}

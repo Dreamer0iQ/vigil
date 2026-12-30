@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"vigil/internal/actions"
 	"vigil/internal/bus"
 	"vigil/internal/config"
 	"vigil/internal/core"
@@ -883,7 +882,7 @@ func TestAuditMetadataAndListAuditTrackActionsRegistry(t *testing.T) {
 		t.Fatalf("unauthenticated GET /api/audit/metadata = %d, want 401", unauthRR.Code)
 	}
 
-	// 2. Authenticated GET /api/audit/metadata matches actions.NewDefaultRegistry().Metadata().
+	// 2. Authenticated GET /api/audit/metadata matches core.CanonicalActionDescriptors().
 	req := httptest.NewRequest(http.MethodGet, "/api/audit/metadata", nil)
 	req.Header.Set("Authorization", "Bearer "+cfg.Web.AuthToken)
 	rr := httptest.NewRecorder()
@@ -895,16 +894,16 @@ func TestAuditMetadataAndListAuditTrackActionsRegistry(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &meta); err != nil {
 		t.Fatalf("decode metadata: %v", err)
 	}
-	wantDescs := actions.NewDefaultRegistry().Metadata()
+	wantDescs := core.CanonicalActionDescriptors()
 	if !reflect.DeepEqual(meta.Descriptors, wantDescs) {
 		t.Fatalf("GET /api/audit/metadata descriptors mismatch:\ngot:  %+v\nwant: %+v", meta.Descriptors, wantDescs)
 	}
-	wantNR := actions.NonReversibleActionTypes()
+	wantNR := core.NonReversibleActionTypes()
 	if !reflect.DeepEqual(meta.NonReversibleActionTypes, wantNR) {
 		t.Fatalf("GET /api/audit/metadata non_reversible_action_types = %v, want %v", meta.NonReversibleActionTypes, wantNR)
 	}
 
-	byName := make(map[string]actions.Descriptor, len(meta.Descriptors))
+	byName := make(map[string]core.ActionDescriptor, len(meta.Descriptors))
 	for _, d := range meta.Descriptors {
 		byName[d.Name] = d
 	}
@@ -954,5 +953,65 @@ func TestAuditMetadataAndListAuditTrackActionsRegistry(t *testing.T) {
 		if byID[nonUndoID].CanUndo {
 			t.Fatalf("expected %s (%s) to have can_undo=false", nonUndoID, byID[nonUndoID].ActionType)
 		}
+	}
+}
+
+func TestSystemdRestartSnapshotNilUndoExpiryAndAuditCanUndoFalse(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	j := policy.NewJournal(t.TempDir(), st, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+
+	rec, err := j.RecordAndArm(
+		ctx,
+		"inc-sysd-restart",
+		"hub-main",
+		"systemd_action",
+		"nginx.service",
+		map[string]any{"op": "restart", "unit": "nginx.service"},
+		map[string]any{"op": "restart", "reversible": false},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm: %v", err)
+	}
+	if rec.UndoExpiresAt != nil {
+		t.Fatalf("expected systemd_action restart UndoExpiresAt == nil, got %v", rec.UndoExpiresAt)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Web.AuthToken = "tok-sysd-restart"
+	srv := New(Deps{Config: cfg, Store: st})
+	defer srv.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/audit?limit=10", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Web.AuthToken)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/audit = %d, want 200", rr.Code)
+	}
+	var rows []auditActionResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode /api/audit: %v", err)
+	}
+	var found *auditActionResponse
+	for i := range rows {
+		if rows[i].ID == rec.ID {
+			found = &rows[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("recorded action %s missing from GET /api/audit", rec.ID)
+	}
+	if found.UndoExpiresAt != nil {
+		t.Fatalf("GET /api/audit returned UndoExpiresAt = %v, want nil", found.UndoExpiresAt)
+	}
+	if found.CanUndo {
+		t.Fatalf("GET /api/audit returned can_undo=true for systemd_action restart, want false")
 	}
 }

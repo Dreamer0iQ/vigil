@@ -517,3 +517,49 @@ func TestV050Low9SystemdTemplateUnitInstancesProtected(t *testing.T) {
 		t.Errorf("expected non-protected template nginx@worker1.service restart allowed, got %v", err)
 	}
 }
+
+func TestGuardProtectsSplitVigilServices(t *testing.T) {
+	g := NewGuard(config.DefaultConfig())
+	g.SetSystemdShowFunc(func(_ context.Context, unit string) (string, []string, error) {
+		switch unit {
+		case "alias-execd.service":
+			return "vigil-execd.service", []string{"vigil-execd.service", "alias-execd.service"}, nil
+		case "alias-agent.service":
+			return "vigil-agent.service", []string{"vigil-agent.service", "alias-agent.service"}, nil
+		case "alias-hub.service":
+			return "vigil-hub.service", []string{"vigil-hub.service", "alias-hub.service"}, nil
+		default:
+			return unit, []string{unit}, nil
+		}
+	})
+
+	units := []string{
+		"vigil-execd",
+		"vigil-execd.service",
+		"vigil-execd@node1.service",
+		"vigil-agent",
+		"vigil-agent.service",
+		"vigil-agent@node1.service",
+		"vigil-hub",
+		"vigil-hub.service",
+		"vigil-hub@main.service",
+		"alias-execd.service",
+		"alias-agent.service",
+		"alias-hub.service",
+	}
+	ops := []string{"stop", "disable", "mask", "restart"}
+
+	for _, unit := range units {
+		for _, op := range ops {
+			err := g.CheckAction("systemd_action", unit, map[string]any{"op": op, "unit": unit})
+			if !errors.Is(err, ErrAntiLockout) {
+				t.Errorf("CheckAction(systemd_action, op=%q, unit=%q) = %v, want ErrAntiLockout", op, unit, err)
+			}
+		}
+	}
+
+	// Unrelated vigil-* exporter service remains manageable.
+	if err := g.CheckAction("systemd_action", "vigil-exporter.service", map[string]any{"op": "restart", "unit": "vigil-exporter.service"}); err != nil {
+		t.Errorf("expected unrelated vigil-exporter.service restart allowed, got %v", err)
+	}
+}

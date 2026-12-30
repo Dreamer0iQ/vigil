@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"vigil/internal/actions"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/store"
@@ -1382,10 +1381,10 @@ func TestJournalReversibilityAndConfirmHelpers(t *testing.T) {
 	}
 }
 
-func TestJournalNonReversibleParityWithActionsDescriptors(t *testing.T) {
-	descs := actions.AllDescriptors()
+func TestJournalNonReversibleParityWithCoreDescriptors(t *testing.T) {
+	descs := core.CanonicalActionDescriptors()
 	if len(descs) == 0 {
-		t.Fatal("expected non-empty actions.AllDescriptors()")
+		t.Fatal("expected non-empty core.CanonicalActionDescriptors()")
 	}
 
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
@@ -1397,12 +1396,12 @@ func TestJournalNonReversibleParityWithActionsDescriptors(t *testing.T) {
 		if got := IsNonReversibleActionType(d.Name); got != wantNR {
 			t.Errorf("policy.IsNonReversibleActionType(%q) = %v, want %v (descriptor Reversible=%v)", d.Name, got, wantNR, d.Reversible)
 		}
-		if got := actions.IsNonReversibleActionType(d.Name); got != wantNR {
-			t.Errorf("actions.IsNonReversibleActionType(%q) = %v, want %v", d.Name, got, wantNR)
+		if got := core.IsNonReversibleActionType(d.Name); got != wantNR {
+			t.Errorf("core.IsNonReversibleActionType(%q) = %v, want %v", d.Name, got, wantNR)
 		}
-		rev, known := actions.IsReversibleActionType(d.Name)
+		rev, known := core.IsReversibleActionType(d.Name)
 		if !known || rev != d.Reversible {
-			t.Errorf("actions.IsReversibleActionType(%q) = (%v, %v), want (%v, true)", d.Name, rev, known, d.Reversible)
+			t.Errorf("core.IsReversibleActionType(%q) = (%v, %v), want (%v, true)", d.Name, rev, known, d.Reversible)
 		}
 		rec := core.ActionRecord{
 			ActionType:    d.Name,
@@ -1417,7 +1416,7 @@ func TestJournalNonReversibleParityWithActionsDescriptors(t *testing.T) {
 		}
 	}
 
-	nrList := actions.NonReversibleActionTypes()
+	nrList := core.NonReversibleActionTypes()
 	if len(nrList) != len(nrFromDescs) {
 		t.Fatalf("NonReversibleActionTypes() len = %d, want %d", len(nrList), len(nrFromDescs))
 	}
@@ -1435,8 +1434,97 @@ func TestJournalNonReversibleParityWithActionsDescriptors(t *testing.T) {
 		if IsNonReversibleActionType(custom) {
 			t.Errorf("IsNonReversibleActionType(%q) = true, want false for unknown/custom type", custom)
 		}
-		if rev, known := actions.IsReversibleActionType(custom); rev || known {
-			t.Errorf("actions.IsReversibleActionType(%q) = (%v, %v), want (false, false)", custom, rev, known)
+		if rev, known := core.IsReversibleActionType(custom); rev || known {
+			t.Errorf("core.IsReversibleActionType(%q) = (%v, %v), want (false, false)", custom, rev, known)
 		}
+	}
+}
+
+func TestJournalRecordAndArmOmitsUndoExpiryWhenNonReversible(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+
+	fixedNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	j := NewJournal(t.TempDir(), st, 5)
+	j.SetUseSystemdRun(false)
+	j.SetNowFunc(func() time.Time { return fixedNow })
+	defer j.Close()
+
+	// 1. systemd_action with op=restart & reversible=false MUST have UndoExpiresAt == nil.
+	recSysdRestart, err := j.RecordAndArm(
+		ctx, "inc-sysd-1", "node-1", "systemd_action", "nginx.service",
+		map[string]any{"op": "restart", "unit": "nginx.service"},
+		map[string]any{"op": "restart", "unit": "nginx.service", "reversible": false},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm systemd restart: %v", err)
+	}
+	if recSysdRestart.UndoExpiresAt != nil {
+		t.Fatalf("expected UndoExpiresAt == nil for systemd_action restart, got %v", recSysdRestart.UndoExpiresAt)
+	}
+	if CanUndoAction(*recSysdRestart, fixedNow) {
+		t.Fatal("expected CanUndoAction == false for systemd_action restart")
+	}
+	persisted, err := st.GetAction(ctx, recSysdRestart.ID)
+	if err != nil {
+		t.Fatalf("GetAction: %v", err)
+	}
+	if persisted.UndoExpiresAt != nil {
+		t.Fatalf("persisted UndoExpiresAt = %v, want nil", persisted.UndoExpiresAt)
+	}
+	diskRec, err := j.readActionFile(recSysdRestart.ID)
+	if err != nil {
+		t.Fatalf("readActionFile: %v", err)
+	}
+	if diskRec.UndoExpiresAt != nil {
+		t.Fatalf("disk UndoExpiresAt = %v, want nil", diskRec.UndoExpiresAt)
+	}
+	if _, err := j.UndoAction(ctx, recSysdRestart.ID); !errors.Is(err, ErrActionNotUndoable) {
+		t.Fatalf("UndoAction(systemd restart) = %v, want ErrActionNotUndoable", err)
+	}
+
+	// 2. docker_action with non_reversible=true MUST have UndoExpiresAt == nil.
+	recDockerRestart, err := j.RecordAndArm(
+		ctx, "inc-doc-1", "node-1", "docker_action", "web",
+		map[string]any{"op": "restart", "container": "web"},
+		map[string]any{"op": "restart", "container": "web", "non_reversible": true},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm docker restart: %v", err)
+	}
+	if recDockerRestart.UndoExpiresAt != nil {
+		t.Fatalf("expected UndoExpiresAt == nil for docker_action non_reversible=true, got %v", recDockerRestart.UndoExpiresAt)
+	}
+
+	// 3. Permanently non-reversible action types MUST also omit UndoExpiresAt even with empty snapshot.
+	for _, nrType := range []string{"patch_package", "clean_cache", "kill_process", "systemd_restart", "docker_restart"} {
+		recNR, err := j.RecordAndArm(ctx, "inc-nr", "node-1", nrType, "tgt", nil, nil, false)
+		if err != nil {
+			t.Fatalf("RecordAndArm(%s): %v", nrType, err)
+		}
+		if recNR.UndoExpiresAt != nil {
+			t.Fatalf("expected UndoExpiresAt == nil for %s, got %v", nrType, recNR.UndoExpiresAt)
+		}
+	}
+
+	// 4. Reversible systemd_action stop MUST retain the 24h UndoExpiresAt window.
+	recSysdStop, err := j.RecordAndArm(
+		ctx, "inc-sysd-2", "node-1", "systemd_action", "nginx.service",
+		map[string]any{"op": "stop", "unit": "nginx.service"},
+		map[string]any{"op": "stop", "unit": "nginx.service", "reversible": true},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("RecordAndArm systemd stop: %v", err)
+	}
+	wantExp := fixedNow.Add(core.DefaultActionUndoTTL)
+	if recSysdStop.UndoExpiresAt == nil || !recSysdStop.UndoExpiresAt.Equal(wantExp) {
+		t.Fatalf("expected UndoExpiresAt = %v for reversible systemd stop, got %v", wantExp, recSysdStop.UndoExpiresAt)
+	}
+	if !CanUndoAction(*recSysdStop, fixedNow) {
+		t.Fatal("expected CanUndoAction == true for reversible systemd stop")
 	}
 }

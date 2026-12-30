@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1153,8 +1152,8 @@ func hasUnsolicitedNonHTTPBanner(ctx context.Context, host string, port int) (no
 	if ctx.Err() != nil {
 		return false, true
 	}
-	d := net.Dialer{Timeout: 300 * time.Millisecond}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	dial := netguard.LocalInterfaceDialContext(&net.Dialer{Timeout: 300 * time.Millisecond})
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return false, true
 	}
@@ -1308,7 +1307,7 @@ func ProbeHTTPExposure(ctx context.Context, host string, port int) []string {
 		}
 	}
 
-	client := netguard.NewLoopbackClient(1500*time.Millisecond, true)
+	client := netguard.NewLocalInterfaceClient(1500*time.Millisecond, true)
 	defer client.CloseIdleConnections()
 
 	if isKnownTLSPort(port) {
@@ -1376,7 +1375,7 @@ func probeDockerUnauthWithScheme(ctx context.Context, client *http.Client, schem
 }
 
 func probeDockerUnauth(ctx context.Context, host string, port int) bool {
-	client := netguard.NewLoopbackClient(500*time.Millisecond, true)
+	client := netguard.NewLocalInterfaceClient(500*time.Millisecond, true)
 	defer client.CloseIdleConnections()
 
 	schemes := dockerProbeSchemes(port)
@@ -1870,22 +1869,43 @@ func summarizeIptablesRules(raw string) string {
 	return strings.Join(out, "\n")
 }
 
+var (
+	firewallCmdMu       sync.RWMutex
+	firewallLookPathFn  = execsafe.LookPath
+	firewallCmdRunnerFn = execsafe.Run
+)
+
+func getFirewallCmdHooks() (func(string) (string, error), func(context.Context, []string, string, ...string) ([]byte, error)) {
+	firewallCmdMu.RLock()
+	lookFn := firewallLookPathFn
+	runFn := firewallCmdRunnerFn
+	firewallCmdMu.RUnlock()
+	if lookFn == nil {
+		lookFn = execsafe.LookPath
+	}
+	if runFn == nil {
+		runFn = execsafe.Run
+	}
+	return lookFn, runFn
+}
+
 // GetFirewallStatus reads ufw, nft, or iptables state gracefully.
 func GetFirewallStatus(ctx context.Context) string {
+	lookPath, runCmd := getFirewallCmdHooks()
 	var sections []string
-	if _, err := exec.LookPath("ufw"); err == nil {
-		if out, err := execsafe.Run(ctx, []string{"ufw"}, "ufw", "status", "verbose"); err == nil {
+	if _, err := lookPath("ufw"); err == nil {
+		if out, err := runCmd(ctx, []string{"ufw"}, "ufw", "status", "verbose"); err == nil {
 			sections = append(sections, "=== ufw ===\n"+strings.TrimSpace(string(out)))
 		}
 	}
-	if _, err := exec.LookPath("nft"); err == nil {
-		if out, err := execsafe.Run(ctx, []string{"nft"}, "nft", "list", "ruleset"); err == nil {
+	if _, err := lookPath("nft"); err == nil {
+		if out, err := runCmd(ctx, []string{"nft"}, "nft", "list", "ruleset"); err == nil {
 			sections = append(sections, "=== nftables ===\n"+summarizeNftRuleset(string(out)))
 		}
 	}
 	if len(sections) == 0 {
-		if _, err := exec.LookPath("iptables"); err == nil {
-			if out, err := execsafe.Run(ctx, []string{"iptables"}, "iptables", "-w", "5", "-S"); err == nil {
+		if _, err := lookPath("iptables"); err == nil {
+			if out, err := runCmd(ctx, []string{"iptables"}, "iptables", "-w", "5", "-S"); err == nil {
 				sections = append(sections, "=== iptables ===\n"+summarizeIptablesRules(string(out)))
 			}
 		}

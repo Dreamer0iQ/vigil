@@ -730,19 +730,26 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 	exp := collector.NewExposureCollector("node-1", 30*time.Second)
 	exp.SetActiveScan(false)
 
-	// 3. list_services: fake systemctl script reading dynamic state file on PATH.
-	binDir := t.TempDir()
-	stateFile := filepath.Join(binDir, "svc_state.txt")
-	if err := os.WriteFile(stateFile, []byte("demo-app.service loaded active running Demo App\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	systemctlPath := filepath.Join(binDir, "systemctl")
-	script := fmt.Sprintf("#!/bin/sh\nwhile IFS= read -r line; do printf '%%s\\n' \"$line\"; done < %q\n", stateFile)
-	if err := os.WriteFile(systemctlPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir)
+	// 3. list_services: mock systemd unit lister with dynamic state (no PATH mutation).
+	var svcStateMu sync.Mutex
+	svcState := "active"
+	svcSubState := "running"
 	svcs := collector.NewServicesCollector("node-1", 30*time.Second)
+	svcs.SetListSystemdFunc(func(_ context.Context) ([]core.ServiceStatus, error) {
+		svcStateMu.Lock()
+		st := svcState
+		sub := svcSubState
+		svcStateMu.Unlock()
+		return []core.ServiceStatus{{
+			Name:      "demo-app.service",
+			Kind:      core.ServiceKindSystemd,
+			State:     st,
+			SubState:  sub,
+			Active:    st == "active",
+			Healthy:   st == "active" || st == "inactive",
+			UpdatedAt: time.Now().UTC(),
+		}}, nil
+	})
 
 	reg := NewRegistry(Deps{
 		NodeID:   "node-1",
@@ -794,9 +801,10 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 	curNow = t2
 	nowMu.Unlock()
 	_ = ln.Close()
-	if err := os.WriteFile(stateFile, []byte("demo-app.service loaded inactive dead Demo App\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	svcStateMu.Lock()
+	svcState = "inactive"
+	svcSubState = "dead"
+	svcStateMu.Unlock()
 
 	// Plain calls MUST still return cached state (preserving normal poll throttling).
 	rCached := reg.Execute(ctx, core.ToolCall{ID: "s2", Name: "get_survival"}, false)
