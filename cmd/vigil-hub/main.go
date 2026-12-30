@@ -13,9 +13,18 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
+
+	"gopkg.in/yaml.v3"
+
+	"vigil/internal/app"
+	"vigil/internal/config"
+	"vigil/internal/core"
 )
+
+const defaultHubDataDir = "/var/lib/vigil-hub"
 
 // Build metadata injected via -ldflags.
 var (
@@ -25,10 +34,11 @@ var (
 )
 
 type hubOptions struct {
-	ConfigPath string
-	AllowSolo  bool
-	LogLevel   string
-	LogFormat  string
+	ConfigPath  string
+	ExecdSocket string
+	AllowSolo   bool
+	LogLevel    string
+	LogFormat   string
 }
 
 func main() {
@@ -69,11 +79,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 func parseFlags(args []string, out io.Writer) (hubOptions, bool, error) {
-	var opts hubOptions
+	opts := hubOptions{
+		ExecdSocket: strings.TrimSpace(os.Getenv("VIGIL_EXECD_SOCKET")),
+	}
 	fs := flag.NewFlagSet("vigil-hub", flag.ContinueOnError)
 	fs.SetOutput(out)
 	fs.StringVar(&opts.ConfigPath, "config", "", "Vigil YAML configuration path (default /etc/vigil/config.yaml)")
 	fs.StringVar(&opts.ConfigPath, "c", "", "Vigil YAML configuration path (shorthand)")
+	fs.StringVar(&opts.ExecdSocket, "execd-socket", opts.ExecdSocket, "Unix socket path for vigil-execd local privileged action delegation (env VIGIL_EXECD_SOCKET)")
 	fs.BoolVar(&opts.AllowSolo, "allow-solo", false, "Allow running when config.yaml has role=solo")
 	fs.StringVar(&opts.LogLevel, "log-level", "", "Log level: debug, info, warn, error (env VIGIL_LOG_LEVEL)")
 	fs.StringVar(&opts.LogFormat, "log-format", "", "Log format: text, json (env VIGIL_LOG_FORMAT)")
@@ -107,11 +120,62 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Unprivileged Vigil Hub control-plane daemon (Web UI, Telegram, LLM, Hub WS, Store, Cloud).")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
-	fmt.Fprintln(w, "  --config, -c <path>   Config YAML path (default /etc/vigil/config.yaml)")
-	fmt.Fprintln(w, "  --allow-solo          Permit running config with role=solo")
-	fmt.Fprintln(w, "  --log-level <lvl>     Structured log level (debug, info, warn, error)")
-	fmt.Fprintln(w, "  --log-format <fmt>    Structured log format (text, json)")
-	fmt.Fprintln(w, "  -v, --version         Print version and exit")
+	fmt.Fprintln(w, "  --config, -c <path>      Config YAML path (default /etc/vigil/config.yaml)")
+	fmt.Fprintln(w, "  --execd-socket <path>    Delegate local privileged actions to vigil-execd socket (env VIGIL_EXECD_SOCKET)")
+	fmt.Fprintln(w, "  --allow-solo             Permit running config with role=solo")
+	fmt.Fprintln(w, "  --log-level <lvl>        Structured log level (debug, info, warn, error)")
+	fmt.Fprintln(w, "  --log-format <fmt>       Structured log format (text, json)")
+	fmt.Fprintln(w, "  -v, --version            Print version and exit")
+}
+
+func yamlHasExplicitDataDir(path string) bool {
+	// #nosec G304 -- config path resolved from operator CLI/env or standard vigil path
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	var raw struct {
+		DataDir *string `yaml:"data_dir"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return false
+	}
+	return raw.DataDir != nil && strings.TrimSpace(*raw.DataDir) != ""
+}
+
+func loadHubConfig(cfgPath string) (*config.Config, bool, error) {
+	cfg, exists, err := app.LoadConfigOrDefault(cfgPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" || !exists || !yamlHasExplicitDataDir(cfgPath) {
+		cfg.DataDir = defaultHubDataDir
+	}
+	return cfg, exists, nil
+}
+
+func applyHubRole(cfg *config.Config, allowSolo bool) error {
+	if cfg == nil {
+		return errors.New("config is required")
+	}
+	switch cfg.Role {
+	case core.RoleNode:
+		return errors.New("config specifies role=node; run vigil-agent on monitored nodes instead of vigil-hub")
+	case core.RoleSolo:
+		if !allowSolo {
+			slog.Info("overriding role=solo to role=hub for dedicated vigil-hub control-plane binary")
+			cfg.Role = core.RoleHub
+		}
+	case "", core.RoleHub:
+		cfg.Role = core.RoleHub
+	}
+	return nil
+}
+
+func buildHubRunOptions(opts hubOptions) app.RunOptions {
+	return app.RunOptions{
+		ExecdSocket: strings.TrimSpace(opts.ExecdSocket),
+	}
 }
 
 func configureLogger(flagLevel, flagFormat string, w io.Writer) error {

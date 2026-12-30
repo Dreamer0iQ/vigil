@@ -531,7 +531,7 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 	}
 
 	if intrusion != nil && st == nil && cfg.Role == core.RoleNode {
-		fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
+		fbs := collector.NewFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
 		fbs.SetOnSelfWrite(func(p string) {
 			intrusion.SuppressSelfWrite(p, 3*time.Second)
 		})

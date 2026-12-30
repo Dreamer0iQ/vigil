@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"vigil/internal/bus"
 	"vigil/internal/collector"
 	"vigil/internal/config"
@@ -30,10 +32,174 @@ import (
 const (
 	defaultNodeGoMemLimitBytes int64 = 128 << 20
 	systemConfigPath                 = "/etc/vigil/config.yaml"
-	systemDataDir                    = "/var/lib/vigil"
+	systemDataDir                    = "/var/lib/vigil-agent"
 	telemetrySendTimeout             = 15 * time.Second
 	telemetryVulnsSendTimeout        = 30 * time.Second
 )
+
+type agentCollectors struct {
+	Modules   *collector.ModuleRegistry
+	Survival  *collector.SurvivalCollector
+	Exposure  *collector.ExposureCollector
+	Services  *collector.ServicesCollector
+	Intrusion *collector.IntrusionCollector
+	Vulns     *collector.VulnsCollector
+	DDOSLogs  *collector.DDOSLogsCollector
+	Cron      *collector.CronCollector
+}
+
+func (c *agentCollectors) Close() error {
+	if c == nil || c.Modules == nil {
+		return nil
+	}
+	return c.Modules.CloseAll()
+}
+
+func (c *agentCollectors) RegisterWith(manager *collector.Manager) {
+	if c == nil || manager == nil {
+		return
+	}
+	if c.Survival != nil {
+		manager.Register(c.Survival)
+	}
+	if c.Exposure != nil {
+		manager.Register(c.Exposure)
+	}
+	if c.Services != nil {
+		manager.Register(c.Services)
+	}
+	if c.Intrusion != nil {
+		manager.Register(c.Intrusion)
+	}
+	if c.Vulns != nil {
+		manager.Register(c.Vulns)
+	}
+	if c.DDOSLogs != nil {
+		manager.Register(c.DDOSLogs)
+	}
+	if c.Cron != nil {
+		manager.Register(c.Cron)
+	}
+}
+
+func buildAgentCollectors(ctx context.Context, cfg *config.Config, cfgPath, nodeID string, guard *policy.Guard) (*agentCollectors, error) {
+	if cfg == nil {
+		return nil, errors.New("config is required")
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		nodeID = strings.TrimSpace(cfg.NodeName)
+	}
+	if nodeID == "" {
+		nodeID = "local"
+	}
+
+	watchLogs := cfg.Security.WatchLogPaths
+	if len(watchLogs) == 0 {
+		watchLogs = []string{"/var/log/auth.log", "/var/log/secure"}
+	}
+	accessLogs := []string{"/var/log/nginx/access.log", "/var/log/caddy/access.log"}
+
+	keyPaths := []string{
+		"/etc/vigil/vigil.env",
+	}
+	if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+		keyPaths = append(keyPaths,
+			filepath.Join(dataDir, "keys"),
+			filepath.Join(dataDir, "tls"),
+		)
+	}
+	if strings.TrimSpace(cfgPath) != "" {
+		envPath := filepath.Join(filepath.Dir(cfgPath), "vigil.env")
+		if filepath.Clean(envPath) != "/etc/vigil/vigil.env" {
+			keyPaths = append(keyPaths, envPath)
+		}
+	}
+	if kp := strings.TrimSpace(cfg.Hub.KeyPath); kp != "" {
+		keyPaths = append(keyPaths, kp)
+		if kpDir := filepath.Dir(kp); kpDir != "" && kpDir != "." {
+			keyPaths = append(keyPaths, kpDir)
+		}
+	}
+
+	modules := collector.NewDefaultModuleRegistry()
+	if err := modules.InitEnabled(ctx, *cfg, collector.ModuleDeps{
+		NodeID:         nodeID,
+		ConfigPath:     cfgPath,
+		DataDir:        cfg.DataDir,
+		Guard:          guard,
+		WatchLogPaths:  watchLogs,
+		AccessLogPaths: accessLogs,
+		KeyPaths:       keyPaths,
+		CronInterval:   5 * time.Minute,
+		StartWatchers:  false,
+		SeedOwnerIPs:   true,
+	}); err != nil {
+		return nil, fmt.Errorf("init collector modules: %w", err)
+	}
+
+	out := &agentCollectors{Modules: modules}
+	for _, mod := range modules.ActiveModules() {
+		switch m := mod.(type) {
+		case *collector.SurvivalModule:
+			out.Survival = m.Collector()
+		case *collector.ExposureModule:
+			out.Exposure = m.Collector()
+		case *collector.IntrusionModule:
+			out.Intrusion = m.Collector()
+		case *collector.VulnsModule:
+			out.Vulns = m.Collector()
+		case *collector.DDOSModule:
+			out.DDOSLogs = m.Collector()
+		case *collector.CronModule:
+			out.Cron = m.Collector()
+		}
+	}
+
+	if out.Intrusion != nil && strings.TrimSpace(cfg.DataDir) != "" {
+		fbs := collector.NewFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
+		fbs.SetOnSelfWrite(func(p string) {
+			out.Intrusion.SuppressSelfWrite(p, 3*time.Second)
+		})
+		out.Intrusion.SetBaselineStore(fbs)
+	}
+
+	if cfg.Intervals.ServicesSec > 0 {
+		out.Services = collector.NewServicesCollector(nodeID, time.Duration(cfg.Intervals.ServicesSec)*time.Second)
+	}
+
+	return out, nil
+}
+
+func newAgentLocalJournal(cfg *config.Config, cfgPath, nodeID, execdSocket string) *policy.Journal {
+	if strings.TrimSpace(execdSocket) != "" || cfg == nil {
+		return nil
+	}
+	j := policy.NewJournal(cfg.DataDir, nil, cfg.Security.DeadmanMinutes)
+	j.SetLocalNodeID(nodeID)
+	j.SetConfigPath(cfgPath)
+	return j
+}
+
+func buildAgentSnapshot(ctx context.Context, nodeID string, cols *agentCollectors) *core.NodeSnapshot {
+	snap := &core.NodeSnapshot{
+		NodeID:      nodeID,
+		CollectedAt: time.Now().UTC(),
+	}
+	if cols == nil {
+		return snap
+	}
+	if cols.Services != nil {
+		snap.Services = cols.Services.LatestServices()
+	}
+	if cols.Exposure != nil {
+		snap.Ports = cols.Exposure.LatestPorts()
+	}
+	if cols.Cron != nil {
+		snap.CronJobs = cols.Cron.Snapshot(ctx)
+	}
+	return snap
+}
 
 func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
@@ -68,40 +234,21 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 	guard := policy.NewGuard(cfg)
 	seedInfraLiterals(guard, cfg)
 	redactor := policy.NewRedactor()
-	journal := policy.NewJournal(cfg.DataDir, nil, cfg.Security.DeadmanMinutes)
-	journal.SetLocalNodeID(nodeID)
-	journal.SetConfigPath(cfgPath)
-	defer journal.Close()
 
-	watchLogs := cfg.Security.WatchLogPaths
-	if len(watchLogs) == 0 {
-		watchLogs = []string{"/var/log/auth.log", "/var/log/secure"}
+	journal := newAgentLocalJournal(cfg, cfgPath, nodeID, opts.ExecdSocket)
+	if journal != nil {
+		defer journal.Close()
 	}
-	accessLogs := []string{"/var/log/nginx/access.log", "/var/log/caddy/access.log"}
 
-	survival := collector.NewSurvivalCollector(nodeID, safeDuration(cfg.Intervals.SurvivalSec, 10*time.Second), guard)
-	exposure := collector.NewExposureCollector(nodeID, safeDuration(cfg.Intervals.ExposureSec, 30*time.Second))
-	services := collector.NewServicesCollector(nodeID, safeDuration(cfg.Intervals.ServicesSec, 30*time.Second))
-	intrusion := collector.NewIntrusionCollector(nodeID, safeDuration(cfg.Intervals.IntrusionSec, 60*time.Second), guard, cfg.Security.CanaryPaths, watchLogs)
-	intrusion.SetAutoFreeze(cfg.Security.AutoFreezeEnabled)
-	intrusion.SetDataDir(cfg.DataDir)
-	intrusion.SetConfigDir(filepath.Dir(cfgPath))
-	intrusion.AddKeyPaths(
-		filepath.Join(cfg.DataDir, "keys"),
-		filepath.Join(cfg.DataDir, "tls"),
-		"/etc/vigil/vigil.env",
-	)
-	fbs := newFileBaselineStore(filepath.Join(cfg.DataDir, "baselines.json"))
-	fbs.SetOnSelfWrite(func(p string) {
-		intrusion.SuppressSelfWrite(p, 3*time.Second)
-	})
-	intrusion.SetBaselineStore(fbs)
-
-	vulns := collector.NewVulnsCollector(nodeID, safeDuration(cfg.Intervals.VulnsHours*3600, 6*time.Hour), filepath.Join(cfg.DataDir, "vulns-cache.json"))
-	vulns.SetPortsProvider(exposure.LatestPorts)
-	ddosLogs := collector.NewDDOSLogsCollector(nodeID, safeDuration(cfg.Intervals.DDOSec, 15*time.Second), guard, watchLogs, accessLogs)
-	ddosLogs.SeedOwnerIPsFromRecentLogs(ctx)
-	cronCollector := collector.NewCronCollector(nodeID, 5*time.Minute)
+	cols, err := buildAgentCollectors(ctx, cfg, cfgPath, nodeID, guard)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := cols.Close(); closeErr != nil {
+			slog.Warn("collector module close failed", "err", closeErr)
+		}
+	}()
 
 	localReg := tools.NewRegistry(tools.Deps{
 		NodeID:    nodeID,
@@ -109,11 +256,11 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 		Guard:     guard,
 		Journal:   journal,
 		Redactor:  redactor,
-		Survival:  survival,
-		Exposure:  exposure,
-		Services:  services,
-		Intrusion: intrusion,
-		Vulns:     vulns,
+		Survival:  cols.Survival,
+		Exposure:  cols.Exposure,
+		Services:  cols.Services,
+		Intrusion: cols.Intrusion,
+		Vulns:     cols.Vulns,
 	})
 
 	var (
@@ -137,16 +284,10 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 		pingCancel()
 	}
 
-	cmdReg := newAgentCommandRegistry(effectiveReg, services, journal)
+	cmdReg := newAgentCommandRegistry(effectiveReg, cols.Services, journal)
 
 	manager := collector.NewManager(nil, eventBus, 10*time.Minute)
-	manager.Register(survival)
-	manager.Register(exposure)
-	manager.Register(services)
-	manager.Register(intrusion)
-	manager.Register(vulns)
-	manager.Register(ddosLogs)
-	manager.Register(cronCollector)
+	cols.RegisterWith(manager)
 
 	keyFile := strings.TrimSpace(cfg.Hub.KeyPath)
 	if keyFile == "" {
@@ -160,6 +301,7 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 		"node", nodeID,
 		"uid", os.Geteuid(),
 		"unprivileged", os.Geteuid() != 0,
+		"data_dir", cfg.DataDir,
 		"fingerprint", hub.PubKeyFingerprint(pub),
 		"execd_delegation", execClient != nil,
 		"version", Version,
@@ -170,8 +312,8 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 
 	var cfgSaveMu sync.Mutex
 	suppressSelfWrite := func(path string) {
-		if strings.TrimSpace(path) != "" {
-			intrusion.SuppressSelfWrite(path, 3*time.Second)
+		if cols.Intrusion != nil && strings.TrimSpace(path) != "" {
+			cols.Intrusion.SuppressSelfWrite(path, 3*time.Second)
 		}
 	}
 
@@ -233,7 +375,9 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 		},
 	})
 	if err != nil {
-		_, _ = journal.RevertExpiredDeadman(ctx)
+		if execClient == nil && journal != nil {
+			_, _ = journal.RevertExpiredDeadman(ctx)
+		}
 		return fmt.Errorf("init hub node client: %w", err)
 	}
 	defer func() {
@@ -243,13 +387,7 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 	}()
 
 	buildSnap := func(sCtx context.Context) *core.NodeSnapshot {
-		return &core.NodeSnapshot{
-			NodeID:      nodeID,
-			CollectedAt: time.Now().UTC(),
-			Services:    services.LatestServices(),
-			Ports:       exposure.LatestPorts(),
-			CronJobs:    cronCollector.Snapshot(sCtx),
-		}
+		return buildAgentSnapshot(sCtx, nodeID, cols)
 	}
 
 	cmdReg.SetScanHandlers(
@@ -264,38 +402,45 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 			return len(sigs), nil
 		},
 		func(vCtx context.Context) ([]core.VulnFinding, bool, error) {
-			if _, err := vulns.Collect(vCtx); err != nil {
+			if cols.Vulns == nil {
+				return nil, false, errors.New("vulnerability collector disabled")
+			}
+			if _, err := cols.Vulns.Collect(vCtx); err != nil {
 				return nil, false, err
 			}
-			return vulns.LatestVulns(), vulns.LastScanComplete(), nil
+			return cols.Vulns.LatestVulns(), cols.Vulns.LastScanComplete(), nil
 		},
 	)
 
-	journal.SetOnReverted(func(rec core.ActionRecord) {
-		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if err := client.EmitActionReverted(rCtx, rec.ID, string(rec.Status), "deadman_timeout"); err != nil {
-			slog.Warn("emit action_reverted failed", "action", rec.ID, "err", err)
+	if execClient == nil && journal != nil {
+		journal.SetOnReverted(func(rec core.ActionRecord) {
+			rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := client.EmitActionReverted(rCtx, rec.ID, string(rec.Status), "deadman_timeout"); err != nil {
+				slog.Warn("emit action_reverted failed", "action", rec.ID, "err", err)
+			}
+		})
+		if reverted, rErr := journal.RevertExpiredDeadman(ctx); rErr != nil {
+			slog.Warn("startup deadman sweep failed", "err", rErr)
+		} else if reverted > 0 {
+			slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on startup", "count", reverted)
 		}
-	})
-	if reverted, rErr := journal.RevertExpiredDeadman(ctx); rErr != nil {
-		slog.Warn("startup deadman sweep failed", "err", rErr)
-	} else if reverted > 0 {
-		slog.Warn("auto-reverted expired Dead-Man's Switch action(s) on startup", "count", reverted)
 	}
 
-	intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
-		mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		_ = client.SendMayday(mCtx, "mayday:"+sig.Source, map[string]any{
-			"signal": sig,
-			"pid":    pid,
-			"froze":  froze,
+	if cols.Intrusion != nil {
+		cols.Intrusion.SetMaydayCallback(func(sig core.Signal, pid int, froze bool) {
+			mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_ = client.SendMayday(mCtx, "mayday:"+sig.Source, map[string]any{
+				"signal": sig,
+				"pid":    pid,
+				"froze":  froze,
+			})
 		})
-	})
+	}
 
 	manager.SetSignalHandlerWithResult(func(sCtx context.Context, sig core.Signal) bool {
-		if services.Phase() != core.DeployNormal && !sig.ForceImmediate && sig.Severity != core.SeverityCritical {
+		if cols.Services != nil && cols.Services.Phase() != core.DeployNormal && !sig.ForceImmediate && sig.Severity != core.SeverityCritical {
 			return false
 		}
 		ev, err := client.EnqueueEvent(sCtx, "signal:"+sig.Source, sig)
@@ -323,32 +468,34 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 			defer wg.Done()
 			relayExecdMaydayLoop(ctx, nodeID, execClient, client)
 		}()
-	} else {
+	} else if cols.Intrusion != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := cols.Intrusion.StartCanaryWatcher(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("canary watcher exited", "err", err)
 			}
 		}()
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				sCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				_, _ = journal.RevertExpiredDeadman(sCtx)
-				cancel()
+	if execClient == nil && journal != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					sCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+					_, _ = journal.RevertExpiredDeadman(sCtx)
+					cancel()
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
@@ -367,7 +514,7 @@ func runAgentDaemon(ctx context.Context, opts agentOptions) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		agentTelemetryLoop(ctx, client, survival, vulns, buildSnap, 5*time.Second, 60*time.Second)
+		agentTelemetryLoop(ctx, client, cols.Survival, cols.Vulns, buildSnap, 5*time.Second, 60*time.Second)
 	}()
 
 	<-ctx.Done()
@@ -444,21 +591,26 @@ func agentTelemetryLoop(
 		snapCancel()
 
 		var metrics *core.SurvivalMetrics
-		if m := survival.Latest(); !m.Timestamp.IsZero() {
-			mc := m
-			metrics = &mc
+		if survival != nil {
+			if m := survival.Latest(); !m.Timestamp.IsZero() {
+				mc := m
+				metrics = &mc
+			}
 		}
 
 		var (
 			sendVulns     []core.VulnFinding
 			vulnsComplete bool
 			sendingVulns  bool
+			vulnGen       uint64
 		)
-		gen := vulns.Generation()
-		if !sentVulnsOnce || gen != lastVulnGen {
-			sendVulns = vulns.LatestVulns()
-			vulnsComplete = vulns.LastScanComplete()
-			sendingVulns = len(sendVulns) > 0 || vulnsComplete
+		if vulns != nil {
+			vulnGen = vulns.Generation()
+			if !sentVulnsOnce || vulnGen != lastVulnGen {
+				sendVulns = vulns.LatestVulns()
+				vulnsComplete = vulns.LastScanComplete()
+				sendingVulns = len(sendVulns) > 0 || vulnsComplete
+			}
 		}
 
 		timeout := telemetrySendTimeout
@@ -481,7 +633,7 @@ func agentTelemetryLoop(
 			return
 		}
 		if sendingVulns {
-			lastVulnGen = gen
+			lastVulnGen = vulnGen
 			sentVulnsOnce = true
 		}
 	}
@@ -523,10 +675,25 @@ func resolveAgentConfigPath(explicit string) string {
 	return systemConfigPath
 }
 
+func yamlHasExplicitDataDir(path string) bool {
+	// #nosec G304 -- config path resolved from operator CLI/env or standard vigil path
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	var raw struct {
+		DataDir *string `yaml:"data_dir"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return false
+	}
+	return raw.DataDir != nil && strings.TrimSpace(*raw.DataDir) != ""
+}
+
 func loadAgentConfig(path string) (*config.Config, error) {
 	cfg, err := config.Load(path)
 	if err == nil {
-		if strings.TrimSpace(cfg.DataDir) == "" {
+		if strings.TrimSpace(cfg.DataDir) == "" || !yamlHasExplicitDataDir(path) {
 			cfg.DataDir = systemDataDir
 		}
 		return cfg, nil
@@ -550,13 +717,6 @@ func consumeJoinToken(tokPath string) string {
 		return strings.TrimSpace(string(raw))
 	}
 	return ""
-}
-
-func safeDuration(sec int, fallback time.Duration) time.Duration {
-	if sec <= 0 {
-		return fallback
-	}
-	return time.Duration(sec) * time.Second
 }
 
 func collectInfraURLs(cfg *config.Config) []string {

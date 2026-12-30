@@ -228,7 +228,7 @@ func TestFileBaselineStorePersistsAcrossRestartsWith0600Perms(t *testing.T) {
 	path := filepath.Join(dir, "baselines.json")
 	ctx := context.Background()
 
-	st1 := newFileBaselineStore(path)
+	st1 := collector.NewFileBaselineStore(path)
 	if _, err := st1.GetBaseline(ctx, "missing"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
@@ -247,8 +247,8 @@ func TestFileBaselineStorePersistsAcrossRestartsWith0600Perms(t *testing.T) {
 		t.Fatalf("baselines.json permissions = %o, want 0600", perm)
 	}
 
-	// Simulate node restart by constructing a new fileBaselineStore against the same path.
-	st2 := newFileBaselineStore(path)
+	// Simulate node restart by constructing a new FileBaselineStore against the same path.
+	st2 := collector.NewFileBaselineStore(path)
 	got, err := st2.GetBaseline(ctx, "persistence:node-1")
 	if err != nil || got.ValueJSON != `{"/etc/crontab":"abc123"}` {
 		t.Fatalf("reloaded baseline mismatch: got=%+v err=%v", got, err)
@@ -261,7 +261,7 @@ func TestFileBaselineStorePersistsAcrossRestartsWith0600Perms(t *testing.T) {
 		t.Fatalf("DeleteBaseline: %v", err)
 	}
 
-	st3 := newFileBaselineStore(path)
+	st3 := collector.NewFileBaselineStore(path)
 	if _, err := st3.GetBaseline(ctx, "persistence:node-2"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("expected deleted baseline absent after reload, got err=%v", err)
 	}
