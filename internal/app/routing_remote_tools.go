@@ -1098,3 +1098,83 @@ func (t *nodeControlTool) Spec() core.ToolSpec { return t.spec }
 func (t *nodeControlTool) Execute(context.Context, json.RawMessage) (string, error) {
 	return "", errors.New("control tool must be invoked through nodeCommandRegistry.Execute")
 }
+
+// execdMirroringRegistry wraps localReg for agent.Engine when vigil-execd is active
+// so direct local LLM action calls (e.g. Mode-A ExecuteResolve) mirror their
+// ActionRecord and Dead-Man metadata into the Hub store.
+type execdMirroringRegistry struct {
+	inner         core.ToolRegistry
+	nodeID        string
+	actionStoreFn func() core.Store
+}
+
+var _ core.ToolRegistry = (*execdMirroringRegistry)(nil)
+
+func (r *execdMirroringRegistry) Register(t core.Tool) {
+	if r != nil && r.inner != nil {
+		r.inner.Register(t)
+	}
+}
+
+func (r *execdMirroringRegistry) Get(name string) (core.Tool, bool) {
+	if r == nil || r.inner == nil {
+		return nil, false
+	}
+	return r.inner.Get(name)
+}
+
+func (r *execdMirroringRegistry) List(mode core.ToolMode) []core.ToolSpec {
+	if r == nil || r.inner == nil {
+		return nil
+	}
+	return r.inner.List(mode)
+}
+
+func (r *execdMirroringRegistry) ListAll() []core.ToolSpec {
+	if r == nil || r.inner == nil {
+		return nil
+	}
+	return r.inner.ListAll()
+}
+
+func (r *execdMirroringRegistry) effectiveStore() core.Store {
+	if r == nil || r.actionStoreFn == nil {
+		return nil
+	}
+	return r.actionStoreFn()
+}
+
+func (r *execdMirroringRegistry) Execute(ctx context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+	if r == nil || r.inner == nil {
+		return core.ToolResult{
+			CallID:  call.ID,
+			Name:    call.Name,
+			Content: fmt.Sprintf("error: unknown tool %q", call.Name),
+			IsError: true,
+		}
+	}
+	res := r.inner.Execute(ctx, call, allowAction)
+	lowerName := strings.ToLower(strings.TrimSpace(call.Name))
+	if !allowAction || res.IsError || lowerName == "confirm_action" || lowerName == "undo_action" {
+		return res
+	}
+	if t, ok := r.inner.Get(call.Name); !ok || t.Spec().Mode != core.ToolModeAction {
+		return res
+	}
+	if st := r.effectiveStore(); st != nil {
+		var argsMap map[string]any
+		if raw := strings.TrimSpace(call.Arguments); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &argsMap)
+		}
+		resp := &core.CommandResponse{
+			OK:     true,
+			Output: res.Content,
+		}
+		nodeID := firstNonEmpty(r.nodeID, "local")
+		mirrorRemoteActionRecordWithArgs(ctx, st, nodeID, call.Name, argsMap, resp)
+		if lowerName == "save_evidence" {
+			mirrorRemoteEvidenceItem(ctx, st, nodeID, argsMap, resp)
+		}
+	}
+	return res
+}

@@ -638,3 +638,24 @@ func TestAssetNameForBinaryAndVigilCLIDownload(t *testing.T) {
 		t.Fatal("expected mismatched binary self-check (vigil vs vigil-cli) to fail")
 	}
 }
+
+func TestDefaultUpdaterLookPathHardening(t *testing.T) {
+	// Rejects non-allowlisted or shell binaries before searching PATH.
+	for _, bad := range []string{"", "sh", "curl", "/tmp/cosign", "bash"} {
+		if _, err := defaultUpdaterLookPath(bad); err == nil {
+			t.Fatalf("expected defaultUpdaterLookPath(%q) error", bad)
+		}
+	}
+
+	// Poisoned temp directory ahead of PATH MUST NOT hijack cosign resolution.
+	evilDir := t.TempDir()
+	fakeCosign := filepath.Join(evilDir, "cosign")
+	if err := os.WriteFile(fakeCosign, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", evilDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if p, err := defaultUpdaterLookPath("cosign"); err == nil && filepath.Dir(p) == evilDir {
+		t.Fatalf("SECURITY REGRESSION: defaultUpdaterLookPath resolved poisoned temp cosign at %q", p)
+	}
+}

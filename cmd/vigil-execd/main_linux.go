@@ -19,7 +19,6 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/execd"
-	"vigil/internal/policy"
 )
 
 const defaultExecdGoMemLimitBytes int64 = 64 << 20
@@ -49,30 +48,13 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 
 	dataDir := resolveExecdDataDir(opts.DataDir)
 
-	guard := policy.NewGuard(cfg)
-	seedProtectedInfraLiterals(guard, cfg)
-	redactor := policy.NewRedactor()
-	journal := policy.NewJournal(dataDir, nil, cfg.Security.DeadmanMinutes)
-	journal.SetLocalNodeID(cfg.NodeName)
-	if strings.TrimSpace(opts.ConfigPath) != "" {
-		journal.SetConfigPath(opts.ConfigPath)
-	}
+	guard, redactor, journal, registry, reverted, rErr := initExecdCore(ctx, cfg, opts, dataDir, nil)
 	defer journal.Close()
-
-	// Recover any expired Dead-Man's Switch actions before serving new RPCs.
-	if reverted, rErr := journal.RevertExpiredDeadman(ctx); rErr != nil {
+	if rErr != nil {
 		slog.Warn("execd startup deadman sweep failed", "err", rErr)
 	} else if reverted > 0 {
 		slog.Warn("execd auto-reverted expired Dead-Man's Switch action(s)", "count", reverted)
 	}
-
-	registry := execd.NewPrivilegedRegistry(execd.PrivilegedDeps{
-		NodeID:   cfg.NodeName,
-		DataDir:  dataDir,
-		Guard:    guard,
-		Journal:  journal,
-		Redactor: redactor,
-	})
 
 	var fanRelay *execd.FanotifyRelay
 	if opts.Fanotify {

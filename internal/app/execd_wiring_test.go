@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"vigil/internal/agent"
 	"vigil/internal/bus"
 	"vigil/internal/config"
 	"vigil/internal/core"
 	"vigil/internal/execd"
+	"vigil/internal/llm"
 	"vigil/internal/policy"
 	"vigil/internal/store"
 	"vigil/internal/tools"
@@ -292,5 +296,155 @@ func TestAppExecdSocketDelegationAndJournalIsolation(t *testing.T) {
 	badRoleCfg.Role = "invalid-role"
 	if err := RunWithOptions(ctx, badRoleCfg, "", RunOptions{ExecdSocket: sockPath}); err == nil {
 		t.Fatal("expected error for invalid role in RunWithOptions")
+	}
+}
+
+func TestExecdMirroringRegistryMirrorsDirectLLMActionCalls(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	defer st.Close()
+	evBus := bus.New()
+
+	now := time.Now().UTC()
+	dmExp := now.Add(5 * time.Minute)
+	undoExp := now.Add(24 * time.Hour)
+	var execdCalls atomic.Int32
+
+	execdReg := &execdMockRegistry{
+		fn: func(_ context.Context, call core.ToolCall, allowAction bool) core.ToolResult {
+			if !allowAction {
+				return core.ToolResult{CallID: call.ID, Name: call.Name, Content: "error: denied", IsError: true}
+			}
+			execdCalls.Add(1)
+			rec := core.ActionRecord{
+				ID:               "act-llm-execd-1",
+				NodeID:           "hub-solo",
+				ActionType:       "firewall_action",
+				Target:           "203.0.113.120",
+				ParamsJSON:       `{"op":"block_ip","ip":"203.0.113.120"}`,
+				Status:           core.ActionStatusApplied,
+				DeadmanExpiresAt: &dmExp,
+				UndoExpiresAt:    &undoExp,
+				CreatedAt:        now,
+			}
+			return core.ToolResult{
+				CallID:  call.ID,
+				Name:    call.Name,
+				Content: mustMarshalJSON(map[string]any{"ok": true, "action_id": rec.ID, "action_record": rec}),
+			}
+		},
+	}
+	sockPath := startAppTestExecdServer(t, execdReg)
+
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "hub-solo"
+	localBase := tools.NewEmptyRegistry(policy.NewGuard(cfg), policy.NewRedactor())
+	localBase.Register(&funcTestTool{
+		spec: core.ToolSpec{Name: "get_survival", Mode: core.ToolModeReadOnly},
+		fn:   func(context.Context, json.RawMessage) (string, error) { return `{"status":"ok"}`, nil },
+	})
+	localBase.Register(&funcTestTool{
+		spec: core.ToolSpec{
+			Name:           "firewall_action",
+			Description:    "Block an attacker IP",
+			Mode:           core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"op":{"type":"string"},"ip":{"type":"string"}},"required":["op"]}`),
+		},
+		fn: func(context.Context, json.RawMessage) (string, error) {
+			return "", errors.New("local unprivileged firewall_action must never execute when delegated to execd")
+		},
+	})
+	delegating := execd.NewDelegatingRegistry(localBase, execd.NewClient(sockPath))
+	mirroring := &execdMirroringRegistry{
+		inner:         delegating,
+		nodeID:        "hub-solo",
+		actionStoreFn: func() core.Store { return st },
+	}
+
+	var (
+		resolveStep atomic.Int32
+		verifyStep  atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		hasFirewallAction := false
+		for _, tl := range body.Tools {
+			if tl.Function.Name == "firewall_action" {
+				hasFirewallAction = true
+				break
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case len(body.Tools) == 0:
+			// Pass-1 sanitize pass
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"summary\":\"Brute force from 203.0.113.120\",\"ips\":[\"203.0.113.120\"],\"injection_signals\":[]}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		case hasFirewallAction:
+			if resolveStep.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call-fw","type":"function","function":{"name":"firewall_action","arguments":"{\"op\":\"block_ip\",\"ip\":\"203.0.113.120\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"actions_taken\":[{\"action\":\"firewall_action\",\"target\":\"203.0.113.120\",\"result\":\"blocked\"}],\"notes\":\"blocked\",\"resolved\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			}
+		default:
+			if verifyStep.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call-verify","type":"function","function":{"name":"get_survival","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"verified\":true,\"remaining_issues\":[],\"summary\":\"verified\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg.Provider.Preset = "custom"
+	cfg.Provider.BaseURL = srv.URL
+	cfg.Provider.Model = "m"
+	router := llm.NewRouter(cfg.Provider, st)
+	eng := agent.New(router, mirroring, st, evBus)
+
+	inc := &core.Incident{
+		ID:       "inc-llm-execd",
+		NodeID:   "hub-solo",
+		Source:   "intrusion",
+		Severity: core.SeverityHigh,
+		Verdict:  core.VerdictAttack,
+		Title:    "Suspicious brute force",
+		Evidence: `{"ip":"203.0.113.120"}`,
+		Status:   core.IncidentStatusOpen,
+		PlannedActions: []core.PlannedAction{{
+			Tool:   "firewall_action",
+			Op:     "block_ip",
+			Target: "203.0.113.120",
+			Params: map[string]any{"op": "block_ip", "ip": "203.0.113.120"},
+		}},
+	}
+	if err := st.SaveIncident(ctx, inc); err != nil {
+		t.Fatal(err)
+	}
+	resInc, err := eng.ExecuteResolve(ctx, inc, core.ActionResolve)
+	if err != nil {
+		t.Fatalf("ExecuteResolve: %v", err)
+	}
+	if resInc.Status != core.IncidentStatusResolved {
+		t.Fatalf("expected incident resolved, got %s (summary=%q)", resInc.Status, resInc.Summary)
+	}
+	if execdCalls.Load() != 1 {
+		t.Fatalf("expected 1 execd firewall_action call, got %d", execdCalls.Load())
+	}
+	mirrored, err := st.GetAction(ctx, "act-llm-execd-1")
+	if err != nil || mirrored.Status != core.ActionStatusApplied || mirrored.Target != "203.0.113.120" {
+		t.Fatalf("expected mirrored execd ActionRecord in Hub store, got %+v err=%v", mirrored, err)
+	}
+	allActions, err := st.ListActions(ctx, "", "", 10)
+	if err != nil || len(allActions) != 1 {
+		t.Fatalf("expected exactly 1 mirrored ActionRecord (no double-mirror), got %d err=%v", len(allActions), err)
 	}
 }

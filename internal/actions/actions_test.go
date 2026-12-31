@@ -1546,6 +1546,116 @@ func TestFirewallAndCrowdSecIPv6CIDRSupport(t *testing.T) {
 		}
 	})
 
+	t.Run("nft_single_v6_not_shadowed_by_blocked_v6_cidr", func(t *testing.T) {
+		if nftChainReferencesSet("chain input {\n\tip6 saddr @blocked_v6_cidr drop\n}", "blocked_v6") {
+			t.Fatal("nftChainReferencesSet matched @blocked_v6 as substring of @blocked_v6_cidr")
+		}
+		if !nftChainReferencesSet("chain input {\n\tip6 saddr @blocked_v6_cidr drop\n\tip6 saddr @blocked_v6 drop\n}", "blocked_v6") {
+			t.Fatal("expected exact @blocked_v6 match when both rules exist")
+		}
+		if !nftChainReferencesSet("ip6 saddr @blocked_v6", "blocked_v6") {
+			t.Fatal("expected exact @blocked_v6 match at end of output")
+		}
+
+		avail = map[string]bool{"nft": true, "ip6tables": true}
+		calls = nil
+		nftElems = map[string]bool{}
+		iptRules = map[string]bool{}
+
+		chainRules := map[string]string{
+			"input":         "table inet vigil {\n\tchain input {\n\t\tip6 saddr @blocked_v6_cidr drop\n\t}\n}\n",
+			"vigil_forward": "table inet vigil {\n\tchain vigil_forward {\n\t\tip6 saddr @blocked_v6_cidr drop\n\t}\n}\n",
+		}
+		tmp := t.TempDir()
+		j := policy.NewJournal(tmp, nil, 5)
+		j.SetUseSystemdRun(false)
+		defer j.Close()
+
+		reg := newTestRegistry(Deps{
+			NodeID:  "n1",
+			DataDir: tmp,
+			Guard:   makeGuard(),
+			Journal: j,
+			LookPath: func(file string) (string, error) {
+				if avail[file] {
+					return "/usr/sbin/" + file, nil
+				}
+				return "", os.ErrNotExist
+			},
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				calls = append(calls, cmdCall{name: name, args: strings.Join(args, " ")})
+				if name == "nft" && len(args) >= 4 && args[0] == "list" && args[1] == "chain" {
+					return []byte(chainRules[args[4]]), nil
+				}
+				if name == "nft" && len(args) >= 5 && args[0] == "add" && args[1] == "rule" {
+					chainRules[args[4]] += "\n\t\t" + strings.Join(args[5:], " ") + "\n"
+					return []byte("ok"), nil
+				}
+				if name == "nft" && len(args) >= 6 && args[1] == "element" {
+					elemKey := args[4] + ":" + args[5]
+					switch args[0] {
+					case "get":
+						if nftElems[elemKey] {
+							return []byte("ok"), nil
+						}
+						return nil, fmt.Errorf("nft: element not found")
+					case "add":
+						nftElems[elemKey] = true
+						return []byte("ok"), nil
+					case "delete":
+						delete(nftElems, elemKey)
+						return []byte("ok"), nil
+					}
+				}
+				if name == "ip6tables" || name == "iptables" {
+					eff := stripIPTablesWaitArgs(t, name, args)
+					if strings.Join(eff, " ") == "-L DOCKER-USER -n" {
+						return []byte("Chain DOCKER-USER"), nil
+					}
+					if len(eff) >= 2 && eff[0] == "-C" {
+						ruleKey := name + ":" + strings.Join(eff[1:], " ")
+						if iptRules[ruleKey] {
+							return []byte(""), nil
+						}
+						return nil, fmt.Errorf("iptables: Bad rule")
+					}
+					if len(eff) >= 3 && eff[0] == "-I" && eff[1] == "DOCKER-USER" && eff[2] == "1" {
+						iptRules[name+":DOCKER-USER "+strings.Join(eff[3:], " ")] = true
+					}
+				}
+				return []byte("ok"), nil
+			},
+		})
+
+		res1 := reg.Execute(ctx, core.ToolCall{
+			ID:        "v6-single-1",
+			Name:      "firewall_action",
+			Arguments: `{"op":"block_ip","ip":"2001:db8::42","incident_id":"inc-v6-single"}`,
+		}, true)
+		if res1.IsError {
+			t.Fatalf("nft single block_ip failed: %+v", res1)
+		}
+		if !hasCall("nft", "add rule inet vigil input ip6 saddr @blocked_v6 drop") ||
+			!hasCall("nft", "add rule inet vigil vigil_forward ip6 saddr @blocked_v6 drop") {
+			t.Fatalf("missing required @blocked_v6 rules despite @blocked_v6_cidr already present: %+v", calls)
+		}
+
+		// Subsequent single IPv6 ban MUST NOT duplicate @blocked_v6 rules.
+		calls = nil
+		res2 := reg.Execute(ctx, core.ToolCall{
+			ID:        "v6-single-2",
+			Name:      "firewall_action",
+			Arguments: `{"op":"block_ip","ip":"2001:db8::43","incident_id":"inc-v6-single-2"}`,
+		}, true)
+		if res2.IsError {
+			t.Fatalf("second nft single block_ip failed: %+v", res2)
+		}
+		if hasCall("nft", "add rule inet vigil input ip6 saddr @blocked_v6 drop") ||
+			hasCall("nft", "add rule inet vigil vigil_forward ip6 saddr @blocked_v6 drop") {
+			t.Fatalf("duplicate @blocked_v6 rule added when already present: %+v", calls)
+		}
+	})
+
 	// 2. ufw backend blocks & unblocks IPv6 /64 CIDR cleanly.
 	t.Run("ufw_ipv6_cidr", func(t *testing.T) {
 		avail = map[string]bool{"ufw": true, "ip6tables": true}

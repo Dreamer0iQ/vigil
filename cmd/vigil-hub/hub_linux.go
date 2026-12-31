@@ -33,7 +33,7 @@ func runHubDaemon(ctx context.Context, opts hubOptions) error {
 		return err
 	}
 
-	runOpts := buildHubRunOptions(opts)
+	runOpts := buildHubRunOptions(opts, cfg)
 	slog.Info("starting vigil-hub control plane",
 		"role", cfg.Role,
 		"uid", os.Geteuid(),

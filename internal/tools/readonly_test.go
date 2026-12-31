@@ -592,6 +592,17 @@ func TestLoopbackProbeHostNormalization(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content, `"host":"127.0.0.1"`) {
 		t.Fatalf("expected check_proxy(0.0.0.0) normalized to 127.0.0.1, got %+v", res)
 	}
+
+	for _, badPort := range []string{`{"host":"127.0.0.1","port":0}`, `{"host":"127.0.0.1","port":-5}`, `{"host":"127.0.0.1","port":65536}`} {
+		badRes := reg.Execute(context.Background(), core.ToolCall{
+			ID:        "cp-bad-port",
+			Name:      "check_proxy",
+			Arguments: badPort,
+		}, false)
+		if !badRes.IsError || !strings.Contains(badRes.Content, "invalid port") {
+			t.Fatalf("expected invalid port rejection for %s, got %+v", badPort, badRes)
+		}
+	}
 }
 
 func TestReadConfigSnippetDirListingAndENOENTHints(t *testing.T) {

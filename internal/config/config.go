@@ -1599,8 +1599,9 @@ func isSharedSystemDir(dir string) bool {
 	return false
 }
 
-// Save writes cfg atomically as YAML to path with 0600 permissions,
-// omitting secret values that were injected purely via environment overrides.
+// Save writes cfg atomically as YAML to path (0600 by default, or preserving
+// intentional 0640 group-readable permissions such as /etc/vigil/config.yaml
+// owned by root:vigil), omitting env-injected secret overrides.
 func (c *Config) Save(path string) error {
 	toSave := c.sanitizedForSave()
 	data, err := yaml.Marshal(&toSave)
@@ -1612,11 +1613,23 @@ func (c *Config) Save(path string) error {
 		return fmt.Errorf("create config dir %s: %w", dir, err)
 	}
 	if !isSharedSystemDir(dir) {
-		if info, statErr := os.Stat(dir); statErr == nil && info.Mode().Perm() != 0o700 {
-			// #nosec G302 -- directory requires 0700 (owner rwx) for traversal
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return fmt.Errorf("chmod config dir %s: %w", dir, err)
+		if info, statErr := os.Stat(dir); statErr == nil {
+			perm := info.Mode().Perm()
+			if perm != 0o700 && perm != 0o750 {
+				// #nosec G302 -- directory requires 0700 (or preserved 0750 root:vigil) for traversal
+				if err := os.Chmod(dir, 0o700); err != nil {
+					return fmt.Errorf("chmod config dir %s: %w", dir, err)
+				}
 			}
+		}
+	}
+
+	fileMode := os.FileMode(0o600)
+	preserveGID := -1
+	if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o640 {
+		fileMode = 0o640
+		if gid, ok := preserveFileGroup(path); ok {
+			preserveGID = gid
 		}
 	}
 
@@ -1632,7 +1645,8 @@ func (c *Config) Save(path string) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
+	// #nosec G302 -- 0600 by default, or preserves intentional 0640 root:vigil readable config mode
+	if err := tmp.Chmod(fileMode); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp config: %w", err)
 	}
@@ -1647,12 +1661,151 @@ func (c *Config) Save(path string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp config: %w", err)
 	}
+	if preserveGID >= 0 {
+		if err := restoreFileGroup(tmpPath, preserveGID); err != nil {
+			return fmt.Errorf("chown temp config group: %w", err)
+		}
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename config into place: %w", err)
 	}
 	cleanup = false
-	if err := os.Chmod(path, 0o600); err != nil {
+	// #nosec G302 -- 0600 by default, or preserves intentional 0640 root:vigil readable config mode
+	if err := os.Chmod(path, fileMode); err != nil {
 		return fmt.Errorf("chmod config: %w", err)
 	}
 	return nil
+}
+
+// HubRuntimeStateFilename stores mutable Hub runtime settings inside
+// /var/lib/vigil-hub so unprivileged vigil-hub never needs write access to /etc/vigil.
+const HubRuntimeStateFilename = "hub-state.yaml"
+
+// HubRuntimePolicyState persists mutable Hub policy overrides (pointer preserves explicit false).
+type HubRuntimePolicyState struct {
+	AutonomousMode *bool `yaml:"autonomous_mode,omitempty" json:"autonomous_mode,omitempty"`
+}
+
+// HubRuntimeState holds Hub settings mutable at runtime via the Web UI/API.
+type HubRuntimeState struct {
+	Provider *ProviderConfig        `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Policy   *HubRuntimePolicyState `yaml:"policy,omitempty" json:"policy,omitempty"`
+}
+
+// SaveHubRuntimeState writes sanitized Hub provider and autonomous_mode runtime
+// state atomically (0700 dir / 0600 file), omitting env-injected secrets.
+func SaveHubRuntimeState(path string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config is required")
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(path))
+	if cleanPath == "" || cleanPath == "." {
+		return errors.New("hub runtime state path is required")
+	}
+
+	san := cfg.sanitizedForSave()
+	auto := san.Policy.AutonomousMode
+	st := HubRuntimeState{
+		Provider: &san.Provider,
+		Policy: &HubRuntimePolicyState{
+			AutonomousMode: &auto,
+		},
+	}
+	data, err := yaml.Marshal(&st)
+	if err != nil {
+		return fmt.Errorf("marshal hub runtime state: %w", err)
+	}
+
+	dir := filepath.Dir(cleanPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create hub runtime state dir %s: %w", dir, err)
+	}
+	if !isSharedSystemDir(dir) {
+		if info, statErr := os.Stat(dir); statErr == nil && info.Mode().Perm() != 0o700 {
+			// #nosec G302 -- hub state directory requires 0700
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return fmt.Errorf("chmod hub runtime state dir %s: %w", dir, err)
+			}
+		}
+	}
+
+	tmp, err := os.CreateTemp(dir, ".vigil-hub-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp hub runtime state: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp hub runtime state: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp hub runtime state: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp hub runtime state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp hub runtime state: %w", err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		return fmt.Errorf("rename hub runtime state into place: %w", err)
+	}
+	cleanup = false
+	if err := os.Chmod(cleanPath, 0o600); err != nil {
+		return fmt.Errorf("chmod hub runtime state: %w", err)
+	}
+	return nil
+}
+
+// ApplyHubRuntimeState overlays persisted Hub runtime overrides onto cfg when
+// path exists, re-applying VIGIL_* environment overrides and Validate().
+func ApplyHubRuntimeState(path string, cfg *Config) (bool, error) {
+	if cfg == nil {
+		return false, errors.New("config is required")
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(path))
+	if cleanPath == "" || cleanPath == "." {
+		return false, nil
+	}
+	data, err := os.ReadFile(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read hub runtime state %s: %w", cleanPath, err)
+	}
+
+	var st HubRuntimeState
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&st); err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("parse hub runtime state %s: %w", cleanPath, err)
+	}
+
+	if st.Provider != nil {
+		cfg.Provider = *st.Provider
+		// Reset env-override provenance for replaced provider API keys so
+		// ApplyEnvOverrides treats the overlay values as current originals.
+		cfg.env.hasProviderAPIKey = false
+		cfg.env.hasTier2APIKey = false
+		cfg.env.hasFallbackAPIKey = false
+	}
+	if st.Policy != nil && st.Policy.AutonomousMode != nil {
+		cfg.Policy.AutonomousMode = *st.Policy.AutonomousMode
+	}
+
+	cfg.ApplyEnvOverrides()
+	if err := cfg.Validate(); err != nil {
+		return false, fmt.Errorf("validate config after applying hub runtime state %s: %w", cleanPath, err)
+	}
+	return true, nil
 }

@@ -194,6 +194,41 @@ func resolveExecdDataDir(raw string) string {
 	return d
 }
 
+// initExecdCore wires PolicyGuard, Redactor, Journal, and PrivilegedRegistry
+// and registers all canonical reverters BEFORE running startup Dead-Man recovery
+// so expired network actions revert cleanly on daemon restart.
+func initExecdCore(
+	ctx context.Context,
+	cfg *config.Config,
+	opts execdOptions,
+	dataDir string,
+	depsOverride func(*execd.PrivilegedDeps),
+) (*policy.Guard, *policy.Redactor, *policy.Journal, *execd.PrivilegedRegistry, int, error) {
+	guard := policy.NewGuard(cfg)
+	seedProtectedInfraLiterals(guard, cfg)
+	redactor := policy.NewRedactor()
+	journal := policy.NewJournal(dataDir, nil, cfg.Security.DeadmanMinutes)
+	journal.SetLocalNodeID(cfg.NodeName)
+	if strings.TrimSpace(opts.ConfigPath) != "" {
+		journal.SetConfigPath(opts.ConfigPath)
+	}
+	journal.SetDeadmanDataDir(dataDir)
+
+	deps := execd.PrivilegedDeps{
+		NodeID:   cfg.NodeName,
+		DataDir:  dataDir,
+		Guard:    guard,
+		Journal:  journal,
+		Redactor: redactor,
+	}
+	if depsOverride != nil {
+		depsOverride(&deps)
+	}
+	registry := execd.NewPrivilegedRegistry(deps)
+	reverted, rErr := journal.RevertExpiredDeadman(ctx)
+	return guard, redactor, journal, registry, reverted, rErr
+}
+
 func runDeadmanRevert(ctx context.Context, opts execdOptions, stdout io.Writer) error {
 	actionID := strings.TrimSpace(opts.DeadmanActID)
 	if actionID == "" {

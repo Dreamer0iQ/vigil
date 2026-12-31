@@ -439,3 +439,50 @@ func TestCommandContextWithEnvIgnoresPoisonedAmbientPath(t *testing.T) {
 		t.Fatalf("CommandContextWithEnv(vigil-only-in-evil) = %v, want exec.ErrNotFound", err)
 	}
 }
+
+func TestPlatformSafePathRulesForDarwinAndWindows(t *testing.T) {
+	// Linux strictly rejects Homebrew paths while Darwin permits /opt/homebrew/{bin,sbin}.
+	if isSafePathSegmentForOS("linux", "/opt/homebrew/bin", "", "") {
+		t.Fatal("linux must reject /opt/homebrew/bin")
+	}
+	if !isSafePathSegmentForOS("darwin", "/opt/homebrew/bin", "", "") ||
+		!isSafePathSegmentForOS("darwin", "/opt/homebrew/sbin", "", "") {
+		t.Fatal("darwin must permit /opt/homebrew/bin and /opt/homebrew/sbin")
+	}
+	for _, bad := range []string{"/opt/custom/bin", "/tmp/evil", "./rel", "/opt/homebrew/bin/"} {
+		if isSafePathSegmentForOS("darwin", bad, "", "") {
+			t.Fatalf("darwin unexpectedly accepted unsafe path %q", bad)
+		}
+	}
+
+	// Windows accepts clean System32/Program Files roots while rejecting relative, UNC, and temp dirs.
+	winTemp := `C:\Users\alice\AppData\Local\Temp`
+	winTmp := `D:\Scratch\Tmp`
+	for _, okDir := range []string{
+		`C:\Windows\System32`,
+		`C:\Program Files\GitHub CLI`,
+		`C:\Program Files\cosign`,
+	} {
+		if !isSafePathSegmentForOS("windows", okDir, winTemp, winTmp) {
+			t.Fatalf("windows rejected valid safe dir %q", okDir)
+		}
+	}
+	for _, badDir := range []string{
+		"",
+		".",
+		`relative\bin`,
+		`\\attacker\share\bin`,
+		`C:\Windows\..\Temp`,
+		`C:\Users\alice\AppData\Local\Temp`,
+		`C:\Users\alice\AppData\Local\Temp\sub`,
+		`D:\Scratch\Tmp\nested`,
+		`C:\Windows\Temp`,
+		`C:\Temp`,
+		` C:\Windows\System32`,
+		`C:/Windows/System32`,
+	} {
+		if isSafePathSegmentForOS("windows", badDir, winTemp, winTmp) {
+			t.Fatalf("windows unexpectedly accepted unsafe path %q", badDir)
+		}
+	}
+}

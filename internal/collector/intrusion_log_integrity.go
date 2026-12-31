@@ -27,7 +27,13 @@ const (
 	externalDecompressTimeout       = 2 * time.Second
 )
 
-var logFullHashMaxBytes int64 = maxFullHashLogBytes // Full streaming SHA-256 up to 256 MiB; dense stride checkpoints above.
+var (
+	logFullHashMaxBytes     int64 = maxFullHashLogBytes // Full streaming SHA-256 up to 256 MiB; dense stride checkpoints above.
+	extDecompressLookPathFn       = execsafe.LookPath
+	extDecompressCommandFn        = func(ctx context.Context, bin string, args ...string) (*exec.Cmd, error) {
+		return execsafe.CommandContext(ctx, []string{"zstd", "xz"}, bin, args...)
+	}
+)
 
 // AuditLogIntegrity compares current inode, size, and rolling prefix/tail hashes against
 // previous snapshots to detect truncation without rotation, inode swaps, equal-size in-place
@@ -531,7 +537,7 @@ func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int6
 	if bin != "zstd" && bin != "xz" {
 		return false, false
 	}
-	binPath, err := exec.LookPath(bin)
+	binPath, err := extDecompressLookPathFn(bin)
 	if err != nil {
 		return false, false
 	}
@@ -559,7 +565,7 @@ func hasValidExternalCompressedSiblingContinuity(path, bin string, prevSize int6
 	ctx, cancel := context.WithTimeout(context.Background(), externalDecompressTimeout)
 	defer cancel()
 
-	cmd, err := execsafe.CommandContext(ctx, []string{binPath}, binPath, "-dc") // #nosec G204 -- bin is hardcoded "zstd" or "xz" resolved via exec.LookPath; input passed via Stdin
+	cmd, err := extDecompressCommandFn(ctx, bin, "-dc")
 	if err != nil {
 		return true, false
 	}
@@ -720,7 +726,7 @@ func defaultJournaldActive(ctx context.Context) bool {
 	if _, err := os.Stat("/run/systemd/system"); err != nil {
 		return true
 	}
-	if _, err := exec.LookPath("systemctl"); err != nil {
+	if _, err := execsafe.LookPath("systemctl"); err != nil {
 		return true
 	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)

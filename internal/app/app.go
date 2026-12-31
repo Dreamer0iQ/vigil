@@ -30,10 +30,11 @@ import (
 
 // App coordinates runtime state for solo and hub daemon modes.
 type App struct {
-	cfg         *config.Config
-	cfgPath     string
-	cfgMu       sync.RWMutex
-	cfgUpdateMu sync.Mutex
+	cfg          *config.Config
+	cfgPath      string
+	hubStatePath string
+	cfgMu        sync.RWMutex
+	cfgUpdateMu  sync.Mutex
 
 	// ExecdSocket optionally routes local privileged action tools (and local
 	// confirm_action / undo_action) over a Unix domain socket to vigil-execd.

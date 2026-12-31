@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"vigil/internal/config"
 	"vigil/internal/core"
 )
 
@@ -61,9 +62,14 @@ func TestHubFlagsExecdSocketAndEnvFallback(t *testing.T) {
 	if optsFlag.ConfigPath != "/etc/vigil/hub.yaml" || optsFlag.ExecdSocket != "/run/vigil/flag-execd.sock" {
 		t.Fatalf("unexpected flag opts: %+v", optsFlag)
 	}
-	runOpts := buildHubRunOptions(optsFlag)
+	sampleCfg := &config.Config{DataDir: "/var/lib/vigil-hub"}
+	runOpts := buildHubRunOptions(optsFlag, sampleCfg)
 	if runOpts.ExecdSocket != "/run/vigil/flag-execd.sock" {
 		t.Fatalf("buildHubRunOptions.ExecdSocket = %q, want /run/vigil/flag-execd.sock", runOpts.ExecdSocket)
+	}
+	wantState := filepath.Join("/var/lib/vigil-hub", config.HubRuntimeStateFilename)
+	if runOpts.HubStatePath != wantState {
+		t.Fatalf("buildHubRunOptions.HubStatePath = %q, want %q", runOpts.HubStatePath, wantState)
 	}
 }
 
@@ -123,6 +129,30 @@ func TestHubLoadConfigDataDirIsolationAndRoleChecks(t *testing.T) {
 	}
 	if err := applyHubRole(customCfg, false); err == nil {
 		t.Fatal("expected applyHubRole to reject role=node")
+	}
+
+	// 5. Existing <DataDir>/hub-state.yaml overlays provider/autonomous_mode onto config.yaml.
+	hubStateDir := filepath.Join(tmp, "hub-with-state")
+	if err := os.MkdirAll(hubStateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseCfgPath := filepath.Join(tmp, "base-hub.yaml")
+	if err := os.WriteFile(baseCfgPath, []byte("role: hub\ndata_dir: "+hubStateDir+"\nprovider:\n  preset: openrouter\n  model: old-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(hubStateDir, config.HubRuntimeStateFilename)
+	if err := os.WriteFile(stateFile, []byte("provider:\n  preset: deepseek\n  base_url: https://api.deepseek.com/v1\n  model: deepseek-reasoner\n  ai_mode: deep\npolicy:\n  autonomous_mode: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overlaidCfg, exists, err := loadHubConfig(baseCfgPath)
+	if err != nil || !exists {
+		t.Fatalf("loadHubConfig with hub-state.yaml: exists=%v err=%v", exists, err)
+	}
+	if overlaidCfg.Provider.Model != "deepseek-reasoner" || overlaidCfg.Provider.AIMode != core.AIModeDeep || !overlaidCfg.Policy.AutonomousMode {
+		t.Fatalf("expected hub-state.yaml overlay applied, got provider=%+v autonomous=%v", overlaidCfg.Provider, overlaidCfg.Policy.AutonomousMode)
+	}
+	if ro := buildHubRunOptions(hubOptions{}, overlaidCfg); ro.HubStatePath != stateFile {
+		t.Fatalf("buildHubRunOptions.HubStatePath = %q, want %q", ro.HubStatePath, stateFile)
 	}
 }
 

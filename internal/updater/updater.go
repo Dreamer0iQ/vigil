@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -137,13 +136,20 @@ type Client struct {
 
 var updaterAllowedBinaries = []string{"cosign", "gh"}
 
+func defaultUpdaterLookPath(file string) (string, error) {
+	if err := execsafe.ValidateBinary(file, updaterAllowedBinaries); err != nil {
+		return "", err
+	}
+	return execsafe.LookPath(file)
+}
+
 // NewClient constructs a hardened Client pointing at github.com/Dreamer0iQ/vigil.
 func NewClient() *Client {
 	return &Client{
 		Repo:       DefaultRepo,
 		BaseURL:    DefaultBaseURL,
 		BinaryName: DefaultBinaryName,
-		LookPathFn: exec.LookPath,
+		LookPathFn: defaultUpdaterLookPath,
 		RunCmdFn: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return execsafe.Run(ctx, updaterAllowedBinaries, name, args...)
 		},
@@ -178,7 +184,7 @@ func (c *Client) lookPath(file string) (string, error) {
 	if c != nil && c.LookPathFn != nil {
 		return c.LookPathFn(file)
 	}
-	return exec.LookPath(file)
+	return defaultUpdaterLookPath(file)
 }
 
 func (c *Client) runCmd(ctx context.Context, name string, args ...string) ([]byte, error) {

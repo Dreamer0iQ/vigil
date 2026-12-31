@@ -151,6 +151,10 @@ func loadHubConfig(cfgPath string) (*config.Config, bool, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" || !exists || !yamlHasExplicitDataDir(cfgPath) {
 		cfg.DataDir = defaultHubDataDir
 	}
+	statePath := filepath.Join(filepath.Clean(cfg.DataDir), config.HubRuntimeStateFilename)
+	if _, sErr := config.ApplyHubRuntimeState(statePath, cfg); sErr != nil {
+		return nil, exists, fmt.Errorf("apply hub runtime state %s: %w", statePath, sErr)
+	}
 	return cfg, exists, nil
 }
 
@@ -172,10 +176,14 @@ func applyHubRole(cfg *config.Config, allowSolo bool) error {
 	return nil
 }
 
-func buildHubRunOptions(opts hubOptions) app.RunOptions {
-	return app.RunOptions{
+func buildHubRunOptions(opts hubOptions, cfg *config.Config) app.RunOptions {
+	runOpts := app.RunOptions{
 		ExecdSocket: strings.TrimSpace(opts.ExecdSocket),
 	}
+	if cfg != nil && strings.TrimSpace(cfg.DataDir) != "" {
+		runOpts.HubStatePath = filepath.Join(filepath.Clean(cfg.DataDir), config.HubRuntimeStateFilename)
+	}
+	return runOpts
 }
 
 func configureLogger(flagLevel, flagFormat string, w io.Writer) error {

@@ -30,6 +30,9 @@ type RunOptions struct {
 	// ExecdSocket optionally delegates local privileged actions (and local
 	// confirm_action / undo_action) over a Unix domain socket to vigil-execd.
 	ExecdSocket string
+	// HubStatePath optionally persists mutable Hub provider and autonomous_mode
+	// updates under /var/lib/vigil-hub instead of modifying /etc/vigil/config.yaml.
+	HubStatePath string
 }
 
 // Run starts vigil in the configured role (solo, hub, or node) and blocks until
@@ -490,6 +493,7 @@ func runBrainWithSubsystemsOpts(ctx context.Context, cfg *config.Config, cfgPath
 	a := &App{
 		cfg:          cfg,
 		cfgPath:      cfgPath,
+		hubStatePath: strings.TrimSpace(opts.HubStatePath),
 		ExecdSocket:  execdSock,
 		sub:          sub,
 		intrusion:    sub.Intrusion,
@@ -505,6 +509,11 @@ func runBrainWithSubsystemsOpts(ctx context.Context, cfg *config.Config, cfgPath
 		a.execdReg = localReg
 		a.execdRegBase = baseReg
 		a.execdRegSock = execdSock
+		a.engine = agent.New(router, &execdMirroringRegistry{
+			inner:         localReg,
+			nodeID:        cfg.NodeName,
+			actionStoreFn: a.actionStore,
+		}, sub.Store, sub.Bus)
 	}
 	a.ensureServices()
 	router.SetUsageCallback(func(uCtx context.Context, u core.LLMUsage) {

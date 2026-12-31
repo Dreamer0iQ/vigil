@@ -1873,3 +1873,144 @@ func TestV052AIModeDefaultsNormalizationAndValidation(t *testing.T) {
 		t.Fatal("Validate must reject unsupported provider.ai_mode")
 	}
 }
+
+func TestConfigSavePreserves0750DirAnd0640FileWhileTighteningLooseModes(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Intentional 0750 dir + 0640 config file (e.g. /etc/vigil/config.yaml root:vigil)
+	//    MUST stay 0750 / 0640 across Save().
+	sharedDir := filepath.Join(base, "etc-vigil")
+	if err := os.MkdirAll(sharedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sharedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(sharedDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("role: hub\nnode_name: hub-1\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Role = core.RoleHub
+	cfg.NodeName = "hub-1"
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save existing 0640: %v", err)
+	}
+
+	dirInfo, err := os.Stat(sharedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o750 {
+		t.Fatalf("expected 0750 dir preserved across Save(), got %04o", perm)
+	}
+	fileInfo, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o640 {
+		t.Fatalf("expected 0640 file preserved across Save(), got %04o", perm)
+	}
+
+	// 2. Loose 0755 dir + 0644 file MUST tighten to 0700 / 0600.
+	looseDir := filepath.Join(base, "loose-dir")
+	if err := os.MkdirAll(looseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(looseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	looseCfg := filepath.Join(looseDir, "config.yaml")
+	if err := os.WriteFile(looseCfg, []byte("role: solo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(looseCfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Save(looseCfg); err != nil {
+		t.Fatalf("Save loose 0644: %v", err)
+	}
+	if dInfo, _ := os.Stat(looseDir); dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected loose 0755 dir tightened to 0700, got %04o", dInfo.Mode().Perm())
+	}
+	if fInfo, _ := os.Stat(looseCfg); fInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected loose 0644 file tightened to 0600, got %04o", fInfo.Mode().Perm())
+	}
+}
+
+func TestHubRuntimeStateSaveAndApplyRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state", HubRuntimeStateFilename)
+
+	// Missing state file is a clean no-op.
+	base := DefaultConfig()
+	base.Role = core.RoleHub
+	if applied, err := ApplyHubRuntimeState(statePath, base); err != nil || applied {
+		t.Fatalf("ApplyHubRuntimeState(missing) = (%v, %v), want (false, nil)", applied, err)
+	}
+
+	// Simulate VIGIL_API_KEY from vigil.env alongside Web UI changes to model & autonomous_mode.
+	t.Setenv("VIGIL_API_KEY", "env-injected-secret")
+	cfg := DefaultConfig()
+	cfg.Role = core.RoleHub
+	cfg.ApplyEnvOverrides()
+	cfg.Provider.Preset = "deepseek"
+	cfg.Provider.BaseURL = "https://api.deepseek.com/v1"
+	cfg.Provider.Model = "deepseek-reasoner"
+	cfg.Provider.AIMode = core.AIModeDeep
+	cfg.Policy.AutonomousMode = true
+
+	if err := SaveHubRuntimeState(statePath, cfg); err != nil {
+		t.Fatalf("SaveHubRuntimeState: %v", err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "env-injected-secret") {
+		t.Fatalf("SaveHubRuntimeState leaked env-injected API key:\n%s", string(raw))
+	}
+	if stInfo, sErr := os.Stat(statePath); sErr != nil || stInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 perms on hub-state.yaml, got err=%v mode=%v", sErr, stInfo)
+	}
+
+	// Reload onto fresh base config with env override still active.
+	reloaded := DefaultConfig()
+	reloaded.Role = core.RoleHub
+	reloaded.Policy.AutonomousMode = false
+	applied, err := ApplyHubRuntimeState(statePath, reloaded)
+	if err != nil || !applied {
+		t.Fatalf("ApplyHubRuntimeState: applied=%v err=%v", applied, err)
+	}
+	if reloaded.Provider.Model != "deepseek-reasoner" || reloaded.Provider.AIMode != core.AIModeDeep ||
+		!reloaded.Policy.AutonomousMode || reloaded.Provider.APIKey != "env-injected-secret" {
+		t.Fatalf("unexpected reloaded Hub state: provider=%+v autonomous=%v", reloaded.Provider, reloaded.Policy.AutonomousMode)
+	}
+
+	// Verify explicit false autonomous_mode overrides true base config.
+	t.Setenv("VIGIL_API_KEY", "")
+	offCfg := DefaultConfig()
+	offCfg.Role = core.RoleHub
+	offCfg.Provider.Preset = "openrouter"
+	offCfg.Provider.Model = "openai/gpt-4o-mini"
+	offCfg.Provider.AIMode = core.AIModeEco
+	offCfg.Policy.AutonomousMode = false
+	if err := SaveHubRuntimeState(statePath, offCfg); err != nil {
+		t.Fatalf("SaveHubRuntimeState(false): %v", err)
+	}
+	baseTrue := DefaultConfig()
+	baseTrue.Policy.AutonomousMode = true
+	if applied, err := ApplyHubRuntimeState(statePath, baseTrue); err != nil || !applied {
+		t.Fatalf("ApplyHubRuntimeState(false): applied=%v err=%v", applied, err)
+	}
+	if baseTrue.Policy.AutonomousMode {
+		t.Fatal("expected explicit false autonomous_mode in hub-state.yaml to override base config")
+	}
+	if baseTrue.Provider.AIMode != core.AIModeEco {
+		t.Fatalf("expected ai_mode=eco, got %q", baseTrue.Provider.AIMode)
+	}
+}

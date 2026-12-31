@@ -449,6 +449,9 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			if !ok {
 				return "", fmt.Errorf("check_proxy restricted to loopback targets")
 			}
+			if p.Port <= 0 || p.Port > 65535 {
+				return "", fmt.Errorf("invalid port %d (expected 1..65535)", p.Port)
+			}
 			p.Host = host
 			open, ssrf, detail := collector.CheckOpenProxy(ctx, p.Host, p.Port)
 			return mustJSON(map[string]any{

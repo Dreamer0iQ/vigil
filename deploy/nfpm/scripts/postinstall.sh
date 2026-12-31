@@ -85,7 +85,11 @@ if [ -x /usr/bin/vigil ]; then
   ensure_system_user vigil vigil
 fi
 
-ensure_dir /etc/vigil 0750 vigil-hub vigil
+ensure_dir /etc/vigil 0750 root vigil
+if [ -f /etc/vigil/config.yaml ] && [ ! -L /etc/vigil/config.yaml ]; then
+  chown root:vigil /etc/vigil/config.yaml
+  chmod 0640 /etc/vigil/config.yaml
+fi
 if [ -f /etc/vigil/vigil.env ] && [ ! -L /etc/vigil/vigil.env ]; then
   chown root:vigil /etc/vigil/vigil.env
   chmod 0640 /etc/vigil/vigil.env

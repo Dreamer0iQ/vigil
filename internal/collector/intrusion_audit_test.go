@@ -26,6 +26,7 @@ import (
 
 	"vigil/internal/config"
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 	"vigil/internal/policy"
 )
 
@@ -626,7 +627,24 @@ cat
 		if err := os.WriteFile(zstdBin, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		origLook := extDecompressLookPathFn
+		origCmd := extDecompressCommandFn
+		t.Cleanup(func() {
+			extDecompressLookPathFn = origLook
+			extDecompressCommandFn = origCmd
+		})
+		extDecompressLookPathFn = func(bin string) (string, error) {
+			if bin == "zstd" {
+				return zstdBin, nil
+			}
+			return "", os.ErrNotExist
+		}
+		extDecompressCommandFn = func(cctx context.Context, bin string, args ...string) (*exec.Cmd, error) {
+			if bin == "zstd" {
+				return execsafe.CommandContextPath(cctx, nil, zstdBin, args...)
+			}
+			return nil, os.ErrNotExist
+		}
 
 		ic := NewIntrusionCollector("node-zstd-cli", time.Minute, nil, nil, []string{logPath})
 		ic.SetJournaldChecker(func(context.Context) bool { return true })
@@ -664,8 +682,8 @@ cat
 	})
 
 	t.Run("xz_cli_prefix_verification_rejects_magic_random_and_accepts_matching", func(t *testing.T) {
-		if _, err := exec.LookPath("xz"); err != nil {
-			t.Skip("xz binary not installed")
+		if _, err := execsafe.LookPath("xz"); err != nil {
+			t.Skip("xz binary not installed in safe PATH")
 		}
 		dir := t.TempDir()
 		logPath := filepath.Join(dir, "auth.log")
@@ -811,7 +829,24 @@ func TestV050High13LogIntegrityFullHash256MiBWaitErrAndNoEntropyFallback(t *test
 		if err := os.WriteFile(zstdFail, []byte(failScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		origLook := extDecompressLookPathFn
+		origCmd := extDecompressCommandFn
+		t.Cleanup(func() {
+			extDecompressLookPathFn = origLook
+			extDecompressCommandFn = origCmd
+		})
+		extDecompressLookPathFn = func(bin string) (string, error) {
+			if bin == "zstd" {
+				return zstdFail, nil
+			}
+			return "", os.ErrNotExist
+		}
+		extDecompressCommandFn = func(cctx context.Context, bin string, args ...string) (*exec.Cmd, error) {
+			if bin == "zstd" {
+				return execsafe.CommandContextPath(cctx, nil, zstdFail, args...)
+			}
+			return nil, os.ErrNotExist
+		}
 
 		handled, valid := hasValidExternalCompressedSiblingContinuity(archive, "zstd", 4096, "", 0)
 		if !handled || valid {
@@ -829,10 +864,33 @@ func TestV050High13LogIntegrityFullHash256MiBWaitErrAndNoEntropyFallback(t *test
 		}
 	})
 
+	t.Run("poisoned_ambient_PATH_zstd_ignored_by_execsafe_lookup", func(t *testing.T) {
+		if _, err := execsafe.LookPath("zstd"); err == nil {
+			t.Skip("system zstd already installed in safe PATH")
+		}
+		dir := t.TempDir()
+		evilDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(evilDir, "zstd"), []byte("#!/bin/sh\nhead -c 1024 /dev/zero\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", evilDir+":"+os.Getenv("PATH"))
+		archive := filepath.Join(dir, "syslog.1.zst")
+		if err := os.WriteFile(archive, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if handled, valid := hasValidExternalCompressedSiblingContinuity(archive, "zstd", 4096, "", 0); handled || valid {
+			t.Fatalf("expected poisoned ambient PATH zstd ignored (handled=false, valid=false), got (%v, %v)", handled, valid)
+		}
+	})
+
 	t.Run("missing_zstd_and_xz_binaries_fail_closed_against_random_byte_decoys", func(t *testing.T) {
-		// Isolate PATH to an empty dir so NEITHER zstd NOR xz exists!
-		emptyBin := t.TempDir()
-		t.Setenv("PATH", emptyBin)
+		origLook := extDecompressLookPathFn
+		t.Cleanup(func() {
+			extDecompressLookPathFn = origLook
+		})
+		extDecompressLookPathFn = func(string) (string, error) {
+			return "", os.ErrNotExist
+		}
 
 		dir := t.TempDir()
 		logPath := filepath.Join(dir, "auth.log")

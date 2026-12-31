@@ -6,11 +6,24 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 )
 
 var umaskMu sync.Mutex
+
+func isSharedRuntimeDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	switch clean {
+	case "/", ".", "/tmp", "/var/tmp", "/run", "/var/run":
+		return true
+	}
+	if tmp := filepath.Clean(os.TempDir()); tmp != "" && clean == tmp {
+		return true
+	}
+	return false
+}
 
 // listenUnixWithMode binds a Unix domain socket atomically under umask 0117
 // so the socket inode is never created world-accessible, then enforces mode
@@ -21,6 +34,18 @@ func listenUnixWithMode(socketPath string, mode os.FileMode, socketGID int) (*ne
 	}
 	if err := prepareSocketPath(socketPath); err != nil {
 		return nil, err
+	}
+	if socketGID >= 0 && os.Geteuid() == 0 {
+		dir := filepath.Clean(filepath.Dir(socketPath))
+		if !isSharedRuntimeDir(dir) {
+			if err := os.Chown(dir, 0, socketGID); err != nil {
+				return nil, fmt.Errorf("chown socket directory %s to 0:%d: %w", dir, socketGID, err)
+			}
+			// #nosec G302 -- socket runtime dir requires 0750 for group socket access
+			if err := os.Chmod(dir, 0o750); err != nil {
+				return nil, fmt.Errorf("chmod socket directory %s to 0750: %w", dir, err)
+			}
+		}
 	}
 
 	umaskMu.Lock()

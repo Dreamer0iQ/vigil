@@ -1528,3 +1528,36 @@ func TestJournalRecordAndArmOmitsUndoExpiryWhenNonReversible(t *testing.T) {
 		t.Fatal("expected CanUndoAction == true for reversible systemd stop")
 	}
 }
+
+func TestBuildSystemdDeadmanCmdArgs(t *testing.T) {
+	// Monolithic vigil omits --data-dir when dataDir is empty.
+	mono := buildSystemdDeadmanCmdArgs("/usr/bin/vigil", "/etc/vigil/config.yaml", "", "act-123")
+	wantMono := []string{"/usr/bin/vigil", "--config", "/etc/vigil/config.yaml", "deadman-revert", "act-123"}
+	if len(mono) != len(wantMono) {
+		t.Fatalf("monolithic args = %v, want %v", mono, wantMono)
+	}
+	for i := range wantMono {
+		if mono[i] != wantMono[i] {
+			t.Fatalf("monolithic args[%d] = %q, want %q (%v)", i, mono[i], wantMono[i], mono)
+		}
+	}
+
+	// vigil-execd passes both --config and --data-dir so systemd-run reads execd's isolated journal.
+	ex := buildSystemdDeadmanCmdArgs("/usr/bin/vigil-execd", "/etc/vigil/config.yaml", "/var/lib/vigil-execd", "act-456")
+	wantEx := []string{"/usr/bin/vigil-execd", "--config", "/etc/vigil/config.yaml", "--data-dir", "/var/lib/vigil-execd", "deadman-revert", "act-456"}
+	if len(ex) != len(wantEx) {
+		t.Fatalf("execd args = %v, want %v", ex, wantEx)
+	}
+	for i := range wantEx {
+		if ex[i] != wantEx[i] {
+			t.Fatalf("execd args[%d] = %q, want %q (%v)", i, ex[i], wantEx[i], ex)
+		}
+	}
+
+	// Trimmed empty optional flags are omitted cleanly.
+	bare := buildSystemdDeadmanCmdArgs("/usr/bin/vigil-execd", "  ", " ", "act-789")
+	wantBare := []string{"/usr/bin/vigil-execd", "deadman-revert", "act-789"}
+	if len(bare) != len(wantBare) {
+		t.Fatalf("bare args = %v, want %v", bare, wantBare)
+	}
+}

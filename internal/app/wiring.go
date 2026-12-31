@@ -659,7 +659,12 @@ func (a *App) saveAndCommitConfigLocked(updated *config.Config) error {
 	}
 	snap := *updated
 
-	if strings.TrimSpace(a.cfgPath) != "" {
+	if statePath := strings.TrimSpace(a.hubStatePath); statePath != "" {
+		a.suppressSelfWrite(statePath, 3*time.Second)
+		if err := config.SaveHubRuntimeState(statePath, &snap); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(a.cfgPath) != "" {
 		a.suppressSelfWrite(a.cfgPath, 3*time.Second)
 		if err := snap.Save(a.cfgPath); err != nil {
 			return err

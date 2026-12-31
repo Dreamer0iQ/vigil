@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"vigil/internal/actions"
 	"vigil/internal/config"
@@ -213,5 +214,79 @@ func TestSeedProtectedInfraLiteralsProtectsHubIP(t *testing.T) {
 		"ip": "198.51.100.99",
 	}); err != nil {
 		t.Fatalf("expected unrelated external IP allowed, got %v", err)
+	}
+}
+
+func TestExecdStartupRevertsExpiredDeadmanAfterRegistryInit(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "execd-node-1"
+
+	jSeed := policy.NewJournal(dataDir, nil, 5)
+	jSeed.SetLocalNodeID(cfg.NodeName)
+	jSeed.SetUseSystemdRun(false)
+	jSeed.SetNowFunc(func() time.Time {
+		return time.Now().UTC().Add(-15 * time.Minute)
+	})
+	rec, err := jSeed.RecordAndArm(
+		context.Background(),
+		"inc-expired-startup",
+		cfg.NodeName,
+		"firewall_action",
+		"203.0.113.91",
+		map[string]any{"op": "block_ip", "ip": "203.0.113.91"},
+		map[string]any{"op": "block_ip", "ip": "203.0.113.91", "backend": "ufw"},
+		true,
+	)
+	jSeed.Close()
+	if err != nil {
+		t.Fatalf("RecordAndArm expired: %v", err)
+	}
+
+	var ufwDeletes int
+	opts := execdOptions{
+		ConfigPath: "/etc/vigil/config.yaml",
+		DataDir:    dataDir,
+	}
+	_, _, journal, registry, reverted, rErr := initExecdCore(
+		context.Background(), cfg, opts, dataDir,
+		func(deps *execd.PrivilegedDeps) {
+			deps.LookPath = func(file string) (string, error) {
+				if file == "ufw" {
+					return "/usr/sbin/ufw", nil
+				}
+				return "", os.ErrNotExist
+			}
+			deps.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ufw" && len(args) > 0 && args[0] == "status" {
+					return []byte("Status: active\n"), nil
+				}
+				if name == "ufw" && len(args) > 0 && args[0] == "delete" {
+					ufwDeletes++
+				}
+				return []byte("ok"), nil
+			}
+		},
+	)
+	defer journal.Close()
+
+	if rErr != nil {
+		t.Fatalf("initExecdCore deadman sweep failed: %v", rErr)
+	}
+	if registry == nil {
+		t.Fatal("expected non-nil PrivilegedRegistry")
+	}
+	if reverted != 1 || ufwDeletes != 1 {
+		t.Fatalf("expected reverted=1 ufwDeletes=1 on startup, got reverted=%d ufwDeletes=%d", reverted, ufwDeletes)
+	}
+	rawSnap, err := os.ReadFile(filepath.Join(dataDir, "snapshots", rec.ID+".json"))
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	if !strings.Contains(string(rawSnap), core.ActionStatusAutoReverted) {
+		t.Fatalf("expected persisted snapshot status=%q, got:\n%s", core.ActionStatusAutoReverted, string(rawSnap))
+	}
+	if strings.Contains(string(rawSnap), `"status":"failed"`) {
+		t.Fatalf("snapshot must not be marked failed on startup: %s", string(rawSnap))
 	}
 }

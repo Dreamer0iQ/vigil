@@ -108,9 +108,11 @@ func WithEndOfOptions(prefixArgs []string, operands ...string) []string {
 	return out
 }
 
-const defaultSafePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const unixDefaultSafePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 var (
+	defaultSafePath = platformDefaultSafePath()
+
 	safePathDirs = map[string]struct{}{
 		"/usr/local/sbin": {},
 		"/usr/local/bin":  {},
@@ -118,6 +120,11 @@ var (
 		"/usr/bin":        {},
 		"/sbin":           {},
 		"/bin":            {},
+	}
+
+	darwinSafePathDirs = map[string]struct{}{
+		"/opt/homebrew/bin":  {},
+		"/opt/homebrew/sbin": {},
 	}
 
 	dangerousEnvKeys = map[string]struct{}{
@@ -163,18 +170,127 @@ func isDangerousEnvKey(key string) bool {
 	return blocked
 }
 
+func platformDefaultSafePath() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return unixDefaultSafePath + ":/opt/homebrew/bin:/opt/homebrew/sbin"
+	case "windows":
+		return buildDefaultWindowsSafePath()
+	default:
+		return unixDefaultSafePath
+	}
+}
+
+func buildDefaultWindowsSafePath() string {
+	winRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if winRoot == "" {
+		winRoot = strings.TrimSpace(os.Getenv("WINDIR"))
+	}
+	if winRoot == "" {
+		winRoot = `C:\Windows`
+	}
+	winRoot = strings.TrimRight(strings.ReplaceAll(winRoot, "/", `\`), `\`)
+	dirs := []string{
+		winRoot + `\System32`,
+		winRoot,
+		winRoot + `\System32\Wbem`,
+		winRoot + `\System32\WindowsPowerShell\v1.0`,
+	}
+	var valid []string
+	for _, d := range dirs {
+		if isSafeWindowsPathSegment(d, "", "") {
+			valid = append(valid, d)
+		}
+	}
+	if len(valid) == 0 {
+		return `C:\Windows\System32;C:\Windows`
+	}
+	return strings.Join(valid, ";")
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func normalizeWindowsCmpPath(raw string) string {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "/", `\`))
+	if len(norm) > 3 {
+		norm = strings.TrimRight(norm, `\`)
+	}
+	return norm
+}
+
+func isWindowsSubpathOrEqual(normSeg, normDir string) bool {
+	if normDir == "" {
+		return false
+	}
+	if normSeg == normDir {
+		return true
+	}
+	if strings.HasSuffix(normDir, `\`) {
+		return strings.HasPrefix(normSeg, normDir)
+	}
+	return strings.HasPrefix(normSeg, normDir+`\`)
+}
+
+func isSafeWindowsPathSegment(seg, tempDir, tmpDir string) bool {
+	if seg == "" || strings.TrimSpace(seg) != seg {
+		return false
+	}
+	if strings.ContainsRune(seg, 0) || strings.Contains(seg, "..") || strings.ContainsRune(seg, '/') {
+		return false
+	}
+	if strings.HasPrefix(seg, `\\`) {
+		return false
+	}
+	if len(seg) < 3 || !isASCIIAlpha(seg[0]) || seg[1] != ':' || seg[2] != '\\' {
+		return false
+	}
+	rest := seg[3:]
+	if rest != "" {
+		if strings.HasSuffix(rest, `\`) {
+			return false
+		}
+		for _, part := range strings.Split(rest, `\`) {
+			if part == "" || part == "." || part == ".." {
+				return false
+			}
+		}
+	}
+	norm := normalizeWindowsCmpPath(seg)
+	for _, blocked := range []string{tempDir, tmpDir, `c:\temp`, `c:\tmp`, `c:\windows\temp`} {
+		if isWindowsSubpathOrEqual(norm, normalizeWindowsCmpPath(blocked)) {
+			return false
+		}
+	}
+	return !strings.Contains(norm, `\appdata\local\temp`)
+}
+
 func isSafePathSegment(seg string) bool {
+	return isSafePathSegmentForOS(runtime.GOOS, seg, os.Getenv("TEMP"), os.Getenv("TMP"))
+}
+
+func isSafePathSegmentForOS(goos, seg, winTemp, winTmp string) bool {
+	if goos == "windows" {
+		return isSafeWindowsPathSegment(seg, winTemp, winTmp)
+	}
 	if seg == "" || strings.TrimSpace(seg) != seg {
 		return false
 	}
 	if strings.ContainsRune(seg, 0) || strings.Contains(seg, "..") {
 		return false
 	}
-	if !filepath.IsAbs(seg) || filepath.Clean(seg) != seg {
+	if !strings.HasPrefix(seg, "/") || filepath.Clean(seg) != seg {
 		return false
 	}
-	_, ok := safePathDirs[seg]
-	return ok
+	if _, ok := safePathDirs[seg]; ok {
+		return true
+	}
+	if goos == "darwin" {
+		_, ok := darwinSafePathDirs[seg]
+		return ok
+	}
+	return false
 }
 
 func sanitizePathValue(raw string) string {
@@ -352,13 +468,18 @@ func resolveInSafePath(name, pathVal string) (string, error) {
 		if !isSafePathSegment(dir) {
 			continue
 		}
-		cand := filepath.Join(dir, name)
-		fi, err := os.Stat(cand)
-		if err != nil {
-			continue
+		candidates := []string{filepath.Join(dir, name)}
+		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			candidates = append(candidates, filepath.Join(dir, name+".exe"))
 		}
-		if isExecutableFile(fi) {
-			return cand, nil
+		for _, cand := range candidates {
+			fi, err := os.Stat(cand)
+			if err != nil {
+				continue
+			}
+			if isExecutableFile(fi) {
+				return cand, nil
+			}
 		}
 	}
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}

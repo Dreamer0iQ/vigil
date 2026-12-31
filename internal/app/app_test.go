@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -579,6 +580,73 @@ func TestConfigUpdateSerializationAndSaveBeforeRouter(t *testing.T) {
 	}
 	if loaded.Provider.Model != finalModel {
 		t.Fatalf("disk model %q != cfg model %q", loaded.Provider.Model, finalModel)
+	}
+}
+
+func TestAppHubStatePathPersistsWithoutTouchingConfigYAML(t *testing.T) {
+	dir := t.TempDir()
+	etcDir := filepath.Join(dir, "etc-vigil")
+	if err := os.MkdirAll(etcDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(etcDir, "config.yaml")
+	origYAML := "role: hub\nnode_name: hub-1\nprovider:\n  preset: openrouter\n  model: base-model\n"
+	if err := os.WriteFile(cfgPath, []byte(origYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Make directory read-only when running unprivileged to prove cfgPath is never touched.
+	if os.Geteuid() != 0 {
+		_ = os.Chmod(etcDir, 0o550)
+		t.Cleanup(func() { _ = os.Chmod(etcDir, 0o750) })
+	}
+
+	statePath := filepath.Join(dir, "hub-data", config.HubRuntimeStateFilename)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.NewMemoryStore()
+	defer st.Close()
+	router := llm.NewRouter(cfg.Provider, st)
+	a := &App{
+		cfg:          cfg,
+		cfgPath:      cfgPath,
+		hubStatePath: statePath,
+		router:       router,
+		sub:          &Subsystems{Store: st},
+	}
+
+	updated, err := a.updateConfig(func(cur config.Config) (config.Config, error) {
+		cur.Provider.Model = "runtime-model"
+		cur.Provider.AIMode = core.AIModeDeep
+		cur.Policy.AutonomousMode = true
+		return cur, nil
+	})
+	if err != nil {
+		t.Fatalf("updateConfig with hubStatePath: %v", err)
+	}
+	if updated.Provider.Model != "runtime-model" {
+		t.Fatalf("unexpected updated model %q", updated.Provider.Model)
+	}
+
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawCfg) != origYAML {
+		t.Fatalf("config.yaml was mutated when hubStatePath is set:\ngot:\n%s\nwant:\n%s", string(rawCfg), origYAML)
+	}
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := config.ApplyHubRuntimeState(statePath, reloaded)
+	if err != nil || !applied {
+		t.Fatalf("ApplyHubRuntimeState: applied=%v err=%v", applied, err)
+	}
+	if reloaded.Provider.Model != "runtime-model" || reloaded.Provider.AIMode != core.AIModeDeep || !reloaded.Policy.AutonomousMode {
+		t.Fatalf("unexpected overlaid hub state: provider=%+v autonomous=%v", reloaded.Provider, reloaded.Policy.AutonomousMode)
 	}
 }
 

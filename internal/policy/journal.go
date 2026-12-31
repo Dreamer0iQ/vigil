@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -40,6 +39,7 @@ type Journal struct {
 	reverterMaxAttempts int
 	reverterBaseBackoff time.Duration
 	configPath          string
+	deadmanDataDir      string
 	useSystemdRun       bool
 	localNodeID         string
 	onReverted          func(core.ActionRecord)
@@ -112,6 +112,14 @@ func (j *Journal) SetOnReverted(fn func(core.ActionRecord)) {
 func (j *Journal) SetConfigPath(path string) {
 	j.mu.Lock()
 	j.configPath = strings.TrimSpace(path)
+	j.mu.Unlock()
+}
+
+// SetDeadmanDataDir sets an explicit --data-dir flag passed to systemd-run deadman-revert
+// invocations (used by vigil-execd whose state lives under /var/lib/vigil-execd).
+func (j *Journal) SetDeadmanDataDir(dir string) {
+	j.mu.Lock()
+	j.deadmanDataDir = strings.TrimSpace(dir)
 	j.mu.Unlock()
 }
 
@@ -238,27 +246,38 @@ func (j *Journal) RecordAndArm(
 	return rec, nil
 }
 
+// buildSystemdDeadmanCmdArgs constructs the command and flags passed to systemd-run
+// for deadman-revert timers. Monolithic vigil leaves dataDir empty, whereas
+// vigil-execd passes its isolated state directory via --data-dir.
+func buildSystemdDeadmanCmdArgs(exe, cfgPath, dataDir, actionID string) []string {
+	cmdArgs := []string{exe}
+	if strings.TrimSpace(cfgPath) != "" {
+		cmdArgs = append(cmdArgs, "--config", strings.TrimSpace(cfgPath))
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		cmdArgs = append(cmdArgs, "--data-dir", strings.TrimSpace(dataDir))
+	}
+	return append(cmdArgs, "deadman-revert", actionID)
+}
+
 // armDeadman attempts systemd-run --on-active=<N>m when available and falls back to an in-process timer.
 func (j *Journal) armDeadman(actionID string, wait time.Duration) {
 	j.mu.Lock()
 	useSysd := j.useSystemdRun
 	mins := j.deadmanMinutes
 	cfgPath := j.configPath
+	dataDir := j.deadmanDataDir
 	j.mu.Unlock()
 
 	if useSysd {
-		if _, err := exec.LookPath("systemd-run"); err == nil {
+		if _, err := execsafe.LookPath("systemd-run"); err == nil {
 			if exe, err := os.Executable(); err == nil {
 				unitName := "vigil-deadman-" + actionID
 				prefixArgs := []string{
 					"--unit=" + unitName,
 					fmt.Sprintf("--on-active=%dm", mins),
 				}
-				cmdArgs := []string{exe}
-				if cfgPath != "" {
-					cmdArgs = append(cmdArgs, "--config", cfgPath)
-				}
-				cmdArgs = append(cmdArgs, "deadman-revert", actionID)
+				cmdArgs := buildSystemdDeadmanCmdArgs(exe, cfgPath, dataDir, actionID)
 				args := execsafe.WithEndOfOptions(prefixArgs, cmdArgs...)
 				cmdCtx, cancel := context.WithTimeout(context.Background(), systemdRunTimeout)
 				if cmd, err := execsafe.CommandContext(cmdCtx, []string{"systemd-run"}, "systemd-run", args...); err == nil {
@@ -1057,7 +1076,7 @@ func (j *Journal) cancelSystemdUnit(id string) {
 	if !useSysd {
 		return
 	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
+	if _, err := execsafe.LookPath("systemctl"); err == nil {
 		timerUnit := "vigil-deadman-" + id + ".timer"
 		serviceUnit := "vigil-deadman-" + id + ".service"
 		cmdCtx, cancel := context.WithTimeout(context.Background(), systemdCancelTimeout)

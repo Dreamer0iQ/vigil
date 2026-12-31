@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"vigil/internal/core"
+	"vigil/internal/execsafe"
 )
 
 func TestCanaryWatchPathsIncludeEd25519KeyDirAndVigilSubdirs(t *testing.T) {
@@ -565,7 +566,7 @@ func TestAuditLogIntegrityRejectsMagicPlusZerosZstAndXzStubs(t *testing.T) {
 	if err != nil || len(realPlain) == 0 {
 		t.Fatalf("failed to decompress fixture plaintext: %v", err)
 	}
-	if _, lookErr := exec.LookPath("xz"); lookErr == nil {
+	if _, lookErr := execsafe.LookPath("xz"); lookErr == nil {
 		// Mismatched content .1.xz decoy MUST be rejected.
 		if err := os.WriteFile(logPath, initialLog, 0o644); err != nil {
 			t.Fatal(err)

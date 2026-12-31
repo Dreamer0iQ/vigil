@@ -1076,7 +1076,7 @@ func (e execEnv) applyNFTablesTracked(ctx context.Context, op, ip string, port i
 			}
 			for _, ce := range chainExprs {
 				chainOut, _ := e.run(ctx, "nft", "list", "chain", "inet", "vigil", ce.chain)
-				if !strings.Contains(string(chainOut), "@"+tgt.setName) {
+				if !nftChainReferencesSet(string(chainOut), tgt.setName) {
 					ruleArgs := append([]string{"add", "rule", "inet", "vigil", ce.chain}, strings.Fields(ce.expr)...)
 					if out, err := e.run(ctx, "nft", ruleArgs...); err != nil {
 						return combineOutputs(strings.Join(outputs, "\n"), string(out)), applied, fmt.Errorf("nft add rule for %s in %s: %w", tgt.setName, ce.chain, err)
@@ -1110,6 +1110,32 @@ func (e execEnv) applyNFTablesTracked(ctx context.Context, op, ip string, port i
 		}
 	}
 	return strings.Join(outputs, "\n"), applied, nil
+}
+
+func isNFTIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func nftChainReferencesSet(chainOut, setName string) bool {
+	if setName == "" {
+		return false
+	}
+	needle := "@" + setName
+	offset := 0
+	for {
+		idx := strings.Index(chainOut[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isNFTIdentChar(chainOut[start-1])
+		rightOK := end == len(chainOut) || !isNFTIdentChar(chainOut[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = end
+	}
 }
 
 func applyIPTables(ctx context.Context, op, ip string, port int, isV6 bool, proto string) (string, error) {

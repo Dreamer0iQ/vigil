@@ -7,7 +7,7 @@ Before=vigil-agent.service
 [Service]
 Type=simple
 User=root
-Group=vigil-agent
+Group=root
 # Never load EnvironmentFile in root vigil-execd so unprivileged/hub config cannot inject env vars into root.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=GOMEMLIMIT=64MiB
@@ -15,21 +15,23 @@ ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigi
 Restart=on-failure
 RestartSec=3
 
-# Runtime socket directory (/run/vigil owned by root:vigil-agent, mode 0750)
+# Runtime socket directory (/run/vigil; vigil-execd ensures 0750 root:vigil-agent on startup)
 RuntimeDirectory=vigil
 RuntimeDirectoryMode=0750
 # Isolated root-only state directory (/var/lib/vigil-execd, mode 0700)
 StateDirectory=vigil-execd
 StateDirectoryMode=0700
-UMask=0027
+UMask=0022
 
 # Capability & filesystem containment:
 # - vigil-execd itself opens zero network sockets (no TCP/UDP listeners);
 #   AF_INET/AF_INET6 are permitted solely for child apt/dnf/apk and cscli localhost:8080 calls.
-# - Package managers drop privileges and chown files during upgrades.
+# - CAP_SYS_PTRACE permits reading /proc/<pid>/{exe,fd,maps} across all UIDs during fail-closed checks.
+# - CAP_NET_RAW supports iptables-legacy/ufw rule queries and updates; CAP_SETFCAP supports dpkg file caps.
+# - RestrictSUIDSGID=no, MemoryDenyWriteExecute=no, and MemoryMax=512M allow apt/dnf/apk upgrades.
 # - ProtectHome=no permits pkg_cache_clean in /root/.cache and /home/*/.cache.
 # - PrivateTmp=no permits save_evidence in /tmp/*.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SETFCAP
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 NoNewPrivileges=yes
 PrivateTmp=no
@@ -41,12 +43,12 @@ ProtectClock=yes
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
-RestrictSUIDSGID=yes
-MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=no
+MemoryDenyWriteExecute=no
 SystemCallArchitectures=native
 
 # Resource ceiling
-MemoryMax=128M
+MemoryMax=512M
 OOMScoreAdjust=-500
 LimitNOFILE=16384
 
