@@ -881,7 +881,7 @@ func isSensitiveWatchTargetName(name string) bool {
 		return false
 	}
 	switch lower {
-	case "node.key", "hub.key", "vigil.env", "ephemeral_web_token", "ca.key", "tls.key", "config.yaml":
+	case "node.key", "hub.key", "vigil.env", "hub.env", "agent.env", "ephemeral_web_token", "ca.key", "tls.key", "config.yaml":
 		return true
 	}
 	return isSensitiveEnvFileName(lower) || strings.HasSuffix(lower, ".key") || strings.HasSuffix(lower, ".pem")
@@ -978,7 +978,7 @@ func (c *IntrusionCollector) candidateCanaryWatchPaths() []string {
 			add(realTarget)
 		}
 	}
-	addDirAndSubdirs(vigilDir, false, "config.yaml", "vigil.env", "ephemeral_web_token", "node.key", "hub.key")
+	addDirAndSubdirs(vigilDir, false, "config.yaml", "vigil.env", "hub.env", "agent.env", "ephemeral_web_token", "node.key", "hub.key")
 	addDirAndSubdirs(defaultKeyDir, true, "node.key", "hub.key")
 	addDirAndSubdirs(defaultTLSDir, false, "ca.key", "tls.key")
 	add(filepath.Join(defaultDataDir, "ephemeral_web_token"))

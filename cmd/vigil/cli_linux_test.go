@@ -2380,6 +2380,12 @@ func TestDeadmanRevertCLIEnforcesAppliedOnly(t *testing.T) {
 	if got.Status != core.ActionStatusAutoReverted {
 		t.Fatalf("status = %q, want %q", got.Status, core.ActionStatusAutoReverted)
 	}
+
+	// 3. parseDeadmanRevertArgs supports --config/-c and --data-dir overrides consistently.
+	cPath, dDir, aID, helped, pErr := parseDeadmanRevertArgs("/default/config.yaml", []string{"--config", "/override/c.yaml", "--data-dir", "/override/data", "act-99"}, io.Discard)
+	if pErr != nil || helped || cPath != "/override/c.yaml" || dDir != "/override/data" || aID != "act-99" {
+		t.Fatalf("parseDeadmanRevertArgs unexpected: cfg=%q dir=%q id=%q helped=%v err=%v", cPath, dDir, aID, helped, pErr)
+	}
 }
 
 // Keep bytes import used cleanly for future helpers.

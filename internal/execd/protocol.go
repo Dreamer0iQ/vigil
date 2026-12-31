@@ -47,6 +47,10 @@ const (
 
 	// DefaultMaxConns caps concurrent Unix socket client connections.
 	DefaultMaxConns = 64
+
+	// DefaultEvidenceRateLimit caps save_evidence invocations per DefaultEvidenceRateWindow.
+	DefaultEvidenceRateLimit  = 10
+	DefaultEvidenceRateWindow = time.Minute
 )
 
 // Typed RPC operation names.
@@ -67,6 +71,7 @@ const (
 	ErrCodeFrameTooLarge  = "frame_too_large"
 	ErrCodeExecFailed     = "exec_failed"
 	ErrCodeUnavailable    = "unavailable"
+	ErrCodeRateLimited    = "rate_limited"
 )
 
 // Sentinel errors returned by framing, peer verification, and RPC execution.

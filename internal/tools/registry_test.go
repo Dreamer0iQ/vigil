@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -106,12 +107,22 @@ func TestRegistryRedactsOutputsAndSavesEvidence(t *testing.T) {
 	}
 
 	// Forensic vault save_evidence test
+	resolvedTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		resolvedTmp = tmp
+	}
 	st := store.NewMemoryStore()
 	defer st.Close()
-	sampleFile := filepath.Join(tmp, "sample.txt")
+	sampleFile := filepath.Join(resolvedTmp, "sample.txt")
 	_ = os.WriteFile(sampleFile, []byte("TOKEN="+secret+"\n"), 0o600)
 
-	fullReg := NewRegistry(Deps{NodeID: "node-1", DataDir: tmp, Store: st, Guard: policy.NewGuard(config.DefaultConfig())})
+	fullReg := NewRegistry(Deps{
+		NodeID:                  "node-1",
+		DataDir:                 resolvedTmp,
+		Store:                   st,
+		Guard:                   policy.NewGuard(config.DefaultConfig()),
+		EvidenceAllowedPrefixes: []string{resolvedTmp + string(filepath.Separator)},
+	})
 	evRes := fullReg.Execute(ctx, core.ToolCall{
 		ID:        "ev1",
 		Name:      "save_evidence",
@@ -320,10 +331,12 @@ func TestReadOnlyToolsCoverage(t *testing.T) {
 		t.Fatal("expected unknown tool error")
 	}
 
-	// inspect_process on current PID.
-	ipRes := reg.Execute(ctx, core.ToolCall{ID: "ip1", Name: "inspect_process", Arguments: fmt.Sprintf(`{"pid":%d}`, os.Getpid())}, false)
-	if ipRes.IsError || (!strings.Contains(ipRes.Content, `"is_protected":true`) && !strings.Contains(ipRes.Content, `"is_protected": true`)) {
-		t.Fatalf("inspect_process(self) unexpected: %+v", ipRes)
+	// inspect_process on current PID (/proc/<pid>/status is Linux-specific).
+	if runtime.GOOS == "linux" {
+		ipRes := reg.Execute(ctx, core.ToolCall{ID: "ip1", Name: "inspect_process", Arguments: fmt.Sprintf(`{"pid":%d}`, os.Getpid())}, false)
+		if ipRes.IsError || (!strings.Contains(ipRes.Content, `"is_protected":true`) && !strings.Contains(ipRes.Content, `"is_protected": true`)) {
+			t.Fatalf("inspect_process(self) unexpected: %+v", ipRes)
+		}
 	}
 	if bad := reg.Execute(ctx, core.ToolCall{ID: "ip2", Name: "inspect_process", Arguments: `{"pid":0}`}, false); !bad.IsError {
 		t.Fatal("expected pid 0 error")

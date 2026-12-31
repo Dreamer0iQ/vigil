@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,9 +26,14 @@ import (
 )
 
 const (
-	defaultActionCmdTimeout = 20 * time.Second
-	maxCrowdSecBanDuration  = 72 * time.Hour
+	defaultActionCmdTimeout      = 20 * time.Second
+	maxCrowdSecBanDuration       = 72 * time.Hour
+	defaultMaxEvidenceFiles      = 200
+	defaultMaxEvidenceTotalBytes = int64(16 << 20)
+	defaultMaxSingleEvidenceSize = int64(256 << 10)
 )
+
+var evidenceWriteMu sync.Mutex
 
 // Deps bundles dependencies injected into the canonical action tool set.
 type Deps struct {
@@ -39,11 +45,13 @@ type Deps struct {
 	Redactor         *policy.Redactor
 	CaptureSocketsFn func(pid int) any
 
-	// Optional per-instance overrides (nil uses package defaults).
+	// Optional per-instance overrides (nil/zero uses package defaults).
 	RunCmd                  func(ctx context.Context, name string, args ...string) ([]byte, error)
 	LookPath                func(file string) (string, error)
 	EvidenceAllowedPrefixes []string
 	CacheFSRoot             string
+	MaxEvidenceFiles        int
+	MaxEvidenceTotalBytes   int64
 }
 
 type execEnv struct {
@@ -580,8 +588,8 @@ func RegisterActionTools(r core.ToolRegistry, deps Deps) {
 				if err := deps.Guard.CheckAction("freeze_process", strconv.Itoa(p.PID), map[string]any{"pid": p.PID, "op": p.Op, "name": p.Name}); err != nil {
 					return "", fmt.Errorf("policy denied: %w", err)
 				}
-				if p.Op == "freeze" && !deps.Guard.CanAutoFreeze(p.PID, p.Name, false) {
-					return "", fmt.Errorf("policy: refusing to freeze protected/interactive process pid=%d (%s)", p.PID, p.Name)
+				if !deps.Guard.CanAutoFreeze(p.PID, p.Name, false) {
+					return "", fmt.Errorf("policy: refusing to %s protected/interactive process pid=%d (%s)", p.Op, p.PID, p.Name)
 				}
 			}
 			if stErr != nil {
@@ -775,7 +783,7 @@ func RegisterActionTools(r core.ToolRegistry, deps Deps) {
 			if err != nil {
 				return "", err
 			}
-			outPath, err := writeSafeEvidenceFile(deps.DataDir, evID+".json", payload)
+			outPath, err := writeSafeEvidenceFileWithQuota(deps.DataDir, evID+".json", payload, deps.MaxEvidenceFiles, deps.MaxEvidenceTotalBytes)
 			if err != nil {
 				return "", err
 			}
@@ -912,6 +920,19 @@ func countCapturedSockets(v any) int {
 // <dataDir>/evidence/ using os.OpenRoot, rejecting any symlinked evidence
 // directory and creating the destination file atomically with O_CREATE|O_EXCL (0600).
 func writeSafeEvidenceFile(dataDir, fileName string, content []byte) (string, error) {
+	return writeSafeEvidenceFileWithQuota(dataDir, fileName, content, 0, 0)
+}
+
+func writeSafeEvidenceFileWithQuota(dataDir, fileName string, content []byte, maxFiles int, maxTotalBytes int64) (string, error) {
+	if maxFiles <= 0 {
+		maxFiles = defaultMaxEvidenceFiles
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = defaultMaxEvidenceTotalBytes
+	}
+	if int64(len(content)) > defaultMaxSingleEvidenceSize {
+		return "", fmt.Errorf("policy: evidence bundle size %d exceeds %d byte cap", len(content), defaultMaxSingleEvidenceSize)
+	}
 	cleanDataDir := filepath.Clean(strings.TrimSpace(dataDir))
 	if cleanDataDir == "" || cleanDataDir == "." {
 		return "", fmt.Errorf("data_dir not configured for forensic vault")
@@ -919,6 +940,9 @@ func writeSafeEvidenceFile(dataDir, fileName string, content []byte) (string, er
 	if fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, `/\`) || strings.ContainsRune(fileName, 0) {
 		return "", fmt.Errorf("invalid evidence filename %q", fileName)
 	}
+
+	evidenceWriteMu.Lock()
+	defer evidenceWriteMu.Unlock()
 
 	dataRoot, err := os.OpenRoot(cleanDataDir)
 	if err != nil {
@@ -958,6 +982,35 @@ func writeSafeEvidenceFile(dataDir, fileName string, content []byte) (string, er
 	}
 	if !dotInfo.IsDir() || !os.SameFile(evInfo, dotInfo) {
 		return "", fmt.Errorf("policy: evidence directory changed concurrently during open")
+	}
+
+	dirHandle, dErr := evRoot.Open(".")
+	if dErr != nil {
+		return "", fmt.Errorf("open evidence directory for quota check: %w", dErr)
+	}
+	entries, rErr := dirHandle.ReadDir(-1)
+	_ = dirHandle.Close()
+	if rErr != nil {
+		return "", fmt.Errorf("read evidence directory for quota check: %w", rErr)
+	}
+	var fileCount int
+	var totalBytes int64
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		fi, iErr := ent.Info()
+		if iErr != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		fileCount++
+		totalBytes += fi.Size()
+	}
+	if fileCount >= maxFiles {
+		return "", fmt.Errorf("policy: forensic evidence vault file quota exceeded (%d >= %d)", fileCount, maxFiles)
+	}
+	if totalBytes+int64(len(content)) > maxTotalBytes {
+		return "", fmt.Errorf("policy: forensic evidence vault byte quota exceeded (%d + %d > %d)", totalBytes, len(content), maxTotalBytes)
 	}
 
 	f, err := evRoot.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)

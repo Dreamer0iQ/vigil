@@ -244,9 +244,18 @@ func runDeadmanRevert(ctx context.Context, opts execdOptions, stdout io.Writer) 
 	seedProtectedInfraLiterals(guard, cfg)
 	journal := policy.NewJournal(dataDir, nil, cfg.Security.DeadmanMinutes)
 	journal.SetLocalNodeID(cfg.NodeName)
+	if strings.TrimSpace(opts.ConfigPath) != "" {
+		journal.SetConfigPath(opts.ConfigPath)
+	}
+	journal.SetDeadmanDataDir(dataDir)
 	journal.SetUseSystemdRun(false)
 	defer journal.Close()
-	actions.RegisterDefaultReverters(journal, guard)
+	actions.RegisterDefaultRevertersWithDeps(journal, actions.Deps{
+		NodeID:  cfg.NodeName,
+		DataDir: dataDir,
+		Guard:   guard,
+		Journal: journal,
+	})
 
 	opCtx, cancel := context.WithTimeout(ctx, defaultDeadmanRevertLimit)
 	defer cancel()

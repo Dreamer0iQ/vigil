@@ -1225,3 +1225,136 @@ func TestActionToolsFailClosedOnJournalErrorAndReturnActionRecord(t *testing.T) 
 		}
 	}
 }
+
+func TestSaveEvidenceVaultFileAndByteQuotas(t *testing.T) {
+	ctx := context.Background()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := filepath.Join(tmp, "sample.log")
+	if err := os.WriteFile(sample, []byte("suspicious log line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. File count quota (maxFiles = 2): 3rd call must be rejected cleanly.
+	dataDirFiles := t.TempDir()
+	regFiles := newTestRegistry(Deps{
+		NodeID:                  "n1",
+		DataDir:                 dataDirFiles,
+		Guard:                   policy.NewGuard(config.DefaultConfig()),
+		EvidenceAllowedPrefixes: []string{tmp + "/"},
+		MaxEvidenceFiles:        2,
+	})
+	for i := 0; i < 2; i++ {
+		res := regFiles.Execute(ctx, core.ToolCall{
+			ID:        fmt.Sprintf("ev-f-%d", i),
+			Name:      "save_evidence",
+			Arguments: fmt.Sprintf(`{"incident_id":"inc-q","path":%q}`, sample),
+		}, true)
+		if res.IsError {
+			t.Fatalf("save_evidence #%d failed unexpectedly: %+v", i+1, res)
+		}
+	}
+	overFiles := regFiles.Execute(ctx, core.ToolCall{
+		ID:        "ev-f-over",
+		Name:      "save_evidence",
+		Arguments: fmt.Sprintf(`{"incident_id":"inc-q","path":%q}`, sample),
+	}, true)
+	if !overFiles.IsError || !strings.Contains(overFiles.Content, "file quota exceeded") {
+		t.Fatalf("expected file quota error, got %+v", overFiles)
+	}
+
+	// 2. Byte quota (maxTotalBytes = 400): 1st bundle (~200B) fits, 2nd exceeds cap.
+	dataDirBytes := t.TempDir()
+	regBytes := newTestRegistry(Deps{
+		NodeID:                  "n1",
+		DataDir:                 dataDirBytes,
+		Guard:                   policy.NewGuard(config.DefaultConfig()),
+		EvidenceAllowedPrefixes: []string{tmp + "/"},
+		MaxEvidenceFiles:        10,
+		MaxEvidenceTotalBytes:   400,
+	})
+	first := regBytes.Execute(ctx, core.ToolCall{
+		ID:        "ev-b-1",
+		Name:      "save_evidence",
+		Arguments: fmt.Sprintf(`{"incident_id":"inc-b","path":%q}`, sample),
+	}, true)
+	if first.IsError {
+		t.Fatalf("first save_evidence failed: %+v", first)
+	}
+	overBytes := regBytes.Execute(ctx, core.ToolCall{
+		ID:        "ev-b-over",
+		Name:      "save_evidence",
+		Arguments: fmt.Sprintf(`{"incident_id":"inc-b","path":%q}`, sample),
+	}, true)
+	if !overBytes.IsError || !strings.Contains(overBytes.Content, "byte quota exceeded") {
+		t.Fatalf("expected byte quota error, got %+v", overBytes)
+	}
+	if _, err := writeSafeEvidenceFile(dataDirBytes, "too-big.json", make([]byte, defaultMaxSingleEvidenceSize+1)); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected single evidence file size cap error, got %v", err)
+	}
+}
+
+func TestFreezeProcessResumeEnforcesCanAutoFreeze(t *testing.T) {
+	ctx := context.Background()
+	origLook := lookPathFn
+	origRun := runCmdFn
+	origKill := killFn
+	t.Cleanup(func() {
+		lookPathFn = origLook
+		runCmdFn = origRun
+		killFn = origKill
+	})
+
+	const sshdPID = 44101
+	const minerPID = 44102
+	procRoot := makeSyntheticProcRoot(t, map[int]struct {
+		comm string
+		exe  string
+		uid  int
+	}{
+		sshdPID:  {comm: "sshd", exe: "/usr/sbin/sshd", uid: 0},
+		minerPID: {comm: "miner", exe: "/tmp/miner", uid: 1000},
+	})
+
+	var signals []string
+	killFn = func(pid int, sig syscall.Signal) error {
+		signals = append(signals, fmt.Sprintf("%d:%s", pid, sig.String()))
+		return nil
+	}
+
+	g := policy.NewGuard(config.DefaultConfig())
+	g.SetProcRoot(procRoot)
+	j := policy.NewJournal(t.TempDir(), nil, 5)
+	j.SetUseSystemdRun(false)
+	defer j.Close()
+
+	reg := newTestRegistry(Deps{NodeID: "n1", DataDir: t.TempDir(), Guard: g, Journal: j})
+
+	// Resume against protected/root process MUST be blocked fail-closed by CanAutoFreeze too.
+	denied := reg.Execute(ctx, core.ToolCall{
+		ID:        "res-deny",
+		Name:      "freeze_process",
+		Arguments: fmt.Sprintf(`{"pid":%d,"op":"resume","name":"sshd"}`, sshdPID),
+	}, true)
+	if !denied.IsError || !strings.Contains(denied.Content, "policy") {
+		t.Fatalf("expected resume against protected sshd PID denied, got %+v", denied)
+	}
+	if len(signals) != 0 {
+		t.Fatalf("denied resume still sent signals: %v", signals)
+	}
+
+	// Resume against eligible non-protected non-interactive process succeeds.
+	ok := reg.Execute(ctx, core.ToolCall{
+		ID:        "res-ok",
+		Name:      "freeze_process",
+		Arguments: fmt.Sprintf(`{"pid":%d,"op":"resume","name":"miner"}`, minerPID),
+	}, true)
+	if ok.IsError {
+		t.Fatalf("expected resume on eligible miner PID to succeed, got %+v", ok)
+	}
+	if !slices.Contains(signals, fmt.Sprintf("%d:%s", minerPID, syscall.SIGCONT.String())) {
+		t.Fatalf("expected SIGCONT sent to miner PID, got %v", signals)
+	}
+}

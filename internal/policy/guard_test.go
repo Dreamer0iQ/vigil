@@ -304,6 +304,9 @@ func TestGuardDockerHexIDAndSelfCgroupProtection(t *testing.T) {
 
 func TestGuardSystemdUnitTypeLockoutAndExpandedProtectedServices(t *testing.T) {
 	g := NewGuard(config.DefaultConfig())
+	g.SetSystemdShowFunc(func(_ context.Context, unit string) (string, []string, error) {
+		return unit, []string{unit}, nil
+	})
 
 	// Disallowed host-wide unit types (.target, .slice, .mount, .scope).
 	for _, unit := range []string{"emergency.target", "rescue.target", "multi-user.target", "system.slice", "var-lib.mount", "session-1.scope"} {

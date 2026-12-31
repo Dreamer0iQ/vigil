@@ -1034,16 +1034,14 @@ func (e *Engine) executeToolsParallel(
 					isReadOnlyTool = true
 				} else if callAllow && t.Spec().Mode == core.ToolModeAction {
 					isMutatingAction = c.Name != "save_evidence"
-					if len(allowedActions) > 0 {
-						if _, permitted := allowedActions[c.Name]; !permitted {
-							results[i] = core.ToolResult{
-								CallID:  c.ID,
-								Name:    c.Name,
-								Content: fmt.Sprintf("error: action tool %q is not permitted for the approved action scope", c.Name),
-								IsError: true,
-							}
-							return nil
+					if _, permitted := allowedActions[c.Name]; !permitted {
+						results[i] = core.ToolResult{
+							CallID:  c.ID,
+							Name:    c.Name,
+							Content: fmt.Sprintf("error: action tool %q is not permitted for the approved action scope", c.Name),
+							IsError: true,
 						}
+						return nil
 					}
 					// Strictly decode & canonicalize lowercase JSON keys ONCE before validation and dispatch,
 					// preventing case-folding / duplicate-key parser differentials.

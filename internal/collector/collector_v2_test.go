@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -684,6 +685,9 @@ func TestIntrusionLogrotateCopytruncateAndStaleSibling(t *testing.T) {
 }
 
 func TestIntrusionPpollWaitAndFanotifySelfCLIRace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	// 1. Test SYS_PPOLL waitFDReadable on a real pipe (timeout when idle, instant wakeup on write).
 	rPipe, wPipe, err := os.Pipe()
 	if err != nil {

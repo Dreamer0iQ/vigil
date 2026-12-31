@@ -39,40 +39,49 @@ func DefaultAllowedActions() []string {
 
 // ServerConfig configures the minimal privileged Unix domain socket RPC daemon.
 type ServerConfig struct {
-	SocketPath     string
-	SocketMode     os.FileMode // defaults to 0660
-	SocketGID      int         // -1 to leave group unchanged
-	AllowedUIDs    []uint32
-	AllowRoot      bool // must be explicitly set to allow UID 0 peers
-	Guard          core.PolicyGuard
-	Registry       core.ToolRegistry
-	Redactor       *policy.Redactor
-	Fanotify       *FanotifyRelay
-	AllowedActions []string // defaults to DefaultAllowedActions()
-	MaxFrameBytes  int      // defaults to MaxFrameBytes (256 KiB)
-	ReadTimeout    time.Duration
-	WriteTimeout   time.Duration
-	ExecTimeout    time.Duration
-	MaxConns       int
-	Version        string
-	Logger         *slog.Logger
+	SocketPath         string
+	SocketMode         os.FileMode // defaults to 0660
+	SocketGID          int         // -1 to leave group unchanged
+	AllowedUIDs        []uint32
+	AllowRoot          bool // must be explicitly set to allow UID 0 peers
+	Guard              core.PolicyGuard
+	Registry           core.ToolRegistry
+	Redactor           *policy.Redactor
+	Fanotify           *FanotifyRelay
+	AllowedActions     []string // defaults to DefaultAllowedActions()
+	MaxFrameBytes      int      // defaults to MaxFrameBytes (256 KiB)
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	ExecTimeout        time.Duration
+	MaxConns           int
+	EvidenceRateLimit  int           // defaults to DefaultEvidenceRateLimit (10)
+	EvidenceRateWindow time.Duration // defaults to DefaultEvidenceRateWindow (1m)
+	Version            string
+	Logger             *slog.Logger
 
 	// PeerCredFunc overrides kernel SO_PEERCRED retrieval (for cross-platform unit tests).
 	// When nil, defaults to OS getPeerCred (SO_PEERCRED on Linux, fail-closed elsewhere).
 	PeerCredFunc PeerCredFunc
+	// NowFunc overrides the wall clock for rate-limiter unit tests.
+	NowFunc func() time.Time
 }
 
 // Server is the privileged Unix domain socket RPC server.
 type Server struct {
-	cfg            ServerConfig
-	allowedUIDs    map[uint32]struct{}
-	allowedActions map[string]struct{}
-	allowedList    []string
-	redactor       *policy.Redactor
-	peerCredFn     PeerCredFunc
-	log            *slog.Logger
-	startedAt      time.Time
-	connSem        chan struct{}
+	cfg                ServerConfig
+	allowedUIDs        map[uint32]struct{}
+	allowedActions     map[string]struct{}
+	allowedList        []string
+	redactor           *policy.Redactor
+	peerCredFn         PeerCredFunc
+	nowFn              func() time.Time
+	log                *slog.Logger
+	startedAt          time.Time
+	connSem            chan struct{}
+	evidenceRateLimit  int
+	evidenceRateWindow time.Duration
+	evidenceMu         sync.Mutex
+	evidenceTS         []time.Time
 
 	mu       sync.Mutex
 	listener *net.UnixListener
@@ -125,6 +134,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if peerFn == nil {
 		peerFn = getPeerCred
 	}
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	evLimit := cfg.EvidenceRateLimit
+	if evLimit <= 0 {
+		evLimit = DefaultEvidenceRateLimit
+	}
+	evWin := cfg.EvidenceRateWindow
+	if evWin <= 0 {
+		evWin = DefaultEvidenceRateWindow
+	}
 
 	uidSet := make(map[uint32]struct{}, len(cfg.AllowedUIDs)+1)
 	for _, u := range cfg.AllowedUIDs {
@@ -157,15 +178,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:            cfg,
-		allowedUIDs:    uidSet,
-		allowedActions: actSet,
-		allowedList:    actList,
-		redactor:       red,
-		peerCredFn:     peerFn,
-		log:            logger,
-		startedAt:      time.Now().UTC(),
-		connSem:        make(chan struct{}, cfg.MaxConns),
+		cfg:                cfg,
+		allowedUIDs:        uidSet,
+		allowedActions:     actSet,
+		allowedList:        actList,
+		redactor:           red,
+		peerCredFn:         peerFn,
+		nowFn:              nowFn,
+		log:                logger,
+		startedAt:          time.Now().UTC(),
+		connSem:            make(chan struct{}, cfg.MaxConns),
+		evidenceRateLimit:  evLimit,
+		evidenceRateWindow: evWin,
 	}, nil
 }
 
@@ -472,6 +496,12 @@ func (s *Server) handleExecuteAction(ctx context.Context, conn *net.UnixConn, cr
 		return
 	}
 
+	if toolName == "save_evidence" && !s.allowSaveEvidence() {
+		s.log.Warn("execd rate-limited save_evidence", "peer_uid", cred.UID, "peer_pid", cred.PID, "limit", s.evidenceRateLimit, "window", s.evidenceRateWindow)
+		s.writeError(conn, OpExecuteAction, req.RequestID, ErrCodeRateLimited, fmt.Sprintf("save_evidence rate limit exceeded (%d per %s)", s.evidenceRateLimit, s.evidenceRateWindow))
+		return
+	}
+
 	// Single PolicyGuard gate on entry across all candidate targets.
 	targets := extractActionTargets(params)
 	for _, target := range targets {
@@ -526,6 +556,26 @@ func (s *Server) handleExecuteAction(ctx context.Context, conn *net.UnixConn, cr
 		resp.Error = res.Content
 	}
 	s.writeResponse(conn, resp)
+}
+
+func (s *Server) allowSaveEvidence() bool {
+	now := s.nowFn().UTC()
+	cutoff := now.Add(-s.evidenceRateWindow)
+	s.evidenceMu.Lock()
+	defer s.evidenceMu.Unlock()
+
+	kept := s.evidenceTS[:0]
+	for _, ts := range s.evidenceTS {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= s.evidenceRateLimit {
+		s.evidenceTS = kept
+		return false
+	}
+	s.evidenceTS = append(kept, now)
+	return true
 }
 
 func extractActionTargets(params map[string]any) []string {

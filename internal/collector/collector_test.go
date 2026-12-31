@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -680,6 +681,9 @@ func TestCollectorHardeningOSVStubFanOutSOCKSSSRFCaddyAndOOMDelta(t *testing.T) 
 }
 
 func TestStartCanaryWatcherTriggersAndCancelsCleanly(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	canary := filepath.Join(t.TempDir(), "secret_canary.env")
 	if err := os.WriteFile(canary, []byte("TOKEN=canary"), 0o600); err != nil {
 		t.Fatal(err)

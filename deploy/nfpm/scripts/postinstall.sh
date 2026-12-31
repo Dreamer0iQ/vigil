@@ -90,9 +90,17 @@ if [ -f /etc/vigil/config.yaml ] && [ ! -L /etc/vigil/config.yaml ]; then
   chown root:vigil /etc/vigil/config.yaml
   chmod 0640 /etc/vigil/config.yaml
 fi
+if [ -f /etc/vigil/hub.env ] && [ ! -L /etc/vigil/hub.env ]; then
+  chown root:vigil-hub /etc/vigil/hub.env
+  chmod 0640 /etc/vigil/hub.env
+fi
+if [ -f /etc/vigil/agent.env ] && [ ! -L /etc/vigil/agent.env ]; then
+  chown root:vigil-agent /etc/vigil/agent.env
+  chmod 0640 /etc/vigil/agent.env
+fi
 if [ -f /etc/vigil/vigil.env ] && [ ! -L /etc/vigil/vigil.env ]; then
-  chown root:vigil /etc/vigil/vigil.env
-  chmod 0640 /etc/vigil/vigil.env
+  chown root:root /etc/vigil/vigil.env
+  chmod 0600 /etc/vigil/vigil.env
 fi
 
 # Strictly isolated state directories per daemon privilege boundary.

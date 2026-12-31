@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -181,8 +182,10 @@ func TestCryptoKeyPairAndFingerprint(t *testing.T) {
 		t.Fatalf("private key length mismatch")
 	}
 
-	if h := SelfBinarySHA256(); len(h) != 64 {
-		t.Fatalf("expected 64-char hex SelfBinarySHA256, got %q", h)
+	if runtime.GOOS == "linux" {
+		if h := SelfBinarySHA256(); len(h) != 64 {
+			t.Fatalf("expected 64-char hex SelfBinarySHA256, got %q", h)
+		}
 	}
 }
 

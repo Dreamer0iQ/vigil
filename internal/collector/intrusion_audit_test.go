@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1267,6 +1268,9 @@ func TestV052FanotifyOwnerSSHConfigReadSuppressionAndInvariants(t *testing.T) {
 }
 
 func TestIntrusionConfigSecretsLiveWatcherAndHardlinkAndSubdirCreate(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	root := t.TempDir()
 	vigilDir := filepath.Join(root, "etc", "vigil")
 	dataDir := filepath.Join(root, "var", "lib", "vigil")
@@ -1384,6 +1388,9 @@ func TestIntrusionConfigSecretsLiveWatcherAndHardlinkAndSubdirCreate(t *testing.
 }
 
 func TestIntrusionWatcherAsyncMaydayNonBlockingAndOverflowAlerts(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	root := t.TempDir()
 	keysDir := filepath.Join(root, "keys")
 	if err := os.MkdirAll(keysDir, 0o700); err != nil {

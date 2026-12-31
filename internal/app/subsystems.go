@@ -465,11 +465,16 @@ func BuildSubsystems(ctx context.Context, cfg *config.Config, cfgPath string, op
 		filepath.Join(cfg.DataDir, "keys"),
 		filepath.Join(cfg.DataDir, "tls"),
 		"/etc/vigil/vigil.env",
+		"/etc/vigil/hub.env",
+		"/etc/vigil/agent.env",
 	}
 	if strings.TrimSpace(cfgPath) != "" {
-		envPath := filepath.Join(filepath.Dir(cfgPath), "vigil.env")
-		if filepath.Clean(envPath) != "/etc/vigil/vigil.env" {
-			keyPaths = append(keyPaths, envPath)
+		cfgDir := filepath.Dir(cfgPath)
+		for _, envName := range []string{"vigil.env", "hub.env", "agent.env"} {
+			envPath := filepath.Join(cfgDir, envName)
+			if filepath.Clean(envPath) != filepath.Join("/etc/vigil", envName) {
+				keyPaths = append(keyPaths, envPath)
+			}
 		}
 	}
 	if kp := strings.TrimSpace(cfg.Hub.KeyPath); kp != "" {

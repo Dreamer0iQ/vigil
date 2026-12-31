@@ -198,6 +198,9 @@ func TestRemoteNodeRegistryDispatchesRunToolAndEnforcesReadOnly(t *testing.T) {
 func TestNodeCommandRegistryHandlesRunToolAndWork(t *testing.T) {
 	cfg := config.DefaultConfig()
 	guard := policy.NewGuard(cfg)
+	guard.SetSystemdShowFunc(func(_ context.Context, unit string) (string, []string, error) {
+		return unit, []string{unit}, nil
+	})
 	redactor := policy.NewRedactor()
 	inner := tools.NewEmptyRegistry(guard, redactor)
 

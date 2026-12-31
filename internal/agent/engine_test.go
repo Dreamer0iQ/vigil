@@ -3542,3 +3542,49 @@ func TestSanitizerUntrustedEvidenceDelimiterWhitespaceAndAttributes(t *testing.T
 		t.Fatalf("escapeUntrustedToolDelimiters whitespace tag = %q", toolGot)
 	}
 }
+
+func TestExecuteToolsParallelRejectsEmptyAllowedActionsFailClosed(t *testing.T) {
+	var actionCalls, readCalls atomic.Int32
+	reg := newMockRegistry(
+		&mockTool{
+			spec: core.ToolSpec{Name: "get_survival", Mode: core.ToolModeReadOnly},
+			fn: func(context.Context, json.RawMessage) (string, error) {
+				readCalls.Add(1)
+				return `{"status":"ok"}`, nil
+			},
+		},
+		&mockTool{
+			spec: core.ToolSpec{Name: "systemd_action", Mode: core.ToolModeAction},
+			fn: func(context.Context, json.RawMessage) (string, error) {
+				actionCalls.Add(1)
+				return `{"ok":true}`, nil
+			},
+		},
+	)
+
+	eng := New(nil, reg, store.NewMemoryStore(), bus.New())
+	calls := []core.ToolCall{
+		{ID: "ro-1", Name: "get_survival", Arguments: `{}`},
+		{ID: "act-1", Name: "systemd_action", Arguments: `{"op":"restart","unit":"nginx.service"}`},
+	}
+
+	for _, allowed := range []map[string]struct{}{nil, {}} {
+		var mutating, roExec atomic.Int32
+		results := eng.executeToolsParallel(context.Background(), "inc-fc", calls, true, false, allowed, nil, &mutating, &roExec, nil)
+		if results[0].IsError {
+			t.Fatalf("read-only tool should still run: %+v", results[0])
+		}
+		if !results[1].IsError || !strings.Contains(results[1].Content, "not permitted for the approved action scope") {
+			t.Fatalf("expected action tool rejected fail-closed with allowed=%v, got %+v", allowed, results[1])
+		}
+		if mutating.Load() != 0 {
+			t.Fatalf("expected mutating=0, got %d", mutating.Load())
+		}
+	}
+	if actionCalls.Load() != 0 {
+		t.Fatalf("expected actionCalls=0, got %d", actionCalls.Load())
+	}
+	if readCalls.Load() != 2 {
+		t.Fatalf("expected readCalls=2, got %d", readCalls.Load())
+	}
+}

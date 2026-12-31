@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,6 +167,9 @@ func TestBuildWebHTTPServerHardeningLimits(t *testing.T) {
 }
 
 func TestConfigWithPlaintextSecretsReadTriggersCriticalMaydayAndEphemeralTokenProtected(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

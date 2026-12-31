@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2065,6 +2066,9 @@ func (s *stubRemoteDispatcher) DispatchCommand(_ context.Context, _ string, _ co
 }
 
 func TestSuppressSelfWriteOnConfigSaveAndAutoTLS(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

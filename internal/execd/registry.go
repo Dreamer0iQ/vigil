@@ -30,6 +30,8 @@ type PrivilegedDeps struct {
 	LookPath                func(file string) (string, error)
 	EvidenceAllowedPrefixes []string
 	CacheFSRoot             string
+	MaxEvidenceFiles        int
+	MaxEvidenceTotalBytes   int64
 }
 
 // PrivilegedRegistry implements core.ToolRegistry containing ONLY strictly
@@ -66,6 +68,8 @@ func NewPrivilegedRegistry(deps PrivilegedDeps) *PrivilegedRegistry {
 		LookPath:                deps.LookPath,
 		EvidenceAllowedPrefixes: deps.EvidenceAllowedPrefixes,
 		CacheFSRoot:             deps.CacheFSRoot,
+		MaxEvidenceFiles:        deps.MaxEvidenceFiles,
+		MaxEvidenceTotalBytes:   deps.MaxEvidenceTotalBytes,
 	}
 	actions.RegisterActionTools(r, actDeps)
 	if deps.Journal != nil {

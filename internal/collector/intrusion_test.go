@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -135,6 +136,9 @@ func TestCanaryWatchPathsIncludeEd25519KeyDirAndVigilSubdirs(t *testing.T) {
 }
 
 func TestStartCanaryWatcherDetectsEd25519KeyAccess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	root := t.TempDir()
 	vigilDir := filepath.Join(root, "etc", "vigil")
 	vigilSub := filepath.Join(vigilDir, "certs")
@@ -764,6 +768,9 @@ func TestIntrusionSetBaselineStoreAcceptsNarrowBaselineStore(t *testing.T) {
 }
 
 func TestIntrusionAddKeyPathsAndSetDataDirWatchesKeysAndTLS(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux fanotify/inotify kernel watcher")
+	}
 	// 1. Default candidates include both /var/lib/vigil/keys and /var/lib/vigil/tls.
 	icDef := NewIntrusionCollector("node-def-tls", time.Minute, nil, nil, nil)
 	defCands := icDef.candidateCanaryWatchPaths()

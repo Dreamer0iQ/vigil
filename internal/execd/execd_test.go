@@ -971,3 +971,69 @@ func TestFanotifyRelayPeerPIDReadOnlyExemptionAndSecurity(t *testing.T) {
 		t.Fatal("expected Ping to refresh verified peer PID lease")
 	}
 }
+
+func TestFanotifyNeverSuppressesEnvFiles(t *testing.T) {
+	for _, p := range []string{
+		"/etc/vigil/vigil.env",
+		"/etc/vigil/hub.env",
+		"/etc/vigil/agent.env",
+		"/etc/vigil/.env",
+		"/etc/vigil/.env.local",
+		"/var/lib/vigil-hub/ephemeral_web_token",
+	} {
+		if !isNeverSuppressedPath(p) {
+			t.Errorf("isNeverSuppressedPath(%q) = false, want true", p)
+		}
+	}
+}
+
+func TestSaveEvidenceRateLimitEnforcedAndResetsAfterWindow(t *testing.T) {
+	curNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	var mu atomic.Int64 // nanoseconds offset from curNow
+	stub := &stubRegistry{
+		mode:   core.ToolModeAction,
+		result: core.ToolResult{Content: `{"evidence_id":"ev-1"}`},
+	}
+	_, sockPath, _ := startTestServer(t, ServerConfig{
+		Registry:           stub,
+		AllowedUIDs:        []uint32{1000},
+		EvidenceRateLimit:  2,
+		EvidenceRateWindow: time.Minute,
+		PeerCredFunc: func(*net.UnixConn) (PeerCred, error) {
+			return PeerCred{PID: 4242, UID: 1000, GID: 1000}, nil
+		},
+		NowFunc: func() time.Time {
+			return curNow.Add(time.Duration(mu.Load()))
+		},
+	})
+
+	c := NewClient(sockPath)
+	ctx := context.Background()
+
+	// 1st and 2nd save_evidence calls succeed within window.
+	for i := 0; i < 2; i++ {
+		res := c.ExecuteAction(ctx, core.ToolCall{ID: fmt.Sprintf("ev-%d", i), Name: "save_evidence", Arguments: `{"incident_id":"inc-1"}`})
+		if res.IsError {
+			t.Fatalf("save_evidence call #%d failed unexpectedly: %+v", i+1, res)
+		}
+	}
+
+	// 3rd call inside same window is rate-limited before hitting Registry.
+	limited := c.ExecuteAction(ctx, core.ToolCall{ID: "ev-3", Name: "save_evidence", Arguments: `{"incident_id":"inc-1"}`})
+	if !limited.IsError || !strings.Contains(limited.Content, "rate limit exceeded") {
+		t.Fatalf("expected save_evidence rate-limit error, got %+v", limited)
+	}
+	if stub.calls.Load() != 2 {
+		t.Fatalf("expected stub Registry invoked only 2 times, got %d", stub.calls.Load())
+	}
+
+	// Advance clock beyond EvidenceRateWindow -> allowed again.
+	mu.Store(int64(61 * time.Second))
+	afterReset := c.ExecuteAction(ctx, core.ToolCall{ID: "ev-4", Name: "save_evidence", Arguments: `{"incident_id":"inc-1"}`})
+	if afterReset.IsError {
+		t.Fatalf("save_evidence after rate window reset failed: %+v", afterReset)
+	}
+	if stub.calls.Load() != 3 {
+		t.Fatalf("expected stub Registry invoked 3 times after reset, got %d", stub.calls.Load())
+	}
+}

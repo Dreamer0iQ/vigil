@@ -73,17 +73,18 @@ func freshCollectFromContext(ctx context.Context) bool {
 
 // Deps bundles subsystem dependencies injected into the default tool set.
 type Deps struct {
-	NodeID    string
-	DataDir   string
-	Store     core.Store
-	Guard     core.PolicyGuard
-	Journal   *policy.Journal
-	Redactor  *policy.Redactor
-	Survival  *collector.SurvivalCollector
-	Exposure  *collector.ExposureCollector
-	Services  *collector.ServicesCollector
-	Intrusion *collector.IntrusionCollector
-	Vulns     *collector.VulnsCollector
+	NodeID                  string
+	DataDir                 string
+	Store                   core.Store
+	Guard                   core.PolicyGuard
+	Journal                 *policy.Journal
+	Redactor                *policy.Redactor
+	Survival                *collector.SurvivalCollector
+	Exposure                *collector.ExposureCollector
+	Services                *collector.ServicesCollector
+	Intrusion               *collector.IntrusionCollector
+	Vulns                   *collector.VulnsCollector
+	EvidenceAllowedPrefixes []string
 }
 
 // Registry implements core.ToolRegistry.
@@ -117,13 +118,14 @@ func NewRegistry(deps Deps) *Registry {
 	}
 	registerReadOnlyTools(r, deps)
 	actions.RegisterActionTools(r, actions.Deps{
-		NodeID:           deps.NodeID,
-		DataDir:          deps.DataDir,
-		Store:            deps.Store,
-		Guard:            deps.Guard,
-		Journal:          deps.Journal,
-		Redactor:         red,
-		CaptureSocketsFn: captureProcSockets,
+		NodeID:                  deps.NodeID,
+		DataDir:                 deps.DataDir,
+		Store:                   deps.Store,
+		Guard:                   deps.Guard,
+		Journal:                 deps.Journal,
+		Redactor:                red,
+		CaptureSocketsFn:        captureProcSockets,
+		EvidenceAllowedPrefixes: deps.EvidenceAllowedPrefixes,
 	})
 	if r.journal != nil {
 		actions.RegisterDefaultReverters(r.journal, deps.Guard)

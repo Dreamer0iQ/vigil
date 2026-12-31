@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -986,26 +987,53 @@ func runUndo(cfgPath string, args []string) error {
 	return nil
 }
 
+func parseDeadmanRevertArgs(defaultCfgPath string, args []string, out io.Writer) (cfgPath, dataDir, actionID string, helped bool, err error) {
+	cfgPath = defaultCfgPath
+	fs := flag.NewFlagSet("vigil deadman-revert", flag.ContinueOnError)
+	fs.SetOutput(out)
+	fs.StringVar(&cfgPath, "config", defaultCfgPath, "Local config file path")
+	fs.StringVar(&cfgPath, "c", defaultCfgPath, "Local config file path (shorthand)")
+	fs.StringVar(&dataDir, "data-dir", "", "Override state directory for local journal snapshots")
+	fs.Usage = func() {
+		fmt.Fprintln(out, "Usage: vigil deadman-revert [--config <path>] [--data-dir <path>] <actionID>")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Execute Dead-Man's Switch auto-revert for an unconfirmed local action (invoked by systemd-run timers).")
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return cfgPath, dataDir, "", true, nil
+		}
+		return cfgPath, dataDir, "", false, err
+	}
+	if fs.NArg() < 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		return cfgPath, dataDir, "", false, fmt.Errorf("usage: vigil deadman-revert [--config <path>] [--data-dir <path>] <actionID>")
+	}
+	if fs.NArg() > 1 {
+		return cfgPath, dataDir, "", false, fmt.Errorf("unexpected extra argument %q", fs.Arg(1))
+	}
+	return strings.TrimSpace(cfgPath), strings.TrimSpace(dataDir), strings.TrimSpace(fs.Arg(0)), false, nil
+}
+
 func runDeadmanRevert(cfgPath string, args []string) error {
-	if len(args) > 0 && isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "Usage: vigil deadman-revert <actionID>")
-		fmt.Fprintln(os.Stdout)
-		fmt.Fprintln(os.Stdout, "Execute Dead-Man's Switch auto-revert for an unconfirmed local action (invoked by systemd-run timers).")
-		return nil
-	}
-	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
-		return fmt.Errorf("usage: vigil deadman-revert <actionID>")
-	}
-	actionID := strings.TrimSpace(args[0])
-	st := cli.NewStyler(os.Stdout)
-	cfg, _, err := app.LoadConfigOrDefault(cfgPath)
+	resolvedCfgPath, dataDirOverride, actionID, helped, err := parseDeadmanRevertArgs(cfgPath, args, os.Stdout)
 	if err != nil {
 		return err
+	}
+	if helped {
+		return nil
+	}
+	st := cli.NewStyler(os.Stdout)
+	cfg, _, err := app.LoadConfigOrDefault(resolvedCfgPath)
+	if err != nil {
+		return err
+	}
+	if dataDirOverride != "" {
+		cfg.DataDir = dataDirOverride
 	}
 	defer selfConfigReadExitGrace()
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), undoPrimaryTimeout)
-	sub, err := undoBuildSubsystems(dbCtx, cfg, cfgPath, true)
+	sub, err := undoBuildSubsystems(dbCtx, cfg, resolvedCfgPath, true)
 	dbCancel()
 
 	opCtx, opCancel := context.WithTimeout(context.Background(), undoFallbackTimeout)
@@ -1015,7 +1043,7 @@ func runDeadmanRevert(cfgPath string, args []string) error {
 		slog.Warn("deadman-revert: database unavailable; falling back to local disk journal", "action_id", actionID, "err", err)
 		stErr := cli.NewStyler(os.Stderr)
 		stErr.Warn(os.Stderr, "database unreachable; falling back to local disk journal (%v)", err)
-		sub, err = undoBuildSubsystems(opCtx, cfg, cfgPath, false)
+		sub, err = undoBuildSubsystems(opCtx, cfg, resolvedCfgPath, false)
 		if err != nil {
 			return err
 		}

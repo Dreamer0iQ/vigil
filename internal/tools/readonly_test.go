@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -724,13 +725,18 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 		return curNow
 	})
 
-	// 2. list_ports: open a real ephemeral TCP listener on loopback, warm cache, close it,
-	//    verify plain list_ports returns stale port while WithFreshCollect drops it.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen ephemeral tcp: %v", err)
+	// 2. list_ports: on Linux (/proc/net/tcp), open an ephemeral TCP listener on loopback, warm cache,
+	//    close it, and verify plain list_ports returns stale port while WithFreshCollect drops it.
+	var ln net.Listener
+	var ephPort int
+	if runtime.GOOS == "linux" {
+		var lErr error
+		ln, lErr = net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatalf("listen ephemeral tcp: %v", lErr)
+		}
+		ephPort = ln.Addr().(*net.TCPAddr).Port
 	}
-	ephPort := ln.Addr().(*net.TCPAddr).Port
 	exp := collector.NewExposureCollector("node-1", 30*time.Second)
 	exp.SetActiveScan(false)
 
@@ -775,10 +781,6 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 		t.Fatalf("initial survival timestamp = %v, want %v", m1.Timestamp, t1)
 	}
 
-	p1 := reg.Execute(ctx, core.ToolCall{ID: "p1", Name: "list_ports"}, false)
-	if p1.IsError {
-		t.Fatalf("initial list_ports failed: %+v", p1)
-	}
 	hasPort := func(jsonStr string, port int) bool {
 		var ports []core.PortExposure
 		if err := json.Unmarshal([]byte(jsonStr), &ports); err != nil {
@@ -791,8 +793,14 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 		}
 		return false
 	}
-	if !hasPort(p1.Content, ephPort) {
-		t.Fatalf("expected initial list_ports to include listener port %d, got %s", ephPort, p1.Content)
+	if runtime.GOOS == "linux" {
+		p1 := reg.Execute(ctx, core.ToolCall{ID: "p1", Name: "list_ports"}, false)
+		if p1.IsError {
+			t.Fatalf("initial list_ports failed: %+v", p1)
+		}
+		if !hasPort(p1.Content, ephPort) {
+			t.Fatalf("expected initial list_ports to include listener port %d, got %s", ephPort, p1.Content)
+		}
 	}
 
 	sv1 := reg.Execute(ctx, core.ToolCall{ID: "v1", Name: "list_services"}, false)
@@ -804,7 +812,9 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 	nowMu.Lock()
 	curNow = t2
 	nowMu.Unlock()
-	_ = ln.Close()
+	if ln != nil {
+		_ = ln.Close()
+	}
 	svcStateMu.Lock()
 	svcState = "inactive"
 	svcSubState = "dead"
@@ -817,9 +827,11 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 	if !mCached.Timestamp.Equal(t1) {
 		t.Fatalf("expected cached get_survival timestamp %v, got %v", t1, mCached.Timestamp)
 	}
-	pCached := reg.Execute(ctx, core.ToolCall{ID: "p2", Name: "list_ports"}, false)
-	if !hasPort(pCached.Content, ephPort) {
-		t.Fatalf("expected cached list_ports to still return port %d", ephPort)
+	if runtime.GOOS == "linux" {
+		pCached := reg.Execute(ctx, core.ToolCall{ID: "p2", Name: "list_ports"}, false)
+		if !hasPort(pCached.Content, ephPort) {
+			t.Fatalf("expected cached list_ports to still return port %d", ephPort)
+		}
 	}
 	svCached := reg.Execute(ctx, core.ToolCall{ID: "v2", Name: "list_services"}, false)
 	if !strings.Contains(svCached.Content, `"state": "active"`) && !strings.Contains(svCached.Content, `"state":"active"`) {
@@ -839,12 +851,14 @@ func TestReadOnlyToolsWithFreshCollect(t *testing.T) {
 		t.Fatalf("fresh get_survival returned stale timestamp %v, want %v", mFresh.Timestamp, t2)
 	}
 
-	pFresh := reg.Execute(freshCtx, core.ToolCall{ID: "p3", Name: "list_ports"}, false)
-	if pFresh.IsError {
-		t.Fatalf("fresh list_ports failed: %+v", pFresh)
-	}
-	if hasPort(pFresh.Content, ephPort) {
-		t.Fatalf("fresh list_ports still reported closed port %d: %s", ephPort, pFresh.Content)
+	if runtime.GOOS == "linux" {
+		pFresh := reg.Execute(freshCtx, core.ToolCall{ID: "p3", Name: "list_ports"}, false)
+		if pFresh.IsError {
+			t.Fatalf("fresh list_ports failed: %+v", pFresh)
+		}
+		if hasPort(pFresh.Content, ephPort) {
+			t.Fatalf("fresh list_ports still reported closed port %d: %s", ephPort, pFresh.Content)
+		}
 	}
 
 	svFreshDefault := reg.Execute(freshCtx, core.ToolCall{ID: "v3a", Name: "list_services"}, false)
