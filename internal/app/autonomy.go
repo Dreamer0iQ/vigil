@@ -278,10 +278,7 @@ func isCollectorConfirmedMaydayOrTamper(inc *core.Incident) bool {
 		default:
 			return false
 		}
-		if isReadOnlyConfigMaydayEvent(inc) {
-			return false
-		}
-		return true
+		return !isReadOnlyConfigMaydayEvent(inc)
 	}
 	for _, pfx := range []string{
 		"canary:",

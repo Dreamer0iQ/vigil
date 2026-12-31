@@ -1067,10 +1067,6 @@ func matchAllowedEvidenceRoot(p string, prefixes []string) (rootDir, relPath str
 	return "", "", false
 }
 
-func readSafeEvidenceSample(rawPath string, maxBytes int64) (string, []byte, error) {
-	return readSafeEvidenceSampleWithPrefixes(rawPath, maxBytes, allowedEvidencePrefixes)
-}
-
 func readSafeEvidenceSampleWithPrefixes(rawPath string, maxBytes int64, prefixes []string) (string, []byte, error) {
 	if strings.ContainsRune(rawPath, 0) {
 		return "", nil, fmt.Errorf("invalid evidence path %q", rawPath)

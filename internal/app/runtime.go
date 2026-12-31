@@ -66,14 +66,6 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, cfgPath string, opt
 	}
 }
 
-func runSolo(ctx context.Context, cfg *config.Config, cfgPath string) error {
-	return runBrainWithOptions(ctx, cfg, cfgPath, false, RunOptions{})
-}
-
-func runHub(ctx context.Context, cfg *config.Config, cfgPath string) error {
-	return runBrainWithOptions(ctx, cfg, cfgPath, true, RunOptions{})
-}
-
 func consumeJoinToken(cfg *config.Config) string {
 	joinTok := strings.TrimSpace(os.Getenv("VIGIL_JOIN_TOKEN"))
 	_ = os.Unsetenv("VIGIL_JOIN_TOKEN")
@@ -372,10 +364,6 @@ func makeNodeSignalHandler(svcs *collector.ServicesCollector, client *hub.NodeCl
 		}
 		return true
 	}
-}
-
-func runBrain(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool) error {
-	return runBrainWithOptions(ctx, cfg, cfgPath, enableHub, RunOptions{})
 }
 
 func runBrainWithOptions(ctx context.Context, cfg *config.Config, cfgPath string, enableHub bool, opts RunOptions) error {
