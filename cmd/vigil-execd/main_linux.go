@@ -47,10 +47,12 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 		return err
 	}
 
+	dataDir := resolveExecdDataDir(opts.DataDir)
+
 	guard := policy.NewGuard(cfg)
 	seedProtectedInfraLiterals(guard, cfg)
 	redactor := policy.NewRedactor()
-	journal := policy.NewJournal(cfg.DataDir, nil, cfg.Security.DeadmanMinutes)
+	journal := policy.NewJournal(dataDir, nil, cfg.Security.DeadmanMinutes)
 	journal.SetLocalNodeID(cfg.NodeName)
 	if strings.TrimSpace(opts.ConfigPath) != "" {
 		journal.SetConfigPath(opts.ConfigPath)
@@ -66,7 +68,7 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 
 	registry := execd.NewPrivilegedRegistry(execd.PrivilegedDeps{
 		NodeID:   cfg.NodeName,
-		DataDir:  cfg.DataDir,
+		DataDir:  dataDir,
 		Guard:    guard,
 		Journal:  journal,
 		Redactor: redactor,
@@ -76,6 +78,7 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 	if opts.Fanotify {
 		watchPaths := buildFanotifyWatchPaths(cfg, opts.ConfigPath)
 		fanRelay = execd.NewFanotifyRelay(watchPaths)
+		fanRelay.SetAllowedReadPaths(opts.ConfigPath, cfg.DataDir)
 	}
 
 	srv, err := execd.NewServer(execd.ServerConfig{
@@ -100,6 +103,7 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 
 	slog.Info("vigil-execd listening",
 		"socket", opts.SocketPath,
+		"data_dir", dataDir,
 		"allowed_uids", allowedUIDs,
 		"allow_root", opts.AllowRoot,
 		"socket_gid", socketGID,
@@ -142,33 +146,6 @@ func runExecd(ctx context.Context, opts execdOptions) error {
 	serveErr := srv.Serve(ctx)
 	wg.Wait()
 	return serveErr
-}
-
-func loadConfigOrDefault(cfgPath string) (*config.Config, error) {
-	cfg, err := config.Load(cfgPath)
-	if err == nil {
-		if strings.TrimSpace(cfg.DataDir) == "" {
-			cfg.DataDir = "/var/lib/vigil"
-		}
-		if strings.TrimSpace(cfg.NodeName) == "" {
-			if hn, hErr := os.Hostname(); hErr == nil && hn != "" {
-				cfg.NodeName = hn
-			} else {
-				cfg.NodeName = "local"
-			}
-		}
-		return cfg, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		cfg = config.DefaultConfig()
-		cfg.DataDir = "/var/lib/vigil"
-		cfg.ApplyEnvOverrides()
-		if hn, hErr := os.Hostname(); hErr == nil && hn != "" {
-			cfg.NodeName = hn
-		}
-		return cfg, nil
-	}
-	return nil, err
 }
 
 func resolveAllowedUIDs(opts execdOptions) ([]uint32, error) {
@@ -215,6 +192,8 @@ func resolveSocketGID(groupName string) (int, error) {
 func buildFanotifyWatchPaths(cfg *config.Config, cfgPath string) []string {
 	paths := []string{
 		"/etc/vigil",
+		"/var/lib/vigil-agent/keys",
+		"/var/lib/vigil-agent/tls",
 		filepath.Join(cfg.DataDir, "keys"),
 		filepath.Join(cfg.DataDir, "tls"),
 		filepath.Join(cfg.DataDir, "ephemeral_web_token"),

@@ -1,6 +1,6 @@
 //go:build !linux && !darwin
 
-package tools
+package actions
 
 import (
 	"errors"

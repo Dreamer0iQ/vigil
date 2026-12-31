@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/core"
 	"vigil/internal/policy"
 )
@@ -33,6 +34,19 @@ func IsKernelPackageName(pkg string) bool {
 	return policy.IsKernelPackageName(pkg)
 }
 
+func hasBin(name string) bool {
+	_, err := actions.LookPath(name)
+	return err == nil
+}
+
+func decodeStrictLowerJSON(raw json.RawMessage, dst any) error {
+	_, canonical, err := policy.DecodeStrictLowerArgs(raw)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(canonical, dst)
+}
+
 func registerSimulatePackagePatchTool(r *Registry, deps Deps) {
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
@@ -55,7 +69,7 @@ func registerSimulatePackagePatchTool(r *Registry, deps Deps) {
 				Service       string `json:"service"`
 				TargetVersion string `json:"target_version"`
 			}
-			if err := unmarshalStrictLower(args, &p); err != nil {
+			if err := decodeStrictLowerJSON(args, &p); err != nil {
 				return "", err
 			}
 			sim, err := simulatePackagePatch(ctx, deps, p.Package, p.Service, p.TargetVersion)
@@ -103,16 +117,16 @@ func simulatePackagePatch(ctx context.Context, deps Deps, rawPkg, linkedService,
 	}
 
 	switch {
-	case hasBinary("apt-get"):
+	case hasBin("apt-get"):
 		sim.PackageManager = "apt-get"
 		simulateAptPatch(cmdCtx, sim, pkg, strings.TrimSpace(targetVersion))
-	case hasBinary("apk"):
+	case hasBin("apk"):
 		sim.PackageManager = "apk"
 		simulateApkPatch(cmdCtx, sim, pkg, strings.TrimSpace(targetVersion))
-	case hasBinary("dnf"):
+	case hasBin("dnf"):
 		sim.PackageManager = "dnf"
 		simulateDNFOrYumPatch(cmdCtx, sim, "dnf", pkg, strings.TrimSpace(targetVersion))
-	case hasBinary("yum"):
+	case hasBin("yum"):
 		sim.PackageManager = "yum"
 		simulateDNFOrYumPatch(cmdCtx, sim, "yum", pkg, strings.TrimSpace(targetVersion))
 	default:
@@ -148,7 +162,7 @@ func markBootFileKernelBlock(sim *core.VulnPatchSimulation, pkg string) {
 }
 
 func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, targetVersion string) {
-	resolved, rErr := resolveAptTargets(ctx, pkg)
+	resolved, rErr := actions.ResolveAptTargets(ctx, pkg)
 	if rErr != nil || len(resolved) == 0 {
 		sim.CanPatch = false
 		sim.BlockReason = "Package is not installed or managed by apt/dpkg (likely a language runtime, vendored library, or container dependency); update via its runtime or image."
@@ -176,9 +190,9 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 	}
 
 	// Query local apt-cache policy for Installed / Candidate versions under C locale.
-	if hasBinary("apt-cache") {
+	if hasBin("apt-cache") {
 		polArgs := append([]string{"LC_ALL=C", "apt-cache", "policy", "--"}, resolved...)
-		if polOut, polErr := runCmdFn(ctx, "env", polArgs...); polErr == nil {
+		if polOut, polErr := actions.RunCmd(ctx, "env", polArgs...); polErr == nil {
 			parseAptPolicyVersions(string(polOut), sim.InstalledVersions, sim.CandidateVersions)
 		}
 	}
@@ -189,7 +203,7 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		"apt-get", "install", "--simulate", "--only-upgrade", "--no-remove", "--",
 	}
 	simArgs = append(simArgs, resolved...)
-	out, simErr := runCmdFn(ctx, "env", simArgs...)
+	out, simErr := actions.RunCmd(ctx, "env", simArgs...)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 
@@ -257,16 +271,16 @@ func simulateAptPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		}
 	}
 
-	if hasBinary("apt-cache") {
+	if hasBin("apt-cache") {
 		rdArgs := append([]string{"LC_ALL=C", "apt-cache", "rdepends", "--installed", "--"}, resolved...)
-		if rdOut, rdErr := runCmdFn(ctx, "env", rdArgs...); rdErr == nil {
+		if rdOut, rdErr := actions.RunCmd(ctx, "env", rdArgs...); rdErr == nil {
 			sim.ReverseDeps = parseAptReverseDeps(string(rdOut), resolved, maxSimulateReverseDeps)
 		}
 	}
 }
 
 func simulateApkPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, targetVersion string) {
-	if _, err := runCmdFn(ctx, "apk", "info", "-e", "--", pkg); err != nil {
+	if _, err := actions.RunCmd(ctx, "apk", "info", "-e", "--", pkg); err != nil {
 		sim.CanPatch = false
 		sim.BlockReason = "Package is not installed or managed by apk."
 		return
@@ -276,7 +290,7 @@ func simulateApkPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 		markBootFileKernelBlock(sim, pkg)
 		return
 	}
-	out, err := runCmdFn(ctx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--", pkg)
+	out, err := actions.RunCmd(ctx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 	for _, rawLine := range strings.Split(outStr, "\n") {
@@ -312,7 +326,7 @@ func simulateApkPatch(ctx context.Context, sim *core.VulnPatchSimulation, pkg, t
 }
 
 func simulateDNFOrYumPatch(ctx context.Context, sim *core.VulnPatchSimulation, mgr, pkg, targetVersion string) {
-	if _, err := runCmdFn(ctx, "rpm", "-q", "--", pkg); err != nil {
+	if _, err := actions.RunCmd(ctx, "rpm", "-q", "--", pkg); err != nil {
 		sim.CanPatch = false
 		sim.BlockReason = fmt.Sprintf("Package is not installed or managed by %s/rpm.", mgr)
 		return
@@ -322,11 +336,11 @@ func simulateDNFOrYumPatch(ctx context.Context, sim *core.VulnPatchSimulation, m
 		markBootFileKernelBlock(sim, pkg)
 		return
 	}
-	out, err := runCmdFn(ctx, "env", "LC_ALL=C", mgr, "upgrade", "--assumeno", "--", pkg)
+	out, err := actions.RunCmd(ctx, "env", "LC_ALL=C", mgr, "upgrade", "--assumeno", "--", pkg)
 	outStr := strings.TrimSpace(string(out))
 	sim.DryRunExcerpt = outStr
 	lower := strings.ToLower(outStr)
-	if rpmSimulateHasRemovalOrError(outStr, err) {
+	if actions.RPMSimulateHasRemovalOrError(outStr, err) {
 		sim.CanPatch = false
 		sim.BlockReason = fmt.Sprintf("%s upgrade --assumeno reported conflicts, removals, replacements, or downgrades.", mgr)
 		return

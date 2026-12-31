@@ -1,6 +1,6 @@
 //go:build linux && amd64
 
-package tools
+package actions
 
 import "syscall"
 

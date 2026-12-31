@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/execsafe"
@@ -274,7 +275,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 				if !policy.IsValidSystemdUnit(unit) {
 					return "", fmt.Errorf("invalid systemd unit %q", p.Unit)
 				}
-				if _, err := lookPathFn("journalctl"); err != nil {
+				if _, err := actions.LookPath("journalctl"); err != nil {
 					return "", fmt.Errorf("journalctl not available")
 				}
 				fetchLines := p.Lines
@@ -682,7 +683,7 @@ func registerReadOnlyTools(r *Registry, deps Deps) {
 			ParametersJSON: json.RawMessage(`{"type":"object","properties":{}}`),
 		},
 		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
-			rep, err := InspectDiskUsage(ctx)
+			rep, err := actions.InspectDiskUsage(ctx)
 			if err != nil {
 				return "", err
 			}
@@ -924,13 +925,13 @@ func normalizeCheckPatchArgs(single string, batch []string) ([]string, error) {
 }
 
 func checkPackagesPatch(ctx context.Context, pkgs []string) (string, error) {
-	if _, err := lookPathFn("apt-cache"); err == nil {
-		resolved, mappings := resolveAptTargetsBatch(ctx, pkgs)
+	if _, err := actions.LookPath("apt-cache"); err == nil {
+		resolved, mappings := actions.ResolveAptTargetsBatch(ctx, pkgs)
 		if len(resolved) == 0 {
 			resolved = pkgs
 		}
 		cmdArgs := append([]string{"policy", "--"}, resolved...)
-		out, err := runCmdFn(ctx, "apt-cache", cmdArgs...)
+		out, err := actions.RunCmd(ctx, "apt-cache", cmdArgs...)
 		if err == nil {
 			body := strings.TrimSpace(string(out))
 			if len(mappings) > 0 {
@@ -1203,7 +1204,7 @@ func sortVulnsByPriority(vs []core.VulnFinding) []core.VulnFinding {
 }
 
 func readTailLines(path string, n int) (string, error) {
-	f, err := openRegularNoFollow(path)
+	f, err := actions.OpenRegularNoFollow(path)
 	if err != nil {
 		return "", err
 	}
@@ -1212,7 +1213,7 @@ func readTailLines(path string, n int) (string, error) {
 }
 
 func readTailLinesFilteredInRoot(rootDir, relPath string, n int, grep string) (string, error) {
-	f, err := openRegularNoFollowInRoot(rootDir, relPath)
+	f, err := actions.OpenRegularNoFollowInRoot(rootDir, relPath)
 	if err != nil {
 		return "", err
 	}
@@ -1421,63 +1422,11 @@ func isSystemdUnitRoot(rootDir string) bool {
 	return clean == "/etc/systemd/system" || strings.HasSuffix(clean, "/etc/systemd/system")
 }
 
-// scrubSystemdUnitSnippet redacts Environment= and EnvironmentFile= directives
-// (including backslash-continued multiline directives) in systemd unit files so
-// secrets embedded in /etc/systemd/system/ units never leak to the LLM.
-func scrubSystemdUnitSnippet(raw string) string {
-	lines := strings.Split(raw, "\n")
-	out := make([]string, 0, len(lines))
-	inEnvContinuation := false
-
-	for idx, line := range lines {
-		// Preserve trailing empty element produced by Split on trailing newline.
-		if idx == len(lines)-1 && line == "" {
-			out = append(out, "")
-			continue
-		}
-		trimmedRightCR := strings.TrimSuffix(line, "\r")
-		trimmed := strings.TrimSpace(trimmedRightCR)
-
-		if inEnvContinuation {
-			// Systemd ignores #/; comment lines inside a line continuation without ending it.
-			if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
-				continue
-			}
-			if !strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
-				inEnvContinuation = false
-			}
-			continue
-		}
-
-		if key, _, hasEq := strings.Cut(trimmed, "="); hasEq {
-			keyTrim := strings.TrimSpace(key)
-			leadingWS := trimmedRightCR[:len(trimmedRightCR)-len(strings.TrimLeft(trimmedRightCR, " \t"))]
-			if strings.EqualFold(keyTrim, "Environment") {
-				out = append(out, leadingWS+"Environment=[REDACTED:systemd_env]")
-				if strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
-					inEnvContinuation = true
-				}
-				continue
-			}
-			if strings.EqualFold(keyTrim, "EnvironmentFile") {
-				out = append(out, leadingWS+"EnvironmentFile=[REDACTED:systemd_env_file]")
-				if strings.HasSuffix(strings.TrimRight(trimmedRightCR, " \t"), "\\") {
-					inEnvContinuation = true
-				}
-				continue
-			}
-		}
-
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
-}
-
 func readConfigSnippetFromRoot(rootDir, relPath string, maxLines int) (string, error) {
 	if maxLines <= 0 || maxLines > 120 {
 		maxLines = 120
 	}
-	f, err := openRegularNoFollowInRoot(rootDir, relPath)
+	f, err := actions.OpenRegularNoFollowInRoot(rootDir, relPath)
 	if err != nil {
 		return "", err
 	}
@@ -1493,7 +1442,7 @@ func readConfigSnippetFromRoot(rootDir, relPath string, maxLines int) (string, e
 	}
 	content := b.String()
 	if isSystemdUnitRoot(rootDir) {
-		content = scrubSystemdUnitSnippet(content)
+		content = actions.ScrubSystemdEnvLines(content)
 	}
 	return content, nil
 }

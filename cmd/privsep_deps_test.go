@@ -46,8 +46,9 @@ func assertNoForbiddenDeps(t *testing.T, goos, goarch, pkg string, forbidden []s
 }
 
 func TestPrivilegeSeparationDependencyIsolation(t *testing.T) {
-	t.Run("cmd/vigil-execd has zero HTTP/control-plane/store/UI imports", func(t *testing.T) {
+	t.Run("cmd/vigil-execd has zero HTTP/collector/control-plane/store/UI imports", func(t *testing.T) {
 		forbidden := []string{
+			"vigil/internal/collector",
 			"vigil/internal/web",
 			"vigil/internal/telegram",
 			"vigil/internal/agent",
@@ -61,6 +62,7 @@ func TestPrivilegeSeparationDependencyIsolation(t *testing.T) {
 		}
 		assertNoForbiddenDeps(t, "linux", "amd64", "vigil/cmd/vigil-execd", forbidden)
 		assertNoForbiddenDeps(t, "linux", "amd64", "vigil/internal/execd", forbidden)
+		assertNoForbiddenDeps(t, "linux", "amd64", "vigil/internal/actions", forbidden)
 	})
 
 	t.Run("cmd/vigil-agent has zero control-plane/LLM/UI/store imports", func(t *testing.T) {

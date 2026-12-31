@@ -19,27 +19,18 @@ import (
 	"unsafe"
 )
 
-// Linux fanotify constants (<linux/fanotify.h>).
+// Linux fanotify syscall constants (<linux/fanotify.h>).
 const (
-	fanAccess          = 0x00000001
-	fanModify          = 0x00000002
-	fanAttrib          = 0x00000004
-	fanCloseWrite      = 0x00000008
-	fanCloseNoWrite    = 0x00000010
-	fanOpen            = 0x00000020
-	fanQOverflow       = 0x00004000
-	fanEventOnChild    = 0x08000000
-	fanWriteOrMetaMask = fanModify | fanCloseWrite | fanAttrib
-	fanCloexec         = 0x00000001
-	fanNonblock        = 0x00000002
-	fanClassNotif      = 0x00000000
-	fanMarkAdd         = 0x00000001
-	fanMarkDontFollow  = 0x00000004
-	fanNoFD            = -1
-	fanAtFDCWD         = -100
-	fanMetadataVer     = 3
-	fanEventMetaSize   = 24
-	pollIN             = 0x0001
+	fanCloexec        = 0x00000001
+	fanNonblock       = 0x00000002
+	fanClassNotif     = 0x00000000
+	fanMarkAdd        = 0x00000001
+	fanMarkDontFollow = 0x00000004
+	fanNoFD           = -1
+	fanAtFDCWD        = -100
+	fanMetadataVer    = 3
+	fanEventMetaSize  = 24
+	pollIN            = 0x0001
 )
 
 type fanotifyEventMetadata struct {
@@ -281,8 +272,11 @@ func (r *FanotifyRelay) runPlatform(ctx context.Context) error {
 					_ = syscall.Close(int(meta.FD))
 				}
 
-				// Ignore our own daemon PID.
+				// Ignore our own daemon PID and verified read-only accesses by active vigil-agent peers.
 				if int(meta.PID) == selfPID || eventPath == "" {
+					continue
+				}
+				if r.shouldSuppressReadOnlyEvent(int(meta.PID), meta.Mask, eventPath) {
 					continue
 				}
 

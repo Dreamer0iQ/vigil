@@ -1,4 +1,4 @@
-package tools
+package actions
 
 import (
 	"bufio"
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,9 +18,9 @@ import (
 	"vigil/internal/policy"
 )
 
-// defaultIsProtectSystemActive detects whether vigil is running inside a systemd service
+// DefaultIsProtectSystemActive detects whether vigil is running inside a systemd service
 // with ProtectSystem=full (or strict), where /usr or /etc is mounted read-only in our mount namespace.
-func defaultIsProtectSystemActive() bool {
+func DefaultIsProtectSystemActive() bool {
 	if strings.TrimSpace(os.Getenv("INVOCATION_ID")) == "" {
 		return false
 	}
@@ -47,19 +48,13 @@ func defaultIsProtectSystemActive() bool {
 	return false
 }
 
-func runPkgManagerCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
-	if isProtectSystemFn != nil && isProtectSystemFn() {
-		if _, err := lookPathFn("systemd-run"); err == nil {
-			srArgs := make([]string, 0, len(args)+6)
-			srArgs = append(srArgs, "--wait", "--pipe", "--collect", "--property=PrivateTmp=no", "--", name)
-			srArgs = append(srArgs, args...)
-			return runCmdFn(ctx, "systemd-run", srArgs...)
-		}
-	}
-	return runCmdFn(ctx, name, args...)
+// RunPkgManagerCmd runs a package manager command, delegating through systemd-run
+// when running under ProtectSystem=full/strict.
+func RunPkgManagerCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return (execEnv{}).runPkgMgr(ctx, name, args...)
 }
 
-func registerUndoActionTool(r *Registry, deps Deps) {
+func registerUndoActionTool(r core.ToolRegistry, deps Deps) {
 	// 8. undo_action
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
@@ -72,13 +67,13 @@ func registerUndoActionTool(r *Registry, deps Deps) {
 			var p struct {
 				ActionID string `json:"action_id"`
 			}
-			if err := unmarshalStrictLower(args, &p); err != nil || p.ActionID == "" {
+			if err := unmarshalStrictLower(args, &p); err != nil || strings.TrimSpace(p.ActionID) == "" {
 				return "", fmt.Errorf("action_id required")
 			}
 			if deps.Journal == nil {
 				return "", fmt.Errorf("action journal unavailable")
 			}
-			rec, err := deps.Journal.UndoAction(ctx, p.ActionID)
+			rec, err := deps.Journal.UndoAction(ctx, strings.TrimSpace(p.ActionID))
 			if err != nil {
 				return "", err
 			}
@@ -91,8 +86,46 @@ func registerUndoActionTool(r *Registry, deps Deps) {
 	})
 }
 
-func registerCleanCacheActionTool(r *Registry, deps Deps) {
-	// 9. clean_cache (strict allowlisted cache & stale /tmp cleanup)
+func registerConfirmActionTool(r core.ToolRegistry, deps Deps) {
+	// 9. confirm_action
+	r.Register(&funcTool{
+		spec: core.ToolSpec{
+			Name:           "confirm_action",
+			Description:    "Confirm a Dead-Man's Switch journaled action by action_id to disarm its auto-revert timer.",
+			Mode:           core.ToolModeAction,
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"action_id":{"type":"string"}},"required":["action_id"]}`),
+		},
+		fn: func(ctx context.Context, args json.RawMessage) (string, error) {
+			var p struct {
+				ActionID string `json:"action_id"`
+				ID       string `json:"id"`
+			}
+			if err := unmarshalStrictLower(args, &p); err != nil {
+				return "", err
+			}
+			id := strings.TrimSpace(p.ActionID)
+			if id == "" {
+				id = strings.TrimSpace(p.ID)
+			}
+			if id == "" {
+				return "", fmt.Errorf("action_id required")
+			}
+			if deps.Journal == nil {
+				return "", fmt.Errorf("action journal unavailable")
+			}
+			if err := deps.Journal.ConfirmAction(ctx, id); err != nil {
+				return "", err
+			}
+			return mustJSON(map[string]any{
+				"action_id": id,
+				"status":    core.ActionStatusConfirmed,
+			}), nil
+		},
+	})
+}
+
+func registerCleanCacheActionTool(r core.ToolRegistry, deps Deps, env execEnv) {
+	// 10. clean_cache (strict allowlisted cache & stale /tmp cleanup)
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "clean_cache",
@@ -158,7 +191,7 @@ func registerCleanCacheActionTool(r *Registry, deps Deps) {
 			if strings.HasPrefix(target, "/") {
 				statMount = target
 			} else if strings.HasPrefix(target, "docker:") {
-				statMount = detectDockerRootDir(ctx)
+				statMount = env.detectDockerRootDir(ctx)
 			}
 			before := readRootFSInfo(statMount).FreeBytes
 			var rec *core.ActionRecord
@@ -188,27 +221,27 @@ func registerCleanCacheActionTool(r *Registry, deps Deps) {
 				if keepMB > maxJournalKeepMB {
 					keepMB = maxJournalKeepMB
 				}
-				out, err := runCmdFn(ctx, "journalctl", fmt.Sprintf("--vacuum-size=%dM", keepMB))
+				out, err := env.run(ctx, "journalctl", fmt.Sprintf("--vacuum-size=%dM", keepMB))
 				outStr = strings.TrimSpace(string(out))
 				execErr = err
 			case "apt_clean":
-				out, err := runCmdFn(ctx, "apt-get", "clean")
+				out, err := env.run(ctx, "apt-get", "clean")
 				outStr = strings.TrimSpace(string(out))
 				execErr = err
 			case "docker_builder_prune":
-				out, err := runCmdFn(ctx, "docker", "builder", "prune", "-af")
+				out, err := env.run(ctx, "docker", "builder", "prune", "-af")
 				outStr = strings.TrimSpace(string(out))
 				execErr = err
 			case "docker_image_prune":
-				out, err := runCmdFn(ctx, "docker", "image", "prune", "-f")
+				out, err := env.run(ctx, "docker", "image", "prune", "-f")
 				outStr = strings.TrimSpace(string(out))
 				execErr = err
 			case "pkg_cache_clean":
-				removed, err := cleanAllowedPkgCacheCtx(ctx, target)
+				removed, err := cleanAllowedPkgCacheWithRoot(ctx, deps.CacheFSRoot, target)
 				outStr = fmt.Sprintf("removed %d entries inside %s", removed, target)
 				execErr = err
 			case "tmp_stale_clean":
-				removed, skipped, err := cleanStaleTmp(ctx, target, p.MinAgeDays)
+				removed, skipped, err := cleanStaleTmpWithRoot(ctx, deps.CacheFSRoot, target, p.MinAgeDays)
 				outStr = fmt.Sprintf("removed %d stale files from %s (skipped %d open/protected)", removed, target, skipped)
 				execErr = err
 			}
@@ -241,8 +274,8 @@ func registerCleanCacheActionTool(r *Registry, deps Deps) {
 	})
 }
 
-func registerPatchPackageActionTool(r *Registry, deps Deps) {
-	// 10. patch_package (targeted non-removing upgrade for an installed package via apt-get / apk / dnf / yum)
+func registerPatchPackageActionTool(r core.ToolRegistry, deps Deps, env execEnv) {
+	// 11. patch_package (targeted non-removing upgrade for an installed package via apt-get / apk / dnf / yum)
 	r.Register(&funcTool{
 		spec: core.ToolSpec{
 			Name:        "patch_package",
@@ -289,9 +322,9 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 			pkgMgr := ""
 			var targets []string
 			switch {
-			case hasBinary("apt-get"):
+			case env.hasBin("apt-get"):
 				pkgMgr = "apt-get"
-				resolved, rErr := resolveAptTargets(cmdCtx, pkg)
+				resolved, rErr := env.resolveAptTargets(cmdCtx, pkg)
 				if rErr != nil || len(resolved) == 0 {
 					return "", fmt.Errorf("patch_package %s refused (fail-closed): %w", pkg, rErr)
 				}
@@ -301,21 +334,21 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 					}
 				}
 				targets = resolved
-			case hasBinary("apk"):
+			case env.hasBin("apk"):
 				pkgMgr = "apk"
-				if _, err := runCmdFn(cmdCtx, "apk", "info", "-e", "--", pkg); err != nil {
+				if _, err := env.run(cmdCtx, "apk", "info", "-e", "--", pkg); err != nil {
 					return "", fmt.Errorf("patch_package %s refused: package not installed in apk (%w)", pkg, err)
 				}
 				targets = []string{pkg}
-			case hasBinary("dnf"):
+			case env.hasBin("dnf"):
 				pkgMgr = "dnf"
-				if _, err := runCmdFn(cmdCtx, "rpm", "-q", "--", pkg); err != nil {
+				if _, err := env.run(cmdCtx, "rpm", "-q", "--", pkg); err != nil {
 					return "", fmt.Errorf("patch_package %s refused: package not installed in rpm (%w)", pkg, err)
 				}
 				targets = []string{pkg}
-			case hasBinary("yum"):
+			case env.hasBin("yum"):
 				pkgMgr = "yum"
-				if _, err := runCmdFn(cmdCtx, "rpm", "-q", "--", pkg); err != nil {
+				if _, err := env.run(cmdCtx, "rpm", "-q", "--", pkg); err != nil {
 					return "", fmt.Errorf("patch_package %s refused: package not installed in rpm (%w)", pkg, err)
 				}
 				targets = []string{pkg}
@@ -358,7 +391,7 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 			switch pkgMgr {
 			case "apt-get":
 				updCtx, cancelUpd := context.WithTimeout(cmdCtx, 30*time.Second)
-				updOut, updErr := runPkgManagerCmd(updCtx, "env",
+				updOut, updErr := env.runPkgMgr(updCtx, "env",
 					"DEBIAN_FRONTEND=noninteractive",
 					"apt-get", "update", "-qq",
 					"-o", "DPkg::Lock::Timeout=15",
@@ -376,9 +409,9 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 					"-o", "DPkg::Lock::Timeout=15",
 					"--",
 				}, targets...)
-				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", simArgs...)
+				simOut, simErr := env.runPkgMgr(cmdCtx, "env", simArgs...)
 				simOutStr := strings.TrimSpace(string(simOut))
-				if simErr != nil || aptSimulateOutputHasRemovalOrError(simOutStr) {
+				if simErr != nil || AptSimulateOutputHasRemovalOrError(simOutStr) {
 					return failAction(simOutStr, fmt.Errorf("post-update dry-run refused upgrade (conflicts or removals): %v", simErr))
 				}
 
@@ -395,21 +428,21 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 					"--",
 				}
 				cmdArgs = append(cmdArgs, targets...)
-				out, err = runPkgManagerCmd(cmdCtx, "env", cmdArgs...)
+				out, err = env.runPkgMgr(cmdCtx, "env", cmdArgs...)
 			case "apk":
-				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--no-cache", "--", pkg)
+				simOut, simErr := env.runPkgMgr(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--simulate", "--no-cache", "--", pkg)
 				simOutStr := strings.TrimSpace(string(simOut))
-				if simErr != nil || apkSimulateHasDeletion(simOutStr) {
+				if simErr != nil || APKSimulateHasDeletion(simOutStr) {
 					return failAction(simOutStr, fmt.Errorf("apk pre-apply simulate refused upgrade: %v", simErr))
 				}
-				out, err = runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--no-cache", "--", pkg)
+				out, err = env.runPkgMgr(cmdCtx, "env", "LC_ALL=C", "apk", "upgrade", "--no-cache", "--", pkg)
 			case "dnf", "yum":
-				simOut, simErr := runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "--assumeno", "--", pkg)
+				simOut, simErr := env.runPkgMgr(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "--assumeno", "--", pkg)
 				simOutStr := strings.TrimSpace(string(simOut))
-				if rpmSimulateHasRemovalOrError(simOutStr, simErr) {
+				if RPMSimulateHasRemovalOrError(simOutStr, simErr) {
 					return failAction(simOutStr, fmt.Errorf("%s pre-apply simulate refused upgrade (conflicts or removals): %v", pkgMgr, simErr))
 				}
-				out, err = runPkgManagerCmd(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "-y", "--setopt=clean_requirements_on_remove=False", "--", pkg)
+				out, err = env.runPkgMgr(cmdCtx, "env", "LC_ALL=C", pkgMgr, "upgrade", "-y", "--setopt=clean_requirements_on_remove=False", "--", pkg)
 			}
 
 			outStr := strings.TrimSpace(string(out))
@@ -431,12 +464,9 @@ func registerPatchPackageActionTool(r *Registry, deps Deps) {
 	})
 }
 
-func hasBinary(name string) bool {
-	_, err := lookPathFn(name)
-	return err == nil
-}
-
-func aptSimulateOutputHasRemovalOrError(outStr string) bool {
+// AptSimulateOutputHasRemovalOrError reports whether apt-get --simulate output indicates
+// any package removal or dependency resolution error.
+func AptSimulateOutputHasRemovalOrError(outStr string) bool {
 	for _, rawLine := range strings.Split(outStr, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -455,7 +485,8 @@ func aptSimulateOutputHasRemovalOrError(outStr string) bool {
 	return false
 }
 
-func apkSimulateHasDeletion(outStr string) bool {
+// APKSimulateHasDeletion reports whether apk upgrade --simulate output proposes deleting/purging packages.
+func APKSimulateHasDeletion(outStr string) bool {
 	for _, rawLine := range strings.Split(outStr, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, "Deleting ") ||
@@ -468,7 +499,9 @@ func apkSimulateHasDeletion(outStr string) bool {
 	return false
 }
 
-func rpmSimulateHasRemovalOrError(outStr string, simErr error) bool {
+// RPMSimulateHasRemovalOrError reports whether dnf/yum --assumeno output proposes removals,
+// replacements, downgrades, or dependency errors.
+func RPMSimulateHasRemovalOrError(outStr string, simErr error) bool {
 	lower := strings.ToLower(outStr)
 	for _, rawLine := range strings.Split(lower, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -508,16 +541,20 @@ func isInstalledDPKGStatus(status string) bool {
 	return len(s) >= 2 && s[1] == 'i' && (s[0] == 'i' || s[0] == 'h')
 }
 
-// resolveAptTargets maps a Debian/Ubuntu package name (which may be a source package
+// ResolveAptTargets maps a Debian/Ubuntu package name (which may be a source package
 // like "glibc" or "brotli" from OSV advisories) to up to 64 installed binary packages.
 // FAILS CLOSED if dpkg-query fails or pkg does not exactly match an installed binary or
 // source package (NEVER falls back to raw []string{pkg}).
-func resolveAptTargets(ctx context.Context, pkg string) ([]string, error) {
+func ResolveAptTargets(ctx context.Context, pkg string) ([]string, error) {
+	return (execEnv{}).resolveAptTargets(ctx, pkg)
+}
+
+func (e execEnv) resolveAptTargets(ctx context.Context, pkg string) ([]string, error) {
 	pkg = strings.TrimSpace(pkg)
 	if !policy.IsValidPackageName(pkg) {
 		return nil, fmt.Errorf("invalid package name %q", pkg)
 	}
-	resolved, _, err := resolveAptTargetsBatchStrict(ctx, []string{pkg})
+	resolved, _, err := e.resolveAptTargetsBatchStrict(ctx, []string{pkg})
 	if err != nil {
 		return nil, err
 	}
@@ -527,20 +564,24 @@ func resolveAptTargets(ctx context.Context, pkg string) ([]string, error) {
 	return resolved, nil
 }
 
-// resolveAptTargetsBatch resolves one or more Debian/Ubuntu package or source package names
-// to installed binary packages in a single dpkg-query call. Returns deduplicated resolved
-// targets plus human-readable source->binary mapping notes for any source name that expanded
-// to different binary package names. Never synthesizes unmatched raw package names.
-func resolveAptTargetsBatch(ctx context.Context, pkgs []string) ([]string, []string) {
-	resolved, mappings, _ := resolveAptTargetsBatchStrict(ctx, pkgs)
+// ResolveAptTargetsBatch resolves one or more Debian/Ubuntu package or source package names
+// to installed binary packages in a single dpkg-query call.
+func ResolveAptTargetsBatch(ctx context.Context, pkgs []string) ([]string, []string) {
+	resolved, mappings, _ := ResolveAptTargetsBatchStrict(ctx, pkgs)
 	return resolved, mappings
 }
 
-func resolveAptTargetsBatchStrict(ctx context.Context, pkgs []string) ([]string, []string, error) {
+// ResolveAptTargetsBatchStrict resolves one or more Debian/Ubuntu package or source package names
+// to installed binary packages in a single dpkg-query call, returning an error if dpkg-query fails.
+func ResolveAptTargetsBatchStrict(ctx context.Context, pkgs []string) ([]string, []string, error) {
+	return (execEnv{}).resolveAptTargetsBatchStrict(ctx, pkgs)
+}
+
+func (e execEnv) resolveAptTargetsBatchStrict(ctx context.Context, pkgs []string) ([]string, []string, error) {
 	if len(pkgs) == 0 {
 		return nil, nil, nil
 	}
-	out, err := runCmdFn(ctx, "dpkg-query", "-W", "-f=${Status}\t${Package}\t${Source}\n")
+	out, err := e.run(ctx, "dpkg-query", "-W", "-f=${Status}\t${Package}\t${Source}\n")
 	if err != nil {
 		return nil, nil, fmt.Errorf("dpkg-query failed: %w", err)
 	}
@@ -616,19 +657,48 @@ func resolveAptTargetsBatchStrict(ctx context.Context, pkgs []string) ([]string,
 
 const defaultPatchPackageTimeout = 5 * time.Minute
 
-func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
-	registerFirewallReverter(j)
+// RegisterDefaultReverters registers rollback handlers for all reversible host actions,
+// enforcing PolicyGuard and anti-lockout invariants on every snapshot before reverting.
+func RegisterDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
+	RegisterDefaultRevertersWithDeps(j, Deps{Guard: guard})
+}
+
+// RegisterDefaultRevertersWithDeps registers rollback handlers using custom Deps hooks
+// (e.g. from execd.NewPrivilegedRegistry) while enforcing PolicyGuard on every reverter.
+func RegisterDefaultRevertersWithDeps(j *policy.Journal, deps Deps) {
+	if j == nil {
+		return
+	}
+	guard := deps.Guard
+	env := newExecEnv(deps)
+
+	registerFirewallReverter(j, guard, env)
 
 	j.RegisterReverter("freeze_process", func(ctx context.Context, rec core.ActionRecord) error {
 		var snap struct {
 			PID       int    `json:"pid"`
 			Op        string `json:"op"`
+			Name      string `json:"name"`
 			StartTime uint64 `json:"starttime"`
 		}
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
-		if snap.Op == "freeze" && snap.PID > 1 {
+		if snap.PID <= 1 {
+			return fmt.Errorf("%w: invalid pid %d in freeze_process snapshot", policy.ErrActionNotUndoable, snap.PID)
+		}
+		if snap.Op != "freeze" && snap.Op != "resume" {
+			return fmt.Errorf("%w: unsupported freeze_process op %q in snapshot", policy.ErrActionNotUndoable, snap.Op)
+		}
+		if guard != nil {
+			if err := guard.CheckAction("freeze_process", strconv.Itoa(snap.PID), map[string]any{"pid": snap.PID, "op": "resume", "name": snap.Name}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+			if guard.IsProtectedProcess(snap.PID, snap.Name, false) {
+				return fmt.Errorf("%w: policy denied: refusing to signal protected process pid=%d", policy.ErrActionNotUndoable, snap.PID)
+			}
+		}
+		if snap.Op == "freeze" {
 			if snap.StartTime == 0 {
 				return fmt.Errorf("%w: freeze_process snapshot for pid %d missing starttime; refusing SIGCONT", policy.ErrActionNotUndoable, snap.PID)
 			}
@@ -652,45 +722,82 @@ func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
+		if snap.Op == "restart" {
+			return fmt.Errorf("%w: systemd restart is not reversible", policy.ErrActionNotUndoable)
+		}
 		unit := strings.TrimSpace(snap.Unit)
 		if !policy.IsAllowedSystemdActionUnit(unit) {
-			return fmt.Errorf("invalid systemd unit in snapshot: %q", snap.Unit)
+			return fmt.Errorf("%w: invalid systemd unit in snapshot: %q", policy.ErrActionNotUndoable, snap.Unit)
 		}
+		var revertOp string
+		switch snap.Op {
+		case "stop":
+			revertOp = "start"
+		case "start":
+			revertOp = "stop"
+		case "disable":
+			revertOp = "enable"
+		case "enable":
+			revertOp = "disable"
+		default:
+			return fmt.Errorf("%w: unsupported systemd_action op in snapshot: %q", policy.ErrActionNotUndoable, snap.Op)
+		}
+
+		// Re-validate BOTH original snapshot op and the revert op through PolicyGuard
+		// plus fail-closed systemd alias resolution BEFORE executing any systemctl mutation.
+		if guard != nil {
+			if err := guard.CheckAction("systemd_action", unit, map[string]any{"op": snap.Op, "unit": unit}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+			if err := guard.CheckAction("systemd_action", unit, map[string]any{"op": revertOp, "unit": unit}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+		}
+		showOut, showErr := env.run(ctx, "systemctl", "show", "--property=Id,Names", "--value", "--", unit)
+		if showErr != nil {
+			return fmt.Errorf("%w: policy denied: %w: refusing to revert systemd unit %q (alias resolution failed: %v)", policy.ErrActionNotUndoable, policy.ErrAntiLockout, unit, showErr)
+		}
+		resolvedID, resolvedNames := policy.ParseSystemdShowOutput(string(showOut))
+		if err := policy.CheckResolvedSystemdUnit(snap.Op, unit, resolvedID, resolvedNames); err != nil {
+			return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+		}
+		if err := policy.CheckResolvedSystemdUnit(revertOp, unit, resolvedID, resolvedNames); err != nil {
+			return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+		}
+
 		switch snap.Op {
 		case "stop":
 			if snap.PrevState == "active" {
-				_, err := runCmdFn(ctx, "systemctl", "start", unit)
+				_, err := env.run(ctx, "systemctl", "start", unit)
 				return err
 			}
 		case "start":
 			if snap.PrevState == "inactive" || snap.PrevState == "failed" || snap.PrevState == "dead" {
-				_, err := runCmdFn(ctx, "systemctl", "stop", unit)
+				_, err := env.run(ctx, "systemctl", "stop", unit)
 				return err
 			}
 		case "disable":
 			if snap.PrevEnabled == "enabled" {
-				_, err := runCmdFn(ctx, "systemctl", "enable", unit)
+				_, err := env.run(ctx, "systemctl", "enable", unit)
 				return err
 			}
 			if snap.PrevEnabled == "enabled-runtime" {
 				// Preserve runtime-only enablement without converting to permanent `enable`.
-				_, err := runCmdFn(ctx, "systemctl", "enable", "--runtime", unit)
+				_, err := env.run(ctx, "systemctl", "enable", "--runtime", unit)
 				return err
 			}
 		case "enable":
 			if snap.PrevEnabled == "disabled" {
-				_, err := runCmdFn(ctx, "systemctl", "disable", unit)
+				_, err := env.run(ctx, "systemctl", "disable", unit)
 				return err
 			}
 			if snap.PrevEnabled == "enabled-runtime" {
-				if _, err := runCmdFn(ctx, "systemctl", "disable", unit); err != nil {
+				if _, err := env.run(ctx, "systemctl", "disable", unit); err != nil {
 					return err
 				}
-				_, err := runCmdFn(ctx, "systemctl", "enable", "--runtime", unit)
+				_, err := env.run(ctx, "systemctl", "enable", "--runtime", unit)
 				return err
 			}
-		case "restart":
-			return fmt.Errorf("%w: systemd restart is not reversible", policy.ErrActionNotUndoable)
 		}
 		return nil
 	})
@@ -704,29 +811,67 @@ func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
+		if snap.Op == "restart" {
+			return fmt.Errorf("%w: docker restart is not reversible", policy.ErrActionNotUndoable)
+		}
 		container := strings.TrimSpace(snap.Container)
 		if container == "" || strings.HasPrefix(container, "-") {
-			return fmt.Errorf("invalid docker container in snapshot: %q", snap.Container)
+			return fmt.Errorf("%w: invalid docker container in snapshot: %q", policy.ErrActionNotUndoable, snap.Container)
 		}
+		var revertOp string
+		switch snap.Op {
+		case "stop":
+			revertOp = "start"
+		case "start":
+			revertOp = "stop"
+		case "pause":
+			revertOp = "unpause"
+		default:
+			return fmt.Errorf("%w: unsupported docker_action op in snapshot: %q", policy.ErrActionNotUndoable, snap.Op)
+		}
+
+		selfCID := ""
+		if selfContainerIDFn != nil {
+			selfCID = selfContainerIDFn()
+		}
+		if policy.IsProtectedDockerTarget(container, selfCID) {
+			return fmt.Errorf("%w: policy denied: %w: refusing to revert protected container %q", policy.ErrActionNotUndoable, policy.ErrAntiLockout, container)
+		}
+		if guard != nil {
+			if err := guard.CheckAction("docker_action", container, map[string]any{"op": snap.Op, "container": container}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+			if err := guard.CheckAction("docker_action", container, map[string]any{"op": revertOp, "container": container}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+		}
+		if revertOp == "stop" {
+			meta, inspectErr := env.inspectDockerContainer(ctx, container)
+			if inspectErr != nil || !meta.inspected {
+				return fmt.Errorf("%w: policy denied: %w: refusing to stop unverified container %q during revert (docker inspect failed: %v)", policy.ErrActionNotUndoable, policy.ErrAntiLockout, container, inspectErr)
+			}
+			if policy.IsProtectedDockerMeta(meta.name, meta.image, meta.id, selfCID) {
+				return fmt.Errorf("%w: policy denied: %w: refusing to stop protected container %q during revert", policy.ErrActionNotUndoable, policy.ErrAntiLockout, container)
+			}
+		}
+
 		prev := strings.ToLower(strings.TrimSpace(snap.PrevState))
 		switch snap.Op {
 		case "stop":
 			if prev == "" || prev == "running" || prev == "restarting" {
-				_, err := runCmdFn(ctx, "docker", "start", container)
+				_, err := env.run(ctx, "docker", "start", container)
 				return err
 			}
 		case "start":
 			if prev != "running" {
-				_, err := runCmdFn(ctx, "docker", "stop", container)
+				_, err := env.run(ctx, "docker", "stop", container)
 				return err
 			}
 		case "pause":
 			if prev != "paused" {
-				_, err := runCmdFn(ctx, "docker", "unpause", container)
+				_, err := env.run(ctx, "docker", "unpause", container)
 				return err
 			}
-		case "restart":
-			return fmt.Errorf("%w: docker restart is not reversible", policy.ErrActionNotUndoable)
 		}
 		return nil
 	})
@@ -739,22 +884,27 @@ func registerDefaultReverters(j *policy.Journal, guard core.PolicyGuard) {
 		if err := json.Unmarshal([]byte(rec.SnapshotJSON), &snap); err != nil {
 			return err
 		}
+		canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(snap.IP)
+		if !ok {
+			return fmt.Errorf("%w: invalid IP in crowdsec_ban snapshot: %q", policy.ErrActionNotUndoable, snap.IP)
+		}
+		if guard != nil {
+			if err := guard.CheckAction("crowdsec_ban", canonical, map[string]any{"ip": canonical}); err != nil {
+				return fmt.Errorf("%w: policy denied revert: %w", policy.ErrActionNotUndoable, err)
+			}
+		}
 		if snap.Preexisting {
 			// Operator already had a CrowdSec ban for this IP before vigil ran; do not delete it.
 			return nil
 		}
-		canonical, isCIDR, _, ok := policy.NormalizeBlockTarget(snap.IP)
-		if !ok {
-			return fmt.Errorf("invalid IP in crowdsec_ban snapshot: %q", snap.IP)
-		}
-		if _, err := lookPathFn("cscli"); err != nil {
+		if _, err := env.look("cscli"); err != nil {
 			return fmt.Errorf("cscli not available to revert ban for %s", canonical)
 		}
 		flag := "--ip"
 		if isCIDR {
 			flag = "--range"
 		}
-		_, err := runCmdFn(ctx, "cscli", "decisions", "delete", flag, canonical)
+		_, err := env.run(ctx, "cscli", "decisions", "delete", flag, canonical)
 		return err
 	})
 }

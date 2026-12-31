@@ -315,7 +315,18 @@ func (s *Server) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 }
 
+func (s *Server) registerPeerRefresh(cred PeerCred) {
+	if s.cfg.Fanotify == nil || cred.PID <= 0 {
+		return
+	}
+	pid := int(cred.PID)
+	if st, exe, ok := s.cfg.Fanotify.readPeerIdentity(pid); ok {
+		s.cfg.Fanotify.RefreshPeerPID(pid, st, exe, defaultPeerRefreshTTL)
+	}
+}
+
 func (s *Server) handlePing(conn *net.UnixConn, cred PeerCred, req Request) {
+	s.registerPeerRefresh(cred)
 	var fStatus FanotifyStatus
 	if s.cfg.Fanotify != nil {
 		fStatus = s.cfg.Fanotify.Status()
@@ -362,6 +373,14 @@ func (s *Server) handleStreamMayday(ctx context.Context, conn *net.UnixConn, cre
 	if s.cfg.Fanotify == nil {
 		s.writeError(conn, OpStreamMayday, req.RequestID, ErrCodeUnavailable, "fanotify relay is not enabled")
 		return
+	}
+
+	if cred.PID > 0 {
+		pid := int(cred.PID)
+		if st, exe, ok := s.cfg.Fanotify.readPeerIdentity(pid); ok {
+			s.cfg.Fanotify.AllowPeerPID(pid, st, exe)
+			defer s.cfg.Fanotify.RevokePeerPID(pid)
+		}
 	}
 
 	ch, unsub := s.cfg.Fanotify.Subscribe(defaultMaydaySubscriberBuf)
@@ -420,6 +439,7 @@ func (s *Server) handleStreamMayday(ctx context.Context, conn *net.UnixConn, cre
 //  4. Execution via core.ToolRegistry with allowAction=true and canonical lowercase JSON args
 //  5. Secret redaction before sending response
 func (s *Server) handleExecuteAction(ctx context.Context, conn *net.UnixConn, cred PeerCred, req Request) {
+	s.registerPeerRefresh(cred)
 	toolName := strings.TrimSpace(req.Tool)
 	lowerTool := strings.ToLower(toolName)
 

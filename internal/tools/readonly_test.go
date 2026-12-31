@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"vigil/internal/actions"
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/execsafe"
@@ -26,10 +27,8 @@ import (
 
 func TestAdversarialReadOnlyToolsHardening(t *testing.T) {
 	ctx := context.Background()
-	origLook := lookPathFn
 	origJctl := runJournalctlFn
 	t.Cleanup(func() {
-		lookPathFn = origLook
 		runJournalctlFn = origJctl
 	})
 
@@ -60,7 +59,10 @@ func TestAdversarialReadOnlyToolsHardening(t *testing.T) {
 	}
 
 	// 3. read_config_snippet unified denylist blocks .env, .env.*, .p12, .pfx, .jks, .kdbx, id_ecdsa, id_dsa.
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	nginxDir := filepath.Join(base, "etc", "nginx")
 	if err := os.MkdirAll(nginxDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -104,21 +106,10 @@ func TestAdversarialReadOnlyToolsHardening(t *testing.T) {
 	if resFresh.IsError {
 		t.Fatalf("get_survival fresh failed: %+v", resFresh)
 	}
-	// Verify Docker dangling-only image parsing when docker images -f dangling=true returns smaller size than system df Reclaimable.
-	dfJSON := `{"Type":"Images","Size":"3.0GB","Reclaimable":"2.0GB (66%)"}` + "\n" +
-		`{"Type":"Containers","Size":"100MB","Reclaimable":"0B"}`
-	danglingSz := parseDockerDanglingImagesSize([]byte("25MB\n15MB\n"))
-	cands, prot := parseDockerSystemDFWithDangling([]byte(dfJSON), "/mnt/docker-data", danglingSz)
-	if len(cands) != 1 || cands[0].Op != "docker_image_prune" || cands[0].SizeBytes != 40_000_000 {
-		t.Fatalf("expected dangling-only 40MB image candidate, got %+v", cands)
-	}
-	if len(prot) != 1 || prot[0].Path != "/mnt/docker-data" {
-		t.Fatalf("expected custom DockerRootDir /mnt/docker-data in protected dirs, got %+v", prot)
-	}
 }
 
 func TestReadOnlyDeniedPathsAndReadLogsKeepsTail(t *testing.T) {
-	// 1. htpasswd, .htpasswd, and *.env denied in BOTH isDeniedConfigName and isDeniedEvidencePath.
+	// 1. htpasswd, .htpasswd, and *.env denied in BOTH isDeniedConfigName and actions.IsDeniedEvidenceSecretPath.
 	for _, p := range []string{
 		"/etc/nginx/htpasswd",
 		"/etc/nginx/.htpasswd",
@@ -128,8 +119,8 @@ func TestReadOnlyDeniedPathsAndReadLogsKeepsTail(t *testing.T) {
 		"/etc/systemd/system/service.env.local",
 		"/tmp/staging.env",
 	} {
-		if !isDeniedEvidencePath(p) {
-			t.Fatalf("expected isDeniedEvidencePath(%q) = true", p)
+		if !actions.IsDeniedEvidenceSecretPath(p) {
+			t.Fatalf("expected actions.IsDeniedEvidenceSecretPath(%q) = true", p)
 		}
 		if !isDeniedConfigName(p) {
 			t.Fatalf("expected isDeniedConfigName(%q) = true", p)
@@ -152,18 +143,17 @@ func TestReadOnlyDeniedPathsAndReadLogsKeepsTail(t *testing.T) {
 	}
 
 	// 3. read_logs through Registry.Execute keeps the NEWEST tail lines when output exceeds 16KB!
-	origLook := lookPathFn
-	origJctl := runJournalctlFn
-	t.Cleanup(func() {
-		lookPathFn = origLook
-		runJournalctlFn = origJctl
-	})
-	lookPathFn = func(file string) (string, error) {
+	restoreLook := actions.SetCmdHooks(func(file string) (string, error) {
 		if file == "journalctl" {
 			return "/usr/bin/journalctl", nil
 		}
 		return "", os.ErrNotExist
-	}
+	}, nil)
+	origJctl := runJournalctlFn
+	t.Cleanup(func() {
+		restoreLook()
+		runJournalctlFn = origJctl
+	})
 	var sb strings.Builder
 	sb.WriteString("FIRST_OLDEST_LINE_0001\n")
 	for i := 0; i < 400; i++ {
@@ -605,7 +595,10 @@ func TestLoopbackProbeHostNormalization(t *testing.T) {
 }
 
 func TestReadConfigSnippetDirListingAndENOENTHints(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	nginxDir := filepath.Join(base, "etc", "nginx")
 	sitesEnabled := filepath.Join(nginxDir, "sites-enabled")
 	if err := os.MkdirAll(sitesEnabled, 0o755); err != nil {
@@ -874,9 +867,9 @@ func TestOpenRegularNoFollowRejectsSymlinkFIFOAndDir(t *testing.T) {
 	}
 
 	// 1. Regular file opens and reads cleanly.
-	f, err := openRegularNoFollow(regPath)
+	f, err := actions.OpenRegularNoFollow(regPath)
 	if err != nil {
-		t.Fatalf("openRegularNoFollow(regular): %v", err)
+		t.Fatalf("OpenRegularNoFollow(regular): %v", err)
 	}
 	data, err := io.ReadAll(f)
 	_ = f.Close()
@@ -885,23 +878,23 @@ func TestOpenRegularNoFollowRejectsSymlinkFIFOAndDir(t *testing.T) {
 	}
 
 	// 2. Symlink MUST be rejected atomically by O_NOFOLLOW (ELOOP).
-	if sf, err := openRegularNoFollow(symPath); err == nil {
+	if sf, err := actions.OpenRegularNoFollow(symPath); err == nil {
 		_ = sf.Close()
-		t.Fatal("expected openRegularNoFollow to reject symlink with O_NOFOLLOW")
+		t.Fatal("expected OpenRegularNoFollow to reject symlink with O_NOFOLLOW")
 	} else if !errors.Is(err, syscall.ELOOP) {
 		t.Fatalf("expected ELOOP on symlink, got: %v", err)
 	}
 
 	// 3. FIFO MUST be rejected without hanging (O_NONBLOCK + !Mode().IsRegular()).
-	if ff, err := openRegularNoFollow(fifoPath); err == nil {
+	if ff, err := actions.OpenRegularNoFollow(fifoPath); err == nil {
 		_ = ff.Close()
-		t.Fatal("expected openRegularNoFollow to reject FIFO")
+		t.Fatal("expected OpenRegularNoFollow to reject FIFO")
 	}
 
 	// 4. Directory MUST be rejected (!Mode().IsRegular()).
-	if df, err := openRegularNoFollow(dirPath); err == nil {
+	if df, err := actions.OpenRegularNoFollow(dirPath); err == nil {
 		_ = df.Close()
-		t.Fatal("expected openRegularNoFollow to reject directory")
+		t.Fatal("expected OpenRegularNoFollow to reject directory")
 	}
 }
 
@@ -972,9 +965,9 @@ func TestOpenRegularNoFollowInRootBlocksIntermediateSymlinkEscape(t *testing.T) 
 	}
 
 	// 1. Valid regular file inside root opens cleanly.
-	f, err := openRegularNoFollowInRoot(rootDir, filepath.Join("sub", "good.txt"))
+	f, err := actions.OpenRegularNoFollowInRoot(rootDir, filepath.Join("sub", "good.txt"))
 	if err != nil {
-		t.Fatalf("openRegularNoFollowInRoot(valid): %v", err)
+		t.Fatalf("OpenRegularNoFollowInRoot(valid): %v", err)
 	}
 	data, err := io.ReadAll(f)
 	_ = f.Close()
@@ -983,33 +976,39 @@ func TestOpenRegularNoFollowInRootBlocksIntermediateSymlinkEscape(t *testing.T) 
 	}
 
 	// 2. Intermediate symlink escaping rootDir MUST be rejected by os.OpenRoot.
-	if ef, err := openRegularNoFollowInRoot(rootDir, filepath.Join("swapdir", "secret.txt")); err == nil {
+	if ef, err := actions.OpenRegularNoFollowInRoot(rootDir, filepath.Join("swapdir", "secret.txt")); err == nil {
 		_ = ef.Close()
 		t.Fatal("expected os.OpenRoot to block intermediate symlink escape")
 	}
 
 	// 3. Final-component symlink inside rootDir MUST be rejected by O_NOFOLLOW.
-	if lf, err := openRegularNoFollowInRoot(rootDir, filepath.Join("sub", "link.txt")); err == nil {
+	if lf, err := actions.OpenRegularNoFollowInRoot(rootDir, filepath.Join("sub", "link.txt")); err == nil {
 		_ = lf.Close()
 		t.Fatal("expected O_NOFOLLOW to reject final-component symlink inside root")
 	}
 
 	// 4. FIFO inside rootDir MUST be rejected without hanging.
-	if ff, err := openRegularNoFollowInRoot(rootDir, filepath.Join("sub", "pipe.fifo")); err == nil {
+	if ff, err := actions.OpenRegularNoFollowInRoot(rootDir, filepath.Join("sub", "pipe.fifo")); err == nil {
 		_ = ff.Close()
-		t.Fatal("expected openRegularNoFollowInRoot to reject FIFO")
+		t.Fatal("expected OpenRegularNoFollowInRoot to reject FIFO")
 	}
 
 	// 5. Directory inside rootDir MUST be rejected.
-	if df, err := openRegularNoFollowInRoot(rootDir, "sub"); err == nil {
+	if df, err := actions.OpenRegularNoFollowInRoot(rootDir, "sub"); err == nil {
 		_ = df.Close()
-		t.Fatal("expected openRegularNoFollowInRoot to reject directory")
+		t.Fatal("expected OpenRegularNoFollowInRoot to reject directory")
 	}
 }
 
 func TestReadConfigSnippetOpenRootAndSymlinkEscape(t *testing.T) {
-	base := t.TempDir()
-	outside := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	nginxDir := filepath.Join(base, "etc", "nginx")
 	confDir := filepath.Join(nginxDir, "conf.d")

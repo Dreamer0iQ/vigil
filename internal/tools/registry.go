@@ -7,8 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"vigil/internal/actions"
 	"vigil/internal/collector"
 	"vigil/internal/core"
 	"vigil/internal/policy"
@@ -116,15 +115,38 @@ func NewRegistry(deps Deps) *Registry {
 		nodeID:   deps.NodeID,
 		dataDir:  deps.DataDir,
 	}
-	if r.dataDir != "" {
-		_ = os.MkdirAll(filepath.Join(r.dataDir, "evidence"), 0o700)
-	}
 	registerReadOnlyTools(r, deps)
-	registerActionTools(r, deps)
+	actions.RegisterActionTools(r, actions.Deps{
+		NodeID:           deps.NodeID,
+		DataDir:          deps.DataDir,
+		Store:            deps.Store,
+		Guard:            deps.Guard,
+		Journal:          deps.Journal,
+		Redactor:         red,
+		CaptureSocketsFn: captureProcSockets,
+	})
 	if r.journal != nil {
-		registerDefaultReverters(r.journal, deps.Guard)
+		actions.RegisterDefaultReverters(r.journal, deps.Guard)
 	}
 	return r
+}
+
+func captureProcSockets(pid int) any {
+	inodes := collector.BuildInodePIDMap("/proc")
+	var socks []collector.TCPConn
+	for _, f := range []struct{ path, proto string }{{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"}} {
+		rows, _ := collector.ParseProcNetTCP(f.path, f.proto)
+		for _, row := range rows {
+			row.PID = inodes[row.Inode]
+			if pid == 0 || row.PID == pid {
+				socks = append(socks, row)
+			}
+			if len(socks) >= 100 {
+				break
+			}
+		}
+	}
+	return socks
 }
 
 // NewEmptyRegistry creates a Registry with no pre-registered tools (useful for unit tests).

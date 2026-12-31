@@ -11,7 +11,7 @@ Group=vigil-agent
 # Never load EnvironmentFile in root vigil-execd so unprivileged/hub config cannot inject env vars into root.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=GOMEMLIMIT=64MiB
-ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigil/config.yaml --allow-user vigil-agent --socket-group vigil-agent
+ExecStart=/usr/bin/vigil-execd --socket /run/vigil/execd.sock --config /etc/vigil/config.yaml --data-dir /var/lib/vigil-execd --allow-user vigil-agent --socket-group vigil-agent
 Restart=on-failure
 RestartSec=3
 

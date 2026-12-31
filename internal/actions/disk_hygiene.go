@@ -1,4 +1,4 @@
-package tools
+package actions
 
 import (
 	"bufio"
@@ -317,12 +317,16 @@ func InspectDiskUsage(ctx context.Context) (DiskHygieneReport, error) {
 }
 
 func detectDockerRootDir(ctx context.Context) string {
-	if _, err := lookPathFn("docker"); err != nil {
+	return (execEnv{}).detectDockerRootDir(ctx)
+}
+
+func (e execEnv) detectDockerRootDir(ctx context.Context) string {
+	if _, err := e.look("docker"); err != nil {
 		return "/var/lib/docker"
 	}
 	infoCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := runCmdFn(infoCtx, "docker", "info", "--format", "{{.DockerRootDir}}")
+	out, err := e.run(infoCtx, "docker", "info", "--format", "{{.DockerRootDir}}")
 	if err != nil {
 		return "/var/lib/docker"
 	}
@@ -1352,6 +1356,10 @@ func cleanAllowedPkgCache(logicalTarget string) (int, error) {
 }
 
 func cleanAllowedPkgCacheCtx(ctx context.Context, logicalTarget string) (int, error) {
+	return cleanAllowedPkgCacheWithRoot(ctx, "", logicalTarget)
+}
+
+func cleanAllowedPkgCacheWithRoot(ctx context.Context, fsRoot, logicalTarget string) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1365,7 +1373,9 @@ func cleanAllowedPkgCacheCtx(ctx context.Context, logicalTarget string) (int, er
 	}
 
 	baseFS := "/"
-	if diskHygieneFSRoot != "" {
+	if strings.TrimSpace(fsRoot) != "" {
+		baseFS = strings.TrimSpace(fsRoot)
+	} else if diskHygieneFSRoot != "" {
 		baseFS = diskHygieneFSRoot
 	}
 	segments := strings.Split(strings.TrimPrefix(clean, "/"), "/")
@@ -1396,6 +1406,10 @@ func cleanAllowedPkgCacheCtx(ctx context.Context, logicalTarget string) (int, er
 // unlinkat so symlink swaps (even targeting paths inside /tmp) can NEVER redirect unlinks.
 // Fails closed if open-FD/maps enumeration was truncated or unreadable.
 func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (int, int, error) {
+	return cleanStaleTmpWithRoot(ctx, "", logicalTarget, minAgeDays)
+}
+
+func cleanStaleTmpWithRoot(ctx context.Context, fsRoot, logicalTarget string, minAgeDays int) (int, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1420,7 +1434,9 @@ func cleanStaleTmp(ctx context.Context, logicalTarget string, minAgeDays int) (i
 	}
 
 	baseFS := "/"
-	if diskHygieneFSRoot != "" {
+	if strings.TrimSpace(fsRoot) != "" {
+		baseFS = strings.TrimSpace(fsRoot)
+	} else if diskHygieneFSRoot != "" {
 		baseFS = diskHygieneFSRoot
 	}
 	rootFD, err := openNoFollowDirFD(baseFS, strings.Split(strings.TrimPrefix(clean, "/"), "/"))

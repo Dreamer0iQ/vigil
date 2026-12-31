@@ -1,6 +1,6 @@
 //go:build linux
 
-package tools
+package actions
 
 import (
 	"context"
@@ -201,7 +201,7 @@ func TestV050Medium42FreezeUndoAndKillEndToEndWithPIDFD(t *testing.T) {
 
 	guard := policy.NewGuard(config.DefaultConfig())
 	guard.SetActiveSSHIPsFunc(func() []string { return nil })
-	reg := NewRegistry(Deps{NodeID: "linux-pidfd", DataDir: tmp, Store: st, Guard: guard, Journal: j})
+	reg := newTestRegistry(Deps{NodeID: "linux-pidfd", DataDir: tmp, Store: st, Guard: guard, Journal: j})
 
 	// 1. freeze_process uses real pidfd to send SIGSTOP.
 	frRes := reg.Execute(ctx, core.ToolCall{

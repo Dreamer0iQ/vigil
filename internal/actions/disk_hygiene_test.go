@@ -1,4 +1,4 @@
-package tools
+package actions
 
 import (
 	"context"
@@ -10,6 +10,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"vigil/internal/config"
+	"vigil/internal/core"
+	"vigil/internal/policy"
 )
 
 func TestIsAllowedPkgCachePath(t *testing.T) {
@@ -235,7 +239,7 @@ func TestInspectDiskUsageAndSafeCleanup(t *testing.T) {
 	}
 
 	// Action tool validation checks.
-	reg := NewRegistry(Deps{NodeID: "test-node"})
+	reg := newTestRegistry(Deps{NodeID: "test-node"})
 
 	cleanTool, ok := reg.Get("clean_cache")
 	if !ok {
@@ -738,5 +742,112 @@ func TestDiskHygieneProtectedDataDirsDockerDFAndGNUDFAlignment(t *testing.T) {
 	// used = (2557911 - 144803) * 4096 = 9,884,090,368; avail = 93,253,632; used/(used+avail) = 99.065% -> 99.1%
 	if fsInfo.UsedPct < 99.0 || fsInfo.UsedPct > 99.2 {
 		t.Fatalf("readRootFSInfo UsedPct = %.1f%%, want ~99.1%% (GNU df aligned)", fsInfo.UsedPct)
+	}
+
+	// 4. Dangling-only image size overrides total Reclaimable so named rollback images are never counted.
+	dfDangling := `{"Type":"Images","Size":"3.0GB","Reclaimable":"2.0GB (66%)"}` + "\n" +
+		`{"Type":"Containers","Size":"100MB","Reclaimable":"0B"}`
+	danglingSz := parseDockerDanglingImagesSize([]byte("25MB\n15MB\n"))
+	dCands, dProt := parseDockerSystemDFWithDangling([]byte(dfDangling), "/mnt/docker-data", danglingSz)
+	if len(dCands) != 1 || dCands[0].Op != "docker_image_prune" || dCands[0].SizeBytes != 40_000_000 {
+		t.Fatalf("expected dangling-only 40MB image candidate, got %+v", dCands)
+	}
+	if len(dProt) != 1 || dProt[0].Path != "/mnt/docker-data" {
+		t.Fatalf("expected custom DockerRootDir /mnt/docker-data in protected dirs, got %+v", dProt)
+	}
+}
+
+func TestCleanCacheParentAndLeafSymlinkRejection(t *testing.T) {
+	oldOpenFDs := readOpenFDsFn
+	readOpenFDsFn = func() (map[string]struct{}, bool) { return map[string]struct{}{}, false }
+	defer func() { readOpenFDsFn = oldOpenFDs }()
+
+	baseTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	fakeRoot := filepath.Join(baseTmp, "rootfs")
+	outsideDir := filepath.Join(baseTmp, "protected-outside")
+	if err := os.MkdirAll(filepath.Join(outsideDir, "pip"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outsideDir, ".cache", "pip"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	preciousParent := filepath.Join(outsideDir, "pip", "precious.txt")
+	preciousAncestor := filepath.Join(outsideDir, ".cache", "pip", "precious_anc.txt")
+	preciousLeaf := filepath.Join(outsideDir, "precious_leaf.txt")
+	for _, f := range []string{preciousParent, preciousAncestor, preciousLeaf} {
+		if err := os.WriteFile(f, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alicePip := filepath.Join(fakeRoot, "home", "alice", ".cache", "pip")
+	if err := os.MkdirAll(alicePip, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleWheel := filepath.Join(alicePip, "old.whl")
+	if err := os.WriteFile(staleWheel, []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bobHome := filepath.Join(fakeRoot, "home", "bob")
+	if err := os.MkdirAll(bobHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(bobHome, ".cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(fakeRoot, "home", "dave")); err != nil {
+		t.Fatal(err)
+	}
+	carolCache := filepath.Join(fakeRoot, "home", "carol", ".cache")
+	if err := os.MkdirAll(carolCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(carolCache, "pip")); err != nil {
+		t.Fatal(err)
+	}
+
+	guard := policy.NewGuard(config.DefaultConfig())
+	reg := newTestRegistry(Deps{
+		NodeID:      "node-cache",
+		Guard:       guard,
+		CacheFSRoot: fakeRoot,
+	})
+	ctx := context.Background()
+
+	okRes := reg.Execute(ctx, core.ToolCall{
+		ID:        "cc-ok",
+		Name:      "clean_cache",
+		Arguments: `{"op":"pkg_cache_clean","target":"/home/alice/.cache/pip"}`,
+	}, true)
+	if okRes.IsError {
+		t.Fatalf("expected valid pkg_cache_clean to succeed, got: %s", okRes.Content)
+	}
+	if _, err := os.Stat(staleWheel); !os.IsNotExist(err) {
+		t.Fatalf("expected stale wheel to be removed, stat err=%v", err)
+	}
+
+	for _, target := range []string{
+		"/home/bob/.cache/pip",
+		"/home/dave/.cache/pip",
+		"/home/carol/.cache/pip",
+	} {
+		res := reg.Execute(ctx, core.ToolCall{
+			ID:        "cc-sym",
+			Name:      "clean_cache",
+			Arguments: `{"op":"pkg_cache_clean","target":"` + target + `"}`,
+		}, true)
+		if !res.IsError {
+			t.Fatalf("clean_cache MUST reject symlinked target %q, got success: %s", target, res.Content)
+		}
+	}
+	for _, keep := range []string{preciousParent, preciousAncestor, preciousLeaf} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("protected file %q was deleted or missing: %v", keep, err)
+		}
 	}
 }

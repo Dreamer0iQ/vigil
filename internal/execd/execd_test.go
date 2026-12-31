@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -662,7 +663,10 @@ func TestConfirmActionOverUnixSocketDisarmsDeadman(t *testing.T) {
 			}
 			return "", errors.New("not found")
 		},
-		RunCmd: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "ufw" && len(args) > 0 && args[0] == "status" {
+				return []byte("Status: active\n"), nil
+			}
 			if name == "ufw" && len(args) > 0 && args[0] == "delete" {
 				revertCmds.Add(1)
 			}
@@ -707,5 +711,263 @@ func TestConfirmActionOverUnixSocketDisarmsDeadman(t *testing.T) {
 	time.Sleep(220 * time.Millisecond)
 	if reverted.Load() != 0 || revertCmds.Load() != 0 {
 		t.Fatalf("confirmed action should NOT auto-revert: reverted=%d revertCmds=%d", reverted.Load(), revertCmds.Load())
+	}
+}
+
+func TestPrivilegedRegistryCanonicalWiring(t *testing.T) {
+	dataDir := t.TempDir()
+	guard := policy.NewGuard(config.DefaultConfig())
+	journal := policy.NewJournal(dataDir, nil, 5)
+	journal.SetUseSystemdRun(false)
+	defer journal.Close()
+
+	var cmds [][]string
+	reg := NewPrivilegedRegistry(PrivilegedDeps{
+		NodeID:  "node-priv",
+		DataDir: dataDir,
+		Guard:   guard,
+		Journal: journal,
+		LookPath: func(bin string) (string, error) {
+			if bin == "ufw" {
+				return "/usr/sbin/ufw", nil
+			}
+			return "", errors.New("not found")
+		},
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if name == "ufw" && len(args) > 0 && args[0] == "status" {
+				return []byte("Status: active\n"), nil
+			}
+			return []byte("ok"), nil
+		},
+	})
+
+	// All 11 DefaultAllowedActions must be registered and marked ToolModeAction.
+	want := DefaultAllowedActions()
+	specs := reg.List(core.ToolModeAction)
+	if len(specs) != len(want) {
+		t.Fatalf("privileged action count = %d, want %d (%v)", len(specs), len(want), want)
+	}
+	for _, name := range want {
+		if _, ok := reg.Get(name); !ok {
+			t.Fatalf("NewPrivilegedRegistry missing required action tool %q", name)
+		}
+	}
+	if len(reg.List(core.ToolModeReadOnly)) != 0 {
+		t.Fatalf("expected 0 read-only tools in PrivilegedRegistry, got %d", len(reg.List(core.ToolModeReadOnly)))
+	}
+
+	// Read-only mode fails closed.
+	if ro := reg.Execute(context.Background(), core.ToolCall{Name: "firewall_action", Arguments: `{"op":"block_ip","ip":"203.0.113.5"}`}, false); !ro.IsError {
+		t.Fatalf("expected read-only denial, got %+v", ro)
+	}
+
+	// Nil PolicyGuard fails closed.
+	noGuard := NewPrivilegedRegistry(PrivilegedDeps{NodeID: "n-noguard", DataDir: dataDir})
+	if ng := noGuard.Execute(context.Background(), core.ToolCall{Name: "firewall_action", Arguments: `{"op":"block_ip","ip":"203.0.113.5"}`}, true); !ng.IsError || !strings.Contains(ng.Content, "policy guard unavailable") {
+		t.Fatalf("expected nil guard fail-closed, got %+v", ng)
+	}
+
+	// Execute firewall_action + undo_action through canonical engine.
+	fwRes := reg.Execute(context.Background(), core.ToolCall{
+		ID:        "fw-1",
+		Name:      "firewall_action",
+		Arguments: `{"op":"block_ip","ip":"198.51.100.42"}`,
+	}, true)
+	if fwRes.IsError {
+		t.Fatalf("firewall_action failed: %s", fwRes.Content)
+	}
+	var fwOut struct {
+		ActionID string `json:"action_id"`
+		Backend  string `json:"backend"`
+	}
+	if err := json.Unmarshal([]byte(fwRes.Content), &fwOut); err != nil || fwOut.ActionID == "" || fwOut.Backend != "ufw" {
+		t.Fatalf("unexpected firewall result: %s", fwRes.Content)
+	}
+	undoRes := reg.Execute(context.Background(), core.ToolCall{
+		ID:        "undo-1",
+		Name:      "undo_action",
+		Arguments: `{"action_id":"` + fwOut.ActionID + `"}`,
+	}, true)
+	if undoRes.IsError {
+		t.Fatalf("undo_action failed: %s", undoRes.Content)
+	}
+	foundDelete := false
+	for _, c := range cmds {
+		if len(c) >= 2 && c[0] == "ufw" && c[1] == "delete" {
+			foundDelete = true
+			break
+		}
+	}
+	if !foundDelete {
+		t.Fatalf("expected ufw delete revert command, got %v", cmds)
+	}
+}
+
+func writeFakePeerProc(t *testing.T, procRoot string, pid int, startTime uint64, exeTarget string) {
+	t.Helper()
+	pidDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statLine := fmt.Sprintf("%d (vigil-agent) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, startTime)
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exeLink := filepath.Join(pidDir, "exe")
+	_ = os.Remove(exeLink)
+	if exeTarget != "" {
+		if err := os.Symlink(exeTarget, exeLink); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFanotifyRelayPeerPIDReadOnlyExemptionAndSecurity(t *testing.T) {
+	procRoot := t.TempDir()
+	const agentPID = 51500
+	const agentStartTime uint64 = 987654
+	const agentExe = "/usr/bin/vigil-agent"
+	writeFakePeerProc(t, procRoot, agentPID, agentStartTime, agentExe)
+
+	relay := NewFanotifyRelay([]string{"/etc/vigil", "/var/lib/vigil-agent/keys", "/var/lib/vigil-agent/tls"})
+	relay.SetProcRoot(procRoot)
+	relay.SetAllowedReadPaths("/etc/vigil/config.yaml", "/var/lib/vigil-agent")
+
+	// Before AllowPeerPID, even read-only access on config.yaml MUST alert (not suppressed).
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("unregistered PID must never be suppressed")
+	}
+
+	// Register verified peer PID.
+	relay.AllowPeerPID(agentPID, agentStartTime, agentExe)
+
+	// 1. Read-only events on config.yaml, keys/*, tls/* from verified peer ARE suppressed.
+	for _, allowedPath := range []string{
+		"/etc/vigil/config.yaml",
+		"/var/lib/vigil-agent/keys/node.key",
+		"/var/lib/vigil-agent/tls/client.crt",
+	} {
+		if !relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, allowedPath) {
+			t.Fatalf("expected verified peer read-only open on %q to be suppressed", allowedPath)
+		}
+		if !relay.shouldSuppressReadOnlyEvent(agentPID, fanAccess, allowedPath) {
+			t.Fatalf("expected verified peer read-only access on %q to be suppressed", allowedPath)
+		}
+	}
+
+	// 2. NEVER suppress vigil.env, .env, ephemeral_web_token, or other files even for verified peer!
+	for _, sensitivePath := range []string{
+		"/etc/vigil/vigil.env",
+		"/etc/vigil/.env",
+		"/var/lib/vigil-agent/ephemeral_web_token",
+		"/var/lib/vigil-agent/other.secret",
+		"/var/lib/vigil-execd/snapshots/act-1.json",
+		"/etc/shadow",
+	} {
+		if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, sensitivePath) {
+			t.Fatalf("sensitive path %q MUST NEVER be suppressed even for verified peer", sensitivePath)
+		}
+	}
+
+	// 3. NEVER suppress ANY write/modify/attrib/overflow mask even on allowlisted paths!
+	for _, writeMask := range []uint64{
+		fanModify,
+		fanCloseWrite,
+		fanAttrib,
+		fanOpen | fanModify,
+		fanOpen | fanCloseWrite,
+		fanQOverflow,
+		0,
+	} {
+		if relay.shouldSuppressReadOnlyEvent(agentPID, writeMask, "/etc/vigil/config.yaml") {
+			t.Fatalf("write/meta mask %#x on config.yaml MUST NEVER be suppressed", writeMask)
+		}
+		if relay.shouldSuppressReadOnlyEvent(agentPID, writeMask, "/var/lib/vigil-agent/keys/node.key") {
+			t.Fatalf("write/meta mask %#x on agent key MUST NEVER be suppressed", writeMask)
+		}
+	}
+
+	// 4. Unknown/other PID MUST NEVER be suppressed.
+	writeFakePeerProc(t, procRoot, 51501, 111111, "/usr/bin/cat")
+	if relay.shouldSuppressReadOnlyEvent(51501, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("other PID 51501 MUST NEVER be suppressed")
+	}
+
+	// 5. Executable swap on same PID+starttime MUST alert (not suppressed).
+	writeFakePeerProc(t, procRoot, agentPID, agentStartTime, "/tmp/attacker")
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("peer with changed /proc/<pid>/exe MUST NEVER be suppressed")
+	}
+
+	// 6. PID reuse (different starttime) MUST alert (not suppressed).
+	writeFakePeerProc(t, procRoot, agentPID, agentStartTime+50, agentExe)
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("reused PID with different starttime MUST NEVER be suppressed")
+	}
+
+	// Restore matching identity, then verify RevokePeerPID immediately re-enables alerting.
+	writeFakePeerProc(t, procRoot, agentPID, agentStartTime, agentExe)
+	if !relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("expected matching peer suppressed before revoke")
+	}
+	relay.RevokePeerPID(agentPID)
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("revoked peer PID MUST NEVER be suppressed")
+	}
+
+	// 7. End-to-end Server.handleStreamMayday registers peer PID on connect and revokes on disconnect.
+	_, sockPath, _ := startTestServer(t, ServerConfig{
+		Fanotify:    relay,
+		AllowedUIDs: []uint32{1000},
+		PeerCredFunc: func(*net.UnixConn) (PeerCred, error) {
+			return PeerCred{PID: agentPID, UID: 1000, GID: 1000}, nil
+		},
+	})
+	client := NewClient(sockPath)
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	streamDone := make(chan error, 1)
+	go func() {
+		streamDone <- client.StreamMaydayEvents(streamCtx, func(MaydayEvent) {})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("expected StreamMayday connection to register verified peer PID in FanotifyRelay")
+	}
+	// Even while StreamMayday is active, vigil.env and writes still alert!
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/vigil.env") {
+		t.Fatal("vigil.env must still alert while StreamMayday is connected")
+	}
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanModify, "/etc/vigil/config.yaml") {
+		t.Fatal("write to config.yaml must still alert while StreamMayday is connected")
+	}
+
+	// Disconnect stream -> peer PID must be revoked promptly.
+	cancelStream()
+	<-streamDone
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("expected peer PID to be revoked after StreamMayday disconnect")
+	}
+
+	// 8. Ping refreshes peer PID with bounded lease.
+	if _, err := client.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+	if !relay.shouldSuppressReadOnlyEvent(agentPID, fanOpen, "/etc/vigil/config.yaml") {
+		t.Fatal("expected Ping to refresh verified peer PID lease")
 	}
 }
